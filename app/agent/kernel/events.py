@@ -31,6 +31,16 @@ class AgentEventType(StrEnum):
     TURN_CANCELLED = "turn.cancelled"
 
 
+class EventCapacityError(ValueError):
+    """事件存储超限；诊断只携带类型和大小，不包含业务载荷。"""
+
+    def __init__(self, *, event_type: AgentEventType, payload_bytes: int, limit_bytes: int) -> None:
+        super().__init__("Agent Kernel 事件超过持久化上限")
+        self.event_type = event_type
+        self.payload_bytes = payload_bytes
+        self.limit_bytes = limit_bytes
+
+
 _TERMINAL_TURN_STATUSES: dict[str, str] = {
     AgentEventType.TURN_COMPLETED: "success",
     AgentEventType.TURN_FAILED: "failed",

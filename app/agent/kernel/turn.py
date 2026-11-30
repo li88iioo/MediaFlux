@@ -56,7 +56,7 @@ from .conversation_context import (
     tool_error_message,
 )
 from .tool_calls import EffectPlan, resumed_sdk_read_arguments
-from .events import TERMINAL_EVENT_TYPES, AgentEvent, AgentEventType, EventFactory
+from .events import TERMINAL_EVENT_TYPES, AgentEvent, AgentEventType, EventCapacityError, EventFactory
 from .model import (
     BudgetedModelAdapter,
     ModelMessage,
@@ -720,9 +720,14 @@ class AgentTurn:
             AgentEventType.TOOL_STARTED, call, effect=tool.effect.value,
         )
         result = await self.session.pipeline.execute(call.name, call.arguments, context=self.tool_context)
-        self.messages.append(ModelMessage(role="assistant", tool_calls=(call,)))
-        self.append_tool_result(call, result)
         plan = result.effect_plan
+        try:
+            self.messages.append(ModelMessage(role="assistant", tool_calls=(call,)))
+            self.append_tool_result(call, result)
+        except BaseException:
+            if plan is not None:
+                await self.discard_unpublished_plan(plan)
+            raise
         await self.publish_tool_result(call, result)
         answer = "" if plan else format_public_result(dict(result.outcome.public_content))
         if answer:
@@ -847,7 +852,23 @@ class AgentTurn:
                 payload = {**(payload or {}), "turn_status": (payload or {}).get("status", "failed" if event_type is AgentEventType.TURN_FAILED else "cancelled"),
                            "task": task_projection(self.state.metadata.get("task"))}
             event = self.factory.create(event_type, payload, **extra)
-            await self._journal_event(event, self.lease if not self.confirming else None)
+            try:
+                await self._journal_event(event, self.lease if not self.confirming else None)
+            except EventCapacityError as exc:
+                logger.error(
+                    "Agent event capacity exceeded event=%s bytes=%s limit=%s turn=%s request=%s",
+                    exc.event_type.value, exc.payload_bytes, exc.limit_bytes,
+                    event.turn_id, event.request_id,
+                )
+                if event_type is AgentEventType.EFFECT_APPROVAL_REQUIRED:
+                    raise ToolPipelineError(
+                        "确认卡内容过大，未能发布；这份计划尚未执行。请减少单次操作数量后重新预检。",
+                        code="confirmation_payload_too_large",
+                    ) from exc
+                raise ToolPipelineError(
+                    "执行记录内容超过保存上限，本轮未能完整返回结果。请先核对实际状态再继续。",
+                    code="event_payload_too_large",
+                ) from exc
             if (not self.confirming and event_type is not AgentEventType.TURN_STARTED
                     and not await self.session.state_store.is_current(self.lease)):
                 raise StalePublicationError("event revoked during journal I/O")
@@ -903,6 +924,7 @@ class AgentTurn:
 
     async def publish_tool_result(self,
         call: ModelToolCall, result: PipelineResult,
+        *, context: ToolCallContext | None = None,
     ) -> None:
         plan = result.effect_plan
         event_type = (
@@ -910,9 +932,27 @@ class AgentTurn:
             if plan else AgentEventType.TOOL_COMPLETED
         )
         if plan is not None:
-            await self.publish_tool(event_type, call, result=result.outcome.audit_result(), plan=plan.public_dict())
+            try:
+                audit_result = dict(result.outcome.audit_result())
+                approval = audit_result.get("approval")
+                if isinstance(approval, Mapping) and approval.get("plan_id") == plan.plan_id:
+                    # 通道统一读取顶层 plan；模型回执和冻结票据仍保留完整预览。
+                    audit_result.pop("approval")
+                await self.publish_tool(event_type, call, result=audit_result, plan=plan.public_dict())
+            except BaseException:
+                await self.discard_unpublished_plan(plan, context=context)
+                raise
         else:
             await self.publish_tool(event_type, call, result=result.outcome.audit_result(), elapsed_ms=result.elapsed_ms)
+
+    async def discard_unpublished_plan(self, plan: EffectPlan, *, context: ToolCallContext | None = None) -> None:
+        """只撤销本次调用尚未发布的计划，不使用可能属于前次确认的 turn.plan_id。"""
+        try:
+            await self.session.pipeline.discard_unpublished_effect(
+                plan=plan, context=context or self.tool_context,
+            )
+        except Exception as exc:  # noqa: BLE001 - 清理失败不覆盖原发布错误
+            logger.warning("Unpublished approval cleanup failed type=%s", type(exc).__name__)
 
     async def close_failed_call(self,
         call: ModelToolCall,

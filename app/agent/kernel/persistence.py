@@ -21,7 +21,7 @@ from app.modules.web_secret import get_web_secret
 
 from .conversation_codec import conversation_rows, state_json_value, state_storage_payload
 from .conversation_state import commit_conversation, history_memory
-from .events import TERMINAL_EVENT_TYPES, AgentEvent, AgentEventType
+from .events import TERMINAL_EVENT_TYPES, AgentEvent, AgentEventType, EventCapacityError
 from .references import OpaqueReference, ReferenceError
 from .session_guard import (
     continuation_execution_guard,
@@ -1121,11 +1121,24 @@ class SQLiteKernelStore:
             self._write_event(conn, event, owner_digest, session_digest, state)
 
     def _write_event(self, conn, event, owner_digest, session_digest, state):
-        encoded, signature = self._encode(
-            event.to_dict(),
-            domain=f"event:v1:{event.event_id}:{owner_digest}:{session_digest}".encode(),
-            maximum=self.max_event_bytes,
-        )
+        value = event.to_dict()
+        try:
+            encoded, signature = self._encode(
+                value,
+                domain=f"event:v1:{event.event_id}:{owner_digest}:{session_digest}".encode(),
+                maximum=self.max_event_bytes,
+            )
+        except ValueError as exc:
+            # 仅在失败路径分类容量错误；其他编码/密钥错误保持原有语义。
+            try:
+                _, payload = self._json_payload(value, label="数据")
+            except ValueError:
+                raise exc
+            if len(payload) > self.max_event_bytes:
+                raise EventCapacityError(
+                    event_type=event.type, payload_bytes=len(payload), limit_bytes=self.max_event_bytes,
+                ) from exc
+            raise
         now = self._clock()
         conn.execute(
             "INSERT OR IGNORE INTO agent_kernel_events(event_id,owner_digest,session_digest,turn_id,request_id,sequence,event_type,event_json,event_hmac,occurred_at,created_at) "

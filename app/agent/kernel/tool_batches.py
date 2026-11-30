@@ -292,6 +292,8 @@ async def execute_calls(turn: AgentTurn, reply: _ModelRound, round_task: Mapping
                                        staged_messages=staged, staged_completed=done,
                                        preserve_capacity=result.effect_plan is not None)
         except ValueError:
+            if result.effect_plan is not None:
+                await turn.discard_unpublished_plan(result.effect_plan, context=call_context)
             if result.task_patch is None:
                 raise
             error = ToolPipelineError("任务更新被拒绝；此前检查点保持不变。", code="task_conflict")
@@ -304,22 +306,36 @@ async def execute_calls(turn: AgentTurn, reply: _ModelRound, round_task: Mapping
             if resuming_read:
                 raise error
             continue
+        except BaseException:
+            if result.effect_plan is not None:
+                await turn.discard_unpublished_plan(result.effect_plan, context=call_context)
+            raise
         turn.messages, turn.completed_call_ids = staged, done
         if result.task_patch is not None:
             turn.model_context["has_task"] = True
         if result.effect_plan is not None:
             plan = result.effect_plan
-            if await turn.session.pipeline.scoped_trust.allows(plan, context=turn.tool_context):
-                turn.scope.enter_context(session_scope_guard(lease.owner, lease.session_id, kind="effect"))
-                if await turn.session.pipeline.scoped_trust.allows(plan, context=turn.tool_context):
-                    await turn.session.coordinator.protect(lease, turn.tool_context.cancellation)
-                    turn.plan_id, turn.confirming = plan.plan_id, True
-                    turn.last_user = turn.state.metadata.get("pending_effect_goal") or {"role": "user", "content": turn.agent_input.message}
-                    if not await turn.confirm_effect(scoped_trust=True):
-                        return True
-                    continue
+            try:
+                trusted = await turn.session.pipeline.scoped_trust.allows(plan, context=turn.tool_context)
+                if trusted:
+                    turn.scope.enter_context(session_scope_guard(lease.owner, lease.session_id, kind="effect"))
+                    trusted = await turn.session.pipeline.scoped_trust.allows(plan, context=turn.tool_context)
+                    if trusted:
+                        await turn.session.coordinator.protect(lease, turn.tool_context.cancellation)
+                    else:
+                        turn.scope.close()
+            except BaseException:
+                # 尚未进入确认执行；先释放 effect 锁再按原调用身份撤票。
                 turn.scope.close()
-            await turn.publish_tool_result(canonical_call, result)
+                await turn.discard_unpublished_plan(plan, context=call_context)
+                raise
+            if trusted:
+                turn.plan_id, turn.confirming = plan.plan_id, True
+                turn.last_user = turn.state.metadata.get("pending_effect_goal") or {"role": "user", "content": turn.agent_input.message}
+                if not await turn.confirm_effect(scoped_trust=True):
+                    return True
+                continue
+            await turn.publish_tool_result(canonical_call, result, context=call_context)
             # Provider 已被要求禁止并行工具，但兼容服务仍可能
             # 违规一次返回多个调用。写操作在此暂停等待人工确认，
             # 后续调用必须明确闭合为“未执行”，不能留下缺少
