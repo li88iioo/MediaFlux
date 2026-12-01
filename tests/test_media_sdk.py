@@ -86,6 +86,37 @@ def test_media_resolve_is_not_gated_by_the_discovery_page_switch(monkeypatch, en
     factory.assert_called_once_with()
     service.map_to_tmdb.assert_called_once_with("douban", "101", "movie", "示例影片", "2026")
 
+def test_media_episodes_uses_tmdb_season_source_and_host_cancellation():
+    from app.clients.tmdb import TMDBClient
+    from app.discovery.providers.tmdb import TMDBProvider
+    from app.discovery.registry import ProviderRegistry
+    from app.discovery.service import DiscoveryService
+    from tests.test_discovery_providers import FakeResponse, FakeSession
+
+    response = {"season_number": 0, "name": "特别篇", "episodes": [
+        {"id": 200, "season_number": 0, "episode_number": 7, "name": "剧场特别篇", "air_date": None},
+        {"id": 201, "season_number": 0, "episode_number": 11, "name": "网络版", "air_date": "2026-01-01"},
+    ]}
+    http = FakeSession(FakeResponse(response))
+    provider = TMDBProvider(client=TMDBClient(api_key="offline-test", session=http))
+    with isolated_test_database():
+        service = DiscoveryService(registry=ProviderRegistry({"tmdb": provider}))
+        try:
+            with (patch("app.discovery.service.get_discovery_service", return_value=service),
+                  patch("app.services.inspect_series_episode_sources", side_effect=AssertionError("not a library query"))):
+                result = sdk.media.episodes("12345", 0)
+                assert sdk.METHOD_EFFECTS["media.episodes"] == "read"
+                assert result["source_complete"] and result["total"] == 2
+                assert [item["episode_number"] for item in result["episodes"]] == [7, 11]
+                assert result["episodes"][0]["name"] == "剧场特别篇"
+                with sdk.call_owner("offline-test", cancelled=lambda: True), pytest.raises(InterruptedError):
+                    sdk.media.episodes("12345", 0)
+            assert len(http.calls) == 1
+            assert http.calls[0][0].endswith("/tv/12345/season/0")
+        finally:
+            assert service.shutdown(timeout_seconds=0.5)
+    assert http.close_calls == 1
+
 
 def test_watchlist_cursor_preserves_all_provider_identities():
     with isolated_test_database():
@@ -953,8 +984,9 @@ def test_sdk_help_examples_read_real_response_paths(sdk_client):
     client = Mock(list_series_episode_inventory=Mock(return_value=inventory))
     card = MediaCard(provider="tmdb", media_type="tv", external_id="12345", title="目标剧",
                      seasons=({"season_number": 1, "episode_count": 4},))
-    discovery = Mock(describe_media=Mock(return_value=card.to_dict()))
-    methods = ("watchlist.list", "watchlist.get", "library.episodes", "library.audit", "library.updates", "media.detail")
+    discovery = Mock(describe_media=Mock(return_value=card.to_dict()), describe_episodes=Mock(return_value={
+        "source_complete": True, "total": 1, "episodes": [{"season_number": 0, "episode_number": 7}]}))
+    methods = ("watchlist.list", "watchlist.get", "library.episodes", "library.audit", "library.updates", "media.detail", "media.episodes")
     reset_episode_audit_cache_for_tests()
     try:
         with (isolated_test_database(),

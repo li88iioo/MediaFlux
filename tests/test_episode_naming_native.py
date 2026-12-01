@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from app.agent.kernel.tool_calls import RUN_CODE_TOOL
 import asyncio
+import doctest
+import inspect
 import json
 from copy import deepcopy
 from functools import partial
@@ -87,6 +89,12 @@ def test_inventory_returns_full_ids_paths_and_pure_operations_without_context(ep
     assert not list(tmp_path.glob("plans/*.json")) and not rows()
     assert episode_backend.directories == before
 
+    # 用户看到的 help 示例必须沿真实 SDK 生成同一预览，不仅列出一个宽泛 list[dict]。
+    example = doctest.DocTestParser().get_doctest(inspect.getdoc(sdk.cloud.preview_episodes) or "",
+        {"cloud": sdk.cloud, "directory_id": "show", "title": "Series"}, "cloud.preview_episodes", None, 0)
+    assert example.examples
+    assert doctest.DocTestRunner().run(example).failed == 0
+
 
 def test_complete_two_hundred_with_missing_target_directories_stays_one_plan(episode_backend):
     original = EpisodeNamingClient(target_directories=False, episodes_per_group=100)
@@ -102,9 +110,11 @@ def test_complete_two_hundred_with_missing_target_directories_stays_one_plan(epi
     assert not rows()
 
 
-@pytest.mark.parametrize("change", ["count", "scope", "unknown", "two_versions", "invalid_boolean"])
-def test_mapping_requires_explicit_complete_nonambiguous_selection(episode_backend, change):
+@pytest.mark.parametrize("change", ["count", "scope", "unknown", "two_versions", "invalid_boolean", "unexpected_fields", "missing_fields"])
+def test_mapping_requires_explicit_complete_nonambiguous_selection(episode_backend, monkeypatch, change):
     mapping = groups()
+    inventory = Mock(wraps=naming.episode_inventory)
+    monkeypatch.setattr(naming, "episode_inventory", inventory)
     if change == "count":
         mapping[0]["expected_count"] = 3
     elif change == "scope":
@@ -114,10 +124,25 @@ def test_mapping_requires_explicit_complete_nonambiguous_selection(episode_backe
     elif change == "two_versions":
         episode_backend.directories["release-a"].append(GuangYaFile("another-version", "[A] Show.S01E001.2160p.mkv", False, parent_id="release-a", size=2000, etag="version-2"))
         mapping[0]["expected_count"] = 3
-    else:
+    elif change == "invalid_boolean":
         mapping[0]["include_extras"] = "true"
-    with pytest.raises(naming.GuangYaEpisodeNamingError):
+    elif change == "unexpected_fields":
+        mapping[0]["episode_start"] = mapping[0].pop("source_episode_start")
+        mapping[0]["episode_end"] = mapping[0].pop("source_episode_end")
+    else:
+        del mapping[0]["expected_count"]
+        del mapping[0]["source_episode_start"]
+    with pytest.raises(naming.GuangYaEpisodeNamingError) as error:
         sdk.cloud.preview_episodes("show", title="Series", groups=mapping)
+    if change in {"unexpected_fields", "missing_fields"}:
+        inventory.assert_not_called()
+        message = str(error.value)
+        assert "第 1 个篇章映射" in message
+        assert "source_episode_start" in message and "source_episode_end" in message and "expected_count" in message
+        if change == "unexpected_fields":
+            assert "含不支持字段：episode_end, episode_start" in message
+        else:
+            assert "缺少字段：source_episode_start, expected_count" in message
     assert not rows() and episode_backend.move.call_count == 0
 
 

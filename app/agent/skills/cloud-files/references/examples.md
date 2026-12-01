@@ -100,6 +100,18 @@ with open("/work/cloud-episodes.json", "w") as stream:
 print(inventory["groups"])
 ```
 
+核实作品身份后，`tmdb_id` 使用该剧真实 TMDB ID，`target_season` 使用待核对的目标季。逐集资料与本地库存是不同查询，不用 `library.episodes` 寻找 TMDB 集名：
+
+```python
+season = mf.media.episodes(tmdb_id, target_season)
+with open("/work/tmdb-season.json", "w") as stream:
+    json.dump(season, stream, ensure_ascii=False)
+print({"source_complete": season["source_complete"], "total": season["total"],
+       "episodes": [(e["episode_number"], e["name"], e["air_date"]) for e in season["episodes"]]})
+```
+
+含剧场版、网络版或特典时读取 `mf.media.episodes(tmdb_id, 0)`，按真实标题、日期和来源证据核对 S00 的实际集号；未匹配项保留原名并说明未知。`media.detail` 里的 S00 总数不证明某个文件的位置，独立电影身份也不证明它不在特别篇列表中。空列表只说明本次该季未返回条目；来源错误不能当成空列表。
+
 `source_path` 必须来自盘点结果的对应组。以下仅示范**用户明确要求把源 19 映射为 S02E06**；其它季集从用户或核实资料取得，不按文件数量推算 TMDB 季偏移。`title` 使用核实的作品标题：
 
 ```python
@@ -115,6 +127,7 @@ print({"videos": preview["video_count"], "subtitles": preview["subtitle_count"],
 ```
 
 同目录有多季或多版本时，按盘点事实补 `source_season` 或 `name_contains`；核对后把完整 `preview["operations"]` 交第 03 节。此处完成文件命名；用户要的是**纠正日志并入库**时直接走第 06 节。
+多组已核实的映射放进同一 `groups`，一次预览后提交完整 operations。盘点 groups 中的 `positions` 是观察结果，不能原样当映射输入；准确字段见 `help(mf.cloud.preview_episodes)`。只要季集编号时不额外抓取或解析整部剧的外文单集标题；发布格式教学用于用户要求记住解析规则，不用于一次改名。
 
 ## 05 清理残留与空目录
 

@@ -570,12 +570,18 @@ def preview_episode_names(client, file_id: str, *, title: str, groups: list[dict
         raise GuangYaEpisodeNamingError("groups必须包含1到32个篇章映射")
     allowed = {"source_path", "target_season", "source_episode_start", "source_episode_end", "target_episode_start",
                "source_season", "name_contains", "expected_count", "include_extras"}
-    for group in groups:
-        if not isinstance(group, dict) or set(group) - allowed:
-            raise GuangYaEpisodeNamingError("篇章映射含不支持字段；使用真实source_path，不使用来源序号")
-        for key in ("source_path", "target_season", "source_episode_start", "source_episode_end", "expected_count"):
-            if key not in group:
-                raise GuangYaEpisodeNamingError("篇章映射缺少" + key)
+    required = ("source_path", "target_season", "source_episode_start", "source_episode_end", "expected_count")
+    fields = "；必填字段：" + ", ".join(required) + "；可选字段：" + ", ".join(sorted(allowed - set(required)))
+    for index, group in enumerate(groups, 1):
+        label = f"第 {index} 个篇章映射"
+        if not isinstance(group, dict):
+            raise GuangYaEpisodeNamingError(label + "必须为对象" + fields)
+        unknown = set(group) - allowed
+        if unknown:
+            raise GuangYaEpisodeNamingError(label + "含不支持字段：" + ", ".join(sorted(map(str, unknown))) + fields)
+        missing = [key for key in required if key not in group]
+        if missing:
+            raise GuangYaEpisodeNamingError(label + "缺少字段：" + ", ".join(missing) + fields)
         if not isinstance(group["source_path"], str):
             raise GuangYaEpisodeNamingError("source_path必须为实际读取的路径")
         for key, minimum, maximum in (("target_season", 0, 999), ("source_season", 0, 999),

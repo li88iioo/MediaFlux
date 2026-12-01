@@ -545,6 +545,12 @@ class DiscoveryService:
                 "mapping_confirmed": provider == "tmdb" or bool(mapping),
                 "credits_state": "not_queried"}
 
+    def describe_episodes(self, tmdb_id: str, season: int, *,
+                          cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
+        """沿已有 TMDB provider 生命周期读取一季，不另建客户端或媒体库查询。"""
+        with self._network_operation():
+            return self.registry.get("tmdb").get_episodes(tmdb_id, season, cancelled=cancelled)
+
     def prepare_watchlist_add(self, provider: str, media_type: str, external_id: str) -> dict[str, Any] | None:
         """核对来源并冻结待添加内容；已有收藏不查询来源，也不写入收藏。"""
         identity = watchlist_identity(provider, media_type, external_id)

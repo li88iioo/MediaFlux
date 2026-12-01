@@ -85,6 +85,7 @@ _PUBLIC_TOOL_LABELS: dict[str, str] = {
     "media.filters": "查询媒体筛选条件",
     "media.catalog": "浏览媒体榜单",
     "media.detail": "作品详情查询",
+    "media.episodes": "TMDB 季集查询",
     "media.rating": "作品评分查询",
     "media.calendar": "查询更新日历",
     "media.resolve": "核对作品身份",

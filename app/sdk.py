@@ -1230,6 +1230,26 @@ class Media:
 
     @staticmethod
     @sdk_method('read')
+    def episodes(tmdb_id: str, season: int) -> dict:
+        """读取已核实 TMDB 剧集的一季逐集资料，season 为0–100整数，0是特别篇。
+        与 library.episodes 的本地库存、cloud.episodes 的源文件盘点不同；不查询媒体库。
+        返回 provider/media_type/tmdb_id/season_number/name、完整 episodes、total、source_complete。
+        episodes 每项含 id/season_number/episode_number/name/air_date/overview；未知日期为空串。
+        采用 TMDB 默认季序，保留未播和未知日期条目，不按文件数量或列表位置生成集号。
+        source_complete=True 只表示本次来源列表完整返回，不证明源文件映射或全系列完整；
+        空列表是本次该季没有条目，来源失败、缺列表、错季或损坏编号会报错，不冒充空表。
+        剧场版有独立电影身份，不代表它不在某剧S00；须实际读取并比对标题/日期，未核实就保留未知。
+
+        >>> season = media.episodes("12345", 0)
+        >>> episodes = season["episodes"]
+        >>> positions = [(episode["season_number"], episode["episode_number"]) for episode in episodes]
+        """
+        from app.discovery.service import get_discovery_service
+
+        return get_discovery_service().describe_episodes(tmdb_id, season, cancelled=_CALL_CANCELLED.get())
+
+    @staticmethod
+    @sdk_method('read')
     def rating(query: str, media_type: str = "", year: str | int = "", *,
                allow_web_fallback: bool = True) -> dict:
         """按片名、movie/tv及年份查豆瓣评分。优先结构化搜索/详情，allow_web_fallback控制是否补查公开网页；返回rating及实际来源，失败或身份不明时rating为null，不猜分数。同名作品应给出类型和年份。"""
@@ -1446,7 +1466,27 @@ class Cloud:
     @staticmethod
     @sdk_method('read')
     def preview_episodes(file_id: str, *, title: str, groups: builtins.list[dict]) -> dict:
-        """使用刚读取的真实source_path及明确的源季/集号范围、目标季/起点、expected_count编译operations。保持绝对集偏移与间隔，extras默认排除，未知集号不猜测；字幕仅随唯一配对视频。多版本/同名冲突需明确选择，不能覆盖。只读刷新，不存私有句柄；将完整operations交给cloud.change沿原确认/持久任务执行。"""
+        """按已核实的季集映射只读编译 operations，交 cloud.change 一次确认执行。
+        groups 是 1–32 个映射对象，不能原样传 cloud.episodes 返回的盘点 groups。
+        每组必填：source_path（盘点中的真实路径）、target_season（0–999），
+        source_episode_start/source_episode_end（0–9999，含两端）、expected_count（1–200）。
+        可选：target_episode_start（1–9999，默认1）、source_season（0–999或None），
+        name_contains（最多160字符的字面筛选）、include_extras（bool；源季或目标季为0时默认True，其余False）。
+        数字必须为整数，不能用 episodes/positions/episode_start 等替代字段。
+        先用 media.episodes(tmdb_id, season) 核对目标季，0为特别篇；不按文件数量猜偏移。
+        保持源集号间隔，未知编号不猜测；字幕仅随唯一配对视频，多版本/同名冲突不覆盖。
+        返回完整 operations、video_count/subtitle_count/selected_files、groups 和 subtitle_skips；
+        预览不写云盘、不存私有句柄。核对后把完整 operations 交 cloud.change。
+
+        下例仅演示已确认源1–2映射到S02E42–43；directory_id/title取自真实查询与身份核验：
+        >>> inventory = cloud.episodes(directory_id)
+        >>> preview = cloud.preview_episodes(directory_id, title=title, groups=[{
+        ...     "source_path": inventory["groups"][0]["source_path"], "source_season": 1,
+        ...     "source_episode_start": 1, "source_episode_end": 2, "expected_count": 2,
+        ...     "target_season": 2, "target_episode_start": 42,
+        ... }])
+        >>> operations = preview["operations"]
+        """
         from app.modules.guangya_episode_naming import preview_episode_names
         with _cloud_client() as client:
             return preview_episode_names(client, file_id, title=title, groups=groups, should_stop=_CALL_CANCELLED.get())

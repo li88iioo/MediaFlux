@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Callable
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -16,6 +17,7 @@ from app.discovery.models import (
 )
 from app.discovery.providers.base import DiscoveryProvider
 from app.logger import get_logger
+from app.modules.media_identity import normalize_tmdb_id
 
 logger = get_logger(__name__)
 
@@ -163,6 +165,38 @@ class TMDBProvider(DiscoveryProvider):
         if card is None:
             raise ProviderInvalidResponse("TMDB 详情响应结构无效")
         return card
+
+    def get_episodes(self, tmdb_id: str, season: int, *,
+                     cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
+        """投射一次季详情的完整编号表；缺失或损坏条目不能伪装为完整空表。"""
+        identity = normalize_tmdb_id(tmdb_id)
+        if type(season) is not int or not 0 <= season <= 100:
+            raise ValueError("season 必须是0到100之间的整数，0为特别篇")
+        self._ensure_open()
+        if cancelled and cancelled():
+            raise InterruptedError("TMDB 季集查询已停止")
+        payload = self.client.tv_season_detail(identity, season)
+        if cancelled and cancelled():
+            raise InterruptedError("TMDB 季集查询已停止")
+        if (not isinstance(payload, dict) or type(payload.get("season_number")) is not int
+                or payload["season_number"] != season or not isinstance(payload.get("episodes"), list)):
+            raise ProviderInvalidResponse("TMDB 季详情缺少完整 episodes 列表或季号不符")
+        episodes = []
+        seen = set()
+        for item in payload["episodes"]:
+            if (not isinstance(item, dict) or type(item.get("episode_number")) is not int
+                    or item["episode_number"] < 1 or type(item.get("season_number")) is not int
+                    or item["season_number"] != season or item["episode_number"] in seen):
+                raise ProviderInvalidResponse("TMDB 季详情含无效、重复集号或错误季号，未返回不完整列表")
+            seen.add(item["episode_number"])
+            episodes.append({
+                "id": _count(item.get("id")), "season_number": season,
+                "episode_number": item["episode_number"], "name": str(item.get("name") or "").strip(),
+                "air_date": _date(item.get("air_date")), "overview": str(item.get("overview") or "").strip(),
+            })
+        return {"provider": "tmdb", "media_type": "tv", "tmdb_id": identity,
+                "season_number": season, "name": str(payload.get("name") or "").strip(),
+                "episodes": episodes, "total": len(episodes), "source_complete": True}
 
     @staticmethod
     def _card(raw: dict[str, Any], media_type: str) -> MediaCard | None:

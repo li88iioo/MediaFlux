@@ -165,6 +165,57 @@ class TMDBProviderTests(unittest.TestCase):
         )
         return TMDBProvider(client=client), session
 
+    def test_season_episodes_preserve_specials_numbering_and_full_source_list(self):
+        for season in (0, 2):
+            with self.subTest(season=season):
+                items = [{"id": 1000 + number, "season_number": season,
+                          "episode_number": number, "name": f"Episode {number}",
+                          "air_date": None if number == 1 else "2099-01-01", "overview": ""}
+                         for number in (1, *range(3, 208))]
+                provider, session = self.make_provider({"season_number": season, "name": "Season", "episodes": items})
+                result = provider.get_episodes("00123", season)
+                self.assertEqual(session.calls[0][0], f"https://tmdb.invalid/3/tv/123/season/{season}")
+                self.assertEqual(len(session.calls), 1)
+                self.assertEqual(result["tmdb_id"], "123")
+                self.assertTrue(result["source_complete"])
+                self.assertEqual(result["total"], len(items))
+                self.assertEqual([item["episode_number"] for item in result["episodes"]], [item["episode_number"] for item in items])
+                self.assertEqual(result["episodes"][0]["air_date"], "")
+                self.assertEqual(result["episodes"][-1]["air_date"], "2099-01-01")
+                self.assertEqual(result["episodes"][0]["overview"], "")
+        provider, _ = self.make_provider({"season_number": 0, "episodes": []})
+        result = provider.get_episodes("123", 0)
+        self.assertEqual(result["episodes"], [])
+        self.assertEqual(result["total"], 0)
+        self.assertTrue(result["source_complete"])
+
+    def test_season_episodes_reject_incomplete_or_ambiguous_source_positions(self):
+        episode = {"season_number": 0, "episode_number": 1, "name": "A"}
+        for payload in ({}, {"season_number": 1, "episodes": []}, {"season_number": 0, "episodes": None},
+                        {"season_number": 0, "episodes": [episode, None]},
+                        {"season_number": 0, "episodes": [episode, episode]},
+                        {"season_number": 0, "episodes": [{**episode, "episode_number": True}]},
+                        {"season_number": 0, "episodes": [{**episode, "season_number": 1}]}):
+            with self.subTest(payload=payload):
+                provider, _ = self.make_provider(payload)
+                with self.assertRaises(ProviderInvalidResponse):
+                    provider.get_episodes("123", 0)
+
+    def test_season_episodes_stop_or_propagate_source_errors_without_empty_success(self):
+        provider, session = self.make_provider({"season_number": 0, "episodes": []})
+        for identity, season in (("../123", 0), ("123", True), ("123", -1), ("123", 101)):
+            with self.subTest(identity=identity, season=season), self.assertRaises(ValueError):
+                provider.get_episodes(identity, season)
+        with self.assertRaises(InterruptedError):
+            provider.get_episodes("123", 0, cancelled=lambda: True)
+        self.assertEqual(session.calls, [])
+        with self.assertRaises(InterruptedError):
+            provider.get_episodes("123", 0, cancelled=Mock(side_effect=[False, True]))
+        self.assertEqual(len(session.calls), 1)
+        with patch.object(provider.client, "tv_season_detail", side_effect=ProviderUnavailable("upstream failed")):
+            with self.assertRaises(ProviderUnavailable):
+                provider.get_episodes("123", 0)
+
     def test_tv_detail_projects_counts_and_specials_from_one_response(self):
         provider, session = self.make_provider({
             "id": 75787, "name": "狐妖小红娘", "first_air_date": "2015-06-25",

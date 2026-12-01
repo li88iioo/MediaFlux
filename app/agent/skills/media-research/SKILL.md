@@ -13,6 +13,7 @@
 | 收藏更新 | `watchlist.list` 按 next 读全、筛 tv，逐部 `library.audit`。 |
 | 查缺集并找资源 | 确认作品身份后一次调用 `resources.search_missing`。每个目标传 query、tmdb_id、season 和用户指定的 library_name；as_of、sites、resolution、dynamic_range 传给本次调用。其 audit 已核对库存与播出日期。 |
 | 指定资源 | `resources.search`；用户点名站点时传 `sites`（如蜜柑为 `["mikan"]`），省略会访问默认站点。身份歧义用 `media.search/detail`，本地库存用 `library.episodes`，已播对照用 `library.audit`。 |
+| TMDB 季集与特别篇 | 身份已核实后用 `media.episodes(tmdb_id, season)` 读该季完整逐集表，`season=0` 查特别篇；`media.detail` 只有季概览，`library.episodes` 查本地已入库库存。保留实际集号、未播和未知日期，`source_complete` 仅描述本次来源列表。 |
 | 推荐排库 | `media.sources/filters` → `media.catalog`，保留产地/年份，传 limit、exclude_library=True，按 scope 续页；已批量核库。外部片单用 `library.presence`，仅 missing 是核实未入库。 |
 | 周表 | 单平台用 `media.calendar(source="tencent")`（也支持 iqiyi、youku）；全部平台省略 source。按日期和平台代码整理七天，covered_dates 空、产地未取均为未知，partial 不是分页。 |
 
@@ -23,6 +24,8 @@
 用户明确要移除或先给确认，且收藏目标唯一时，直接用原收藏 id 调 `watchlist.remove`。工作区调用会生成可点击的确认卡，用户点击后才移除该条收藏。只有仍无法区分同名收藏时才询问。继续追更是保留订阅，更新范围只包括选中的收藏记录。
 
 `library.episodes` 只读本地库存；`library.audit` 对照已播记录，缺集在 `data.missing_sample`，同时检查 status、计数、来源和完整性。指定 season 时附带映射，保存完整 audit 供资源核对。电影、订阅独有项不并入“收藏的剧”；暂停订阅的历史快照不能作为本次追平证据。
+
+剧场版有独立电影条目，不代表它不会同时列在某剧 S00。先读目标剧特别篇逐集表并核对标题/日期；没查到对应关系就说明未核实，不能依据季总数宣称“没有剧场版位置”。用户要给云盘按季集命名时，沿 cloud-files 第 04 节盘点、核对并整批预览，不把改名任务转成发布格式教学。
 
 答案优先列有更新的作品和集号；已播缺集、未播、未知日期和来源失败分别说明，不用一次 TMDB 失败抹掉已取得的库存事实。
 
