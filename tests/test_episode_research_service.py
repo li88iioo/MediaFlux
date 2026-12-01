@@ -12,6 +12,7 @@ from app import database as db
 from app.repositories import agent_web_search as agent_web_search_repo
 from app.modules import episode_research_service as service
 from app.modules.episode_research import EpisodeEvidenceReader, EpisodeResearchError
+from app.discovery.models import ProviderAuthenticationError, ProviderNotConfigured, ProviderRateLimited, ProviderTimeout
 from app.repositories.episode_research import invalidate_episode_research_cache
 from tests.support import IsolatedDatabaseTestCase
 from tests.test_episode_research_validation import (
@@ -19,6 +20,7 @@ from tests.test_episode_research_validation import (
     EvidenceClient,
     case_payload,
 )
+from tests.test_episode_research_partial import named_fixture
 
 
 class EpisodeResearchServiceTests(IsolatedDatabaseTestCase):
@@ -70,6 +72,89 @@ class EpisodeResearchServiceTests(IsolatedDatabaseTestCase):
         self.assertEqual(len(self.clients), 2)
         self.assertTrue(all("/tv/100/season/0" in client.requests for client in self.clients))
         self.assertEqual(first["receipt"], second["receipt"])
+
+    def test_partial_release_receipt_rechecks_the_named_episode_before_execution(self):
+        self.payload, client = named_fixture((11, 13))
+        self.modify_client = lambda current: current.data.update(copy.deepcopy(client.data))
+        result = self.research()
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["proposal"]["proof_kind"], "episode_titles")
+        self.assertEqual(len(result["proposal"]["mappings"]), 2)
+        repeated = self.research()
+        self.assertTrue(repeated["cached"])
+        self.assertEqual(self.calls, 1)
+        client.data["/tv/100/season/0"]["episodes"][0]["name"] = "Changed canonical identity"
+        with self.assertRaises(EpisodeResearchError) as caught:
+            service.revalidate_episode_research_receipt(self.payload, result["receipt"], reader_factory=self.reader)
+        self.assertEqual(caught.exception.code, "release_order_not_proven")
+
+    def test_old_policy_receipt_requires_new_research_before_metadata_is_read(self):
+        result = self.research()
+        old = {**result["receipt"], "version": service.POLICY_VERSION - 1}
+        before = len(self.clients)
+        with self.assertRaises(EpisodeResearchError) as caught:
+            service.revalidate_episode_research_receipt(self.payload, old, reader_factory=self.reader)
+        self.assertEqual(caught.exception.code, "research_policy_changed")
+        self.assertEqual(len(self.clients), before)
+
+    def test_transient_failures_preserve_retry_delay_across_negative_cache(self):
+        async def unavailable(payload, *, reader):
+            self.calls += 1
+            return {"status": "failed", "reason_code": "tmdb_unavailable"}
+
+        first = self.research(runner=unavailable)
+        self.assertEqual(first["status"], "failed")
+        self.assertTrue(first["retryable"])
+        self.assertEqual(first["retry_after_seconds"], 60)
+        second = self.research(runner=unavailable)
+        self.assertTrue(second["cached"])
+        self.assertTrue(second["retryable"])
+        self.assertEqual(second["status"], "failed")
+        self.assertGreater(second["retry_after_seconds"], 0)
+        self.assertLessEqual(second["retry_after_seconds"], 60)
+        self.assertEqual(self.calls, 1)
+
+    def test_evidence_conflicts_do_not_become_automatic_retries(self):
+        async def ambiguous(payload, *, reader):
+            return {"status": "abstained", "reason_code": "ambiguous_episode_titles"}
+
+        for result in (self.research(runner=ambiguous), self.research(runner=ambiguous)):
+            self.assertFalse(result["retryable"])
+            self.assertEqual(result["retry_after_seconds"], 0)
+
+    def test_only_known_temporary_tmdb_errors_are_retried(self):
+        for number, (error, code, retryable) in enumerate((
+            (ProviderTimeout("private provider details"), "tmdb_unavailable", True),
+            (ProviderNotConfigured("private provider details"), "tmdb_not_configured", False),
+            (ProviderAuthenticationError("private provider details"), "tmdb_authentication", False),
+            (RuntimeError("private provider details"), "tmdb_read_failed", False),
+        )):
+            with self.subTest(code=code):
+                def modify(client, error=error):
+                    def fail(*args, **kwargs):
+                        raise error
+                    client.get = fail
+                self.modify_client = modify
+                payload = copy.deepcopy(self.payload)
+                payload["files"][0]["size"] += number
+                result = self.research(payload)
+                self.assertEqual(result["reason_code"], code)
+                self.assertEqual(result["retryable"], retryable)
+                self.assertNotIn("private provider", str(result))
+
+    def test_provider_retry_after_is_preserved_by_service_and_cache(self):
+        def modify(client):
+            def rate_limited(*args, **kwargs):
+                raise ProviderRateLimited("limited", retry_after=180)
+            client.get = rate_limited
+        self.modify_client = modify
+        first = self.research()
+        second = self.research()
+        self.assertTrue(first["retryable"])
+        self.assertEqual(first["retry_after_seconds"], 180)
+        self.assertTrue(second["cached"])
+        self.assertGreater(second["retry_after_seconds"], 60)
+        self.assertLessEqual(second["retry_after_seconds"], 180)
 
     def test_explicit_approval_revalidates_when_only_proactive_review_is_disabled(self):
         result = self.research()

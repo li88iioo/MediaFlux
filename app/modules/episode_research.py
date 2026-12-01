@@ -8,13 +8,23 @@ import re
 import time
 import unicodedata
 from collections import defaultdict
+from datetime import date
 from typing import Any
 
 from app.clients.tmdb import TMDBClient
+from app.discovery.models import (
+    ProviderAuthenticationError,
+    ProviderInvalidResponse,
+    ProviderNotConfigured,
+    ProviderRateLimited,
+    ProviderTimeout,
+    ProviderUnavailable,
+)
+from app.modules.recognition.extractors.guessit_adapter import _guessit_info
 from app.modules.scraper import extract_recognition_context, parse_release_position
 from app.sensitive_data import contains_sensitive_credential
 
-POLICY_VERSION = 1
+POLICY_VERSION = 2
 MAX_FILES = 80
 MAX_CANDIDATES = 3
 MAX_GROUPS = 6
@@ -24,9 +34,10 @@ _NUMERIC_ID = re.compile(r"[0-9]{1,12}\Z")
 
 
 class EpisodeResearchError(ValueError):
-    def __init__(self, code: str, message: str = "季集研究缺少可核验证据"):
+    def __init__(self, code: str, message: str = "季集研究缺少可核验证据", *, retry_after_seconds: int = 0):
         super().__init__(message)
         self.code = code
+        self.retry_after_seconds = min(86400, max(0, retry_after_seconds)) if type(retry_after_seconds) is int else 0
 
 
 def _integer(value: object, *, minimum: int = 0, maximum: int = 9999) -> int:
@@ -55,6 +66,47 @@ def _text(value: object, *, limit: int = 300) -> str:
 
 def _title_key(value: str) -> str:
     return "".join(c.casefold() for c in unicodedata.normalize("NFKC", value) if c.isalnum())
+
+
+def _episode_title_key(value: str) -> str:
+    """单集题名必须有区分力，通用集号/特典标签不能证明一集的身份。"""
+    key = _title_key(value)
+    if len(key) < 4 or key in {"pilot", "episode", "episodes", "special", "specials", "特别篇", "特別篇", "总集篇", "總集篇"}:
+        return ""
+    number = r"[0-9零〇一二两兩三四五六七八九十百千万萬]+"
+    if re.fullmatch(rf"(?:episode|ep|special|part|chapter|ova|oad|第)?{number}(?:集|话|話|回|部|篇)?", key):
+        return ""
+    words = r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|and)+"
+    if re.fullmatch(rf"(?:episode|ep|special|part|chapter|ova|oad)(?:[ivxlcdm]+|{words})", key):
+        return ""
+    return key
+
+
+def _source_episode_evidence(name: str, season: int, episode: int) -> dict[str, str]:
+    """只从冻结文件名取单集线索；不接收调用方或模型补填的名称/日期。"""
+    guessed = _guessit_info(name)
+    if type(guessed.get("season")) is not int or type(guessed.get("episode")) is not int:
+        return {}
+    if (guessed["season"], guessed["episode"]) != (season, episode):
+        return {}
+    title = guessed.get("episode_title")
+    if not isinstance(title, str) or len(title) > 300 or not _episode_title_key(title):
+        return {}
+    result = {"episode_title": _text(title, limit=300)}
+    aired_on = guessed.get("date")
+    if type(aired_on) is date:
+        result["air_date"] = aired_on.isoformat()
+    return result
+
+
+def _air_date_text(value: object) -> str:
+    if value in (None, ""):
+        return ""
+    text = _text(value, limit=10)
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError as exc:
+        raise EpisodeResearchError("invalid_episode_date") from exc
 
 
 def _source_title(value: str, *, context_title: bool = False) -> str:
@@ -129,7 +181,9 @@ def normalize_case(payload: dict[str, Any]) -> dict[str, Any]:
         if size is None:
             size = 0
         size = _integer(size, maximum=2**63-1)
-        files.append({"index": index, "name": name, "source_season": season, "source_episode": episode, "size": size, "source_title": _source_title(name)})
+        files.append({"index": index, "name": name, "source_season": season, "source_episode": episode,
+                      "size": size, "source_title": _source_title(name),
+                      "episode_evidence": _source_episode_evidence(name, season, episode)})
     context_titles = []
     for value in (payload.get("identity"), str(payload.get("directory") or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]):
         if isinstance(value, str) and value.strip():
@@ -180,7 +234,9 @@ def _group_positions(data: dict) -> dict[int, list[dict]]:
                 raise EpisodeResearchError("duplicate_group_episode")
             seen_ids.add(identity)
             seen_targets.add((target_season, target_episode))
-            clean.append({"order": order, "target_season": target_season, "target_episode": target_episode, "episode_id": int(identity)})
+            clean.append({"order": order, "target_season": target_season, "target_episode": target_episode,
+                          "episode_id": int(identity), "name": _text(row.get("name") or "", limit=300),
+                          "air_date": _air_date_text(row.get("air_date"))})
         clean.sort(key=lambda x: x["order"])
         if [x["order"] for x in clean] != list(range(len(clean))):
             raise EpisodeResearchError("non_contiguous_group_order")
@@ -188,7 +244,7 @@ def _group_positions(data: dict) -> dict[int, list[dict]]:
     return positions
 
 
-def _map_group(case: dict, data: dict) -> list[dict] | None:
+def _map_group(case: dict, data: dict, *, require_complete: bool = True) -> list[dict] | None:
     groups = _group_positions(data)
     by_season: dict[int, list[int]] = defaultdict(list)
     for item in case["files"]:
@@ -198,11 +254,14 @@ def _map_group(case: dict, data: dict) -> list[dict] | None:
         if not rows:
             return None
         numbers.sort()
-        if numbers != list(range(numbers[0], numbers[-1]+1)):
+        if numbers[0] < 1 or numbers[-1] > len(rows):
             return None
-        # 完整包或同一顺序的完整尾包；孤立/缺集/尚在增长的目录不得猜偏移。
-        if numbers[-1] != len(rows) or (numbers[0] > 1 and len(numbers) < 3):
-            return None
+        if require_complete:
+            if numbers != list(range(numbers[0], numbers[-1]+1)):
+                return None
+            # 无额外单集身份线索时，仍只接受完整包或完整尾包。
+            if numbers[-1] != len(rows) or (numbers[0] > 1 and len(numbers) < 3):
+                return None
     mappings = []
     targets: set[tuple[int, int]] = set()
     for item in case["files"]:
@@ -264,8 +323,20 @@ class EpisodeEvidenceReader:
         self._requests += 1
         try:
             data = self.client.get(path, deadline_at=self._deadline, retries=0)
+        except ProviderNotConfigured as exc:
+            raise EpisodeResearchError("tmdb_not_configured", "TMDB 证据服务尚未配置") from exc
+        except ProviderAuthenticationError as exc:
+            raise EpisodeResearchError("tmdb_authentication", "TMDB 证据服务认证失败") from exc
+        except ProviderInvalidResponse as exc:
+            raise EpisodeResearchError("tmdb_invalid_response", "TMDB 证据响应无效") from exc
+        except (ProviderTimeout, ProviderRateLimited, ProviderUnavailable) as exc:
+            upstream_status = getattr(getattr(exc.__cause__, "response", None), "status_code", None)
+            if type(upstream_status) is int and 400 <= upstream_status < 500 and upstream_status != 429:
+                raise EpisodeResearchError("tmdb_evidence_missing", "TMDB 暂无所需证据条目") from exc
+            raise EpisodeResearchError("tmdb_unavailable", "TMDB 证据读取暂不可用",
+                                       retry_after_seconds=getattr(exc, "retry_after", 0)) from exc
         except Exception as exc:
-            raise EpisodeResearchError("tmdb_unavailable", "TMDB 证据读取失败") from exc
+            raise EpisodeResearchError("tmdb_read_failed", "TMDB 证据读取失败") from exc
         self._check()
         if not isinstance(data, dict) or not data:
             raise EpisodeResearchError("tmdb_invalid_response")
@@ -359,20 +430,21 @@ class EpisodeEvidenceReader:
         positions = _group_positions(data)
         source_seasons = {row["source_season"] for row in self.case["files"]}
         return {"candidate_index": index, "group_id": group_id, "name": _text(data.get("name") or "", limit=200),
+                "requires_episode_evidence": _map_group(self.case, data) is None,
                 "groups": [{"source_season": season, "episode_count": len(rows),
-                            "episodes": [{"source_episode": row["order"]+1, **{key: row[key] for key in ("target_season", "target_episode", "episode_id")}}
+                            "episodes": [{"source_episode": row["order"]+1, **{key: row[key] for key in ("target_season", "target_episode", "episode_id", "name", "air_date")}}
                                          for row in rows if any(f["source_season"] == season and f["source_episode"] == row["order"]+1 for f in self.case["files"])]}
                            for season, rows in positions.items() if season in source_seasons]}
 
-    def _season_episodes(self, index: int, season: int) -> dict[int, int]:
+    def _season_rows(self, index: int, season: int, *, allow_empty: bool = False) -> dict[int, dict]:
         item = _candidate(self.case, index)
         details = self._get(f"/tv/{item['tmdb_id']}/season/{season}")
         if _integer(details.get("season_number"), maximum=99) != season:
             raise EpisodeResearchError("target_season_mismatch")
         rows = details.get("episodes")
-        if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_GROUP_EPISODES:
+        if not isinstance(rows, list) or not (0 if allow_empty else 1) <= len(rows) <= MAX_GROUP_EPISODES:
             raise EpisodeResearchError("target_season_invalid")
-        episodes: dict[int, int] = {}
+        episodes: dict[int, dict] = {}
         seen_ids: set[int] = set()
         for row in rows:
             if not isinstance(row, dict):
@@ -381,9 +453,77 @@ class EpisodeEvidenceReader:
             identity = int(_identity(row.get("id")))
             if _integer(row.get("season_number", season), maximum=99) != season or number in episodes or identity in seen_ids:
                 raise EpisodeResearchError("target_episode_ambiguous")
-            episodes[number] = identity
+            episodes[number] = {"episode_id": identity, "name": _text(row.get("name") or "", limit=300),
+                                "air_date": _air_date_text(row.get("air_date"))}
             seen_ids.add(identity)
         return episodes
+
+    def _season_episodes(self, index: int, season: int) -> dict[int, int]:
+        return {number: row["episode_id"] for number, row in self._season_rows(index, season).items()}
+
+    def _complete_series_episodes(self, index: int) -> dict[int, dict[int, dict]]:
+        """单集题名排歧需要整部作品，不能把某个group的局部目录当全集。"""
+        declared = self._details[index].get("seasons")
+        if not isinstance(declared, list) or not declared:
+            raise EpisodeResearchError("episode_title_evidence_incomplete")
+        counts: dict[int, int] = {}
+        for row in declared:
+            if not isinstance(row, dict):
+                raise EpisodeResearchError("standard_season_index_invalid")
+            season = _integer(row.get("season_number"), maximum=99)
+            if season in counts:
+                raise EpisodeResearchError("standard_season_index_invalid")
+            count = row.get("episode_count")
+            if type(count) is not int or not 0 <= count <= MAX_GROUP_EPISODES:
+                raise EpisodeResearchError("episode_title_evidence_incomplete")
+            counts[season] = count
+        if sum(counts.values()) > MAX_GROUP_EPISODES:
+            raise EpisodeResearchError("series_episode_limit")
+        live: dict[int, dict[int, dict]] = {}
+        seen_ids: set[int] = set()
+        for season, count in sorted(counts.items()):
+            episodes = self._season_rows(index, season, allow_empty=True)
+            if len(episodes) != count:
+                raise EpisodeResearchError("episode_title_evidence_incomplete", "实际季条目与声明数量不一致，无法证明题名唯一")
+            for row in episodes.values():
+                if not row["name"]:
+                    raise EpisodeResearchError("episode_title_evidence_incomplete", "单集题名缺失，无法证明题名唯一")
+                if row["episode_id"] in seen_ids:
+                    raise EpisodeResearchError("target_episode_ambiguous")
+                seen_ids.add(row["episode_id"])
+            live[season] = episodes
+        return live
+
+    def _named_subset_matches(self, index: int, mapping: list[dict], data: dict) -> bool:
+        """用真实单集题名证明子集；缺失元数据不能被当作排除竞争解释的证据。"""
+        source_evidence = [row.get("episode_evidence") or {} for row in self.case["files"]]
+        if any(not _episode_title_key(row.get("episode_title", "")) for row in source_evidence):
+            return False
+        positions = _group_positions(data)
+        live = self._complete_series_episodes(index)
+        episodes = {(season, number, row["episode_id"]): row
+                    for season, rows in live.items() for number, row in rows.items()}
+        for rows in positions.values():
+            for row in rows:
+                target = live.get(row["target_season"], {}).get(row["target_episode"])
+                if target is None or target["episode_id"] != row["episode_id"]:
+                    raise EpisodeResearchError("target_episode_identity_changed")
+        for row in mapping:
+            source = source_evidence[row["file_index"]]
+            key = _episode_title_key(source["episode_title"])
+            matches = {target for target, detail in episodes.items()
+                       if _episode_title_key(detail["name"]) == key}
+            if source.get("air_date"):
+                # 空日期不能用于排除同名条目，否则缺资料反而会降低通过门槛。
+                if any(not episodes[target]["air_date"] for target in matches):
+                    raise EpisodeResearchError("episode_date_evidence_incomplete")
+                matches = {target for target in matches if episodes[target]["air_date"] == source["air_date"]}
+            if len(matches) > 1:
+                raise EpisodeResearchError("ambiguous_episode_titles", "同名单集仍对应多个目标条目，需补充证据")
+            expected = (row["target_season"], row["target_episode"], row["episode_id"])
+            if matches != {expected}:
+                return False
+        return True
 
     def validate(self, index: int, group_id: str, *, web_evidence=()) -> dict:
         self._check()
@@ -392,12 +532,19 @@ class EpisodeEvidenceReader:
             raise EpisodeResearchError("evidence_not_read")
         data = self._load_group(index, group_id)
         mapping = _map_group(self.case, data)
+        proof_kind = "complete_release"
         if not mapping:
-            raise EpisodeResearchError("release_order_not_proven", "来源不是剧集组的完整编号包或完整尾包")
+            mapping = _map_group(self.case, data, require_complete=False)
+            if not mapping or not self._named_subset_matches(index, mapping, data):
+                raise EpisodeResearchError("release_order_not_proven", "不完整发布包缺少与实际目标条目一致的唯一单集题名")
+            proof_kind = "episode_titles"
         for other in self._listed[index]:
             if other["id"] == group_id:
                 continue
-            competing = _map_group(self.case, self._load_group(index, other["id"]))
+            competing_data = self._load_group(index, other["id"])
+            competing = _map_group(self.case, competing_data, require_complete=proof_kind == "complete_release")
+            if competing is not None and proof_kind == "episode_titles" and not self._named_subset_matches(index, competing, competing_data):
+                competing = None
             if competing is not None and competing != mapping:
                 raise EpisodeResearchError("ambiguous_episode_groups", "存在多个相互冲突的发布顺序，需人工确认")
         # 标准季集也是竞争解释，即使TMDB没有把它重复登记成episode group。
@@ -434,4 +581,5 @@ class EpisodeEvidenceReader:
                 evidence.append({"provider": "web", "url": row["url"][:2000], "sha256": row["sha256"]})
         return {"version": POLICY_VERSION, "status": "verified", "reason_code": "episode_group_proven",
                 "case_key": self.case["case_key"], "candidate_index": index, "tmdb_id": item["tmdb_id"],
-                "group_id": group_id, "group_fingerprint": _digest(_group_positions(data)), "mappings": mapping, "evidence": evidence}
+                "group_id": group_id, "group_fingerprint": _digest(_group_positions(data)), "mappings": mapping,
+                "proof_kind": proof_kind, "evidence": evidence}

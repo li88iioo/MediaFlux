@@ -43,11 +43,11 @@ class FakeReader:
         self.read = False
         self.validation_error = None
         self.proposal = {
-            "version": 1, "case_key": "a" * 64, "candidate_index": 2, "tmdb_id": "100",
+            "version": 2, "case_key": "a" * 64, "candidate_index": 2, "tmdb_id": "100",
             "group_id": "group-1", "group_fingerprint": "b" * 64,
             "mappings": [{"file_index": 0, "source_season": 1, "source_episode": 1,
                           "target_season": 2, "target_episode": 1, "episode_id": 501}],
-            "evidence": [], "status": "verified", "reason_code": "episode_group_proven",
+            "evidence": [], "status": "verified", "reason_code": "episode_group_proven", "proof_kind": "complete_release",
         }
 
     def inspect_candidate(self, index):
@@ -131,6 +131,7 @@ class EpisodeResearchRunnerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.reader = FakeReader()
         self.contract = SimpleNamespace(
+            POLICY_VERSION=2,
             normalize_case=lambda value: copy.deepcopy(value), EpisodeResearchError=FakeError,
             EpisodeEvidenceReader=unittest.mock.Mock(side_effect=AssertionError("real reader forbidden")),
         )
@@ -737,6 +738,47 @@ class EpisodeResearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(case["case_key"], messages)
         self.assertNotIn("private-file-id", messages)
         self.settings.assert_not_called()
+
+    async def test_real_partial_contract_uses_filename_episode_evidence_and_canonical_metadata(self):
+        from app.modules import episode_research as core
+        from tests.test_episode_research_partial import named_fixture
+        from tests.test_episode_research_validation import GROUP_ID
+
+        value, client = named_fixture((11, 13))
+        reader = core.EpisodeEvidenceReader(core.normalize_case(value), client=client)
+        events = [
+            call("inspect_case", {}), call("inspect_candidate", {"candidate_index": 0}),
+            call("list_groups", {"candidate_index": 0}),
+            call("read_group", {"candidate_index": 0, "group_id": GROUP_ID}),
+            proposal_call(candidate_index=0, group_id=GROUP_ID),
+        ]
+        model = ScriptedModel(rounds(*events) + [[ModelEvent(ModelEventType.FINISH, finish_reason="stop")]])
+        with patch.object(runner, "_load_contract", return_value=core):
+            result = await self.run_case(model, payload=value, reader=reader)
+        self.assertEqual(result["status"], "verified", result)
+        self.assertEqual(result["proposal"]["proof_kind"], "episode_titles")
+        self.assertEqual([row["episode_id"] for row in result["proposal"]["mappings"]], [1011, 1013])
+        messages = " ".join(m.content for r in model.requests for m in r.messages)
+        self.assertIn("The Hidden Door", messages)
+        self.assertIn("episode_evidence", messages)
+        self.assertTrue(reader._closed)
+
+    async def test_real_reader_retry_after_survives_internal_tool_failure(self):
+        from app.discovery.models import ProviderRateLimited
+        from app.modules import episode_research as core
+        from tests.test_episode_research_partial import named_fixture
+
+        value, client = named_fixture()
+        client.get = unittest.mock.Mock(side_effect=ProviderRateLimited("limited", retry_after=180))
+        reader = core.EpisodeEvidenceReader(core.normalize_case(value), client=client)
+        model = ScriptedModel(rounds(call("inspect_case", {}), call("inspect_candidate", {"candidate_index": 0}))
+                              + [[ModelEvent(ModelEventType.FINISH, finish_reason="stop")]])
+        with patch.object(runner, "_load_contract", return_value=core):
+            result = await self.run_case(model, payload=value, reader=reader)
+        self.assertEqual(result["reason_code"], "tmdb_unavailable")
+        self.assertEqual(result["retry_after_seconds"], 180)
+        self.assertIsNone(result["proposal"])
+        self.assertTrue(reader._closed)
 
 
     async def test_model_slow_cancellation_cleanup_cannot_extend_total_deadline(self):

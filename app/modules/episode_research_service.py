@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import math
 import re
 import threading
 import time
@@ -27,6 +28,11 @@ _flights = KeyedSingleFlight(max_entries=64)
 _running = threading.BoundedSemaphore(2)
 _RECEIPT_KEYS = frozenset({"version", "cache_key", "candidate_index", "tmdb_id", "group_id", "group_fingerprint", "mapping_digest"})
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
+_RETRY_SECONDS = 60
+_TRANSIENT_REASONS = frozenset({
+    "research_capacity", "research_wait_timeout", "research_owner_failed",
+    "research_timeout", "tmdb_unavailable",
+})
 
 
 def _remaining(deadline_at: float) -> float:
@@ -59,8 +65,11 @@ def episode_research_enabled(*, explicit_approval: bool = False) -> bool:
     )
 
 
-def _outcome(reason: str, *, status: str = "abstained") -> dict[str, Any]:
-    return {"status": status, "proposal": None, "reason_code": reason, "tool_calls": 0, "duration_ms": 0, "model": ""}
+def _outcome(reason: str, *, status: str = "abstained", retry_after_seconds: object = 0) -> dict[str, Any]:
+    retryable = reason in _TRANSIENT_REASONS
+    delay = min(86400, max(_RETRY_SECONDS, retry_after_seconds)) if type(retry_after_seconds) is int else _RETRY_SECONDS
+    return {"status": status, "proposal": None, "reason_code": reason, "tool_calls": 0, "duration_ms": 0, "model": "",
+            "retryable": retryable, "retry_after_seconds": delay if retryable else 0}
 
 
 def _digest(value: object) -> str:
@@ -156,27 +165,35 @@ def _cached_outcome(payload: dict, case: dict, *, reader_factory=None, deadline_
         return None
     if stored["status"] == "negative":
         reason = stored["payload"].get("reason_code")
-        return _outcome(reason if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_]{1,80}", reason) else "research_cached_abstention") | {"cached": True}
+        status = "failed" if stored["payload"].get("status") == "failed" else "abstained"
+        outcome = _outcome(reason if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_]{1,80}", reason) else "research_cached_abstention", status=status)
+        if outcome["retryable"]:
+            outcome["retry_after_seconds"] = max(1, math.ceil(stored["expires_at"] - time.time()))
+        return outcome | {"cached": True}
     if stored["status"] != "verified":
         return None
     try:
         receipt = proposal_receipt(stored["payload"].get("proposal"))
         current = revalidate_episode_research_receipt(payload, receipt, reader_factory=reader_factory, deadline_at=deadline_at)
-        return {"status": "verified", "proposal": current, "receipt": receipt, "reason_code": "episode_group_proven", "cached": True, "tool_calls": 0, "duration_ms": 0, "model": ""}
+        return {"status": "verified", "proposal": current, "receipt": receipt, "reason_code": "episode_group_proven", "cached": True, "tool_calls": 0, "duration_ms": 0, "model": "",
+                "retryable": False, "retry_after_seconds": 0}
     except EpisodeResearchError as exc:
-        if exc.code in {"research_timeout", "tmdb_unavailable", "episode_research_disabled"}:
-            return _outcome(exc.code, status="failed" if exc.code == "research_timeout" else "abstained")
+        if exc.code in {"research_timeout", "tmdb_unavailable", "episode_research_disabled",
+                        "tmdb_not_configured", "tmdb_authentication", "tmdb_invalid_response", "tmdb_read_failed"}:
+            return _outcome(exc.code, status="failed" if exc.code == "research_timeout" else "abstained",
+                            retry_after_seconds=exc.retry_after_seconds)
         invalidate_episode_research_cache(case["case_key"])
         return None
 
 
-def _cache_failed_attempt(case_key: str, reason: str) -> None:
+def _cache_failed_attempt(case_key: str, reason: str, *, retry_after_seconds: int = 0) -> None:
     # 在模型调用失败后仍可能已计费；短时抑制同包重试，不退款、不保存异常原文。
     if not episode_research_enabled():
         return
     try:
         from app.repositories.episode_research import put_episode_research_cache
-        put_episode_research_cache(case_key, {"reason_code": reason}, status="negative", ttl_seconds=60, policy_version=POLICY_VERSION)
+        delay = _outcome(reason, retry_after_seconds=retry_after_seconds)["retry_after_seconds"] or _RETRY_SECONDS
+        put_episode_research_cache(case_key, {"reason_code": reason}, status="negative", ttl_seconds=delay, policy_version=POLICY_VERSION)
     except Exception:
         pass  # 数据库故障仍失败关闭；不可为了错误缓存掩盖原失败。
 
@@ -248,18 +265,21 @@ def research_confirmation_episodes(payload: dict, *, runner=None, reader_factory
                 if receipt["cache_key"] != case["case_key"]:
                     raise EpisodeResearchError("research_case_changed")
                 put_episode_research_cache(case["case_key"], {"proposal": proposal}, status="verified", ttl_seconds=86400, policy_version=POLICY_VERSION)
-                return {**result, "receipt": receipt, "cached": False}
+                return {**result, "receipt": receipt, "cached": False, "retryable": False, "retry_after_seconds": 0}
             reason = result.get("reason_code")
             if not isinstance(reason, str) or not re.fullmatch(r"[a-z0-9_]{1,80}", reason):
                 reason = "research_abstained"
-            put_episode_research_cache(case["case_key"], {"reason_code": reason}, status="negative", ttl_seconds=300, policy_version=POLICY_VERSION)
-            return {**_outcome(reason), "tool_calls": result.get("tool_calls", 0), "duration_ms": result.get("duration_ms", 0), "model": result.get("model", "")}
+            status = "failed" if result.get("status") == "failed" else "abstained"
+            outcome = _outcome(reason, status=status, retry_after_seconds=result.get("retry_after_seconds", 0))
+            put_episode_research_cache(case["case_key"], {"reason_code": reason, "status": status}, status="negative",
+                                       ttl_seconds=outcome["retry_after_seconds"] if outcome["retryable"] else 300, policy_version=POLICY_VERSION)
+            return {**outcome, "tool_calls": result.get("tool_calls", 0), "duration_ms": result.get("duration_ms", 0), "model": result.get("model", "")}
         finally:
             _running.release()
     except EpisodeResearchError as exc:
         if lease.owner:
-            _cache_failed_attempt(case["case_key"], exc.code)
-        return _outcome(exc.code)
+            _cache_failed_attempt(case["case_key"], exc.code, retry_after_seconds=exc.retry_after_seconds)
+        return _outcome(exc.code, retry_after_seconds=exc.retry_after_seconds)
     except TimeoutError:
         if lease.owner:
             _cache_failed_attempt(case["case_key"], "research_timeout")

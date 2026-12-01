@@ -132,6 +132,33 @@ class EpisodeResearchConfirmationTests(IsolatedDatabaseTestCase):
         self.assertEqual((row["status"], row["confirmation_actor"]), ("completed", "agent"))
         self.assertIn("episode_research_receipt", json.loads(row["review_result_json"]))
 
+    def test_named_partial_release_executes_only_its_verified_files(self):
+        from tests.test_episode_research_partial import named_fixture
+
+        named, evidence = named_fixture((11, 13))
+        self.payload["files"] = [self.payload["files"][0], self.payload["files"][2]]
+        for item, source in zip(self.payload["files"], named["files"]):
+            item["name"] = source["name"]
+            self.cloud.infos[item["file_id"]] = _file(
+                item["file_id"], item["name"], "source", size=item["size"], etag=item["etag"],
+            )
+        self.cloud.tree["source"] = [self.cloud.infos[item["file_id"]] for item in self.payload["files"]]
+
+        def reader(case):
+            client = EvidenceClient()
+            client.data = copy.deepcopy(evidence.data)
+            return EpisodeEvidenceReader(case, client=client)
+
+        with patch.object(self, "reader", side_effect=reader), patch.object(service, "EpisodeEvidenceReader", side_effect=reader):
+            self.assertEqual(self.create(self.decision()), "approved")
+            result = self.execute()
+        self.assertEqual(result["stats"]["moved"], 2)
+        self.assertEqual(self.cloud.deleted, [])
+        for item, number in zip(self.payload["files"], (1, 3)):
+            current = self.cloud.infos[item["file_id"]]
+            self.assertIn(f"S00E{number:02d}", current.name)
+            self.assertEqual(self.cloud.infos[current.parent_id].name, "Specials")
+
     def test_explicit_approval_executes_frozen_mapping_with_proactive_review_off_without_human_learning(self):
         self.payload["review_only"] = True
         self.assertEqual(self.create(self.decision()), "approved")
