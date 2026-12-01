@@ -34,11 +34,12 @@ logger = logging.getLogger(__name__)
 def record_result(turn: AgentTurn,
     name: str, arguments: Mapping[str, Any], result: Mapping[str, Any],
     *, error: ToolPipelineError | None = None, rejected_call: str = "", progress: bool = True,
+    nonblocking: bool = False,
 ) -> None:
     tool = turn.session.catalog.get(name) if turn.session.catalog.has(name) else None
     if tool is not None:
         name = tool.name
-        if tool.effect is ToolEffect.READ:
+        if tool.effect is ToolEffect.READ and not nonblocking:
             # 恢复身份与执行共用只读归一化；不改模型原始调用及其协议历史。
             arguments = normalize_read_arguments(dict(arguments), tool.input_schema)
     # 显式参数重试按对象归并；无参工具依赖隐式上下文，切换后不能冒充同一对象恢复。
@@ -49,13 +50,19 @@ def record_result(turn: AgentTurn,
                "unparsed:" + rejected_call if rejected_call else json.dumps(dict(arguments), ensure_ascii=False, sort_keys=True, default=str))
     # 观察保留原 DTO；部分来源或失败不改造成回合异常。
     turn.has_tool_result = turn.has_tool_result or (error is None and result.get("ok") is not False)
+    if nonblocking:
+        # SDK 异常可能被脚本有意捕获；保存恢复身份供中断交付，不替模型判定正常回答失败。
+        result = {**result, "_nonblocking": True}
     if error is None:
         # 只有宿主明确指定的唯一模型入口能接替旧入口；普通查询不能清算拒绝。
         # 语法拒绝仍按同工具清算；实际执行失败继续按对象保留。
         for previous, outcome in list(turn.unresolved_results.items()):
+            if nonblocking and not (result.get("execution_started") is True
+                    and str(result.get("started_at", "")) > str(outcome.get("completed_at", ""))):
+                continue
             if ((previous[0] == name and outcome.get("status") == "invalid_arguments"
                     and outcome.get("execution_started") is not True)
-                    or (turn.session.model_tools == {name} and name in turn.available_names
+                    or (not nonblocking and turn.session.model_tools == {name} and name in turn.available_names
                         and outcome.get("status") == "tool_not_available"
                         and outcome.get("execution_started") is False)):
                 turn.unresolved_results.pop(previous)
@@ -69,9 +76,22 @@ def record_result(turn: AgentTurn,
                                           "error": str(error), "execution_started": error.execution_started}
     elif incomplete:
         turn.unresolved_results[attempt] = {**result,
-                                          "execution_started": (result.get("data") or {}).get("execution_started", True)}
-    else:
+                                          "execution_started": result.get("execution_started", (result.get("data") or {}).get("execution_started", True))}
+    elif (not nonblocking or attempt not in turn.unresolved_results
+          or str(result.get("started_at", "")) > str(turn.unresolved_results[attempt].get("completed_at", ""))):
+        # 已在途的成功不能清算后来才发生的拒绝，只有失败后发起的同参数读取才恢复。
         turn.unresolved_results.pop(attempt, None)
+    if name == "agent.run_code" and error is None:
+        data = result.get("data")
+        for call in data.get("sdk_calls", ()) if isinstance(data, Mapping) else ():
+            if not isinstance(call, Mapping) or not isinstance(call.get("query_key"), str):
+                continue
+            observation = {key: call[key] for key in ("ok", "status", "summary", "started_at", "completed_at", "execution_started") if key in call}
+            if call.get("execution_started") is False and call.get("status") == "TypeError":
+                observation["status"] = "invalid_arguments"
+            record_result(turn, call["method"], {"query_key": call["query_key"]}, observation, nonblocking=True)
+            if call.get("ok") is True and public_result_state(call) == "success":
+                turn.observed_reads.add((call["method"], call["query_key"]))
 
 
 async def persist_conversation(turn: AgentTurn,

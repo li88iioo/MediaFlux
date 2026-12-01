@@ -368,6 +368,7 @@ async def execute_calls(turn: AgentTurn, reply: _ModelRound, round_task: Mapping
             raise ToolPipelineError(str(result.outcome.public_content["summary"]),
                                     code=str(result.outcome.public_content["status"]))
         if (result.tool.effect is ToolEffect.READ
+                and result.tool.name != "agent.run_code"
                 and not result.tool.metadata.get("kernel_utility")
                 and public_result_state(result.outcome.public_content) == "success"):
             turn.observed_reads.add((result.tool.name, json.dumps(dict(result.arguments), sort_keys=True, ensure_ascii=False)))

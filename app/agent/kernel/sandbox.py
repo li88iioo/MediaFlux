@@ -16,6 +16,7 @@ import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,7 @@ from app.agent.public_safety import (
     sanitize_public_text,
     sanitize_untrusted_filename,
 )
+from app.agent.public_view import public_result_state
 from app.indexers.ranking import TECHNICAL_FILTER_CHOICES
 from app.modules.agent_files import workspace_path
 from app.modules.media_library import MediaLibraryError
@@ -239,8 +241,19 @@ def _sdk_activity(identity, method, arguments, *, status="running", result=None,
             parts.append(summary)
         elif isinstance(items := data.get("items"), list):
             parts.append(f"本次返回 {len(items)} 项")
+        elif isinstance(episodes := data.get("episodes"), list):
+            season = data.get("season_number")
+            parts.append((f"第 {season} 季：" if type(season) is int else "")
+                         + f"本次返回 {len(episodes)} 条集目信息")
+        elif isinstance(item := data.get("item"), dict):
+            parts.append(str(item.get("title") or item.get("name") or "已取得作品详情"))
+        for key, label in (("video_count", "视频"), ("regular_count", "正片")):
+            if type(count := data.get(key)) is int and count >= 0:
+                parts.append(f"{label} {count} 个")
         if result.get("partial") is True or data.get("partial") is True:
             parts.append("结果不完整")
+        if result.get("truncated") is True or data.get("truncated") is True:
+            parts.append("结果已截断")
         if result.get("has_more") is True or data.get("has_more") is True:
             parts.append("还有后续页")
     if scope_summary:
@@ -489,6 +502,7 @@ class _SDKRequests:
         observation: dict[str, Any] = {}
         checkpoint: dict[str, Any] | None = None
         read_key = ""
+        read_started = ""
         prior_refusal = None
         stopped = threading.Event()
         loop = asyncio.get_running_loop()
@@ -518,6 +532,9 @@ class _SDKRequests:
             arguments = request["arguments"]
             if not isinstance(arguments, dict):
                 raise TypeError("arguments 必须是对象")
+            if effect == "read":
+                read_key = json.dumps([method, arguments], ensure_ascii=False, sort_keys=True, allow_nan=False)
+                read_started = datetime.now(timezone.utc).isoformat()
             bound = inspect.signature(function).bind(**arguments)
             bound.apply_defaults()
             normalized = {key: value for key, value in bound.arguments.items() if value is not Ellipsis}
@@ -598,13 +615,23 @@ class _SDKRequests:
             if prior_refusal is not None and ok and self.refused_reads.get(read_key) == prior_refusal:
                 self.refused_reads.pop(read_key)
             encoded = json.dumps({**observation, "result": result}, ensure_ascii=False, allow_nan=False).encode()
+            read_result = {**result, "ok": ok, "status": status, "summary": result.get("summary") or method}
+            activity_status = "failed" if not ok else "partial" if result.get("partial") or status == "partial" else "success"
+            if effect == "read":
+                state = public_result_state(read_result)
+                data = result.get("data")
+                if state == "success" and any(source.get(flag) is True
+                        for source in (result, data if isinstance(data, dict) else {}) for flag in ("partial", "truncated")):
+                    state = "warning"
+                # 短回执、任务证据和进度共用宿主状态，归档保留上面的原始 SDK DTO。
+                status = read_result["status"] = {"warning": "partial", "pending": "pending", "submitted": "submitted"}.get(state, status)
+                activity_status = {"warning": "partial", "pending": "partial", "submitted": "success"}.get(state, state)
             call = {"method": method, "ok": ok, "status": status}
             activity = _sdk_activity(name, method, arguments,
-                status="failed" if not ok else "partial" if result.get("partial") or status == "partial" else "success",
+                status=activity_status,
                 result=result, scope_summary=_annotate_sdk_scope(call, normalized, result))
             if observation:
                 call.update({key: result[key] for key in ("cached", "partial", "truncated", "has_more") if key in result})
-            read_result = {**result, "ok": ok, "status": status, "summary": result.get("summary") or method}
         except asyncio.CancelledError:
             stopped.set()
             if checkpoint is not None:
@@ -637,6 +664,12 @@ class _SDKRequests:
                 activity = _sdk_activity(name, method, arguments if isinstance(arguments, dict) else {},
                                          status="failed", error=activity_message,
                                          scope_summary=_annotate_sdk_scope(call, {}))
+        if read_key and activity:
+            # 只读业务观察由宿主生成；不解析脚本输出，也不把写入预览当完成回执。
+            call.update(query_key=sha256(read_key.encode()).hexdigest(),
+                        summary=activity["label"] + ("：" + activity["summary"] if activity["summary"] else ""),
+                        started_at=read_started, completed_at=datetime.now(timezone.utc).isoformat(),
+                        execution_started=call.get("execution_started", bool(observation)))
         self.calls.append(call)
         if activity:
             await self.context.report_progress({"activity": activity})

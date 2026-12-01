@@ -313,7 +313,8 @@ async def next_round(
                 if model_event.type is ModelEventType.TEXT_DELTA:
                     if model_event.text:
                         text_parts.append(model_event.text)
-                        if turn.confirmed_result is None and not (turn.attempted_write and turn.unresolved_results):
+                        if turn.confirmed_result is None and not (turn.attempted_write and any(
+                                not result.get("_nonblocking") for result in turn.unresolved_results.values())):
                             await turn.publish(
                                 AgentEventType.MODEL_DELTA,
                                 {"delta": model_event.text, "round": turn.round_index + 1},

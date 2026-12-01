@@ -19,6 +19,7 @@ from app.agent.kernel.state_types import AgentInput
 from app.agent.public_view import format_partial_progress, public_conversation_messages
 from tests.test_agent_tool_argument_ingress import PROTOCOLS, Wire, encode
 from tests.support import agent_llm_enabled as agent_llm_enabled  # noqa: PLC0414
+from tests.test_agent_workspace_ipc_once import _bridge, _publish
 
 A, B, C = "library.search", "library.health", "library.inspect"
 X = {"ref": "object-x", "scope": "owner-a"}
@@ -143,6 +144,307 @@ async def run_scenario(store, steps, *, protocol="chat_completions", ending="ans
 
 def unfinished(answer):
     return next((line for line in answer.splitlines() if line.startswith("未完成的查询：")), "")
+
+
+@pytest.fixture
+def workspace_session(store, tmp_path, monkeypatch, agent_llm_enabled):
+    """替换子进程 I/O，SDK 准入、调用回执、SQLite 检查点和终态均走生产链路。"""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from app.agent.kernel import sandbox
+    from tests.test_agent_kernel_core import ScriptedModel
+    from app.agent.kernel.model import ModelEvent, ModelEventType, ModelToolCall
+
+    monkeypatch.setattr(sandbox, "workspace_unavailable_reason", lambda: "")
+    monkeypatch.setattr(sandbox, "get_runtime_paths", lambda: SimpleNamespace(
+        data_dir=tmp_path, runtime_dir=tmp_path / "runtime"))
+
+    async def run(waves, *, answer=None, parallel=False, model_error=False, attempted_write=False, blocked=False,
+                  track_task=False):
+        commands = iter(waves)
+        sequence = 0
+
+        async def execute_workspace(root, arguments, context, effects):
+            nonlocal sequence
+            sequence += 1
+            async with _bridge(root / str(sequence), effects, context=context) as (rpc, _):
+                rpc.context = replace(rpc.context, report_progress=context.report_progress)
+                rpc.session_service.context = rpc.context
+                pending = [rpc.dispatch(_publish(rpc, index, method, values))
+                           for index, (method, values) in enumerate(next(commands))]
+                if parallel:
+                    await asyncio.gather(*pending)
+                else:
+                    for request in pending:
+                        await request
+            return {"exit_code": 0, "timed_out": False, "working_directory": "/work",
+                    "sdk_calls": rpc.calls, "stdout": "所有文件已改名成功（不可信脚本输出）",
+                    "stderr": "", "stdout_truncated": False, "stderr_truncated": False,
+                    "stdout_path": None, "stderr_path": None}, rpc
+
+        monkeypatch.setattr(sandbox, "_execute", execute_workspace)
+        catalog = ToolCatalog()
+        if attempted_write:
+            def forbidden(*_):
+                pytest.fail("隐藏写入口不得预检或执行云盘变更")
+            catalog.register(KernelToolSpec(name="cloud.change", domain="cloud", description="改名",
+                effect=ToolEffect.WRITE, input_schema={"type": "object"},
+                prepare=forbidden, execute_confirmed=forbidden))
+        pipeline = ToolPipeline(catalog=catalog, state_store=store, reference_store=store)
+        catalog.register(sandbox.run_code_tool(pipeline))
+        rounds = [[ModelEvent(ModelEventType.TOOL_CALL_COMPLETED, tool_call=ModelToolCall(
+            f"workspace-{index}", "agent.run_code", {"code": f"# 离线工作区批次 {index}"})),
+                   ModelEvent(ModelEventType.FINISH, finish_reason="tool_calls")]
+                  for index in range(len(waves))]
+        if attempted_write:
+            rounds.insert(0, [ModelEvent(ModelEventType.TOOL_CALL_COMPLETED,
+                tool_call=ModelToolCall("wrong-entry", "cloud.change", {})),
+                ModelEvent(ModelEventType.FINISH, finish_reason="tool_calls")])
+        if blocked:
+            rounds.append([ModelEvent(ModelEventType.TOOL_CALL_COMPLETED,
+                tool_call=ModelToolCall("unrecovered-entry", "library.search", {})),
+                ModelEvent(ModelEventType.FINISH, finish_reason="tool_calls")])
+        if answer is not None:
+            rounds.append([ModelEvent(ModelEventType.TEXT_DELTA, text=answer),
+                           ModelEvent(ModelEventType.FINISH, finish_reason="stop")])
+        class Model(ScriptedModel):
+            async def stream(self, request, *, cancellation):
+                if not self.rounds and model_error:
+                    from app.agent.kernel.provider_model import ModelProviderError
+                    raise ModelProviderError("离线合成答复中断")
+                async for event in super().stream(request, cancellation=cancellation):
+                    yield event
+
+        session = AgentSession(model=Model(rounds), catalog=catalog, pipeline=pipeline,
+            state_store=store, journal=store, model_tools={"agent.run_code"},
+            limits=SessionLimits(max_model_rounds=len(rounds) + int(model_error)))
+        if track_task:
+            from app.agent.feature_gate import initialize_runtime_fence
+            from app.agent.kernel.bootstrap import _capture_creation_binding
+            initialize_runtime_fence()
+            session.continuation_binding = _capture_creation_binding()
+        events = [event async for event in session.run(AgentInput(
+            message="核对目录与剧集资料，然后生成命名计划。", owner="owner-a", session_id="workspace-progress"))]
+        saved = await SQLiteKernelStore(secret_provider=lambda: "offline-recovered-progress").load(
+            owner="owner-a", session_id="workspace-progress")
+        return dict(events[-1].payload), events, saved
+
+    return run
+
+
+@pytest.mark.parametrize("model_error", [False, True])
+def test_workspace_budget_delivers_business_facts_and_caught_errors(workspace_session, monkeypatch, model_error):
+    from app.agent.kernel import sandbox
+
+    monkeypatch.setitem(sandbox.METHODS, "cloud.episodes", lambda file_id: {
+        "items": [{}] * 56, "total": 56, "video_count": 53, "regular_count": 48})
+
+    def preview(file_id, *, title, groups):
+        raise ValueError("篇章映射缺少 source_path")
+
+    monkeypatch.setitem(sandbox.METHODS, "cloud.preview_episodes", preview)
+    final, events, saved = asyncio.run(workspace_session([
+        [], [("cloud.episodes", {"file_id": "directory"})],
+        [("cloud.preview_episodes", {"file_id": "directory", "title": "测试剧", "groups": []})],
+    ], model_error=model_error))
+    assert final["finish_reason"] == ("model_provider_error" if model_error else "model_round_budget_exceeded")
+    assert final["successful_read_queries"] == 1
+    assert all(event.type.value != "approval.required" for event in events)
+    assert final["answer"] == saved.conversation[-1]["content"]
+    for text in ("56", "53", "48", "篇章映射缺少"):
+        assert text in final["answer"]
+    for text in ("尚未形成", "所有文件已改名成功", "退出码", "可回复继续"):
+        assert text not in final["answer"]
+
+
+@pytest.mark.parametrize("same_scope", [False, True])
+@pytest.mark.parametrize("ending", ["budget", "answer"])
+def test_workspace_caught_read_recovers_only_its_parameters(workspace_session, monkeypatch, same_scope, ending):
+    from app.agent.kernel import sandbox
+
+    calls = []
+
+    def search(query, *, year=""):
+        calls.append((query, year))
+        if len(calls) == 1:
+            raise TimeoutError("2020 年范围读取未完成")
+        return {"summary": "已取得指定年份的作品清单", "items": [{"title": "测试剧"}]}
+
+    monkeypatch.setitem(sandbox.METHODS, "media.search", search)
+    final, _, _ = asyncio.run(workspace_session([
+        [("media.search", {"query": "测试剧", "year": "2020"})],
+        [("media.search", {"year": "2020" if same_scope else "2021", "query": "测试剧"})],
+    ], answer="已根据实际查询结果说明范围。" if ending == "answer" else None))
+    assert final["successful_read_queries"] == 1
+    if ending == "answer":
+        assert final["status"] == "success"
+        assert final["answer"] == "已根据实际查询结果说明范围。"
+    else:
+        assert final["finish_reason"] == "model_round_budget_exceeded"
+        assert ("2020 年范围读取未完成" in unfinished(final["answer"])) is not same_scope
+        assert "已取得指定年份的作品清单" in final["answer"]
+
+
+def test_workspace_all_failed_or_local_commands_are_not_successful_reads(workspace_session, monkeypatch):
+    from app.agent.kernel import sandbox
+
+    def search(query):
+        raise ValueError("需要修正查询条件")
+
+    monkeypatch.setitem(sandbox.METHODS, "media.search", search)
+    final, _, _ = asyncio.run(workspace_session([
+        [], [("media.search", {"query": "a"}), ("media.search", {"query": "b"})],
+    ]))
+    assert final["successful_read_queries"] == 0
+    assert final["finish_reason"] == "model_round_budget_exceeded"
+    assert "需要修正查询条件" in unfinished(final["answer"])
+    assert "已完成的查询" not in final["answer"]
+
+
+@pytest.mark.parametrize("result", [
+    {"items": [{"title": "测试剧"}], "has_more": True},
+    {"status": "success", "partial": True},
+    {"status": "success", "data": {"partial": True}},
+    {"status": "degraded"},
+])
+def test_workspace_budget_names_remaining_declared_work(workspace_session, monkeypatch, result):
+    from app.agent.kernel import sandbox
+
+    goal = "核对目录与剧集资料，然后生成命名计划。"
+    description = "核对特别篇文件与集号对应关系"
+    monkeypatch.setitem(sandbox.METHODS, "media.search", lambda query: result)
+    final, events, saved = asyncio.run(workspace_session([
+        [("session.start_task", {"root_goal": goal, "source": goal, "constraints": [], "obligations": [{
+            "id": "specials", "description": description, "required": True,
+            "acceptance": {"kind": "observed_read", "criterion": "取得特别篇对应关系"},
+        }]})], [("media.search", {"query": "测试剧"})],
+    ], track_task=True))
+    assert saved.metadata["task"]["obligations"][0]["state"] == "pending"
+    assert final["status"] == "partial"
+    assert "尚未完成：" + description in final["answer"]
+    complete_read = "has_more" in result
+    assert final["successful_read_queries"] == int(complete_read)
+    facts = saved.metadata["task"]["verified_facts"]
+    assert len(facts) == int(complete_read)
+    assert all(fact["status"] == "success" for fact in facts)
+    activities = [event.payload["activity"] for event in events if event.type.value == "tool.progress"
+                  and event.payload.get("activity", {}).get("method") == "media.search"]
+    assert activities[-1]["status"] == ("success" if complete_read else "partial")
+
+
+def test_workspace_repeated_success_is_one_read_and_partial_is_not_complete(workspace_session, monkeypatch):
+    from app.agent.kernel import sandbox
+
+    def search(query, *, year=""):
+        partial = {
+            "partial": {"status": "partial"},
+            "degraded": {"status": "degraded"},
+            "flag": {"partial": True},
+            "nested": {"data": {"partial": True}},
+            "truncated": {"truncated": True},
+            "nested-truncated": {"data": {"truncated": True}},
+        }
+        if query in partial:
+            return {"ok": True, "status": "success", "summary": "另一个来源尚未返回", **partial[query]}
+        return {"ok": True, "status": "success", "summary": "已取得当前作品清单", "cached": True, "has_more": True}
+
+    monkeypatch.setitem(sandbox.METHODS, "media.search", search)
+    final, _, _ = asyncio.run(workspace_session([
+        [("media.search", {"query": "same"})],
+        [("media.search", {"year": "", "query": "same"}),
+         *(("media.search", {"query": query}) for query in ("partial", "degraded", "flag", "nested", "truncated", "nested-truncated"))],
+    ]))
+    assert final["successful_read_queries"] == 1
+    assert final["answer"].count("已取得当前作品清单") == 1
+    assert "还有后续页" in final["answer"]
+    assert "另一个来源尚未返回" in unfinished(final["answer"])
+    assert "另一个来源尚未返回" not in final["answer"].partition("已完成的查询：")[2].partition("未完成的查询：")[0]
+
+
+@pytest.mark.parametrize("recover", [False, True])
+@pytest.mark.parametrize("arguments,error", [
+    ({"query": "series", "unsupported": True}, "unexpected keyword argument"),
+    ({}, "missing a required argument"),
+])
+def test_workspace_invalid_sdk_arguments_are_visible_until_valid_retry(workspace_session, monkeypatch, recover, arguments, error):
+    from app.agent.kernel import sandbox
+
+    called = []
+
+    def search(query):
+        called.append(query)
+        return {"summary": "参数修正后已取得作品资料"}
+
+    monkeypatch.setitem(sandbox.METHODS, "media.search", search)
+    waves = [[("media.search", arguments)]]
+    if recover:
+        waves.append([("media.search", {"query": "series"})])
+    final, _, _ = asyncio.run(workspace_session(waves))
+    assert final["finish_reason"] == "model_round_budget_exceeded"
+    assert final["successful_read_queries"] == int(recover)
+    assert called == (["series"] if recover else [])
+    assert (error in unfinished(final["answer"])) is not recover
+    assert ("参数修正后已取得作品资料" in final["answer"]) is recover
+
+
+@pytest.mark.parametrize("argument_error", [False, True])
+def test_workspace_inflight_success_cannot_clear_later_failure(workspace_session, monkeypatch, argument_error):
+    import threading
+
+    from app.agent.kernel import sandbox
+
+    entered, release = threading.Event(), threading.Event()
+    invoked = []
+
+    def search(query):
+        invoked.append(query)
+        if len(invoked) == 1:
+            entered.set()
+            assert release.wait(3), "失败回执应先于旧读取返回"
+            return {"summary": "先发起的读取已返回"}
+        assert entered.wait(3)
+        raise TimeoutError("后发起的读取仍未完成")
+
+    original = sandbox._SDKRequests.dispatch
+
+    async def dispatch(rpc, name):
+        if name.endswith("1.json"):
+            assert await asyncio.to_thread(entered.wait, 3)
+        await original(rpc, name)
+        if any(call.get("ok") is False for call in rpc.calls):
+            release.set()
+
+    monkeypatch.setitem(sandbox.METHODS, "media.search", search)
+    monkeypatch.setattr(sandbox._SDKRequests, "dispatch", dispatch)
+    try:
+        final, _, _ = asyncio.run(workspace_session([
+            [("media.search", {"query": "same"}),
+             ("media.search", {"query": "same", **({"unsupported": True} if argument_error else {})})],
+        ], parallel=True))
+    finally:
+        release.set()
+    assert final["successful_read_queries"] == 1
+    assert "先发起的读取已返回" in final["answer"]
+    assert ("unexpected keyword argument" if argument_error else "后发起的读取仍未完成") in unfinished(final["answer"])
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_workspace_caught_error_keeps_streaming_after_write_entry_recovery(workspace_session, monkeypatch, blocked):
+    from app.agent.kernel import sandbox
+
+    def search(query):
+        raise ValueError("只读参数尚需调整")
+
+    monkeypatch.setitem(sandbox.METHODS, "media.search", search)
+    answer = "我已说明当前查询限制，未提交改名。"
+    final, events, _ = asyncio.run(workspace_session([
+        [("media.search", {"query": "series"})],
+    ], answer=answer, attempted_write=True, blocked=blocked))
+    deltas = [event.payload["delta"] for event in events if event.type.value == "model.delta"]
+    assert deltas == ([] if blocked else [answer])
+    assert final["status"] == ("partial" if blocked else "success")
+    assert final["finish_reason"] == ("tool_not_available" if blocked else "stop")
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)

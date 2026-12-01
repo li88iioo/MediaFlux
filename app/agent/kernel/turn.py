@@ -787,6 +787,7 @@ class AgentTurn:
                 message, self.progress_results, confirmed_result=self.confirmed_result, write_attempted=self.attempted_write,
                 current_errors=(result.get("error") or result.get("summary") for result in self.unresolved_results.values()),
                 analysis_text=analysis_text,
+                remaining_work=self.remaining_work,
             )
             self.messages.append(ModelMessage(role="assistant", content=answer, effect_plan_id=self.plan_id or ""))
         await preserve_checkpoint(self)
@@ -819,6 +820,17 @@ class AgentTurn:
                 and await self.session.turn_admission.is_current(self.admission_token, self.agent_input)):
             task = task_projection(self.state.metadata["task"])
         return {"turn_status": status, "task": task}
+
+    @property
+    def remaining_work(self) -> tuple[str, ...]:
+        lease = self.lease
+        record = continuation_record(self.state, lease.continuation_id, lease.continuation_kind) if lease and lease.continuation_id else {}
+        task_id = self._budget_task_id or record.get("budget_task_id") or record.get("task_id")
+        task = self.state.metadata.get("task") or {}
+        if not task_id or task.get("task_id") != task_id:
+            return ()
+        return tuple(item["description"] for item in task.get("obligations", ())
+                     if item["state"] != "verified") if task.get("status") in {"partial", "blocked"} else ()
 
     def emit(self, event: AgentEvent) -> None:
         self.measurement.observe(event)
@@ -976,21 +988,28 @@ class AgentTurn:
     async def finish_answer(self, answer: str, status: str, reason: str, model_calls: int,
                             *, response_state: ProviderState | None = None, interrupted: bool = False) -> None:
         """正常回答与预算收尾共用一次持久化/终态发布，不丢失工具调用协议。"""
-        if self.unresolved_results and (interrupted or self.attempted_write or self.confirmed_result is not None):
+        blocking = [result for result in self.unresolved_results.values() if not result.get("_nonblocking")]
+        if blocking and (interrupted or self.attempted_write or self.confirmed_result is not None):
             # 预算收尾仍以真实阻塞为准；语法错误不能掩盖尚未恢复的服务错误。
-            pending = next((result for result in self.unresolved_results.values()
+            pending = next((result for result in blocking
                             if result.get("status") != "invalid_arguments"),
-                           next(iter(self.unresolved_results.values())))
+                           blocking[0])
             await self.failure(str(pending.get("status") or "tool_failed"),
                                sanitize_public_text(pending.get("error") or pending.get("summary")) or "工具调用未取得完整结果。",
                                analysis_text=answer)
             return
-        if self.unresolved_results:
+        if blocking:
             status = "partial"
         answer = answer or format_partial_progress(
-            "本轮预算已用完，已保留已取得的结果；可回复继续。", self.progress_results,
+            {"token_budget_exceeded": "累计估算 token 额度已用完，已停止后续调用。",
+             "active_time_budget_exceeded": "活跃执行时间额度已用完，已停止后续调用。",
+             "task_budget_exceeded": "原任务累计执行额度已用完，已停止后续调用。",
+             "model_round_budget_exceeded": "模型调用次数已达上限，已停止后续调用。",
+             "tool_budget_exceeded": "工具调用额度已用完，已停止后续调用。"}.get(reason, "本轮未完成，已保留已取得的结果。"),
+            self.progress_results,
             confirmed_result=self.confirmed_result, write_attempted=self.attempted_write,
             current_errors=(result.get("error") or result.get("summary") for result in self.unresolved_results.values()),
+            remaining_work=self.remaining_work,
         )
         public_answer = sanitize_confirmed_answer(
             answer, self.confirmed_result, results=self.progress_results,

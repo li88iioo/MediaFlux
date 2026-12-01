@@ -558,6 +558,7 @@ def format_partial_progress(
     reason: str, results: Sequence[tuple[str, Mapping[str, Any]]], *,
     confirmed_result: Mapping[str, Any] | None = None, write_attempted: bool = False,
     current_errors: Iterable[object] | None = None, analysis_text: str = "",
+    remaining_work: Sequence[str] = (),
 ) -> str:
     """统一降级投影：查询交付已有内容，实际涉及写入才显示执行警示。"""
     lines = ["部分完成：" + _safe(reason, limit=300)]
@@ -565,6 +566,9 @@ def format_partial_progress(
     errors = list(dict.fromkeys(
         text for error in pending_errors if (text := _safe(error, limit=200))
     ))
+    remaining = list(dict.fromkeys(text for work in remaining_work if (text := _safe(work, limit=200))))
+    if remaining:
+        lines.append("\n尚未完成：" + "；".join(remaining[:4]))
     analysis = _model_analysis(analysis_text, confirmed_result, results,
         write_attempted=write_attempted, has_errors=bool(pending_errors))
     # 同一规范比较整行；只移除重复状态，保留同一行附带的其他事实。
@@ -598,7 +602,8 @@ def format_partial_progress(
     summaries = []
     # 投影调用方 ledger 的当前错误；历史抑制只信任其可靠清错类别，不在这里推断恢复。
     for _label, result in results:
-        if result.get("ok") is False or result.get("status") in {"rate_limited", "failed", "error"}:
+        if (result.get("ok") is False or result.get("status") in {"rate_limited", "failed", "error"}
+                or (result.get("_nonblocking") and result.get("_recovery_tracked"))):
             # 标记不含按工具名清除的参数错误及未登记失败；它们与确认/写入分支仍展示历史。
             if current_errors is not None and result.get("_recovery_tracked"):
                 continue
@@ -642,7 +647,7 @@ def format_partial_progress(
         if summaries:
             lines.append("\n已完成的查询：")
             lines.extend(f"• {text}" for text in summaries[-8:])
-        elif not analysis:
+        elif not analysis and not errors:
             lines.append("\n本轮尚未形成可交付的答复。")
     # 状态行仍在最前；只移除末尾实际展示的重复详情，未展示的首要阻塞留在首行。
     for error in errors[-3:]:
