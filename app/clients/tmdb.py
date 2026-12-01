@@ -185,7 +185,7 @@ class TMDBClient:
                 )
                 status = int(getattr(response, "status_code", 0) or 0)
                 if 300 <= status < 400:
-                    raise ProviderUnavailable("TMDB 重定向被拒绝")
+                    raise ProviderInvalidResponse("TMDB 重定向被拒绝")
                 return response_json(response, expected_type=dict)
             except (requests.Timeout, requests.ConnectionError) as exc:
                 last_error = exc

@@ -72,6 +72,7 @@ class AIRecognitionClientTests(unittest.TestCase):
         )
 
         session = _Session(_Response(_choice(json.dumps({
+            "decision": "normalize", "missing_evidence": [],
             "title": "幕府将军",
             "original_title": "Shogun",
             "year": 2024,
@@ -115,6 +116,7 @@ class AIRecognitionClientTests(unittest.TestCase):
         from app.clients.ai_recognition import AIRecognitionClient, AIRecognitionInput
 
         content = json.dumps({
+            "decision": "normalize", "missing_evidence": [],
             "title": "Movie", "original_title": "", "year": 2024,
             "media_type": "movie", "season": None, "episode": None,
             "aliases": [], "confidence": 0.9,
@@ -139,6 +141,7 @@ class AIRecognitionClientTests(unittest.TestCase):
         from app.clients.ai_recognition import AIRecognitionClient, AIRecognitionInput
 
         payload = {
+            "decision": "normalize", "missing_evidence": [],
             "title": "Movie",
             "original_title": "",
             "year": 2024,
@@ -205,6 +208,7 @@ class AIRecognitionClientTests(unittest.TestCase):
         cases = [
             _Session(_Response(_choice("```json\n{}\n```"))),
             _Session(_Response(_choice(json.dumps({
+                "decision": "normalize", "missing_evidence": [],
                 "title": "Movie", "original_title": "", "year": 1200,
                 "media_type": "documentary", "season": None, "episode": None,
                 "aliases": [], "confidence": 1.4,
@@ -232,6 +236,7 @@ class AIRecognitionClientTests(unittest.TestCase):
         )
 
         valid = {
+            "decision": "normalize", "missing_evidence": [],
             "title": "Movie",
             "original_title": "Original Movie",
             "year": 2024,
@@ -263,6 +268,7 @@ class AIRecognitionClientTests(unittest.TestCase):
         from app.clients.ai_recognition import AIRecognitionError, _parse_result
 
         base = {
+            "decision": "normalize", "missing_evidence": [],
             "title": "Movie", "original_title": "", "year": 2024,
             "media_type": "movie", "season": None, "episode": None,
             "aliases": [], "confidence": 0.9,
@@ -312,6 +318,7 @@ class AIRecognitionClientTests(unittest.TestCase):
         )
 
         payload = {
+            "decision": "normalize", "missing_evidence": [],
             "title": "Movie api_key=top-secret-value",
             "original_title": "",
             "year": 2024,
@@ -400,6 +407,7 @@ class AIRecognitionClientTests(unittest.TestCase):
         from app.clients.ai_recognition import AIRecognitionClient, AIRecognitionInput
 
         payload = {
+            "decision": "normalize", "missing_evidence": [],
             "title": "Movie",
             "original_title": "",
             "year": 2024,

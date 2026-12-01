@@ -26,6 +26,7 @@ from functools import lru_cache
 from typing import Any, Mapping, Optional
 
 from app.clients.ai_recognition import (
+    AIRecognitionCandidate,
     AIRecognitionClient,
     AIRecognitionError,
     AIRecognitionInput,
@@ -219,6 +220,14 @@ class _TMDBFlight:
 
     event: threading.Event = field(default_factory=threading.Event)
     result: object = None
+
+
+@dataclass(frozen=True)
+class _TMDBFailure:
+    """类型化临时故障及上游要求的最早重试时刻。"""
+
+    expires_at: float
+    message: str
 
 
 @dataclass
@@ -4144,6 +4153,7 @@ class TMDBScraper:
                 return True
             if self._owns_client and not close_tmdb_client(self.client):
                 return False
+            self.recognition_review_identity_cache.clear()
             self._closed = True
             return True
 
@@ -4163,6 +4173,8 @@ class TMDBScraper:
         self.client = client or TMDBClient()
         self._close_lock = threading.Lock()
         self._closed = False
+        # 仅供同一批次内部复审复用有证据的身份决定；整理器不把它当人工映射。
+        self.recognition_review_identity_cache: dict[str, dict[str, Any]] = {}
         self.api_key = str(getattr(self.client, "api_key", "") or "")
         self.base_url = str(getattr(self.client, "base_url", "") or "").rstrip("/")
         self.match_mode = get("TMDB_MATCH_MODE", "strict")  # strict / loose
@@ -4178,9 +4190,9 @@ class TMDBScraper:
         self._credits_detail_cache: dict[tuple[str, str], dict] = {}
         self._season_detail_cache: dict[tuple[str, int], dict] = {}
         self._search_cache: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
-        self._search_failure_cache: dict[tuple[str, str, str], tuple[float, str]] = {}
-        self._detail_failure_cache: dict[tuple[str, str], tuple[float, str]] = {}
-        self._season_detail_failure_cache: dict[tuple[str, int], tuple[float, str]] = {}
+        self._search_failure_cache: dict[tuple[str, str, str], _TMDBFailure] = {}
+        self._detail_failure_cache: dict[tuple[str, str], _TMDBFailure] = {}
+        self._season_detail_failure_cache: dict[tuple[str, int], _TMDBFailure] = {}
         self._tmdb_consecutive_failures = 0
         self._tmdb_circuit_open_until = 0.0
         self._tmdb_state_lock = threading.RLock()
@@ -4296,24 +4308,62 @@ class TMDBScraper:
         now = time.monotonic()
         with self._tmdb_state_lock:
             failed = cache.get(key)
-            if failed and now - failed[0] <= _TMDB_FAILURE_CACHE_TTL_SECONDS:
+            if failed and failed.expires_at > now:
                 self._performance_counters["tmdb_failure_cache_hits"] += 1
-                return str(failed[1] or "")
+                return failed.message
             cache.pop(key, None)
         return ""
 
-    def _remember_tmdb_failure(self, cache: dict, key, message: str) -> None:
+    def _remember_tmdb_failure(
+        self, cache: dict, key, message: str, *, error: Exception,
+    ) -> None:
         now = time.monotonic()
+        retry_after = max(0, min(86400, int(getattr(error, "retry_after", 0) or 0)))
+        expires_at = now + max(_TMDB_FAILURE_CACHE_TTL_SECONDS, float(retry_after))
         with self._tmdb_state_lock:
             expired = [
                 item_key for item_key, value in cache.items()
-                if now - float(value[0]) > _TMDB_FAILURE_CACHE_TTL_SECONDS
+                if value.expires_at <= now
             ]
             for item_key in expired:
                 cache.pop(item_key, None)
             if key not in cache and len(cache) >= _TMDB_FAILURE_CACHE_LIMIT:
                 cache.pop(next(iter(cache)))
-            cache[key] = (now, (message or "")[:500])
+            cache[key] = _TMDBFailure(expires_at, (message or "")[:500])
+
+    def _tmdb_retry_after_seconds(self, cache: dict, key) -> int:
+        """只读等待投影；空响应和普通错误文本不构成临时故障。"""
+        now = time.monotonic()
+        with self._tmdb_state_lock:
+            failed = cache.get(key)
+            expires_at = max(
+                failed.expires_at if failed is not None else 0.0,
+                self._tmdb_circuit_open_until,
+            )
+        return max(0, math.ceil(expires_at - now))
+
+    def metadata_retry_after_seconds(
+        self, tmdb_id: str | int, media_type: str, season: int | None = None,
+    ) -> int:
+        """详情或季详情在类型化临时失败后还需等待的秒数。"""
+        normalized_type = "tv" if media_type == "tv" else "movie"
+        normalized_id = str(tmdb_id).strip()
+        if season is None:
+            return self._tmdb_retry_after_seconds(
+                self._detail_failure_cache, (normalized_type, normalized_id),
+            )
+        return self._tmdb_retry_after_seconds(
+            self._season_detail_failure_cache, (normalized_id, season),
+        )
+
+    def search_retry_after_seconds(self, title: str, year: str, media_type: str) -> int:
+        """使用与搜索相同的规范化键读取剩余等待时间。"""
+        key = (
+            "tv" if media_type == "tv" else "movie",
+            " ".join((title or "").split()).casefold(),
+            (year or "").strip(),
+        )
+        return self._tmdb_retry_after_seconds(self._search_failure_cache, key)
 
     def _remember_recognition_detail(
         self, key: tuple[str, str], detail: dict, *, failed: bool,
@@ -4517,7 +4567,7 @@ class TMDBScraper:
             error = redact_sensitive_text(f"TMDB 请求失败：{e}")[:500]
             if self._transient_tmdb_error(e):
                 self._remember_tmdb_failure(
-                    self._search_failure_cache, cache_key, error
+                    self._search_failure_cache, cache_key, error, error=e,
                 )
                 self._record_tmdb_failure(e)
             logger.error(
@@ -4608,7 +4658,7 @@ class TMDBScraper:
         except Exception as e:
             if self._transient_tmdb_error(e):
                 self._remember_tmdb_failure(
-                    self._detail_failure_cache, key, redact_sensitive_text(e)[:500]
+                    self._detail_failure_cache, key, redact_sensitive_text(e)[:500], error=e,
                 )
                 self._record_tmdb_failure(e)
             logger.error("TMDB 详情失败 tmdb=%s type=%s error=%s", tmdb_id, normalized, type(e).__name__)
@@ -4695,6 +4745,7 @@ class TMDBScraper:
                     self._season_detail_failure_cache,
                     key,
                     redact_sensitive_text(f"{e}")[:500],
+                    error=e,
                 )
                 self._record_tmdb_failure(e)
             logger.error(
@@ -4749,7 +4800,7 @@ class TMDBScraper:
         except Exception as e:
             if self._transient_tmdb_error(e):
                 self._remember_tmdb_failure(
-                    self._detail_failure_cache, key, redact_sensitive_text(e)[:500]
+                    self._detail_failure_cache, key, redact_sensitive_text(e)[:500], error=e,
                 )
                 self._record_tmdb_failure(e)
             logger.error("TMDB 演职员详情失败 tmdb=%s type=%s error=%s", tmdb_id, normalized, type(e).__name__)
@@ -7426,6 +7477,23 @@ class TMDBScraper:
             season=context.season,
             episode=context.episode,
             aliases=tuple(context.title_variants),
+            source_name=filename,
+            failure_reasons=tuple(dict.fromkeys([
+                deterministic.status, *deterministic.rejected_constraints,
+            ])),
+            candidates=tuple(
+                AIRecognitionCandidate(
+                    title=item.title,
+                    original_title=item.original_title,
+                    year=item.year,
+                    media_type=item.media_type,
+                    aliases=tuple(item.aliases),
+                    rejected_constraints=tuple(
+                        item.score_breakdown.rejected_constraints if item.score_breakdown else ()
+                    ),
+                )
+                for item in deterministic.candidates[:3]
+            ),
         )
         threshold = self._ai_confidence_threshold()
         try:
@@ -7486,6 +7554,11 @@ class TMDBScraper:
             return deterministic
 
         diagnostic["output"] = ai_result.safe_payload()
+        if ai_result.decision == "needs_evidence":
+            diagnostic["reason"] = "needs_evidence"
+            diagnostic["missing_evidence"] = list(ai_result.missing_evidence)
+            deterministic.ai_diagnostic = diagnostic
+            return deterministic
         ai_context = RecognitionContext(
             filename=context.filename,
             parent_path=context.parent_path,
