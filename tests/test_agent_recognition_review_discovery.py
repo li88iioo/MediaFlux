@@ -6,11 +6,13 @@ from copy import deepcopy
 from unittest.mock import Mock, call, patch
 
 from app.clients.tmdb import TMDBClient
-from app.discovery.models import ProviderUnavailable
+from app.discovery.models import ProviderRateLimited, ProviderUnavailable
 from app.modules import agent_recognition_review as review
 from app.modules.scraper import TMDBScraper
-from app.repositories.organize_confirmations import MAX_REVIEW_FILES, RETRY_SELECTED_INDEX_KEY
-
+from app.repositories.organize_confirmations import (
+    MAX_REVIEW_FILES,
+    RETRY_SELECTED_INDEX_KEY,
+)
 
 _TITLE = "有人刚好提起我吗？"
 _ENGLISH_TITLE = "Did Someone Happen to Mention Me"
@@ -186,6 +188,31 @@ class RecognitionReviewDiscoveryTests(unittest.TestCase):
         self.assertEqual(decision.discovered_candidates, [])
         self.client.search.assert_called_once()
         self.client.detail_with_alternative_titles.assert_not_called()
+
+    def test_rate_limited_search_preserves_retry_after_and_normalized_lookup_is_read_only(self):
+        self.client.search.side_effect = ProviderRateLimited("rate limited", retry_after=180)
+
+        decision = review.review_confirmation_payload(_payload(1), discovery_scraper=self.scraper)
+
+        self.assertTrue(decision.retryable)
+        self.assertGreaterEqual(decision.retry_after_seconds, 179)
+        self.assertLessEqual(decision.retry_after_seconds, 180)
+        before = dict(self.scraper._performance_counters)
+        delay = self.scraper.search_retry_after_seconds("  " + _ENGLISH_TITLE.upper().replace(" ", "   ") + "  ", " ", "tv")
+        self.assertGreaterEqual(delay, 179)
+        self.assertEqual(self.scraper.search_retry_after_seconds(_ENGLISH_TITLE, "2026", "tv"), 0)
+        self.assertEqual(self.scraper._performance_counters, before)
+        self.client.search.assert_called_once()
+
+    def test_missing_search_configuration_is_not_retried(self):
+        self.scraper.api_key = ""
+
+        decision = review.review_confirmation_payload(_payload(1), discovery_scraper=self.scraper)
+
+        self.assertEqual(decision.reason_code, "discovery_search_not_configured")
+        self.assertFalse(decision.retryable)
+        self.assertEqual(decision.retry_after_seconds, 0)
+        self.client.search.assert_not_called()
 
     def test_both_searches_genuinely_empty(self):
         self.client.search.return_value = []

@@ -10,8 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import database as db
-from app.repositories import organize_confirmations as organize_confirmations_repo
-from app.repositories import local_media as local_media_repo
+from app.agent import feature_gate
 from app.agent.kernel.model import (
     ModelEvent,
     ModelEventType,
@@ -24,8 +23,10 @@ from app.modules.agent_recognition_review import (
     _review_async,
 )
 from app.modules.organize import OrganizeRules
+from app.modules.scraper import TMDBScraper
+from app.repositories import local_media as local_media_repo
+from app.repositories import organize_confirmations as organize_confirmations_repo
 from tests.support import IsolatedDatabaseTestCase
-from app.agent import feature_gate
 
 
 class _ScriptedModel:
@@ -43,17 +44,13 @@ class _ScriptedModel:
             yield event
 
 
-class _FakeScraper:
+class _FakeScraper(TMDBScraper):
     def __init__(self, *, season_episodes: tuple[int, ...] = (1, 2)) -> None:
+        super().__init__()
         self.season_episodes = season_episodes
         self.closed = False
 
-    @staticmethod
-    def parse_source_position(_filename: str, _parent_path: str = ""):
-        return 1, 1
-
-    @staticmethod
-    def get_detail(tmdb_id: str, media_type: str, *, force_refresh=False):
+    def get_detail(self, tmdb_id: str | int, media_type: str, *, force_refresh: bool = False) -> dict:
         assert media_type == "tv"
         return {
             "id": int(tmdb_id),
@@ -64,20 +61,27 @@ class _FakeScraper:
             "number_of_episodes": 2,
         }
 
-    def get_tv_season_detail(self, tmdb_id: str, season: int):
+    def get_tv_season_detail(self, tmdb_id: str | int, season_number: int, *, force_refresh: bool = False) -> dict:
         assert tmdb_id == "100"
+        season = season_number
         assert season == 1
         return {
             "id": 1001,
             "name": "Season 1",
             "episodes": [
-                {"episode_number": episode, "name": f"E{episode}"}
+                {"id": 10000 + episode, "season_number": season,
+                 "episode_number": episode, "name": f"E{episode}", "air_date": "2026-01-03"}
                 for episode in self.season_episodes
             ],
         }
 
-    def close(self) -> None:
+    def _enrich_candidate_for_scoring(self, candidate: dict, fallback_media_type: str):
+        return self.get_detail(candidate["id"], fallback_media_type), True
+
+    def close(self) -> bool:
+        result = super().close()
         self.closed = True
+        return result
 
 
 def _tool_round(call_id: str, name: str, arguments: dict) -> list[ModelEvent]:

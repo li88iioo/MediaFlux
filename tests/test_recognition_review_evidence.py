@@ -1,0 +1,326 @@
+"""复审使用真实解析、元数据边界与同批证据复用，不依赖模型自报置信度。"""
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from app import database as db
+from app.agent.kernel.model import ModelEvent, ModelEventType
+from app.agent.kernel.provider_model import ModelProviderError, ProviderFailure
+from app.clients.tmdb import TMDBClient
+from app.discovery.models import (
+    ProviderAuthenticationError,
+    ProviderNotConfigured,
+    ProviderRateLimited,
+    ProviderTimeout,
+)
+from app.modules import agent_recognition_review as review
+from app.modules.recognition_review_evidence import (
+    project_tmdb_season,
+    source_candidate_evidence,
+)
+from app.modules.scraper import TMDBScraper
+from tests.support import IsolatedDatabaseTestCase
+from tests.test_agent_recognition_review import (
+    _review_payload,
+    _ScriptedModel,
+    _tool_round,
+)
+
+
+def _model(*, decision: str = "approve", reason_code: str = "evidence_consistent") -> _ScriptedModel:
+    return _ScriptedModel([
+        _tool_round("case", "recognition.inspect_case", {}),
+        _tool_round("candidate", "recognition.inspect_candidate", {"candidate_index": 0}),
+        _tool_round("decision", "recognition.propose_review_decision", {
+            "decision": decision, "candidate_index": 0, "confidence": 0.98,
+            "reason_code": reason_code, "summary": "证据已核对",
+        }),
+        [ModelEvent(ModelEventType.TEXT_DELTA, text="复核完成。"),
+         ModelEvent(ModelEventType.FINISH, finish_reason="stop")],
+    ])
+
+
+def _season(season: int = 1, numbers=(1, 2, 3)) -> dict:
+    return {"season_number": season, "name": f"Season {season}", "episodes": [
+        {"id": season * 10000 + number, "season_number": season, "episode_number": number,
+         "name": f"真实题名 {number}", "air_date": None if number == 3 else "2026-01-03"}
+        for number in numbers
+    ]}
+
+
+class ReviewEvidenceTests(IsolatedDatabaseTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.settings = SimpleNamespace(model="synthetic-model", timeout_seconds=2)
+        self.enterContext(patch.object(review.ProviderSettings, "from_config", return_value=self.settings))
+        self.enterContext(patch("app.modules.recognition.formats.active_rules", return_value=[]))
+
+    def _scraper(self, detail: dict | None = None) -> tuple[TMDBScraper, Mock]:
+        client = Mock(spec=TMDBClient)
+        client.api_key = "offline-testing"
+        client.config_error = ""
+        detail = detail or {
+            "id": 100, "name": "测试动画", "original_name": "Test Animation",
+            "first_air_date": "2026-01-03", "media_type": "tv",
+            "seasons": [{"season_number": 1, "name": "Season 1", "episode_count": 3}],
+        }
+        client.detail.return_value = deepcopy(detail)
+        client.detail_with_alternative_titles.return_value = deepcopy(detail)
+        client.tv_season_detail.side_effect = lambda _id, season: _season(season)
+        scraper = TMDBScraper(client=client)
+        self.addCleanup(scraper.close)
+        return scraper, client
+
+    def _run(self, payload: dict, scraper: TMDBScraper, model=None):
+        with patch.object(review, "OpenAICompatibleModelAdapter", return_value=model or _model()):
+            return asyncio.run(review._review_async(payload, discovery_scraper=scraper))
+
+    def test_candidate_read_supplies_episode_identity_without_extra_model_round(self):
+        scraper, client = self._scraper()
+        model = _model()
+        decision = self._run(_review_payload(), scraper, model)
+        self.assertTrue(decision.approved)
+        self.assertEqual(decision.tool_calls, 3)
+        self.assertEqual(decision.resolution, {"identity": "verified", "position": "verified", "missing_evidence": []})
+        client.tv_season_detail.assert_called_once_with("100", 1)
+        rendered = str(model.requests)
+        self.assertIn("真实题名", rendered)
+        self.assertIn("10001", rendered)
+        self.assertIn("air_date", rendered)
+        client.close.assert_not_called()
+
+    def test_season_projection_preserves_sparse_numbers_and_missing_dates(self):
+        projected = project_tmdb_season(_season(numbers=(1, 3)), season=1)
+        self.assertTrue(projected["identity_complete"])
+        self.assertEqual(projected["episode_numbers"], [1, 3])
+        self.assertEqual(projected["episodes"][1]["air_date"], "")
+        self.assertEqual(projected["episodes"][1]["id"], 10003)
+
+    def test_duplicate_wrong_season_missing_id_or_truncation_never_proves_complete_identity(self):
+        malformed = []
+        duplicate = _season()
+        duplicate["episodes"].append(deepcopy(duplicate["episodes"][0]))
+        malformed.append(duplicate)
+        wrong = _season()
+        wrong["episodes"][0]["season_number"] = 2
+        malformed.append(wrong)
+        missing = _season()
+        missing["episodes"][0].pop("id")
+        malformed.append(missing)
+        malformed.append(_season(numbers=tuple(range(1, 502))))
+        for value in (True, 1.0):
+            header = _season()
+            header["season_number"] = value
+            malformed.append(header)
+            row = _season()
+            row["episodes"][0]["season_number"] = value
+            malformed.append(row)
+        for value in malformed:
+            with self.subTest(value=list(value)):
+                self.assertFalse(project_tmdb_season(value, season=1)["identity_complete"])
+
+    def test_confident_model_cannot_substitute_parent_title_for_unrelated_source(self):
+        scraper, _ = self._scraper()
+        payload = _review_payload()
+        payload["files"][0]["name"] = "另一部动画.S01E01.mkv"
+        result = self._run(payload, scraper)
+        self.assertFalse(result.approved)
+        self.assertEqual(result.reason_code, "source_title_mismatch")
+        self.assertEqual(result.resolution["identity"], "conflict")
+        self.assertFalse(result.retryable)
+
+    def test_generic_filename_uses_real_parent_title_and_multilingual_alias(self):
+        for name in ("S01E01.mkv", "English.Alias.S01E01.mkv"):
+            with self.subTest(name=name):
+                scraper, client = self._scraper()
+                client.detail_with_alternative_titles.return_value["alternative_titles"] = {
+                    "results": [{"title": "English Alias", "iso_3166_1": "US"}],
+                }
+                payload = _review_payload()
+                payload["files"][0]["name"] = name
+                self.assertTrue(self._run(payload, scraper).approved)
+
+    def test_exact_marker_year_and_frozen_position_conflicts_are_not_auto_retried(self):
+        for name, expected in (
+            ("测试动画.S01E01.{tmdb-999}.mkv", "source_tmdb_marker_conflict"),
+            ("测试动画.1999.S01E01.mkv", "source_year_mismatch"),
+            ("测试动画.S01E02.mkv", "source_position_conflict"),
+        ):
+            with self.subTest(name=name):
+                scraper, _ = self._scraper()
+                payload = _review_payload()
+                payload["files"][0]["name"] = name
+                result = self._run(payload, scraper)
+                self.assertFalse(result.approved)
+                self.assertEqual(result.reason_code, expected)
+                self.assertFalse(result.retryable)
+
+    def test_same_batch_reuses_identity_only_after_rechecking_each_episode(self):
+        scraper, client = self._scraper()
+        payload = _review_payload()
+        payload["_confirmation_batch"] = "synthetic-batch"
+        with patch.object(review, "OpenAICompatibleModelAdapter", side_effect=lambda _settings: _model()) as adapter:
+            outcomes = []
+            for episode in (1, 2, 3, 4):
+                current = deepcopy(payload)
+                current["files"][0].update(file_id=f"file-{episode}", episode=episode,
+                                           name=f"测试动画.S01E{episode:02d}.mkv")
+                outcomes.append(asyncio.run(review._review_async(current, discovery_scraper=scraper)))
+        self.assertTrue(all(value.approved for value in outcomes[:3]))
+        self.assertEqual([value.tool_calls for value in outcomes[:3]], [3, 0, 0])
+        self.assertEqual(outcomes[1].entry_mode, "verified_identity_reuse")
+        self.assertFalse(outcomes[3].approved)
+        self.assertEqual(outcomes[3].reason_code, "episode_boundary_unverified")
+        self.assertEqual(adapter.call_count, 2)
+        client.tv_season_detail.assert_called_once_with("100", 1)
+        client.close.assert_not_called()
+        scraper.close()
+        self.assertEqual(scraper.recognition_review_identity_cache, {})
+
+    def test_source_snapshot_scope_candidate_and_runtime_changes_require_new_decision(self):
+        for change in ("etag", "directory", "candidate", "generation", "model", "metadata"):
+            with self.subTest(change=change):
+                scraper, client = self._scraper()
+                payload = _review_payload()
+                payload["_confirmation_batch"] = "synthetic-batch"
+                payload["files"][0]["etag"] = "first"
+                with patch.object(review, "OpenAICompatibleModelAdapter", side_effect=lambda _settings: _model()) as adapter:
+                    self.assertTrue(asyncio.run(review._review_async(payload, discovery_scraper=scraper)).approved)
+                    changed = deepcopy(payload)
+                    if change == "etag":
+                        changed["files"][0]["etag"] = "replacement"
+                    elif change == "directory":
+                        changed["directory"] = "/另一来源/测试动画"
+                    elif change == "candidate":
+                        changed["candidates"].append({**changed["candidates"][0], "tmdb_id": "101"})
+                    elif change == "model":
+                        self.settings.model = "another-model"
+                    elif change == "metadata":
+                        client.detail.return_value["overview"] = "元数据已更新"
+                        client.detail_with_alternative_titles.return_value["overview"] = "元数据已更新"
+                        scraper.get_detail("100", "tv", force_refresh=True)
+                    with patch.object(review.feature_gate, "current_agent_runtime_generation", return_value=987654 if change == "generation" else review.feature_gate.current_agent_runtime_generation()):
+                        asyncio.run(review._review_async(changed, discovery_scraper=scraper))
+                self.assertEqual(adapter.call_count, 2)
+
+    def test_abstention_is_not_cached_as_verified_identity(self):
+        scraper, _ = self._scraper()
+        payload = _review_payload()
+        payload["_confirmation_batch"] = "synthetic-batch"
+        result = self._run(payload, scraper, _model(decision="abstain", reason_code="timeout"))
+        self.assertFalse(result.approved)
+        self.assertFalse(result.retryable)
+        self.assertEqual(scraper.recognition_review_identity_cache, {})
+
+    def test_metadata_preserves_retry_after_and_does_not_retry_permanent_or_empty_responses(self):
+        for result, retry_delay in (
+            (ProviderTimeout("暂时不可用"), 60),
+            (ProviderRateLimited("请稍后重试", retry_after=180), 180),
+            (ProviderNotConfigured("未配置"), 0),
+            (ProviderAuthenticationError("认证失败"), 0),
+            ({}, 0), (_season(2), 0),
+        ):
+            retryable = retry_delay > 0
+            with self.subTest(result=type(result).__name__, retryable=retryable):
+                scraper, client = self._scraper()
+                client.tv_season_detail.side_effect = result if isinstance(result, Exception) else None
+                client.tv_season_detail.return_value = result
+                outcome = self._run(_review_payload(), scraper)
+                self.assertFalse(outcome.approved)
+                self.assertEqual(outcome.retryable, retryable)
+                self.assertGreaterEqual(outcome.retry_after_seconds, max(0, retry_delay - 1))
+                self.assertLessEqual(outcome.retry_after_seconds, retry_delay)
+                self.assertEqual(outcome.resolution["identity"], "verified")
+                self.assertEqual(outcome.resolution["position"], "unavailable" if retryable else "unresolved")
+
+    def test_sensitive_source_ancestor_and_episode_title_never_reach_model(self):
+        secret = "sk-abcdefghijklmnop123456"
+        for source in ("ancestor", "episode"):
+            with self.subTest(source=source):
+                scraper, client = self._scraper()
+                payload = _review_payload()
+                if source == "ancestor":
+                    payload["directory"] = f"/动漫/测试动画.{secret}/Season 01"
+                    payload["files"][0]["name"] = "S01E01.mkv"
+                else:
+                    detail = _season()
+                    detail["episodes"][0]["name"] = secret
+                    client.tv_season_detail.side_effect = None
+                    client.tv_season_detail.return_value = detail
+                model = _model()
+                outcome = self._run(payload, scraper, model)
+                self.assertFalse(outcome.approved)
+                self.assertNotIn(secret, str(model.requests))
+
+    def test_movie_evidence_includes_credits_runtime_and_aliases(self):
+        detail = {"id": 100, "title": "测试电影", "original_title": "Test Film", "media_type": "movie",
+                  "release_date": "2026-01-01", "runtime": 123,
+                  "alternative_titles": {"titles": [{"title": "测试影片"}]}}
+        scraper, _ = self._scraper(detail)
+        payload = _review_payload()
+        payload["files"][0].update(name="测试影片.2026.Directors.Cut.1080p.BluRay.mkv", season=None, episode=None)
+        payload["directory"] = "/电影/测试影片"
+        payload["candidates"][0].update(title="测试电影", media_type="movie")
+        credited = {**detail, "credits": {"cast": [{"name": "演员甲", "character": "角色甲"}],
+                                         "crew": [{"name": "导演乙", "job": "Director"}]}}
+        model = _model()
+        with patch.object(scraper, "get_detail_with_credits", return_value=credited):
+            result = self._run(payload, scraper, model)
+        self.assertTrue(result.approved)
+        self.assertEqual(result.resolution["position"], "not_applicable")
+        rendered = str(model.requests)
+        for value in ("演员甲", "导演乙", "runtime", "123", "测试影片"):
+            self.assertIn(value, rendered)
+
+    def test_real_parser_reuses_confirmed_chapter_season_without_claiming_human_approval(self):
+        title, chapter = "桃源暗鬼", "日光·華嚴瀑布篇"
+        def filename(episode: int) -> str:
+            return f"[ANi] {title}：{chapter} - {episode:02d} [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4"
+        detail = {"id": 100, "name": title, "original_name": title, "media_type": "tv",
+                  "first_air_date": "2025-07-12", "seasons": [
+                      {"season_number": 1, "name": "Season 1", "episode_count": 24},
+                      {"season_number": 2, "name": "Season 2", "episode_count": 12},
+                  ]}
+        scraper, _ = self._scraper(detail)
+        payload = _review_payload()
+        payload["directory"] = "待整理"
+        payload["files"][0].update(name=filename(9), season=None, episode=9)
+        payload["candidates"][0].update(title=title, year="2025")
+        before = source_candidate_evidence(scraper, payload, payload["candidates"][0], detail)
+        self.assertEqual(before["position"], "unresolved")
+        db.add_organize_log(
+            "guangya", "待整理", "/动漫/桃源暗鬼/Season 02/S02E08.mp4", "history-8", "success", "100",
+            provider="tmdb", external_id="100", operation_type="reorganize", original_name=filename(8),
+            media_type="tv", title=title, year="2025", season=2, episode=8,
+            release_parse={"manual_position": {"version": 1, "source": "manual_correction", "season": 2, "episode": 8}},
+        )
+        after = source_candidate_evidence(scraper, payload, payload["candidates"][0], detail)
+        self.assertEqual(after["identity"], "verified")
+        self.assertEqual(after["position_reasons"], [])
+        self.assertEqual(after["files"][0]["source_position"], {"season": None, "episode": 9})
+        self.assertEqual(after["files"][0]["effective_position"], {"season": 2, "episode": 9})
+        self.assertFalse(after["files"][0]["manual_position"])
+
+    def test_only_typed_transient_model_failures_authorize_retry(self):
+        class FailingModel:
+            def __init__(self, error):
+                self.error = error
+
+            async def stream(self, _request, *, cancellation):
+                if self.error is not None:
+                    raise self.error
+                yield ModelEvent(ModelEventType.FINISH, finish_reason="stop")
+
+        for kind, http_status, retryable in (("read_timeout", None, True), ("http_error", 429, True),
+                                           ("http_error", 503, True), ("http_error", 401, False),
+                                           ("invalid_response", None, False)):
+            with self.subTest(kind=kind, http_status=http_status):
+                scraper, _ = self._scraper()
+                error = ModelProviderError("模型自由文本不能授权 retry")
+                error.failure = ProviderFailure(kind, "read", "responses", 1, http_status, False, 1, 30, 70)
+                result = self._run(_review_payload(), scraper, FailingModel(error))
+                self.assertEqual(result.retryable, retryable)
+                self.assertEqual(result.status, "failed")

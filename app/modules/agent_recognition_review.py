@@ -7,6 +7,8 @@ SessionState、受限只读工具目录和单次会话。模型只能提出候�
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
 import secrets
 import time
@@ -30,12 +32,19 @@ from app.agent.kernel import (
 )
 from app.agent.kernel.projection import DefaultProjector
 from app.agent.kernel.provider_model import (
+    ModelProviderError,
     OpenAICompatibleModelAdapter,
     ProviderSettings,
     network_idle_timeout_seconds,
 )
 from app.agent.kernel.session import SessionLimits
+from app.discovery.models import (
+    ProviderRateLimited,
+    ProviderTimeout,
+    ProviderUnavailable,
+)
 from app.logger import get_logger
+from app.modules.ai_recognition_governance import provider_fingerprint
 from app.modules.media_identity import normalize_tmdb_id
 from app.modules.nsfw import (
     MetaTubeClient,
@@ -50,6 +59,11 @@ from app.modules.nsfw_clean_review import (
 )
 from app.modules.organize_identity import _GENERIC_FILENAME_IDENTITY_HINTS
 from app.modules.recognition.resolver import _resolve_explicit_tmdb_marker
+from app.modules.recognition_review_evidence import (
+    project_tmdb_detail,
+    project_tmdb_season,
+    source_candidate_evidence,
+)
 from app.modules.scraper import (
     Candidate,
     TMDBScraper,
@@ -97,8 +111,8 @@ _SYSTEM_PROMPT = """
 必须遵守：
 1. 先调用 recognition.inspect_case；不得凭文件名印象直接决定。
 2. 对可能选择的候选调用 recognition.inspect_candidate。TMDB候选核对真实详情；MetaTube必须读取所有冻结冲突候选的真实详情，比较provider:external_id、精确番号、年份/日期、演员、厂牌等；clean_title仅核对服务器清洗证据，不代表外部元数据匹配。
-3. 剧集必须再按案例中出现的每个季调用 recognition.inspect_season，并核对每个集号真实存在。
-4. 只能从冻结候选中选择；不得新建候选、修改季集号、猜测缺失集号或绕过规则。
+3. inspect_candidate 会准备来源身份、宿主重算的有效季集以及相关逐季证据。证据完整时直接核对；缺少某季时再调用 recognition.inspect_season。逐集ID、标题、日期用于核对内容，不得把“集号存在”等同于未知发行顺序已证实。
+4. 只能从冻结候选中选择；仅可采用宿主提供的有效位置证明，不得自行修改季集、猜测缺失集号或绕过规则。source_position 是原编号，effective_position 是现有解析/人工经验/官方篇章证明的目标，manual_position=false 不代表人工已确认。
 5. TMDB必须有标题/别名、年份、类型及季集的一致证据；MetaTube必须核对源文件和详情的同一精确番号、冻结身份及年份，且有源文件年份/日期/演员等证据唯一排除冲突候选。同番号不同年份不能直接视为等价，不能默认选择候选0；证据不足、详情缺失或冲突未消解必须abstain。clean_title必须有已授权的光鸭成人来源、同一明确番号、无歧义分段以及保留身份的清洗变换才approve。不得把score=1当成外部查证，不能补造演员/剧情/年份；否则abstain。
 6. 最后必须且只能调用一次 recognition.propose_review_decision。该工具只记录建议，不执行写操作。
 7. 不输出思维过程；工具接受决定后只用一句短句结束。
@@ -121,6 +135,9 @@ class RecognitionReviewDecision:
     # 仅保留 MetaTube 的结构化详情，不收模型解释或上游原始载荷。
     evidence: list[dict[str, Any]] = field(default_factory=list)
     discovered_candidates: list[dict[str, Any]] = field(default_factory=list)
+    resolution: dict[str, Any] = field(default_factory=dict)
+    retryable: bool = False
+    retry_after_seconds: int = 0
 
     @property
     def approved(self) -> bool:
@@ -138,6 +155,11 @@ class RecognitionReviewDecision:
             payload.pop("episode_research_receipt", None)
         if not self.evidence:
             payload.pop("evidence", None)
+        if not self.resolution:
+            payload.pop("resolution", None)
+        if not self.retryable:
+            payload.pop("retryable", None)
+            payload.pop("retry_after_seconds", None)
         return payload
 
 
@@ -320,51 +342,11 @@ def _metatube_approval_failure(
 
 
 def _detail_projection(detail: dict[str, Any], *, media_type: str) -> dict[str, Any]:
-    genres = []
-    for item in list(detail.get("genres") or [])[:12]:
-        if isinstance(item, dict) and str(item.get("name") or "").strip():
-            genres.append(str(item.get("name") or "").strip()[:80])
-    return {
-        "found": bool(detail),
-        "id": str(detail.get("id") or ""),
-        "media_type": media_type,
-        "title": str(detail.get("name") or detail.get("title") or "").strip()[:300],
-        "original_title": str(
-            detail.get("original_name") or detail.get("original_title") or ""
-        ).strip()[:300],
-        "date": str(
-            detail.get("first_air_date") or detail.get("release_date") or ""
-        ).strip()[:16],
-        "status": str(detail.get("status") or "").strip()[:80],
-        "origin_country": [str(item)[:8] for item in list(detail.get("origin_country") or [])[:8]],
-        "genres": genres,
-        "number_of_seasons": detail.get("number_of_seasons"),
-        "number_of_episodes": detail.get("number_of_episodes"),
-        "overview": str(detail.get("overview") or "").strip()[:800],
-    }
+    return project_tmdb_detail(detail, media_type=media_type)
 
 
 def _season_projection(detail: dict[str, Any], *, season: int) -> dict[str, Any]:
-    episodes: list[int] = []
-    for item in list(detail.get("episodes") or [])[:500]:
-        if not isinstance(item, dict):
-            continue
-        number: Any = item.get("episode_number")
-        if isinstance(number, bool):
-            continue
-        try:
-            normalized = int(number)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if normalized not in episodes:
-            episodes.append(normalized)
-    return {
-        "found": bool(detail),
-        "season": season,
-        "name": str(detail.get("name") or "").strip()[:200],
-        "episode_count": len(episodes),
-        "episode_numbers": episodes,
-    }
+    return project_tmdb_season(detail, season=season)
 
 
 def _normalized_title(value: object) -> str:
@@ -423,7 +405,73 @@ def _model_visible_payload_is_safe(
     )
 
 
-async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
+def _evidence_digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _identity_reuse_key(payload: dict[str, Any], settings: ProviderSettings) -> tuple[str, dict[str, str]]:
+    """同批标准发行格式才复用身份裁决；位置和文件快照从不从缓存继承。"""
+    if not payload.get("_confirmation_batch") or not payload.get("directory"):
+        return "", {}
+    candidates = payload.get("candidates") or []
+    if not candidates or any(_candidate_provider(item) != "tmdb" or item.get("media_type") != "tv" for item in candidates):
+        return "", {}
+    patterns: set[tuple[str, str]] = set()
+    snapshots: dict[str, str] = {}
+    for item in payload.get("files") or []:
+        name = str(item.get("name") or "")
+        positions = list(re.finditer(r"(?i)(?<![A-Za-z0-9])S(\d{1,2})[ ._-]*E(\d{1,4})(?!\d)", name))
+        if len(positions) != 1 or int(positions[0].group(1)) == 0 or not item.get("file_id"):
+            return "", {}
+        marker = positions[0]
+        pattern = name[:marker.start()] + "<season_episode>" + name[marker.end():]
+        patterns.add((str(item.get("parent_id") or ""), pattern))
+        snapshots[_evidence_digest(item["file_id"])] = _evidence_digest(item)
+    if not patterns:
+        return "", {}
+    key = {
+        "version": 1, "batch": payload["_confirmation_batch"], "kind": payload.get("kind"),
+        "directory": payload["directory"], "patterns": sorted(patterns), "rules": payload.get("rules"),
+        "reason": payload.get("reason"),
+        "candidates": sorted((_candidate_summary(item, 0) for item in candidates), key=lambda item: item["tmdb_id"]),
+        "generation": feature_gate.current_agent_runtime_generation(),
+        "provider": provider_fingerprint(
+            base_url=getattr(settings, "api_url", ""), model=settings.model,
+            api_key=getattr(settings, "api_key", ""), protocol=getattr(settings, "protocol", "auto"),
+        ),
+        "profile": getattr(settings, "generation_profiles_json", ""),
+        "reasoning": getattr(settings, "reasoning_effort", ""),
+    }
+    return _evidence_digest(key), snapshots
+
+
+class _ReviewModel:
+    """只记录 Provider 的类型化故障，不从模型文本推导重试授权。"""
+
+    def __init__(self, delegate: Any):
+        self.delegate = delegate
+        self.retryable = False
+
+    async def stream(self, request, *, cancellation):
+        try:
+            async for event in self.delegate.stream(request, cancellation=cancellation):
+                yield event
+        except ModelProviderError as exc:
+            failure = exc.failure
+            if failure is not None:
+                self.retryable = (
+                    failure.kind in {"connect_timeout", "read_timeout", "write_timeout", "pool_timeout",
+                                     "connection_error", "transport_error", "deadline"}
+                    or failure.kind == "http_error" and (
+                        failure.http_status == 429 or failure.http_status is not None and 500 <= failure.http_status < 600
+                    )
+                )
+            raise
+
+
+async def _review_async(
+    payload: dict[str, Any], *, discovery_scraper: TMDBScraper | None = None,
+) -> RecognitionReviewDecision:
     started = time.monotonic()
     files = list(payload.get("files") or [])
     if len(files) > _MAX_FILES:
@@ -466,7 +514,7 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
                 summary="清洗候选证据不足，已保留人工确认",
             )
     settings = ProviderSettings.from_config()
-    scraper = TMDBScraper() if any(
+    scraper = (discovery_scraper or TMDBScraper()) if any(
         _candidate_provider(item) == "tmdb" for item in candidates
     ) else None
     proposed: dict[str, Any] = {}
@@ -474,7 +522,11 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
     inspected_candidates: dict[int, bool] = {}
     inspected_details: dict[int, dict[str, Any]] = {}
     inspected_seasons: dict[tuple[int, int], set[int]] = {}
-    parsed_positions: list[tuple[int | None, int | None]] = []
+    season_details: dict[tuple[int, int], dict[str, Any]] = {}
+    source_evidence: dict[int, dict[str, Any]] = {}
+    detail_digests: dict[int, str] = {}
+    candidate_retry_delays: dict[int, int] = {}
+    season_retry_delays: dict[tuple[int, int], int] = {}
     metatube_client: MetaTubeClient | None = None
     metatube_source = _metatube_source_evidence(payload) if any(
         _candidate_provider(item) == "metatube" for item in candidates
@@ -499,14 +551,12 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
                 episode = None
             if scraper is not None and (season is None or episode is None):
                 try:
-                    parsed_season, parsed_episode = scraper.parse_source_position(
-                        name, parent
-                    )
+                    parsed = scraper.parse_media(name, parent)
+                    parsed_season, parsed_episode = parsed.source_season, parsed.source_episode
                 except (AttributeError, TypeError, ValueError):
                     parsed_season = parsed_episode = None
                 season = season if season is not None else parsed_season
                 episode = episode if episode is not None else parsed_episode
-            parsed_positions.append((season, episode))
             rows.append({
                 "name": name,
                 "season": season,
@@ -627,17 +677,54 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
                 "data": {"candidate_index": index, "provider": provider},
             }
         assert scraper is not None
-        detail = scraper.get_detail(tmdb_id, media_type)
+        if index in inspected_details:
+            projected = inspected_details[index]
+            return {"ok": inspected_candidates[index], "status": "success" if inspected_candidates[index] else "not_found",
+                    "summary": "已复用当前案例的候选证据",
+                    "data": {"candidate_index": index, **projected, "source_evidence": source_evidence.get(index, {}),
+                             "seasons": [value for (candidate_index, _season), value in season_details.items() if candidate_index == index]}}
+        try:
+            detail = scraper.get_detail(tmdb_id, media_type)
+        except (ProviderUnavailable, ProviderTimeout, ProviderRateLimited) as exc:
+            candidate_retry_delays[index] = max(60, exc.retry_after)
+            detail = {}
+        if not detail:
+            delay = scraper.metadata_retry_after_seconds(tmdb_id, media_type)
+            if delay:
+                candidate_retry_delays[index] = max(60, delay, candidate_retry_delays.get(index, 0))
+        if str(detail.get("id") or "") == tmdb_id:
+            enriched, valid = scraper._enrich_candidate_for_scoring({"id": tmdb_id}, media_type)
+            if valid:
+                detail = {**detail, **enriched}
+            if media_type == "movie":
+                credited = scraper.get_detail_with_credits(tmdb_id, media_type)
+                if str(credited.get("id") or "") == tmdb_id:
+                    detail = {**detail, "credits": credited.get("credits"),
+                              "runtime": credited.get("runtime", detail.get("runtime"))}
         projected = _detail_projection(detail, media_type=media_type)
+        if contains_sensitive_credential(projected):
+            projected = _detail_projection({}, media_type=media_type)
         inspected_candidates[index] = bool(
             projected["found"] and str(projected["id"]) == tmdb_id
         )
         inspected_details[index] = projected
+        if inspected_candidates[index]:
+            evidence = source_candidate_evidence(scraper, payload, candidate, detail)
+            if contains_sensitive_credential(evidence):
+                inspected_candidates[index] = False
+                return {"ok": False, "status": "unsafe_evidence", "summary": "来源证据包含敏感信息，保留人工确认"}
+            source_evidence[index] = evidence
+            detail_digests[index] = _evidence_digest(detail)
+            if media_type == "tv":
+                seasons = {item["effective_position"]["season"] for item in evidence["files"]}
+                for season in sorted(value for value in seasons if type(value) is int):
+                    inspect_season({"candidate_index": index, "season": season}, _context)
         return {
             "ok": inspected_candidates[index],
             "status": "success" if inspected_candidates[index] else "not_found",
             "summary": "候选详情已核对" if inspected_candidates[index] else "候选详情不可用",
-            "data": {"candidate_index": index, **projected},
+            "data": {"candidate_index": index, **projected, "source_evidence": source_evidence.get(index, {}),
+                     "seasons": [value for (candidate_index, _season), value in season_details.items() if candidate_index == index]},
         }
 
     def inspect_season(arguments: dict[str, Any], _context) -> dict[str, Any]:
@@ -662,17 +749,29 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
                 "data": {"candidate_index": index, "season": season},
             }
         assert scraper is not None
-        detail = scraper.get_tv_season_detail(
-            str(candidate.get("tmdb_id") or "").strip(), season
-        )
-        projected = _season_projection(detail, season=season)
-        inspected_seasons[(index, season)] = {
-            int(item) for item in projected["episode_numbers"]
-        }
+        key = (index, season)
+        if key in season_details:
+            projected = season_details[key]
+        else:
+            tmdb_id = str(candidate.get("tmdb_id") or "").strip()
+            try:
+                detail = scraper.get_tv_season_detail(tmdb_id, season)
+            except (ProviderUnavailable, ProviderTimeout, ProviderRateLimited) as exc:
+                season_retry_delays[key] = max(60, exc.retry_after)
+                detail = {}
+            if not detail:
+                delay = scraper.metadata_retry_after_seconds(tmdb_id, "tv", season)
+                if delay:
+                    season_retry_delays[key] = max(60, delay, season_retry_delays.get(key, 0))
+            projected = _season_projection(detail, season=season)
+            if contains_sensitive_credential(projected):
+                projected = _season_projection({}, season=season)
+            season_details[key] = projected
+        inspected_seasons[key] = set(projected["episode_numbers"]) if projected["identity_complete"] else set()
         return {
-            "ok": bool(projected["found"]),
-            "status": "success" if projected["found"] else "not_found",
-            "summary": f"第 {season} 季边界已核对" if projected["found"] else f"第 {season} 季详情不可用",
+            "ok": bool(projected["identity_complete"]),
+            "status": "success" if projected["identity_complete"] else "incomplete",
+            "summary": f"第 {season} 季逐集证据已核对" if projected["identity_complete"] else f"第 {season} 季详情缺失或不完整",
             "data": {"candidate_index": index, **projected},
         }
 
@@ -703,6 +802,91 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
             "summary": "复核建议已记录；尚未执行任何写操作",
             "data": {"decision": decision},
         }
+
+    def validate_tmdb_selection(index: int) -> tuple[str, dict[str, Any]]:
+        candidate = candidates[index]
+        projected = inspected_details.get(index) or {}
+        evidence = source_evidence.get(index) or {}
+        resolution: dict[str, Any] = {
+            "identity": evidence.get("identity", "unavailable"),
+            "position": evidence.get("position", "unresolved"),
+            "missing_evidence": [],
+        }
+        if not inspected_candidates.get(index, False):
+            reason = "candidate_not_revalidated"
+        else:
+            verified_titles = {
+                _normalized_title(value)
+                for value in (projected.get("title"), projected.get("original_title"), *projected.get("aliases", []))
+                if value
+            }
+            title = _normalized_title(candidate.get("title"))
+            year = str(candidate.get("year") or "").strip()[:4]
+            detail_year = str(projected.get("date") or "")[:4]
+            if not title or title not in verified_titles:
+                reason = "candidate_title_mismatch"
+                resolution["identity"] = "conflict"
+            elif year and detail_year and year != detail_year:
+                reason = "candidate_year_mismatch"
+                resolution["identity"] = "conflict"
+            elif evidence.get("identity") != "verified":
+                reason = next(iter(evidence.get("identity_reasons") or []), "source_identity_unverified")
+            elif evidence.get("position_reasons"):
+                reason = evidence["position_reasons"][0]
+            elif candidate.get("media_type") == "tv":
+                positions = [item["effective_position"] for item in evidence.get("files") or []]
+                if not positions or any(item["season"] is None or item["episode"] is None for item in positions):
+                    reason = "episode_position_incomplete"
+                elif any(item["episode"] not in inspected_seasons.get((index, item["season"]), set()) for item in positions):
+                    reason = "episode_boundary_unverified"
+                else:
+                    reason = ""
+                    resolution["position"] = "verified"
+            else:
+                reason = ""
+        if reason:
+            resolution["missing_evidence"] = [reason]
+            if reason == "episode_boundary_unverified":
+                missing_seasons = {item["effective_position"]["season"] for item in evidence.get("files") or []
+                                   if item["effective_position"]["episode"] not in inspected_seasons.get(
+                                       (index, item["effective_position"]["season"]), set())}
+                resolution["position"] = "unavailable" if any(season_retry_delays.get((index, season), 0)
+                                                             for season in missing_seasons) else "unresolved"
+        if resolution["position"] == "pending":
+            resolution["position"] = "unresolved"
+        return reason, resolution
+
+    reuse_key, file_snapshots = _identity_reuse_key(payload, settings) if discovery_scraper is not None else ("", {})
+    identity_cache = discovery_scraper.recognition_review_identity_cache if discovery_scraper is not None else {}
+    now = time.monotonic()
+    for key in list(identity_cache):
+        if now - float(identity_cache[key].get("created_at", 0)) >= 300:
+            identity_cache.pop(key, None)
+    cached = identity_cache.get(reuse_key) if reuse_key else None
+    if cached is not None:
+        previous_files = cached.get("file_snapshots") or {}
+        unchanged = all(key not in previous_files or previous_files[key] == value for key, value in file_snapshots.items())
+        index = next((index for index, candidate in enumerate(candidates)
+                      if str(candidate.get("tmdb_id") or "") == cached.get("tmdb_id")), None)
+        if unchanged and index is not None:
+            inspect_case({}, None)
+            inspect_candidate({"candidate_index": index}, None)
+            guard_failure, resolution = validate_tmdb_selection(index)
+            if not guard_failure and detail_digests.get(index) == cached.get("metadata_digest"):
+                cached["file_snapshots"] = {**previous_files, **file_snapshots}
+                # 同一批最多记住 80 个文件快照；越界不扩大内存，也不复用未知变更。
+                if len(cached["file_snapshots"]) > _MAX_FILES:
+                    identity_cache.pop(reuse_key, None)
+                return RecognitionReviewDecision(
+                    status="approved", candidate_index=index, confidence=float(cached["confidence"]),
+                    reason_code="verified_identity_reused", entry_mode="verified_identity_reuse",
+                    summary="已复用同批作品身份，并重新核验当前文件与有效季集",
+                    model=str(cached.get("model") or ""), resolution=resolution,
+                    duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                )
+        identity_cache.pop(reuse_key, None)
+        # 未通过复用时，模型仍必须读取本案例；已经准备的证据留在本轮缓存中。
+        case_inspected = False
 
     object_schema = {"type": "object", "properties": {}, "additionalProperties": False}
     index_schema = {
@@ -745,7 +929,7 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
         KernelToolSpec(
             name="recognition.inspect_candidate",
             domain="recognition",
-            description="核验冻结候选：TMDB读取实时详情；MetaTube仅按冻结provider:external_id读取番号、日期、演员和厂牌等结构化详情，所有冲突候选均须读取；已授权的光鸭clean_title仅核对服务器清洗证据。",
+            description="核验冻结候选：TMDB一次读取详情、别名、来源身份证据和宿主推断位置，并准备相关季的逐集资料；电影含片长/演职员。MetaTube须逐个读取所有冻结冲突候选；clean_title仅核对服务器清洗证据。",
             input_schema=index_schema,
             effect=ToolEffect.READ,
             examples=("核对候选 0", "读取候选详情"),
@@ -754,7 +938,7 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
         KernelToolSpec(
             name="recognition.inspect_season",
             domain="recognition",
-            description="读取冻结 TMDB 剧集候选某一季的逐集边界，用于证明源文件集号真实存在。",
+            description="读取冻结 TMDB 剧集候选某季的真实逐集ID、标题和播出日期，标出数据缺失/截断；inspect_candidate已给出所需季证据时无需重复读取。",
             input_schema=season_schema,
             effect=ToolEffect.READ,
             examples=("核对候选 0 的第 1 季", "检查剧集边界"),
@@ -777,8 +961,9 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
         state_store=state_store,
         projector=DefaultProjector(max_model_chars=12_000),
     )
+    model_adapter = _ReviewModel(OpenAICompatibleModelAdapter(settings))
     session = AgentSession(
-        model=OpenAICompatibleModelAdapter(settings),
+        model=model_adapter,
         catalog=catalog,
         model_tools=tuple(tool.name for tool in specs),
         pipeline=pipeline,
@@ -819,7 +1004,7 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
 
         await asyncio.wait_for(consume(), timeout=timeout)
     finally:
-        if scraper is not None:
+        if scraper is not None and scraper is not discovery_scraper:
             scraper.close()
         if metatube_client is not None:
             metatube_client.close()
@@ -843,6 +1028,10 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
         for position, detail in sorted(inspected_details.items())
         if _candidate_provider(candidates[position]) == "metatube" and detail.get("found")
     ]
+    observed_resolution = {}
+    if len(source_evidence) == 1:
+        _, observed_resolution = validate_tmdb_selection(next(iter(source_evidence)))
+    metadata_retry_after = max((*candidate_retry_delays.values(), *season_retry_delays.values()), default=0)
     if not proposed:
         return RecognitionReviewDecision(
             status="failed",
@@ -853,6 +1042,9 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
             duration_ms=elapsed_ms,
             failure_code=failure_code or "missing_decision",
             evidence=review_evidence,
+            resolution=observed_resolution,
+            retryable=model_adapter.retryable or metadata_retry_after > 0,
+            retry_after_seconds=max(60 if model_adapter.retryable else 0, metadata_retry_after),
         )
     if proposed["decision"] != "approve":
         return RecognitionReviewDecision(
@@ -865,12 +1057,16 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
             tool_calls=tool_calls,
             duration_ms=elapsed_ms,
             evidence=review_evidence,
+            resolution=observed_resolution,
+            retryable=metadata_retry_after > 0,
+            retry_after_seconds=metadata_retry_after,
         )
 
     index = int(proposed["candidate_index"])
     candidate = candidates[index]
     confidence = float(proposed["confidence"])
     guard_failure = ""
+    resolution = observed_resolution
     if not case_inspected:
         guard_failure = "case_not_inspected"
     elif confidence < _MIN_APPROVAL_CONFIDENCE:
@@ -890,37 +1086,15 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
         )
     elif _candidate_provider(candidate) != "tmdb":
         guard_failure = "provider_not_revalidated"
-    elif not inspected_candidates.get(index, False):
-        guard_failure = "candidate_not_revalidated"
     else:
-        detail = inspected_details.get(index) or {}
-        candidate_title = _normalized_title(candidate.get("title"))
-        verified_titles = {
-            _normalized_title(detail.get("title")),
-            _normalized_title(detail.get("original_title")),
-        } - {""}
-        candidate_year = str(candidate.get("year") or "").strip()[:4]
-        detail_year = str(detail.get("date") or "").strip()[:4]
-        if not candidate_title or candidate_title not in verified_titles:
-            guard_failure = "candidate_title_mismatch"
-        elif candidate_year and detail_year and candidate_year != detail_year:
-            guard_failure = "candidate_year_mismatch"
-    if (
-        not guard_failure
-        and str(candidate.get("media_type") or "").strip().lower() == "tv"
-    ):
-        if not parsed_positions or any(
-            season is None or episode is None
-            for season, episode in parsed_positions
-        ):
-            guard_failure = "episode_position_incomplete"
-        else:
-            for season, episode in parsed_positions:
-                assert season is not None and episode is not None
-                if episode not in inspected_seasons.get((index, season), set()):
-                    guard_failure = "episode_boundary_unverified"
-                    break
+        guard_failure, resolution = validate_tmdb_selection(index)
     if guard_failure:
+        retry_after = 0
+        if guard_failure == "candidate_not_revalidated":
+            retry_after = candidate_retry_delays.get(index, 0)
+        elif guard_failure == "episode_boundary_unverified":
+            retry_after = max((delay for (candidate_index, _season), delay in season_retry_delays.items()
+                               if candidate_index == index), default=0)
         return RecognitionReviewDecision(
             status="abstained",
             candidate_index=None,
@@ -931,7 +1105,18 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
             tool_calls=tool_calls,
             duration_ms=elapsed_ms,
             evidence=review_evidence,
+            resolution=resolution,
+            retryable=retry_after > 0,
+            retry_after_seconds=retry_after,
         )
+    if reuse_key and resolution.get("identity") == "verified" and resolution.get("position") == "verified":
+        if len(identity_cache) >= 64:
+            identity_cache.pop(next(iter(identity_cache)))
+        identity_cache[reuse_key] = {
+            "created_at": time.monotonic(), "tmdb_id": str(candidate.get("tmdb_id") or ""),
+            "metadata_digest": detail_digests[index], "file_snapshots": file_snapshots,
+            "model": model_name, "confidence": confidence,
+        }
     return RecognitionReviewDecision(
         status="approved",
         entry_mode="clean_title" if _candidate_provider(candidate) == "clean_title" else "",
@@ -943,12 +1128,15 @@ async def _review_async(payload: dict[str, Any]) -> RecognitionReviewDecision:
         tool_calls=tool_calls,
         duration_ms=elapsed_ms,
         evidence=review_evidence,
+        resolution=resolution,
     )
 
 
-def _discovery_abstention(reason_code: str, summary: str = "") -> RecognitionReviewDecision:
+def _discovery_abstention(reason_code: str, summary: str = "", *, retry_after_seconds: int = 0) -> RecognitionReviewDecision:
     return RecognitionReviewDecision(
         status="abstained", reason_code=reason_code, summary=summary or _DISCOVERY_SUMMARIES[reason_code],
+        retryable=retry_after_seconds > 0,
+        retry_after_seconds=max(60, retry_after_seconds) if retry_after_seconds > 0 else 0,
     )
 
 
@@ -992,7 +1180,9 @@ def _verify_discovered_candidates(
         detail, verified = scraper._enrich_candidate_for_scoring({"id": tmdb_id}, media_type)
         title = str(detail.get(title_field) or "").strip()
         if not verified or not title:
-            return _discovery_abstention("candidate_not_revalidated")
+            return _discovery_abstention(
+                "candidate_not_revalidated", retry_after_seconds=scraper.metadata_retry_after_seconds(tmdb_id, media_type),
+            )
         aliases = {
             _normalized_title(value)
             for value in (title, detail.get(original_field), *_candidate_aliases(detail))
@@ -1017,8 +1207,14 @@ def _verify_discovered_candidates(
                            or row.get("season_number", season) != season for row in rows)):
                 return _discovery_abstention(
                     "discovery_season_unavailable", f"无法核验 TMDB 的 S{season:02d} 逐集详情，请稍后重试。",
+                    retry_after_seconds=scraper.metadata_retry_after_seconds(tmdb_id, "tv", season) if not season_detail else 0,
                 )
-            missing = episodes.difference(_season_projection(season_detail, season=season)["episode_numbers"])
+            projected = _season_projection(season_detail, season=season)
+            if not projected["complete"]:
+                return _discovery_abstention(
+                    "discovery_season_unavailable", f"TMDB 的 S{season:02d} 逐集详情不完整，保留人工确认。",
+                )
+            missing = episodes.difference(projected["episode_numbers"])
             if missing:
                 label = f"S{season:02d}E{min(missing):02d}"
                 misses["episode_boundary_unverified"] = f"TMDB 季详情未记录 {label}，请手动核对该集。"
@@ -1127,6 +1323,7 @@ def _discover_tmdb_candidate(
                 return _discovery_abstention(
                     "discovery_search_not_configured" if outcome.status == "config_error"
                     else "discovery_search_unavailable",
+                    retry_after_seconds=scraper.search_retry_after_seconds(query, year, media_type),
                 )
             candidates = scraper._pick_best(query, year, media_type, list(outcome.results)).candidates
             decision = _verify_discovered_candidates(
@@ -1154,7 +1351,7 @@ def _should_research_episodes(payload: dict, decision: RecognitionReviewDecision
     from app.modules.episode_research_service import episode_research_enabled
     if not episode_research_enabled() or str(payload.get("kind") or "guangya") != "guangya":
         return False
-    if decision is not None and (decision.approved or decision.status != "abstained"):
+    if decision is not None and (decision.approved or decision.status != "abstained" or decision.retryable):
         return False
     if decision is not None and decision.reason_code in {"episode_boundary_unverified", "episode_position_incomplete"}:
         return True
@@ -1180,10 +1377,17 @@ def _research_episode_decision(payload: dict) -> RecognitionReviewDecision:
         candidate_index=receipt["candidate_index"] if isinstance(receipt, dict) else None,
         confidence=1.0 if verified else 0.0,
         reason_code=str(result.get("reason_code") or "episode_research_abstained"),
-        summary="已验证唯一完整的季集组对应关系" if verified else "研究证据不足或不可用，保留人工确认",
+        summary="已验证逐文件季集对应关系" if verified else "研究证据不足或不可用，保留人工确认",
         model=str(result.get("model") or ""),
         tool_calls=int(result.get("tool_calls") or 0), duration_ms=int(result.get("duration_ms") or 0),
         episode_research_receipt=receipt,
+        resolution={
+            "identity": "verified" if verified else "unresolved",
+            "position": "verified" if verified else "unresolved",
+            "missing_evidence": [] if verified else [str(result.get("reason_code") or "episode_research_abstained")],
+        },
+        retryable=result.get("retryable") is True,
+        retry_after_seconds=int(result.get("retry_after_seconds") or 0),
     )
 
 
@@ -1199,7 +1403,10 @@ def review_confirmation_payload(
             return _discover_tmdb_candidate(payload, discovery_scraper)
         if _should_research_episodes(payload):
             return _research_episode_decision(payload)
-        decision = asyncio.run(_review_async(dict(payload)))
+        decision = asyncio.run(
+            _review_async(dict(payload), discovery_scraper=discovery_scraper)
+            if discovery_scraper is not None else _review_async(dict(payload))
+        )
         if _should_research_episodes(payload, decision):
             return _research_episode_decision(payload)
         return decision
@@ -1209,6 +1416,8 @@ def review_confirmation_payload(
             reason_code="timeout",
             summary="Agent 复核超时，已保留人工确认",
             failure_code="timeout",
+            retryable=True,
+            retry_after_seconds=60,
         )
     except Exception as exc:  # 背景复核必须失败关闭
         logger.warning(
