@@ -132,6 +132,63 @@ class RecognitionInspectionTests(IsolatedDatabaseTestCase):
         formats.invalidate_cache()
         knowledge.invalidate_active_cache()
 
+    def test_missing_episode_bracket_keeps_inspection_and_organize_positions_aligned(self):
+        from app.modules.scraper import TMDBScraper
+
+        parent = "[GM-Team][国漫][一斩苍穹][GuAn][2026][19-20][GB][4K HEVC 10Bit]"
+        names = [
+            "[GM-Team][国漫][一斩苍穹][GuAn][2026][19][GB][4K HEVC 10Bit].mp4",
+            "[GM-Team][国漫][一斩苍穹][GuAn][2026][20[GB][4K HEVC 10Bit].mp4",
+        ]
+        parser = TMDBScraper()
+        self.addCleanup(parser.close)
+        result = sdk.recognition.inspect_filenames(names, parent_path=parent)
+        for row, name, episode in zip(result["rows"], names, (19, 20)):
+            with self.subTest(episode=episode):
+                self.assertEqual(row["filename"], name)
+                self.assertEqual(row["normalized_title"], "一斩苍穹")
+                self.assertEqual(row["filename_year"], "2026")
+                self.assertEqual(row["release_position"], {
+                    "season": None, "episode": episode, "episode_end": None,
+                })
+                self.assertEqual(row["context_position"], {"season": None, "episode": episode})
+                self.assertEqual(row["unresolved_fields"], ["season"])
+                self.assertIn("GB", row["cleaned_components"]["language_tags"])
+                parsed = parser.parse_media(name, parent)
+                self.assertEqual((parsed.filename, parsed.parent_path), (name, parent))
+                self.assertEqual((parsed.title, parsed.media_type, parsed.year), ("一斩苍穹", "tv", "2026"))
+                self.assertEqual((parsed.source_season, parsed.source_episode), (None, episode))
+                self.assertEqual((parsed.effective_season, parsed.effective_episode), (None, episode))
+                self.assertEqual(parser.parse_source_position(name, parent), (None, episode))
+                self.assertEqual(parser.clean_title(name), "一斩苍穹")
+                tags = parser.parse_resource_tags(name)
+                self.assertEqual(tags["resolution"], "2160p")
+                self.assertEqual(tags["video_codec"], "H.265")
+                self.assertIn("10Bit", " ".join(row["cleaned_components"]["noise_tokens"]))
+        self.assertFalse(result["tmdb_verified"])
+
+    def test_bracket_repair_does_not_promote_sizes_ranges_or_extras_to_single_tv_episodes(self):
+        prefix = "[GM-Team][国漫][一斩苍穹][GuAn][2026]"
+        for tail in ("[20GB]", "[20 GB]", "[4K][10bit]"):
+            name = prefix + tail + "[GB][4K HEVC 10Bit].mp4"
+            with self.subTest(tail=tail):
+                context = extract_recognition_context(name)
+                self.assertEqual(context.filename_year, "2026")
+                self.assertEqual((context.media_type, context.season, context.episode), ("movie", None, None))
+                self.assertIsNone(parse_release_position(name)["episode"])
+        # 普通括号整包范围尚不产出单集位置，不能借括号修复猜成第 19 集。
+        self.assertEqual(parse_release_position(prefix + "[19-20][GB][4K HEVC 10Bit].mp4"), {
+            "season": None, "episode": None, "episode_end": None,
+        })
+        for marker in ("剧场版", "电影版", "電影版", "映画", "特典"):
+            name = f"[Group][日漫][示例 {marker}][Example][2026][20[GB][4K HEVC 10Bit].mkv"
+            with self.subTest(marker=marker):
+                position = parse_release_position(name, infer_unnumbered_special=False)
+                self.assertIsNone(position["episode"])
+                if marker != "特典":
+                    context = extract_recognition_context(name)
+                    self.assertEqual((context.media_type, context.season, context.episode), ("movie", None, None))
+
     def test_gm_team_batch_calls_real_parsers_and_returns_raw_release_positions(self):
         with (
             patch("app.modules.recognition_service.extract_recognition_context",

@@ -60,12 +60,14 @@ from app.modules.episode_mapping import (
 )
 from app.modules.recognition.cleaner import (
     _AUDIO_CODEC_PATTERN,
+    _CLASSIFIED_ANIMATION_KINDS,
     _CODEC_TOKEN,
     _EXPLICIT_TITLE_SEPARATOR,
     _VIDEO_CODEC_PATTERN,
     _comparison_key,
     _split_title_variants,
     _unique_text,
+    normalize_release_brackets,
     strip_media_file_suffix,
 )
 from app.modules.recognition.extractors.deterministic import (
@@ -422,7 +424,6 @@ _CHECKSUM_SUFFIX = re.compile(
 )
 _TMDB_ANIMATION_GENRE_ID = 16
 _EXPLICIT_DONGHUA_MARKER = re.compile(r"(?i)(?<![a-z0-9])donghua(?![a-z0-9])")
-_CLASSIFIED_ANIMATION_KINDS = frozenset({"国漫", "國漫", "日漫", "美漫", "韩漫", "韓漫", "动漫", "動漫", "动画", "動畫"})
 _YEAR_TOKEN = re.compile(
     r"(?<![\dxX])((?:19|20)\d{2})(?!\d|[xX]\d{3,4})"
 )
@@ -2111,7 +2112,7 @@ def _folder_context(
         # 部分调用方会把当前媒体文件的完整路径作为 parent_path 传入。
         # 先移除已知文件扩展名，否则扩展名会阻止尾部 CRC/校验和清理，
         # 进而把 ``[D73B045B].mkv`` 错当成标题的一部分。
-        parse_part = strip_media_file_suffix(part).strip()
+        parse_part = normalize_release_brackets(strip_media_file_suffix(part).strip())
         if not parse_part:
             continue
         if (
@@ -2197,7 +2198,7 @@ def _parse_release_surface(
     stem: str, *, context_mode: bool,
 ) -> dict[str, Any]:
     """解析一个文件名 surface；领域差异只通过输入策略表达。"""
-    source = (stem or "")
+    source = normalize_release_brackets(stem or "")
     # 有些发布只有站点和季集号。先去掉明确的 www. / @ 站点，
     # 让文字清洗与 GuessIt 都从季集号开始，缺少片名时可沿用父目录。
     position = _STRUCTURED_EPISODE_POSITION.search(source)
@@ -5178,7 +5179,9 @@ class TMDBScraper:
         if not title:
             return ""
         raw = (title or "").strip()
-        stem = raw.rsplit(".", 1)[0] if re.search(r"\.[A-Za-z0-9]{2,5}$", raw) else raw
+        stem = normalize_release_brackets(
+            raw.rsplit(".", 1)[0] if re.search(r"\.[A-Za-z0-9]{2,5}$", raw) else raw
+        )
         guessed = _guessit_info(stem)
         episode = _extract_episode(stem)
         if episode is None:

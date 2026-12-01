@@ -4,6 +4,19 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from app.modules.special_media import is_special_media_name
+
+
+_CLASSIFIED_ANIMATION_KINDS = frozenset({"国漫", "國漫", "日漫", "美漫", "韩漫", "韓漫", "动漫", "動漫", "动画", "動畫"})
+_MISSING_EPISODE_BRACKET = re.compile(
+    r"(?i)^(?P<prefix>(?:\[[^\[\]\r\n]+\]){5})"
+    r"\[(?P<episode>\d{1,3}(?:v\d+)?)"
+    r"(?P<tail>\[(?:GB|BIG5|CHS|CHT)\](?:\[[^\[\]\r\n]+\])+)$"
+)
+_BRACKET_REPAIR_SPECIAL_KIND = re.compile(
+    r"(?i)剧场版|劇場版|电影版|電影版|映画|特别篇|特別篇|番外|特典|花絮|"
+    r"(?<![A-Za-z])(?:movies?|films?)(?![A-Za-z])"
+)
 
 _AUDIO_CODEC_PATTERN = (
     r'(?:true[ ._-]?hd|dts(?:[ ._-]*(?:hd|x))?(?:[ ._-]*(?:ma|hra))?|'
@@ -24,6 +37,39 @@ _MEDIA_FILE_SUFFIX = re.compile(
 def strip_media_file_suffix(value: str) -> str:
     """只剥离已知媒体或伴随文件扩展名，保留目录名中的普通点号。"""
     return _MEDIA_FILE_SUFFIX.sub("", (value or ""))
+
+
+def normalize_release_brackets(value: str) -> str:
+    """补齐分类动画字段链中 ``[20[GB]`` 缺失的集号右括号。
+
+    仅接受发布组、分类、双语标题、年份、单集、语言和技术标签的完整链。
+    不修任意嵌套括号，不把体积、整包范围或特别篇编号改成正片集号。
+    调用方保留原始名称，此投影只用于现有清洗和位置解析。
+    """
+    stem = strip_media_file_suffix(value)
+    match = _MISSING_EPISODE_BRACKET.fullmatch(stem)
+    if match is None:
+        return value
+    fields = re.findall(r"\[([^\[\]]+)\]", match.group("prefix"))
+    if (
+        fields[1] not in _CLASSIFIED_ANIMATION_KINDS
+        or not re.search(r"[\u3040-\u30ff\u3400-\u9fff]", fields[2])
+        or not re.search(r"[A-Za-z]", fields[3])
+        or re.search(r"[\u3040-\u30ff\u3400-\u9fff]", fields[3])
+        or not re.fullmatch(r"(?:19|20)\d{2}", fields[4])
+        or int(match.group("episode").lower().partition("v")[0]) == 0
+        or _BRACKET_REPAIR_SPECIAL_KIND.search(stem)
+        or is_special_media_name(stem)
+    ):
+        return value
+    tail = match.group("tail")
+    if not (
+        re.search(r"(?i)\b(?:[48]k|(?:480|576|720|1080|1440|2160|4320)[pi])\b", tail)
+        and re.search(rf"(?i)\b{_VIDEO_CODEC_PATTERN}\b", tail)
+    ):
+        return value
+    position = match.end("episode")
+    return value[:position] + "]" + value[position:]
 
 
 def normalize_release_text(value: object, *, strip_chars: str = " ._-·") -> str:

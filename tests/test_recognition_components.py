@@ -10,6 +10,37 @@ from unittest.mock import patch
 
 
 class RecognitionCleanerTests(unittest.TestCase):
+    def test_missing_bracket_repair_requires_unambiguous_animation_fields(self):
+        from app.modules.recognition.cleaner import normalize_release_brackets
+
+        prefix = "[GM-Team][国漫][一斩苍穹][GuAn][2026]"
+        broken = prefix + "[20[GB][4K HEVC 10Bit].mp4"
+        repaired = prefix + "[20][GB][4K HEVC 10Bit].mp4"
+        self.assertEqual(normalize_release_brackets(broken), repaired)
+        self.assertEqual(normalize_release_brackets(repaired), repaired)
+        for name in (
+            prefix + "[20GB][4K HEVC 10Bit].mp4",
+            prefix + "[20 GB][4K HEVC 10Bit].mp4",
+            prefix + "[19-20][GB][4K HEVC 10Bit].mp4",
+            prefix + "[19-20[GB][4K HEVC 10Bit].mp4",
+            prefix + "[2026[GB][4K HEVC 10Bit].mp4",
+            prefix + "[4K][HEVC][10bit][GB].mp4",
+            prefix + "[20[GB]][4K HEVC 10Bit].mp4",
+            prefix + "[20[Unknown][4K HEVC 10Bit].mp4",
+            prefix + "[20[GB][4K].mp4",
+            prefix + "[00[GB][4K HEVC 10Bit].mp4",
+            broken.replace("一斩苍穹", "一斩苍穹 剧场版"),
+            broken.replace("一斩苍穹", "一斩苍穹 电影版"),
+            broken.replace("一斩苍穹", "一斩苍穹 電影版"),
+            broken.replace("一斩苍穹", "一斩苍穹 映画"),
+            broken.replace("一斩苍穹", "一斩苍穹 特典"),
+            broken.replace("GuAn", "GuAn Movie"),
+            broken.replace("GuAn", "GuAn OVA"),
+            "Example Movie [20[GB][4K HEVC 10Bit].mp4",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(normalize_release_brackets(name), name)
+
     def test_cleaner_normalizes_and_deduplicates_title_variants(self):
         from app.modules.recognition.cleaner import (
             _comparison_key,

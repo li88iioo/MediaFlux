@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from app.modules.recognition.cleaner import _CODEC_TOKEN
+from app.modules.recognition.cleaner import _CODEC_TOKEN, normalize_release_brackets
 from app.modules.special_media import fractional_episode_position, special_media_position
 
 
@@ -286,7 +286,10 @@ def _extract_episode(
     保持普通自动识别对标题尾部数字的保守契约。
     """
     # H.264 / MPEG-2 和音频 5.1 / 7.1 都是完整编码标记，数字不参与季集解析。
-    text = _CODEC_TOKEN.sub(lambda match: ' ' * len(match.group(0)), (text or ''))
+    text = _CODEC_TOKEN.sub(
+        lambda match: ' ' * len(match.group(0)),
+        normalize_release_brackets(text or ''),
+    )
     # 小数集属于特别篇语义。若继续套用裸数字规则，``12.5`` 会被错误解析
     # 成第 5 集；其最终整数位置由特别篇统一分配器决定。
     if fractional_episode_position(text) is not None:
