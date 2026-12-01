@@ -20,6 +20,7 @@ from app.agent.public_view import format_partial_progress, public_conversation_m
 from tests.test_agent_tool_argument_ingress import PROTOCOLS, Wire, encode
 from tests.support import agent_llm_enabled as agent_llm_enabled  # noqa: PLC0414
 from tests.test_agent_workspace_ipc_once import _bridge, _publish
+from tests.test_media_sdk import _qb_response, qb_session as qb_session  # noqa: PLC0414
 
 A, B, C = "library.search", "library.health", "library.inspect"
 X = {"ref": "object-x", "scope": "owner-a"}
@@ -161,7 +162,7 @@ def workspace_session(store, tmp_path, monkeypatch, agent_llm_enabled):
         data_dir=tmp_path, runtime_dir=tmp_path / "runtime"))
 
     async def run(waves, *, answer=None, parallel=False, model_error=False, attempted_write=False, blocked=False,
-                  track_task=False):
+                  track_task=False, owner="owner-a"):
         commands = iter(waves)
         sequence = 0
 
@@ -225,9 +226,9 @@ def workspace_session(store, tmp_path, monkeypatch, agent_llm_enabled):
             initialize_runtime_fence()
             session.continuation_binding = _capture_creation_binding()
         events = [event async for event in session.run(AgentInput(
-            message="核对目录与剧集资料，然后生成命名计划。", owner="owner-a", session_id="workspace-progress"))]
+            message="核对目录与剧集资料，然后生成命名计划。", owner=owner, session_id="workspace-progress"))]
         saved = await SQLiteKernelStore(secret_provider=lambda: "offline-recovered-progress").load(
-            owner="owner-a", session_id="workspace-progress")
+            owner=owner, session_id="workspace-progress")
         return dict(events[-1].payload), events, saved
 
     return run
@@ -331,6 +332,97 @@ def test_workspace_budget_names_remaining_declared_work(workspace_session, monke
     activities = [event.payload["activity"] for event in events if event.type.value == "tool.progress"
                   and event.payload.get("activity", {}).get("method") == "media.search"]
     assert activities[-1]["status"] == ("success" if complete_read else "partial")
+
+
+@pytest.mark.parametrize("qb_state", ["ready", "incomplete", "invalid"])
+def test_workspace_attention_keeps_component_receipts_and_pending_obligations(workspace_session, monkeypatch, qb_state):
+    """替换子进程 I/O；实际诊断、SDK 文件回执与 SQLite 任务观察仍走宿主链路。"""
+    from app.agent.owner_routes import web_kernel_owner
+    from app.modules import diagnostics
+
+    values = {"TMDB_API_KEY": "fixture-tmdb", "QB_URL": "http://qb.invalid", "JELLYFIN_ENABLED": "1"}
+    if qb_state != "incomplete":
+        values["QB_API_KEY"] = "fixture-qb"
+    original = diagnostics.component_configuration
+
+    def configuration(component, **kwargs):
+        result = original(component, **kwargs)
+        return {**result, "enabled": 1} if component == "qbittorrent" and qb_state == "invalid" else result
+
+    monkeypatch.setattr(diagnostics, "_effective_value", lambda: lambda key: values.get(key, ""))
+    monkeypatch.setattr(diagnostics, "component_configuration", configuration)
+    monkeypatch.setattr(diagnostics.config, "has_external_override", lambda *_args, **_kwargs: False)
+    actual = diagnostics.configuration()
+    assert actual["status"] == "attention" and actual["ok"] is False
+
+    goal = "核对目录与剧集资料，然后生成命名计划。"
+    final, events, saved = asyncio.run(workspace_session([
+        [("session.start_task", {"root_goal": goal, "source": goal, "constraints": [], "obligations": [
+            {"id": component, "description": "观察配置 " + component, "required": True,
+             "acceptance": {"kind": "observed_component", "component": component}}
+            for component in ("tmdb", "qbittorrent")
+        ]})], [("diagnostics.configuration", {})],
+    ], track_task=True, owner=web_kernel_owner("admin")))
+    calls = [call for event in events if event.type.value == "tool.completed"
+             for call in event.payload["result"]["data"].get("sdk_calls", ())
+             if call["method"] == "diagnostics.configuration"]
+    [call] = calls
+    assert call["status"] == "attention" and call["ok"] is False
+    assert final["successful_read_queries"] == 0
+    task = saved.metadata["task"]
+    assert task["revision"] == 2
+    expected = {"tmdb"} if qb_state == "invalid" else {"tmdb", "qbittorrent"}
+    assert {fact["component"] for fact in task["verified_facts"]} == expected
+    for fact in task["verified_facts"]:
+        assert fact["tool"] == "diagnostics.configuration"
+        assert fact["status"] == (qb_state if fact["component"] == "qbittorrent" else "ready")
+        assert fact["network_accessed"] is False and fact["probe_mode"] == "configuration_only"
+    assert all(obligation["state"] == "pending" and obligation["evidence_ids"] == []
+               for obligation in task["obligations"])
+
+
+def test_workspace_download_attention_keeps_native_receipt_status(workspace_session, qb_session):
+    """真实下载诊断使用离线 HTTP；attention 回执不被部分结果展示覆盖。"""
+    def get(url, **_kwargs):
+        if url.endswith("/torrents/info"):
+            return _qb_response([{"hash": "a" * 40, "name": "fixture", "state": "stalledDL",
+                                  "progress": 0.4, "dlspeed": 0, "size": 100, "downloaded": 40}])
+        assert url.endswith("/transfer/info")
+        return _qb_response({"connection_status": "connected", "dl_info_speed": 321})
+
+    qb_session.get.side_effect = get
+    final, events, _ = asyncio.run(workspace_session([[("downloads.diagnose", {})]]))
+    calls = [call for event in events if event.type.value == "tool.completed"
+             for call in event.payload["result"]["data"].get("sdk_calls", ())
+             if call["method"] == "downloads.diagnose"]
+    [call] = calls
+    assert call["status"] == "attention" and call["partial"] is False
+    assert final["successful_read_queries"] == 0
+    qb_session.post.assert_not_called()
+    assert qb_session.close.call_count == 1
+
+
+def test_workspace_failed_partial_read_keeps_facts_with_failed_activity(workspace_session, monkeypatch, tmp_path):
+    from app.agent.kernel import sandbox
+
+    observed = {"ok": False, "status": "partial", "partial": True,
+                "summary": "已取得当前来源 1 项，另一来源读取失败",
+                "data": {"items": [{"title": "已取得的作品"}]}}
+    monkeypatch.setitem(sandbox.METHODS, "media.search", lambda query: observed)
+    final, events, saved = asyncio.run(workspace_session([[("media.search", {"query": "fixture"})]]))
+    [call] = [call for event in events if event.type.value == "tool.completed"
+              for call in event.payload["result"]["data"].get("sdk_calls", ())
+              if call["method"] == "media.search"]
+    assert call["status"] == "partial" and call["ok"] is False and call["partial"] is True
+    activities = [event.payload["activity"] for event in events if event.type.value == "tool.progress"
+                  and event.payload.get("activity", {}).get("method") == "media.search"]
+    assert [activity["status"] for activity in activities] == ["running", "failed"]
+    assert final["successful_read_queries"] == 0 and final["status"] == "partial"
+    assert "已取得当前来源 1 项" in final["answer"]
+    assert "另一来源读取失败" in final["answer"]
+    assert final["answer"] == saved.conversation[-1]["content"]
+    [archive] = list(tmp_path.rglob(call["response_path"].rsplit("/", 1)[-1]))
+    assert json.loads(archive.read_text())["result"] == observed
 
 
 def test_workspace_repeated_success_is_one_read_and_partial_is_not_complete(workspace_session, monkeypatch):

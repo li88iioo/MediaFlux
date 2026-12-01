@@ -623,9 +623,13 @@ class _SDKRequests:
                 if state == "success" and any(source.get(flag) is True
                         for source in (result, data if isinstance(data, dict) else {}) for flag in ("partial", "truncated")):
                     state = "warning"
-                # 短回执、任务证据和进度共用宿主状态，归档保留上面的原始 SDK DTO。
-                status = read_result["status"] = {"warning": "partial", "pending": "pending", "submitted": "submitted"}.get(state, status)
-                activity_status = {"warning": "partial", "pending": "partial", "submitted": "success"}.get(state, state)
+                # attention/degraded 等业务状态仍供诊断凭证核验；仅把成功外观下的
+                # 部分数据降为 partial，不能把展示层 warning 反写成所有业务的状态。
+                if state == "warning" and public_result_state({"ok": ok, "status": status}) not in {"warning", "failed"}:
+                    status = read_result["status"] = "partial"
+                elif state in {"pending", "submitted"}:
+                    status = read_result["status"] = state
+                activity_status = "failed" if not ok else {"warning": "partial", "pending": "partial", "submitted": "success"}.get(state, state)
             call = {"method": method, "ok": ok, "status": status}
             activity = _sdk_activity(name, method, arguments,
                 status=activity_status,
