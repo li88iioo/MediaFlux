@@ -14,10 +14,12 @@ from app.repositories import telegram_notifications
 RETRY_SELECTED_INDEX_KEY = "_retry_selected_index"
 MANUAL_SEASON_CORRECTION_KEY = "_manual_season_correction"
 MAX_REVIEW_FILES = 80
+MAX_REVIEW_ATTEMPTS = 3
 _MAX_CORRECTION_LOGS = 50
 
 # review_status / review_result_json 是每组的“建议槽”，Agent 复核与人工审阅共用：
 # - Agent：waiting → pending → running → approved / abstained / failed；
+#   临时失败仍为 pending，review_result_json.retry.next_attempt_at 保存自动重试时间。
 # - 人工保存选择直接写 approved，review_result_json.source='human'，不认领、不执行；
 # - 模型结果只在对应领取仍为 running 时写回，迟到结果不能覆盖新领取或人工选择。
 # 真正执行的候选只看 selected_index 与 status，建议槽不代表已确认。
@@ -380,9 +382,10 @@ def request_organize_confirmation_reviews(tokens: list[str], *, chat_id: str | N
                 payload["discover_candidates"] = True
             conn.execute(
                 "UPDATE organize_confirmations SET payload_json=?,review_status=?,"
-                "review_attempts=?,updated_at=? WHERE token=?",
+                "review_attempts=?,review_result_json=CASE WHEN ? THEN review_result_json ELSE '' END,"
+                "review_completed_at=CASE WHEN ? THEN review_completed_at ELSE NULL END,updated_at=? WHERE token=?",
                 (json.dumps(payload, ensure_ascii=False), row["review_status"] if active else "pending",
-                 row["review_attempts"] if active else 0, timestamp, token),
+                 row["review_attempts"] if active else 0, active, active, timestamp, token),
             )
             counts["unchanged" if active else "requested"] += 1
     return counts
@@ -461,9 +464,11 @@ def claim_next_organize_confirmation_review() -> sqlite3.Row | None:
         row = conn.execute(
             "SELECT id,review_started_at FROM organize_confirmations "
             "WHERE review_status='pending' AND status='pending' "
-            "AND review_attempts<3 AND expires_at>? "
+            "AND review_attempts<? AND expires_at>? "
+            "AND COALESCE(CASE WHEN json_valid(review_result_json) THEN "
+            "json_extract(review_result_json,'$.retry.next_attempt_at') END,'')<=? "
             "ORDER BY id ASC LIMIT 1",
-            (timestamp,),
+            (MAX_REVIEW_ATTEMPTS, timestamp, timestamp),
         ).fetchone()
         if row is None:
             return None
@@ -480,17 +485,62 @@ def claim_next_organize_confirmation_review() -> sqlite3.Row | None:
         ).fetchone()
 
 
+def defer_organize_confirmation_review(
+    claim: sqlite3.Row, *, result: dict, delay_seconds: int,
+) -> sqlite3.Row | None:
+    """当前领取的临时失败按期重排；重试计划与审计同一事务持久化。
+
+    不延长原确认有效期、不重置尝试计数。人工保存、关闭单据或新的领取
+    均会使旧结果失去写入权，重启也不会跳过已经保存的等待时间。
+    """
+    if type(delay_seconds) is not int or not 1 <= delay_seconds <= 86400:
+        raise ValueError("复核重试等待时间无效")
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        timestamp = db.now()
+        current = conn.execute(
+            "SELECT * FROM organize_confirmations WHERE token=? AND status='pending' "
+            "AND expires_at>? AND review_status='running' AND review_started_at=?",
+            (claim["token"], timestamp, claim["review_started_at"]),
+        ).fetchone()
+        if current is None:
+            return None
+        next_attempt = (datetime.fromisoformat(timestamp) + timedelta(seconds=delay_seconds)).isoformat(sep=" ", timespec="seconds")
+        attempts = int(current["review_attempts"])
+        exhausted = attempts >= MAX_REVIEW_ATTEMPTS
+        expires_before_retry = next_attempt >= current["expires_at"]
+        terminal = exhausted or expires_before_retry
+        payload = dict(result)
+        payload["retry"] = {
+            "attempt": attempts, "max_attempts": MAX_REVIEW_ATTEMPTS,
+            "next_attempt_at": "" if terminal else next_attempt,
+            "exhausted": exhausted, "expires_before_retry": expires_before_retry,
+        }
+        payload["summary"] = (
+            f"临时故障已连续出现 {attempts} 次，自动重试已停止；可稍后重新复核。" if exhausted
+            else "确认有效期不足以等待服务恢复，自动重试已停止；请重新扫描后复核。" if expires_before_retry
+            else f"依赖服务暂时不可用，已安排自动重试（第 {attempts + 1}/{MAX_REVIEW_ATTEMPTS} 次）。"
+        )
+        return conn.execute(
+            "UPDATE organize_confirmations SET review_status=?,review_result_json=?,"
+            "review_completed_at=?,updated_at=? WHERE id=? RETURNING *",
+            ("failed" if terminal else "pending", json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+             timestamp if terminal else None, timestamp, current["id"]),
+        ).fetchone()
+
+
 def save_organize_confirmation_review(
     claim: sqlite3.Row,
     *,
     status: str,
     result: dict,
     discovered_candidates: list[dict] | None = None,
+    manual_only: bool = False,
 ) -> sqlite3.Row | None:
     """仅当前领取可暂存审计或保存终态；补搜候选与建议同时写入。"""
     if status not in {"running", "approved", "abstained", "failed", "cancelled"}:
         raise ValueError("Agent 复核状态无效")
-    candidate_update = ""
+    payload_expression = "payload_json"
     discovery_guard = ""
     bindings = {
         "status": status, "result": json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str),
@@ -501,13 +551,16 @@ def save_organize_confirmation_review(
         index = result.get("candidate_index")
         if status != "approved" or type(index) is not int or not 0 <= index < len(discovered_candidates):
             raise ValueError("补搜作品与复核建议不一致")
-        candidate_update = ",payload_json=json_set(payload_json,'$.candidates',json(:candidates))"
+        payload_expression = "json_set(payload_json,'$.candidates',json(:candidates))"
         bindings["candidates"] = json.dumps(discovered_candidates, ensure_ascii=False)
         discovery_guard = (
             " AND json_extract(payload_json,'$.review_only')=1"
             " AND json_extract(payload_json,'$.discover_candidates')=1"
             " AND COALESCE(json_array_length(payload_json,'$.candidates'),0)=0"
         )
+    if manual_only:
+        payload_expression = f"json_set({payload_expression},'$.review_only',json('true'))"
+    candidate_update = f",payload_json={payload_expression}" if payload_expression != "payload_json" else ""
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         bindings["now"] = db.now()

@@ -246,15 +246,18 @@ Web 与 Telegram 分别管理自己的会话历史与确认计划。TG 私聊话
   → 创建短生命周期 AgentSession
   → 只读核对案例、候选与季集，提出结构化决定
   → 单组：确定性校验、授权复核、竞争一次性执行权
-  → 同次光鸭整理的多组：只保存建议，等待人工批次/逐组确认
+  → 同次光鸭整理的多组：默认保存建议；新批次有独立授权时逐组自动处理无冲突新归档
   → 原有整理执行器处理已确认项，记录执行者与结果
 ```
 
-- 内部会话复用同一 `AgentSession` 实现，只配备 `recognition.inspect_case`、`recognition.inspect_candidate`、`recognition.inspect_season`、`recognition.propose_review_decision` 四个专用 READ 工具。它们仅供内部复核会话使用，不是公开 `mf.recognition` SDK 方法；最后一个工具只记录建议。
+- 内部会话复用同一 `AgentSession` 实现，只配备 `recognition.inspect_case`、`recognition.inspect_candidate`、`recognition.inspect_season`、`recognition.propose_review_decision` 四个专用 READ 工具。它们仅供内部复核会话使用，不是公开 `mf.recognition` SDK 方法；最后一个工具只记录建议。候选读取同时提供服务器核验的来源身份、有效位置和相关季的逐集资料；电影补充别名、片长与演职员。原始位置与已验证映射分别保留。
 - 多组建议可在 Web 待确认队列、TG 批次摘要或经 SDK 确认卡审阅；只读复核不移动或改名文件。关闭 Agent / TG 后仍可在网页人工处理，入队后的状态与执行结果需另行查询。
 - 不保存为普通聊天历史；保留必要的**结构化审计**，并不是“用完后所有记录都删除”。
 - 不满足条件、候选不确定或快照失效时保留人工处理路径；模型不能凭一句“确认”越过执行边界。
 - 人工与自动处理竞争同一个持久确认执行权，不能各执行一次。
+- 同批次复用 TMDB 读取；符合来源、发行格式、候选和元数据证据范围的 TV 身份决定可短时复用，每组仍独立核验所有文件。缓存不成为人工确认记录，也不替代执行前读取。
+- 可恢复故障保存下次重试时间并有限重试，重启后继续调度；真实歧义保留人工判断。这里恢复的是任务和已有缓存，不能据此推断内部模型的所有中间步骤都已持久化。
+- `AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED` 独立授权新产生的普通光鸭 TMDB 批次；默认关闭，手动只读复核保持只读，不改变 NSFW 或本地媒体权限。自动执行逐文件检查授权、源快照和目标冲突。
 - 光鸭 NSFW `clean_title` 清洗入库另有默认关闭的子授权，不包含 MetaTube 候选或本地 NSFW 自动确认。
 - 主动清洗沿用原执行器的受限流程，不允许借此替换/回收已有版本；不会把普通聊天中的复制、删除、清空回收站变成自动执行。
 

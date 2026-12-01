@@ -1256,6 +1256,8 @@ else { loadOverview(); loadOrganize(); }
     const statuses={pending:'待确认',queued:'已入队',running:'整理中',completed:'已完成',failed:'失败',expired:'已过期',cancelled:'已取消'};
     const reviewStatuses={waiting:'等待发起只读复核',pending:'复核排队中',queued:'复核排队中',running:'只读复核中',approved:'复核已有建议',abstained:'复核弃权',completed:'复核完成',failed:'复核失败',unavailable:'复核不可用',cancelled:'复核已取消'};
     const activeReviewStatuses=new Set(['pending','queued','running']);
+    const resolutionStates={verified:'已核验',unresolved:'待补充证据',conflict:'存在冲突',unavailable:'资料暂不可用',pending:'待核验',not_applicable:'不涉及季集编号'};
+    const resolutionReasons={candidate_not_revalidated:'候选详情尚未核验',source_identity_unverified:'来源与作品的对应仍需证明',source_title_mismatch:'文件标题与作品不一致',source_year_mismatch:'来源年份与作品不一致',source_tmdb_marker_conflict:'来源作品标记冲突',source_position_conflict:'来源季集编号冲突',source_multi_episode_file:'文件可能包含多集',episode_position_incomplete:'来源季集信息不完整',episode_boundary_unverified:'目标季集范围尚未核验'};
     const textValue=value=>typeof value==='object'&&value!==null?String(value.title||value.name||value.path||JSON.stringify(value)):String(value??'');
     const evidenceLabels={number:'番号',release_date:'发行日期',actors:'演员',maker:'制作商',label:'厂牌',series:'系列'};
     const evidenceValue=value=>Array.isArray(value)?value.map(textValue).join('、'):textValue(value);
@@ -1264,8 +1266,19 @@ else { loadOverview(); loadOrganize(); }
     const hasCandidates=item=>Array.isArray(item.candidates)&&item.candidates.length>0;
     const canDiscoverCandidates=item=>!hasCandidates(item)&&item.can_discover_candidates===true;
     const canReview=item=>item.status==='pending'&&(hasCandidates(item)||canDiscoverCandidates(item));
+    function reviewResolutionSummary(item){
+        const resolution=item.review_resolution;
+        if(!resolution||typeof resolution!=='object')return '';
+        const parts=[];
+        if(resolutionStates[resolution.identity])parts.push(`作品身份：${resolutionStates[resolution.identity]}`);
+        if(resolutionStates[resolution.position])parts.push(`文件对应：${resolutionStates[resolution.position]}`);
+        const missing=Array.isArray(resolution.missing_evidence)?resolution.missing_evidence.slice(0,8).map(code=>resolutionReasons[code]).filter(Boolean):[];
+        if(missing.length)parts.push(`仍需核对：${missing.join('；')}`);
+        return parts.join(' · ');
+    }
     function reviewStatusLabel(item){
         const status=item.review_status;
+        if(item.status==='pending'&&item.review_phase==='retry_wait')return '等待自动重试';
         if(!hasCandidates(item)){
             if(canDiscoverCandidates(item)&&activeReviewStatuses.has(status)){
                 return status==='running'?'Agent 正在搜索候选':'候选搜索排队中';
@@ -1430,11 +1443,12 @@ else { loadOverview(); loadOrganize(); }
         const emptyCandidates=item.status!=='pending'?'没有可选候选。':canSearch?
             '没有可选候选。勾选此组，可用「Agent 只读复核」搜索候选，或点击「纠正识别」重新查找作品。':
             '没有可选候选。勾选需要处理的媒体组，点击「纠正识别」重新查找作品。';
-        const confidence=Number(suggestion?.confidence);
         const reviewStarted=Boolean(item.review_status&&item.review_status!=='waiting');
-        const suggestionTitle=suggestion?.source==='human'?'已保存人工选择':suggestion?'Agent 候选建议（只读）':
+        const suggestionTitle=suggestion?.source==='human'?'已保存人工选择':suggestion?'Agent 候选建议':
             (reviewStarted?reviewStatusLabel(item):'')||(candidates.length?'尚无候选建议':'Agent 复核结果');
-        const reviewSummary=reviewing?'':suggestion?.summary||item.review_summary||
+        const retryWaiting=item.status==='pending'&&item.review_phase==='retry_wait';
+        const resolutionSummary=reviewResolutionSummary(item);
+        const reviewSummary=retryWaiting?`${item.review_summary||'依赖服务暂时不可用，将自动继续。'}${item.review_retry_at?` 下次重试：${item.review_retry_at}`:''}`:reviewing?'':suggestion?.summary||item.review_summary||
             (candidates.length&&!reviewStarted?(state.reviewEnabled?'选择候选，或对已选媒体组发起 Agent 只读复核。':'请核对后选择候选。'):'');
         detail.innerHTML=`<h3>${_esc(title(item))}</h3>
             <div class="confirmation-review-context"><span class="status-pill ${statusClass(item)}">${_esc(statuses[item.status]||item.status)}</span><span>${_esc(item.source||'未知来源')}</span><span>任务 ${_esc(item.task_id||'—')}</span></div>
@@ -1442,7 +1456,8 @@ else { loadOverview(); loadOrganize(); }
             <dl class="confirmation-review-facts"><div><dt>待确认原因</dt><dd>${_esc(item.reason||'未提供')}</dd></div>${item.expires_at?`<div><dt>有效期至</dt><dd>${_esc(localTime(item.expires_at))}</dd></div>`:''}</dl>
             ${item.error?`<p class="confirmation-review-error">${_esc(item.error)}</p>`:''}
             <details class="confirmation-review-files"><summary>查看 ${files.length} 个文件及季集信息</summary><ul>${files.map(file=>`<li>${_esc(file.name||textValue(file))}${file.season!=null?` · 第 ${_esc(file.season)} 季`:''}${file.episode!=null?`第 ${_esc(file.episode)} 集`:''}</li>`).join('')}</ul></details>
-            ${candidates.length||reviewStarted||reviewSummary?`<div class="confirmation-review-suggestion"><strong>${_esc(suggestionTitle)}</strong>${_esc(reviewSummary)}${suggestion?.reason_code?`<br>依据：${_esc(suggestion.reason_code)}`:''}${suggestion?.confidence!=null&&Number.isFinite(confidence)?` · 置信度 ${Math.round(confidence*100)}%`:''}</div>`:''}
+            ${candidates.length||reviewStarted||reviewSummary?`<div class="confirmation-review-suggestion"><strong>${_esc(suggestionTitle)}</strong>${_esc(reviewSummary)}</div>`:''}
+            ${resolutionSummary?`<div class="confirmation-review-suggestion"><strong>核验进度</strong>${_esc(resolutionSummary)}</div>`:''}
             ${item.downstream&&Object.keys(item.downstream).length?`<div class="confirmation-review-downstream"><strong>STRM / 媒体库后续</strong>${Object.entries(item.downstream).filter(([,value])=>value!==''&&value!==null).map(([key,value])=>`<p>${_esc(({strm:'STRM',media_refresh:'媒体库刷新',media_library:'媒体库',library:'媒体库',partial:'部分完成',status:'状态',error:'错误',message:'说明'})[key]||key)}：${_esc(typeof value==='boolean'?(value?'是':'否'):evidenceValue(value))}</p>`).join('')}</div>`:''}
             <fieldset class="confirmation-review-candidates"><legend>候选作品 · 不会默认选择第一项</legend>${candidates.map(candidate=>`<label class="confirmation-review-candidate${draft===candidate.index?' is-selected':''}"><input type="radio" name="confirmation-review-candidate" value="${_attr(candidate.index)}" aria-label="选择候选 ${_attr(candidate.title)} (${_attr(candidate.year||'年份未知')})"${draft===candidate.index?' checked':''}><span class="confirmation-review-candidate-body"><strong>${_esc(candidate.title||'未命名候选')} ${_esc(candidate.year||'')}</strong><small>${_esc(candidate.provider||'')} · ${_esc(candidate.external_id||candidate.tmdb_id||'')} · ${_esc(candidate.media_type||'')}</small><span class="confirmation-review-evidence">${Object.entries(candidate.evidence||{}).filter(([,value])=>value!=null&&evidenceValue(value)).map(([key,value])=>`<small>${_esc(evidenceLabels[key]||key)}：${_esc(evidenceValue(value))}</small>`).join('')}</span></span></label>`).join('')||`<p class="confirmation-review-note">${emptyCandidates}</p>`}</fieldset>
             <div class="confirmation-review-savebar"><button type="button" class="jump-btn" data-review-action="save">保存并下一条</button><button type="button" class="jump-btn" data-review-action="next">下一条 / 暂留待确认</button><button type="button" class="jump-btn" data-review-action="skip" title="结束此组待确认，文件保持原位">跳过此组</button></div>`;

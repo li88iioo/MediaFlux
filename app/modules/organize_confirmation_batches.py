@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 from app import database as db
 from app.agent import feature_gate
@@ -63,6 +64,21 @@ def _execution_view(result: dict) -> dict | None:
     return execution or None
 
 
+def _review_resolution_view(review: dict) -> dict:
+    resolution = review.get("resolution")
+    if not isinstance(resolution, dict):
+        return {}
+    states = {"verified", "unresolved", "conflict", "unavailable", "pending", "not_applicable"}
+    result = {key: resolution[key] for key in ("identity", "position")
+              if isinstance(resolution.get(key), str) and resolution[key] in states}
+    missing = resolution.get("missing_evidence")
+    if isinstance(missing, list):
+        result["missing_evidence"] = list(dict.fromkeys(
+            code for code in missing if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,80}", code)
+        ))[:8]
+    return result
+
+
 def _view(row) -> dict:
     payload = confirmations.decode_row(row)
     review = confirmations.decode_json_object(row["review_result_json"])
@@ -84,6 +100,10 @@ def _view(row) -> dict:
         suggestion["source"] = review.get("source") or "agent"
         suggestion["summary"] = redact_sensitive_text(suggestion["summary"])
     status = "expired" if row["status"] == "pending" and row["expires_at"] <= db.now() else row["status"]
+    retry = review.get("retry") if isinstance(review.get("retry"), dict) else {}
+    retry_at = retry.get("next_attempt_at") if status == "pending" and row["review_status"] == "pending" else ""
+    retry_at = retry_at if isinstance(retry_at, str) else ""
+    review_phase = "retry_wait" if retry_at and retry_at > db.now() else row["review_status"]
     return {
         "confirmation_id": row["token"], "task_id": row["organize_task_id"],
         "batch_id": str(payload.get("_confirmation_batch") or ""),
@@ -95,6 +115,9 @@ def _view(row) -> dict:
         "files": [{key: file.get(key) for key in ("file_id", "name", "size", "season", "episode")}
                   for file in confirmations.confirmation_files(payload)],
         "review_status": row["review_status"], "suggestion": suggestion,
+        "review_phase": review_phase, "review_retry_at": retry_at,
+        "review_attempts": row["review_attempts"],
+        "review_resolution": _review_resolution_view(review),
         "review_summary": redact_sensitive_text(review.get("summary") or review.get("reason_code") or ""),
         "selected_index": row["selected_index"], "error": redact_sensitive_text(row["error"] or ""),
         "execution": _execution_view(result), "completed_at": row["completed_at"],

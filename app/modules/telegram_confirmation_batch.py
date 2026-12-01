@@ -175,10 +175,16 @@ def _review_note(item: dict, limit: int) -> str:
         return ""
     stage = str(item.get("review_status") or "")
     has_candidates = bool(item.get("candidates"))
+    if item.get("status") == "pending" and item.get("review_phase") == "retry_wait":
+        next_attempt = str(item.get("review_retry_at") or "")
+        return truncate_telegram_text("等待自动重试" + (f" · {next_attempt}" if next_attempt else ""), limit)
     if item.get("status") == "pending" and stage in _REVIEW_PROGRESS:
         label = "只读复核" if has_candidates else "查找候选"
         return f"{label}{_REVIEW_PROGRESS[stage]}"
     summary = truncate_telegram_text(item.get("review_summary"), limit)
+    resolution = item.get("review_resolution") or {}
+    if resolution.get("identity") == "verified" and resolution.get("position") in {"unresolved", "conflict", "unavailable"}:
+        summary = truncate_telegram_text("作品已核验，季集对应仍待核验。" + summary, limit)
     if not has_candidates and (not summary or summary in {"no_match", "no_candidate"}):
         return _DISCOVERY_OUTCOMES.get(stage, "")
     return summary
