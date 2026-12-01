@@ -1444,7 +1444,8 @@ else { loadOverview(); loadOrganize(); }
             '没有可选候选。勾选此组，可用「Agent 只读复核」搜索候选，或点击「纠正识别」重新查找作品。':
             '没有可选候选。勾选需要处理的媒体组，点击「纠正识别」重新查找作品。';
         const reviewStarted=Boolean(item.review_status&&item.review_status!=='waiting');
-        const suggestionTitle=suggestion?.source==='human'?'已保存人工选择':suggestion?'Agent 候选建议':
+        const suggestionTitle=suggestion?.source==='human'?'已保存人工选择':suggestion?
+            (item.review_only===true?'Agent 候选建议（只读）':'Agent 候选建议'):
             (reviewStarted?reviewStatusLabel(item):'')||(candidates.length?'尚无候选建议':'Agent 复核结果');
         const retryWaiting=item.status==='pending'&&item.review_phase==='retry_wait';
         const resolutionSummary=reviewResolutionSummary(item);

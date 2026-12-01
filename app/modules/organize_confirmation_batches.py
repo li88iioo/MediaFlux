@@ -115,6 +115,7 @@ def _view(row) -> dict:
         "files": [{key: file.get(key) for key in ("file_id", "name", "size", "season", "episode")}
                   for file in confirmations.confirmation_files(payload)],
         "review_status": row["review_status"], "suggestion": suggestion,
+        "review_only": payload.get("review_only") is True,
         "review_phase": review_phase, "review_retry_at": retry_at,
         "review_attempts": row["review_attempts"],
         "review_resolution": _review_resolution_view(review),

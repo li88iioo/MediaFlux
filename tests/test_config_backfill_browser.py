@@ -860,13 +860,15 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
     def test_media_agent_switch_greys_dependents_and_keeps_their_values(self):
         self._write(
             AGENT_LLM_ENABLED="0", AGENT_LIBRARY_PATROL_ENABLED="1", AGENT_RECOGNITION_REVIEW_ENABLED="1",
+            AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED="1",
             AI_RECOGNITION_ENABLED="1", TG_AGENT_ENABLED="1", TG_NOTIFICATION_ENABLED="1",
             TG_BOT_TOKEN="123:fixture-token", TG_CHAT_ID="-100", TG_AGENT_ALLOWED_USER_IDS="9",
             AGENT_DOWNLOAD_VERIFICATION_NOTIFY_ENABLED="1",
             AGENT_LLM_API_URL="https://model.invalid/v1", AGENT_LLM_MODEL="fixture-model",
         )
         page = self._open("/settings#agent")
-        dependents = ("AGENT_LIBRARY_PATROL_ENABLED", "AGENT_RECOGNITION_REVIEW_ENABLED", "AI_RECOGNITION_ENABLED",
+        dependents = ("AGENT_LIBRARY_PATROL_ENABLED", "AGENT_RECOGNITION_REVIEW_ENABLED",
+                      "AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED", "AI_RECOGNITION_ENABLED",
                       "TG_AGENT_ENABLED", "AGENT_DOWNLOAD_VERIFICATION_NOTIFY_ENABLED")
 
         def state(key):
@@ -885,6 +887,7 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
         # 清空模型名后，依赖模型连接的复核与 AI 回退重新变灰，其余 Agent 功能不受影响。
         page.locator('[data-key="AGENT_LLM_MODEL"]').fill("")
         self.assertEqual(state("AGENT_RECOGNITION_REVIEW_ENABLED"), (True, True))
+        self.assertEqual(state("AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED"), (True, True))
         self.assertEqual(state("AI_RECOGNITION_ENABLED"), (True, True))
         self.assertEqual(state("AGENT_LIBRARY_PATROL_ENABLED"), (True, False))
         page.locator('[data-key="AGENT_LLM_MODEL"]').fill("fixture-model")
@@ -900,9 +903,17 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
         review = page.get_by_role('region', name='Agent 主动复核', exact=True)
         self.assertTrue(review.is_visible())
         copy = review.inner_text()
-        self.assertIn('只有一组待确认且通过快照和季集校验时，才可自动确认', copy)
-        self.assertIn('多组只提供建议', copy)
+        self.assertIn('单组通过快照和季集校验后才可自动确认', copy)
+        self.assertIn('多组默认提供建议，可单独授权批量自动处理', copy)
         self.assertIn('手动请求始终只读', copy)
+        self.assertIn('不确定则保留人工按钮', copy)
+        self.assertIn('默认关闭', review.locator('.metadata-batch-auto-review').inner_text())
+        self.assertEqual(state("AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED"), (True, False))
+        review.locator('label.toggle:has([data-key="AGENT_RECOGNITION_REVIEW_ENABLED"])').click()
+        self.assertEqual(state("AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED"), (True, True))
+        review.locator('label.toggle:has([data-key="AGENT_RECOGNITION_REVIEW_ENABLED"])').click()
+        self.assertEqual(state("AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED"), (True, False))
+        self.assertEqual(config.get("AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED"), "1")
 
     def test_environment_managed_indexer_sites_are_read_only(self):
         from playwright.sync_api import expect

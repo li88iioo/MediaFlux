@@ -97,6 +97,16 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertEqual(view["suggestion"]["candidate_index"], 1)
         self.assertEqual(view["suggestion"]["source"], "human")
 
+    def test_view_exposes_only_explicit_readonly_permission(self):
+        payload = self.create("mode")
+        self.assertIs(batches.list_confirmations()["items"][0]["review_only"], False)
+        for value in (False, True, "true", 1):
+            with self.subTest(value=value):
+                payload.update(_batch_auto_confirm=True, review_only=value)
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE organize_confirmations SET payload_json=? WHERE token='mode'", (json.dumps(payload),))
+                self.assertIs(batches.list_confirmations()["items"][0]["review_only"], value is True)
+
     def test_selection_limit_does_not_truncate_total_or_pages(self):
         self.create("seed")
         # 复制持久记录以验证真实分页；避免为同一场景重复1000次建票事务。
@@ -292,6 +302,7 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         [view] = response.json()["items"]
         self.assertFalse(view["can_discover_candidates"])
+        self.assertIs(view["review_only"], True)
         self.assertEqual(view["suggestion"]["source"], "agent")
         self.assertEqual(view["candidates"][view["suggestion"]["candidate_index"]]["tmdb_id"], "7654")
         with self.assertRaises(ValueError):

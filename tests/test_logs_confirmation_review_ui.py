@@ -12,7 +12,7 @@ def groups(count=25) -> list[dict]:
         "confirmation_id": f"group-{number:03d}", "batch_id": "source-batch", "task_id": "task-a",
         "source": "光鸭来源 A", "directory": f"/incoming/group-{number}",
         "identity": f"媒体组 {number:03d}", "reason": "识别歧义", "status": "pending",
-        "expires_at": "2099-12-01T00:00:00Z", "review_status": "waiting", "can_discover_candidates": False,
+        "expires_at": "2099-12-01T00:00:00Z", "review_status": "waiting", "review_only": False, "can_discover_candidates": False,
         "suggestion": ({"candidate_index": 1, "summary": "年份及文件证据一致", "confidence": .91,
                         "reason_code": "file_evidence", "source": "agent"} if number == 1 else None),
         "selected_index": None, "error": "", "review_summary": "", "downstream": {},
@@ -524,12 +524,16 @@ class LogsConfirmationReviewBrowserTests(support.LogsBrowserCase):
         items = groups(3)
         items[1]['review_status'] = 'running'
         self.open(items)
+        detail_panel = self.page.locator('#confirmationReviewDetail')
+        self.assertTrue(detail_panel.get_by_text('Agent 候选建议', exact=True).is_visible())
+        self.assertEqual(detail_panel.get_by_text('Agent 候选建议（只读）', exact=True).count(), 0)
         self.select_all()
         self.page.locator('#confirmationReviewAgent').click()
         self.idle()
         self.assertEqual(len(self.calls('/review')), 1)
         self.assertEqual(self.calls('/review')[0]['body']['confirmation_ids'], ['group-001', 'group-002', 'group-003'])
         self.assertTrue(self.page.evaluate('window.__confirmationConfig.items[1].review_only'))
+        self.assertTrue(detail_panel.get_by_text('Agent 候选建议（只读）', exact=True).is_visible())
         self.assertEqual(self.page.evaluate('window.__confirmationConfig.items[1].review_status'), 'running')
         self.assertIn('复核排队中', self.page.locator('#confirmationReviewList').inner_text())
         self.page.locator('#confirmationReviewAgent').click()
