@@ -384,13 +384,15 @@ class DiscoverySearchUnitTests(unittest.TestCase):
 
     def test_tmdb_client_does_not_follow_redirects(self):
         from app.clients.tmdb import TMDBClient
-        from app.discovery.models import ProviderUnavailable
+        from app.discovery.models import ProviderInvalidResponse
 
         session = FakeHttpSession([FakeJsonResponse({}, status_code=302)])
-        client = TMDBClient(api_key="key", session=session, retries=0)
-        with self.assertRaises(ProviderUnavailable):
+        client = TMDBClient(api_key="key", session=session, retries=2)
+        with self.assertRaises(ProviderInvalidResponse) as raised:
             client.get("/search/movie", {"query": "电影"})
+        self.assertEqual(len(session.calls), 1)
         self.assertIs(session.calls[0][2]["allow_redirects"], False)
+        self.assertEqual(raised.exception.retry_after, 0)
 
 
 class FakeSearchService:
