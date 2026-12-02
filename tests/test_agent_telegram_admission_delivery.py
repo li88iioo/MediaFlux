@@ -109,11 +109,15 @@ def test_admission_error_fallback_checks_original_owner_topic_and_current_access
 
 
 def test_existing_session_failure_uses_outbox_and_never_direct_error_fallback(case):
-    asyncio.run(case.store.begin_turn(owner=OWNER, session_id=SID, request_id="admitted"))
+    _, state = asyncio.run(case.store.begin_turn(owner=OWNER, session_id=SID, request_id="admitted"))
     progress = TelegramProgress(case.bot, telebot, "-100", "既有请求", mode="edit", message_id=991,
         message_thread_id=42)
     with patch.object(progress, "finish", wraps=progress.finish) as direct_finish:
-        result = delivery.publish_foreground_turn(SimpleNamespace(store=case.store), _rejection(),
+        with pytest.raises(TransportInputError, match="生命周期"):
+            delivery.publish_foreground_turn(SimpleNamespace(store=case.store), _rejection(),
+                owner=OWNER, session_id=SID, delivery_route=ROUTE, progress=progress)
+        assert _rows() == []
+        result = delivery.publish_foreground_turn(SimpleNamespace(store=case.store), _rejection(lifecycle_id=state.lifecycle_id),
             owner=OWNER, session_id=SID, delivery_route=ROUTE, progress=progress)
         direct_finish.assert_not_called()
     assert result.accepted and result.delivered

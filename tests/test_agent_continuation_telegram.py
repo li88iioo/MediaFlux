@@ -74,6 +74,7 @@ class NativeEventSessionFixture:
     """只替代模型/核心驱动，入口仍用真实 TelegramKernelTransport/consume_events。"""
 
     def __init__(self):
+        self.lifecycle_id = ""
         self.last_input = None
         self.last_confirmation = None
         self.query_approval = False
@@ -85,6 +86,7 @@ class NativeEventSessionFixture:
         self.last_input = agent_input
         factory = EventFactory(
             session_id=agent_input.session_id, turn_id="turn-native-query", request_id=agent_input.request_id,
+            lifecycle_id=self.lifecycle_id,
         )
         yield factory.create(AgentEventType.TURN_STARTED)
         if self.query_approval:
@@ -102,8 +104,10 @@ class NativeEventSessionFixture:
         self.last_confirmation = kwargs
         factory = EventFactory(
             session_id=kwargs["session_id"], turn_id="turn-native-confirm", request_id=kwargs["request_id"],
+            lifecycle_id=self.lifecycle_id,
         )
         yield factory.create(AgentEventType.TURN_STARTED)
+        yield factory.create(AgentEventType.EFFECT_COMPLETED, result={"ok": True, "summary": "确认已受理。"})
         yield factory.create(AgentEventType.TURN_COMPLETED, status="success", answer="确认已受理。")
 
 
@@ -132,6 +136,7 @@ class AgentContinuationTelegramTests(unittest.TestCase):
         self.addCleanup(center._dispatch_stop.set if was_stopped else center._dispatch_stop.clear)
         _, state = asyncio.run(SQLiteKernelStore().begin_turn(owner=OWNER, session_id=SESSION, request_id="delivery-fixture"))
         self.lifecycle_id = state.lifecycle_id
+        self.session.lifecycle_id = state.lifecycle_id
         self.runtime.store.load.return_value.lifecycle_id = self.lifecycle_id
 
     def rows(self):
@@ -325,7 +330,8 @@ class AgentContinuationTelegramTests(unittest.TestCase):
         async def confirm(**kwargs):
             self.session.last_confirmation = kwargs
             self.session.pipeline.get_pending_plan.return_value = types.SimpleNamespace(plan_id=next_plan)
-            factory = EventFactory(session_id=kwargs["session_id"], turn_id="next-card", request_id=kwargs["request_id"])
+            factory = EventFactory(session_id=kwargs["session_id"], turn_id="next-card", request_id=kwargs["request_id"],
+                                   lifecycle_id=self.lifecycle_id)
             yield factory.create(AgentEventType.TURN_STARTED)
             yield factory.create(AgentEventType.EFFECT_APPROVAL_REQUIRED, {"plan": {
                 "plan_id": next_plan, "tool_name": "media.subscribe", "effect": "write",

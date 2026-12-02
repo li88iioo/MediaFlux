@@ -127,22 +127,22 @@ def publish_payload(payload: dict[str, Any], *, progress: Any = None):
     from app.modules.telegram_notification_center import (
         _continuation_digest,
         _event_key,
+        deliver_agent_continuation_group,
         publish_agent_continuation_parts,
     )
 
-    if progress is not None:
-        digest = _continuation_digest(payload["owner"], payload["session_id"], payload["delivery_id"])
-        key = _event_key("event", "agent", f"agent-continuation:{digest}:0", payload["delivery_route"]["chat_id"])
-        progress.bind_delivery(key)
+    if progress is None:
+        return publish_agent_continuation_parts(payload, deliver_now=True)
+    digest = _continuation_digest(payload["owner"], payload["session_id"], payload["delivery_id"])
+    key = _event_key("event", "agent", f"agent-continuation:{digest}:0", payload["delivery_route"]["chat_id"])
+    with progress.bind_delivery(key):
         if progress.message_id:
             payload["parts"][0]["edit_message_id"] = int(progress.message_id)
-    published = publish_agent_continuation_parts(payload, deliver_now=False)
-    if not published.accepted:
-        return published
-    if progress is not None:
+        published = publish_agent_continuation_parts(payload, wake=False)
+        if not published.accepted:
+            return published
         progress.handoff()
-    # 即时发送也走领取、租约和身份复验；失败由相同 outbox 重试，不另发第二份。
-    return publish_agent_continuation_parts(payload, deliver_now=True)
+    return deliver_agent_continuation_group(published.event_key)
 
 
 def publish_saved_continuation(payload: Mapping[str, Any]):
@@ -173,22 +173,22 @@ def publish_saved_continuation(payload: Mapping[str, Any]):
 def publish_foreground_turn(
     runtime: Any, view: TurnView, *, owner: str, session_id: str,
     delivery_route: Mapping[str, Any], progress: Any, candidate: Mapping[str, Any] | None = None,
-    extra_text: str = "", body_html: str = "",
+    extra_text: str = "",
 ):
+    from app.agent.transports import TransportInputError
     from app.bot.agent_adapter import _render_turn, prepare_agent_continuation_delivery
+    from app.modules.telegram_notification_center import NotificationPublishResult
 
     state = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
     # 准入拒绝发生在 begin_turn 之前，刻意没有持久会话或发布租约。
     # 只收尾这次请求的无副作用错误，不为它伪造生命周期或可靠投递回执。
-    if (not state.lifecycle_id and view.status == "failed" and view.event_count == 1
+    if (not view.lifecycle_id and not state.lifecycle_id and view.status == "failed" and view.event_count == 1
             and not view.approval and not view.effect_result and view.task is None
             and not view.candidate_view and not view.tool_calls and not view.answer
-            and not candidate and not extra_text and not body_html and progress is not None
+            and not candidate and not extra_text and progress is not None
             and view.error_code in {"workspace_unavailable", "model_not_configured", "selection_invalid"}
             and (state.owner, state.session_id) == (owner, session_id)
             and view.session_id == session_id):
-        from app.modules.telegram_notification_center import NotificationPublishResult
-
         route = normalize_delivery_route(delivery_route, owner=owner)
         progress_route = normalize_delivery_route({"chat_id": str(progress.chat_id),
             "message_thread_id": progress.message_thread_id}, owner=owner)
@@ -196,12 +196,14 @@ def publish_foreground_turn(
             return NotificationPublishResult(False, status="invalid_delivery")
         delivered = progress.finish(_render_turn(view), clear_reply_markup=True)
         return NotificationPublishResult(True, delivered=bool(delivered), status="admission_rejected")
+    if not view.lifecycle_id:
+        raise TransportInputError("前台结果缺少已核验的回合生命周期")
+    if view.lifecycle_id != state.lifecycle_id:
+        return NotificationPublishResult(False, status="lifecycle_invalidated")
     payload = prepare_agent_continuation_delivery(
         view.to_dict(), owner=owner, session_id=session_id, delivery_route=delivery_route,
-        delivery_id="foreground:" + view.turn_id, lifecycle_id=state.lifecycle_id,
+        delivery_id="foreground:" + view.turn_id, lifecycle_id=view.lifecycle_id,
     )
-    if body_html and not view.approval:
-        payload["parts"] = [{"html": text} for text in split_telegram_html(body_html, limit=3700)]
     if candidate:
         payload["parts"].append({"html": str(candidate["html"]), "candidate_handle": str(candidate["handle"])})
     elif extra_text:
@@ -223,10 +225,10 @@ def publish_current_plan(
 ):
     from app.bot.agent_adapter import _preview_lines
 
+    state = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
     approval = _current_plan(runtime, owner=owner, session_id=session_id)
     if approval is None or (expected_plan_id and approval.plan_id != expected_plan_id):
         return None
-    state = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
     from app.agent.transports import TransportInputError
     from app.repositories.telegram_notifications import original_agent_plan_route
 
@@ -292,7 +294,7 @@ def handle_agent_plan(bot: Any, message: Any, telebot_module: Any = None) -> Non
             notice = "本次发送结果未知。没有重新规划或执行写入；先检查聊天记录，需要时可明确再发 /agent_plan。"
         elif published.status in {"failed", "suppressed"}:
             notice = "本次投递未完成，已停止自动重试。没有重新规划或执行写入；请核对 Telegram 通道后再用 /agent_plan。"
-        elif not published.delivered:
+        elif published.status == "retry_wait":
             notice = "原计划已登记发送；目前尚未取得完整送达回执，稍后会自动重试。有效期保持不变。"
         else:
             return

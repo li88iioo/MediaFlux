@@ -12,7 +12,8 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -819,10 +820,12 @@ class TelegramProgress:
                 _remove_pending(self.operation_id)
             return success
 
-    def bind_delivery(self, event_key: str) -> None:
-        """终态入 outbox 前登记接管意图；重启不能再用普通进度覆写结果卡。"""
+    @contextmanager
+    def bind_delivery(self, event_key: str) -> Generator[None, None, None]:
+        """把接管意图、登记和进度收尾放在同一个消息编辑窗口。"""
         with self._io_lock:
             _update_pending(self.operation_id, terminal_delivery_key=event_key)
+            yield
 
     def handoff(self) -> None:
         """完整终态已持久化后移交消息所有权，保留原消息供 outbox 安全编辑。"""

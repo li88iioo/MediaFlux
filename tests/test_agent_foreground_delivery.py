@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 import types
 import unittest
@@ -19,6 +20,7 @@ from app.agent.kernel.adapters import TurnView
 from app.agent.kernel.capabilities import ToolEffect
 from app.agent.kernel.events import AgentEventType, EventFactory
 from app.agent.kernel.persistence import SQLiteKernelStore
+from app.agent.kernel.session_guard import session_scope_guard
 from app.agent.kernel.state_types import StateUpdate
 from app.agent.kernel.tool_calls import EffectPlan
 from app.agent.transports import TransportInputError
@@ -29,7 +31,12 @@ from app.bot import progress as progress_module
 from app.modules import telegram_notification_center as center
 from app.modules.telegram_topic_routing import resolve_session_callback_route
 from app.notifier import NotificationEvent
-from app.repositories.telegram_notifications import recover_notifications
+from app.repositories.telegram_notifications import (
+    claim_due_notifications,
+    purge_notifications,
+    recover_notifications,
+    upsert_notification,
+)
 from tests.support import isolated_test_database
 from tests.test_agent_continuation_telegram import TelegramAPIErrorFixture
 from tests.test_agent_kernel_telegram_adapter import Call, FakeBot, Message
@@ -100,7 +107,8 @@ class ForegroundDeliveryTests(unittest.TestCase):
         return adapter._approval_from_delivery(self.plan.public_approval_dict())
 
     def view(self):
-        return TurnView(self.session_id, "turn-foreground", "request-foreground", "approval_required", approval=self.approval())
+        return TurnView(self.session_id, "turn-foreground", "request-foreground", "approval_required",
+                        approval=self.approval(), lifecycle_id=self.lifecycle_id)
 
     def rows(self):
         with db.get_conn() as conn:
@@ -188,10 +196,11 @@ class ForegroundDeliveryTests(unittest.TestCase):
         digest = center._continuation_digest(OWNER, self.session_id, payload["delivery_id"])
         first_part = {**payload["parts"][0], **{key: payload[key] for key in
                       ("version", "owner", "session_id", "delivery_id", "lifecycle_id", "delivery_route")}}
-        result = center._publish(f"agent-continuation:{digest}:0", NotificationEvent("Media Agent", state="agent_continuation_reply"),
-            topic="agent", importance="result", chat_id=ROUTE["chat_id"], thread=False, topic_enabled=True,
-            deliver_now=False, delivery_route=ROUTE, agent_continuation_delivery=first_part)
-        self.assertTrue(result.accepted)
+        event_key = center._event_key("event", "agent", f"agent-continuation:{digest}:0", ROUTE["chat_id"])
+        stored = json.loads(center.serialize_notification_event(NotificationEvent("Media Agent", state="agent_continuation_reply")))
+        stored.update(_delivery_route=ROUTE, _agent_continuation_delivery=first_part)
+        self.assertIsNotNone(upsert_notification(event_key, topic="agent", importance="result",
+                                 chat_id=ROUTE["chat_id"], event_json=json.dumps(stored)))
         if trusted_seed:
             from tests.test_agent_continuation_delivery_identity import _signed_payload
 
@@ -335,6 +344,160 @@ class ForegroundDeliveryTests(unittest.TestCase):
         center.drain_telegram_notifications()
         self.assertIsNotNone(self.bot.edits[-1][3]["reply_markup"])
 
+    def test_final_delivery_hands_off_progress_before_dispatch_and_enqueues_once(self):
+        source = Message(message_id=302)
+        source.message_thread_id = 42
+        progress = progress_module.TelegramProgress(self.bot, telebot, "-100", "Media Agent", source_message=source,
+                                                    prefer_persistent_message=True).begin("旧进度")
+
+        drain = center.drain_telegram_notifications
+
+        def wake():
+            self.assertFalse(progress.update("迟到的进度"))
+            return drain(limit=1)
+
+        # The foreground sender cannot acquire the lock, so the accepted reply must wake dispatch.
+        with patch.object(center, "enqueue_agent_delivery_parts", wraps=center.enqueue_agent_delivery_parts) as enqueue:
+            with patch.object(center, "drain_telegram_notifications", return_value=False):
+                with patch.object(center, "wake_telegram_notification_dispatcher", side_effect=wake) as dispatcher:
+                    published = delivery.publish_payload(self.payload(), progress=progress)
+                self.assertTrue(published.accepted)
+                dispatcher.assert_called_once()
+            enqueue.assert_called_once()
+        self.assertEqual(self.rows()[0]["status"], "sent")
+        self.assertIsNotNone(self.bot.edits[-1][3]["reply_markup"])
+
+    def test_session_can_advance_while_delivery_is_in_telegram_transport(self):
+        original_edit = self.bot.edit_message_text
+        next_id = "plan_abcdef1234567890"
+        generations = []
+
+        def edit(*args, **kwargs):
+            if not generations:
+                with session_scope_guard(OWNER, self.session_id):
+                    pass  # 普通会话事务可在出站期间取得原锁。
+                lease, state = asyncio.run(self.store.begin_turn(
+                    owner=OWNER, session_id=self.session_id, request_id="new-plan",
+                ))
+                asyncio.run(self.store.commit(lease, updates=(StateUpdate("pending_effect_plan_id", next_id),)))
+                generations.append(state.generation)
+                self.current = replace(self.plan, plan_id=next_id)
+                newer = adapter._approval_from_delivery(self.current.public_approval_dict())
+                view = TurnView(self.session_id, "next-plan", "new-plan", "approval_required",
+                                approval=newer, lifecycle_id=state.lifecycle_id)
+                source = Message(message_id=300)
+                source.message_thread_id = 42
+                result = delivery.publish_foreground_turn(
+                    self.runtime, view, owner=OWNER, session_id=self.session_id, delivery_route=ROUTE,
+                    progress=adapter._ExistingMessageProgress(self.bot, source),
+                )
+                self.assertTrue(result.accepted and result.queued)
+            return original_edit(*args, **kwargs)
+
+        with patch.object(self.bot, "edit_message_text", side_effect=edit):
+            published = delivery.publish_current_plan(self.runtime, owner=OWNER, session_id=self.session_id,
+                delivery_route=ROUTE, request_id="independent-session", page=0, edit_message_id=300)
+            self.assertTrue(center.drain_telegram_notifications(limit=1))
+        self.assertTrue(published and published.delivered)
+        callbacks = [button.callback_data for row in self.bot.edits[-1][3]["reply_markup"].inline_keyboard for button in row]
+        self.assertTrue(any(code.endswith(next_id) and code.startswith("agk:c:") for code in callbacks))
+        self.assertFalse(any(PLAN in code for code in callbacks))
+
+    def test_reset_after_session_read_still_invalidates_frozen_delivery_identity(self):
+        prepare = adapter.prepare_agent_continuation_delivery
+        new_lifecycles = []
+
+        def reset_before_enqueue(*args, **kwargs):
+            reset = asyncio.run(self.store.reset_session(owner=OWNER, session_id=self.session_id))
+            new_lifecycles.append(reset.lifecycle_id)
+            return prepare(*args, **kwargs)
+
+        with patch.object(adapter, "prepare_agent_continuation_delivery", side_effect=reset_before_enqueue):
+            published = delivery.publish_foreground_turn(
+                self.runtime, self.view(), owner=OWNER, session_id=self.session_id,
+                delivery_route=ROUTE, progress=None,
+            )
+        self.assertNotEqual(new_lifecycles, [self.lifecycle_id])
+        (row,) = self.rows()
+        self.assertEqual(json.loads(row["event_json"])["_agent_continuation_delivery"]["lifecycle_id"], self.lifecycle_id)
+        self.assertEqual(published.status, "suppressed")
+        self.assertEqual(self.bot.sent + self.bot.edits + self.bot.replies, [])
+
+    def test_rate_limited_plan_page_never_overwrites_confirmation_receipt(self):
+        source = Message(user_id=0, message_id=303)
+        source.message_thread_id = 42
+        self.bot.edit_error = TelegramAPIErrorFixture(429)
+        result = delivery.publish_current_plan(self.runtime, owner=OWNER, session_id=self.session_id,
+            delivery_route=ROUTE, request_id="delayed-page", page=0, edit_message_id=source.message_id)
+        self.assertEqual(result.status if result else None, "retry_wait")
+        self.bot.edit_error = None
+        self.current = None
+        progress = adapter._ExistingMessageProgress(self.bot, source)
+        view = TurnView(self.session_id, "executed", "confirm", "success", answer="写入已完成",
+                        lifecycle_id=self.lifecycle_id)
+        receipt = delivery.publish_foreground_turn(self.runtime, view, owner=OWNER, session_id=self.session_id,
+                                                  delivery_route=ROUTE, progress=progress)
+        self.assertTrue(receipt.delivered)
+        last_edit = self.bot.edits[-1]
+        self.ready()
+        center.drain_telegram_notifications()
+        self.assertEqual(self.bot.edits[-1], last_edit)
+        self.assertIn("写入已完成", last_edit[0])
+        self.assertEqual([row["status"] for row in self.rows()], ["suppressed", "sent"])
+
+    def test_late_retry_of_previous_receipt_cannot_edit_newer_receipt(self):
+        # Telegram 虽已展示卡片，客户端仍可能在收到 HTTP 响应前超时。
+        self.bot.edit_error = requests.Timeout()
+        old = {**self.payload(), "parts": [{"html": "上一条回执", "edit_message_id": 310}]}
+        self.assertEqual(delivery.publish_payload(old).status, "retry_wait")
+        self.bot.edit_error = None
+        new = {**self.payload(), "delivery_id": "next-receipt",
+               "parts": [{"html": "最新回执", "edit_message_id": 310}]}
+        self.assertTrue(delivery.publish_payload(new).delivered)
+        self.ready()
+        self.assertFalse(center.drain_telegram_notifications())
+        self.assertEqual([attempt[0] for attempt in self.bot.edit_attempts], ["上一条回执", "最新回执"])
+        self.assertEqual(self.rows()[0]["last_error"], "AgentContinuationMessageSuperseded")
+
+    def test_expired_queued_page_already_has_an_edit_target_but_does_not_edit(self):
+        self.bot.edit_error = TelegramAPIErrorFixture(429)
+        delivery.publish_current_plan(self.runtime, owner=OWNER, session_id=self.session_id,
+            delivery_route=ROUTE, request_id="page-before-expiry", page=0, edit_message_id=301)
+        self.bot.edit_error = None
+        self.current = None
+        self.ready()
+        self.assertFalse(center.drain_telegram_notifications())
+        self.assertEqual(len(self.bot.edit_attempts), 1)
+        self.assertEqual(self.rows()[0]["last_error"], "AgentPlanPageObsolete")
+
+    def test_terminal_prefix_closes_unsendable_parts_and_allows_retention_cleanup(self):
+        for terminal in ("rejected", "send_unknown", "restart", "lease_expired", "historical_failed"):
+            with self.subTest(terminal=terminal):
+                payload = {**self.payload(), "delivery_id": terminal, "parts": [{"html": "one"}, {"html": "two"}]}
+                center.publish_agent_continuation_parts(payload)
+                first, tail = self.rows()
+                if terminal in {"rejected", "send_unknown"}:
+                    self.bot.send_error = (TelegramAPIErrorFixture(403) if terminal == "rejected" else requests.Timeout())
+                    center.drain_telegram_notifications(limit=1)
+                    self.bot.send_error = None
+                else:
+                    claim_due_notifications(limit=1, event_key=first["event_key"])
+                    if terminal == "lease_expired":
+                        with db.get_conn() as conn:
+                            conn.execute("UPDATE telegram_notification_outbox SET updated_at='2000-01-01 00:00:00' WHERE id=?", (first["id"],))
+                        self.assertEqual(claim_due_notifications(limit=1, event_key=tail["event_key"]), [])
+                    else:
+                        if terminal == "historical_failed":
+                            with db.get_conn() as conn:
+                                conn.execute("UPDATE telegram_notification_outbox SET status='failed' WHERE id=?", (first["id"],))
+                        recover_notifications()
+                expected = "failed" if terminal in {"rejected", "historical_failed"} else "outcome_unknown"
+                self.assertEqual([row["status"] for row in self.rows()], [expected, "suppressed"])
+                self.assertEqual(claim_due_notifications(limit=1, event_key=tail["event_key"]), [])
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE telegram_notification_outbox SET updated_at='2000-01-01 00:00:00'")
+                self.assertEqual(purge_notifications(), 2)
+
     def test_expired_detail_callback_does_not_plan_again_or_extend_ttl(self):
         markup = adapter._approval_markup(telebot, self.approval(), owner=OWNER, session_id=self.session_id,
                                           message_thread_id=42, bind_session=True)
@@ -420,7 +583,8 @@ class ForegroundDeliveryTests(unittest.TestCase):
 
         async def resume(**kwargs):
             calls.append(kwargs)
-            factory = EventFactory(session_id=kwargs["session_id"], turn_id="task-resumed", request_id=kwargs["request_id"])
+            factory = EventFactory(session_id=kwargs["session_id"], turn_id="task-resumed", request_id=kwargs["request_id"],
+                                   lifecycle_id=self.lifecycle_id)
             yield factory.create(AgentEventType.TURN_STARTED)
             yield factory.create(AgentEventType.TURN_COMPLETED, status="success", answer="已沿用检查点处理。")
 
@@ -431,14 +595,51 @@ class ForegroundDeliveryTests(unittest.TestCase):
         self.assertEqual(calls, [{"owner": OWNER, "session_id": self.session_id, "task_id": task["task_id"],
             "epoch": 1, "revision": 2, "grant": True, "request_id": "tgcb_callback-1", "channel": "telegram", "delivery_route": ROUTE}])
         self.assertIn("已沿用检查点处理", self.bot.edits[-1][0])
+        self.assertNotEqual(self.bot.edits[-1][2], source.message_id, "续行仍应保留原部分报告")
         self.assertEqual(self.rows()[0]["status"], "sent")
         self.runtime.telegram.query.assert_not_called()
+
+    def test_task_callback_passes_executor_stop_to_admitted_turn(self):
+        markup = asyncio.run(recovery.task_markup(self.runtime, telebot, owner=OWNER,
+                              session_id=self.session_id, route=ROUTE, task=self.task_view()))
+        self.assertIsNotNone(markup)
+        source = Message(user_id=0, message_id=312)
+        source.message_thread_id = 42
+        entered = threading.Event()
+        cancelled = asyncio.Event()
+
+        async def resume(**kwargs):
+            factory = EventFactory(session_id=kwargs["session_id"], turn_id="task-resumed", request_id=kwargs["request_id"],
+                                   lifecycle_id=self.lifecycle_id)
+            yield factory.create(AgentEventType.TURN_STARTED)
+            entered.set()
+            await asyncio.wait_for(cancelled.wait(), 2)
+            yield factory.create(AgentEventType.TURN_CANCELLED, reason="service_stopping")
+
+        async def cancel(**_scope):
+            cancelled.set()
+            return True
+
+        self.runtime.session.resume_task = resume
+        self.runtime.session.cancel = AsyncMock(side_effect=cancel)
+        executor = adapter.TelegramAgentExecutor()
+        executor.start()
+        self.addCleanup(executor.stop)
+        action = Call(markup.keyboard[0][0].callback_data, source)
+        executor.submit(adapter.handle_agent_callback, self.bot, action, telebot)
+        self.assertTrue(entered.wait(2))
+        self.assertTrue(executor.stop(timeout=1))
+        self.runtime.session.cancel.assert_awaited_once_with(
+            owner=OWNER, session_id=self.session_id, request_id="tgcb_callback-1",
+        )
 
     def test_recovery_complete_label_requires_goal_verification(self):
         task = {**self.task_view(), "status": "complete", "budget_exhausted": False, "grant": {},
                 "verification_scope": "receipt_only", "goal_verified": False}
         self.assertIn("完整业务目标仍需核验", recovery.task_text(task))
         self.assertIn("已核验约定结果", recovery.task_text({**task, "verification_scope": "scoped_contracts", "goal_verified": True}))
+        exhausted = {**task, "budget_exhausted": True, "reason": "no_active_task"}
+        self.assertNotIn("缩小剩余任务范围", recovery.task_text(exhausted))
 
     def test_default_token_and_active_budgets_show_usage_and_explicit_increment(self):
         task = self.task_view()

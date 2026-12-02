@@ -47,7 +47,7 @@ from app.agent.transports import (
     TransportInputError,
     normalize_delivery_route,
 )
-from app.bot.progress import TelegramProgress, send_typing
+from app.bot.progress import TelegramProgress
 from app.bot.telegram_markdown import (
     render_telegram_markdown,
     split_telegram_html,
@@ -819,6 +819,8 @@ def _send_agent_continuation_part(
                                     label, callback_data=f"agk:d:{token}:{plan_id}:{position}",
                                 ))
             else:
+                if "detail_page" in payload and payload.get("edit_message_id"):
+                    return TelegramSendResult(False, error="AgentPlanPageObsolete", status_code=410)
                 body = body.replace("⚠️ <b>等待确认</b>", "<b>原计划事实（已失效）</b>", 1)
                 body = body.replace("确认后才会执行；取消不会写入任何变更。", "原计划仅供回看，不能继续确认。")
                 body += "\n\n<i>原计划已过期、被替代或已处理；以上仅为事实记录，不代表执行结果。没有执行新操作，请用 /agent_plan 查看当前计划。</i>"
@@ -1135,9 +1137,8 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
     try:
         runtime = get_agent_kernel_runtime()
         store = getattr(runtime, "store", None)
-        plan_matches = store is None or (
-            asyncio.run(store.load(owner=owner, session_id=session_id)).pending_effect_plan_id == envelope.plan_id
-        )
+        state = asyncio.run(store.load(owner=owner, session_id=session_id)) if store is not None else None
+        plan_matches = state is None or state.pending_effect_plan_id == envelope.plan_id
     except Exception as exc:
         logger.warning("Telegram Agent 计划读取失败 type=%s", type(exc).__name__)
         bot.answer_callback_query(call.id, "当前计划暂时无法核对，请稍后重试。", show_alert=True)
@@ -1195,63 +1196,60 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
             logger.warning("Telegram Agent 取消计划失败 type=%s", type(exc).__name__)
             bot.answer_callback_query(call.id, "取消结果暂时无法核实，请稍后重试；原确认按钮保留。", show_alert=True)
             return
-        body = "已取消，本次没有执行任何写操作。" if discarded else "该确认已过期或已处理。"
+        if not discarded:
+            bot.answer_callback_query(call.id, "确认已失效")
+            return
+        from app.bot.agent_delivery import publish_payload
+
+        body = "已取消，本次没有执行任何写操作。"
         _settle_candidate_draft(owner, session_id, envelope.plan_id, html.escape(body))
-        _edit_final(bot, call.message, body)
-        bot.answer_callback_query(call.id, "已取消" if discarded else "确认已失效")
+        bot.answer_callback_query(call.id, "已取消")
+        published = publish_payload({
+            "version": 1, "owner": owner, "session_id": session_id,
+            "lifecycle_id": state.lifecycle_id if state is not None else "",
+            "delivery_id": "plan-cancel:" + envelope.plan_id, "delivery_route": envelope.delivery_route,
+            "parts": [{"html": body, "edit_message_id": call.message.message_id}],
+        })
+        if not published.accepted:
+            bot.send_message(chat_id, body, **_thread_kwargs(call.message))
         return
 
     bot.answer_callback_query(call.id, "正在核对确认计划")
-    send_typing(
-        bot,
-        call.message.chat.id,
-        message_thread_id=getattr(call.message, "message_thread_id", None),
-    )
-    progress = _ExistingMessageProgress(bot, call.message)
-    if store is not None:
-        progress.update("正在核对确认计划…")
+    from app.bot.agent_delivery import publish_foreground_turn
+
+    progress = TelegramProgress(
+        bot, telebot_module, chat_id, "Agent 确认执行", source_message=call.message,
+        timeout_seconds=1800, prefer_persistent_message=True, preserve_on_stop=True,
+    ).begin("正在核对确认计划…")
     observer = _TelegramEventObserver(progress)
     try:
-        view = asyncio.run(observer.consume(
-            runtime.telegram.confirm(
-                envelope,
-                observe=observer,
-            )
-        ))
-        if (
-            not view.effect_result
-            and view.approval is None
-            and view.error_code in {
-                "effect_in_progress", "confirmation_invalid",
-                "confirmation_stale", "stale_generation",
-            }
-        ):
-            notice = "⚠️ 这次确认未被接受\n" + _render_turn(view)
-            notice += "\n\n请先查询任务状态；若尚未执行，请重新生成预览后确认。"
-            _settle_candidate_draft(owner, session_id, envelope.plan_id, notice)
-            from app.bot.agent_delivery import publish_foreground_turn
-
-            published = publish_foreground_turn(
-                runtime, view, owner=owner, session_id=session_id,
-                delivery_route=envelope.delivery_route, progress=progress, body_html=notice,
-            )
-            if not published.accepted:
-                progress.finish("确认回执交付登记失败，请用 /agent_task 核实状态，勿重复提交。", clear_reply_markup=True)
+        try:
+            view = asyncio.run(observer.consume(runtime.telegram.confirm(envelope, observe=observer)))
+        finally:
+            progress.dismiss()
+        # 原卡属于唯一受理的终态。并行重复点击和原请求重放都不能写进度或拒绝提示。
+        if not view.effect_result and view.approval is None:
+            if view.error_code in {"effect_in_progress", "confirmation_invalid", "confirmation_stale", "stale_generation"}:
+                notice = "⚠️ 这次确认未被接受\n" + _render_turn(view)
+                notice += "\n\n请先查询任务状态；若尚未执行，请重新生成预览后确认。"
+            else:
+                notice = "本次尚未取得执行回执，请先查询任务状态，勿重复提交。"
+            bot.reply_to(call.message, notice, parse_mode="HTML", **_thread_kwargs(call.message))
             return
-        from app.bot.agent_delivery import publish_foreground_turn
 
         body = _render_approval_turn(view) if view.approval else _render_turn(view)
         _settle_candidate_draft(owner, session_id, envelope.plan_id, body,
             next_plan_id=view.approval.plan_id if view.approval else "")
         published = publish_foreground_turn(
             runtime, view, owner=owner, session_id=session_id,
-            delivery_route=envelope.delivery_route, progress=progress,
+            delivery_route=envelope.delivery_route, progress=_ExistingMessageProgress(bot, call.message),
         )
         if not published.accepted:
-            progress.finish("确认回执已形成，但 Telegram 交付登记失败。请用 /agent_task 核对结果，勿重复提交。", clear_reply_markup=True)
+            bot.reply_to(call.message, "确认回执已形成，但 Telegram 交付登记失败。请用 /agent_task 核对结果，勿重复提交。",
+                         **_thread_kwargs(call.message))
     except Exception as exc:  # noqa: BLE001 - Telegram transport boundary
         logger.warning("Telegram Agent 确认执行失败 type=%s", type(exc).__name__)
-        progress.finish("确认执行状态尚未核实，请先查询任务状态，勿重复提交。", clear_reply_markup=True)
+        bot.reply_to(call.message, "确认执行状态尚未核实，请先查询任务状态，勿重复提交。", **_thread_kwargs(call.message))
 
 
 def handle_agent_patrol_callback(

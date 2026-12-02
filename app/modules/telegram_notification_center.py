@@ -44,6 +44,7 @@ from app.repositories.telegram_notifications import (
     fail_notification,
     get_notification,
     get_agent_continuation_group,
+    newer_agent_edit_exists,
     purge_notifications,
     recover_notifications,
     reject_notification_message,
@@ -527,7 +528,7 @@ def _send_agent_delivery_item(
     send: Callable[[Mapping[str, Any]], TelegramSendResult],
 ):
     from app.agent.kernel.persistence import SQLiteKernelStore
-    from app.agent.kernel.session_guard import session_scope_guard
+    from app.agent.kernel.session_guard import delivery_lifecycle_guard, session_scope_guard
 
     label = "AgentContinuation" if continuation else "AgentInteraction"
     def suppress(reason):
@@ -549,45 +550,49 @@ def _send_agent_delivery_item(
     if not isinstance(owner, str) or not owner or not isinstance(session_id, str) or not session_id:
         suppress(f"Invalid{label}Identity")
         return None
-    with ExitStack() as scope:
+    with ExitStack() as lifecycle:
         try:
-            scope.enter_context(session_scope_guard(owner, session_id, kind="delivery"))
-            try:
-                state = SQLiteKernelStore().load_existing_session(owner=owner, session_id=session_id)
-            except (TypeError, ValueError):
-                suppress(f"{label}SessionInvalid")
+            lifecycle.enter_context(delivery_lifecycle_guard(owner, session_id))
+            with session_scope_guard(owner, session_id, kind="delivery"):
+                try:
+                    state = SQLiteKernelStore().load_existing_session(owner=owner, session_id=session_id)
+                except (TypeError, ValueError):
+                    suppress(f"{label}SessionInvalid")
+                    return None
+                if state is None:
+                    suppress(f"{label}SessionMissing")
+                    return None
+                try:
+                    if legacy_effect:
+                        delivery = _normalize_legacy_effect_delivery(item, delivery, state)
+                    elif continuation and "version" not in delivery:
+                        delivery = _normalize_legacy_continuation(item, delivery, state)
+                    if delivery is None:
+                        return TelegramSendResult(False, error=f"{label}IdentityChanged", status_code=503)
+                    delivery = _agent_delivery_identity(delivery)
+                    key_matches = (item["event_key"].startswith(AGENT_CONTINUATION_EVENT_PREFIX + _continuation_digest(
+                        owner, session_id, delivery["delivery_id"],
+                    ) + ":") if continuation else item["event_key"] == _event_key(
+                        "event", "agent", _effect_delivery_key(delivery), item["chat_id"],
+                    ))
+                    stored_route = json.loads(item["event_json"]).get("_delivery_route") or {"chat_id": item["chat_id"]}
+                    if (not key_matches or delivery["delivery_route"] != normalize_delivery_route(stored_route, owner=owner)):
+                        raise ValueError(f"Invalid{label}Identity")
+                except (KeyError, TypeError, ValueError) as exc:
+                    suppress(str(exc) if str(exc).startswith(label) else f"Invalid{label}Identity")
+                    return None
+                if delivery["lifecycle_id"] != state.lifecycle_id:
+                    suppress(f"{label}LifecycleChanged")
+                    return None
+                access = telegram_owner_route_access(owner, chat_id=delivery["delivery_route"]["chat_id"])
+                if access != "allowed":
+                    return TelegramSendResult(
+                        False, error="AgentDeliveryUnauthorized" if access == "unauthorized" else "AgentDeliveryDisabled",
+                        status_code=403 if access == "unauthorized" else 503,
+                    )
+            if continuation and newer_agent_edit_exists(item, delivery):
+                suppress(f"{label}MessageSuperseded")
                 return None
-            if state is None:
-                suppress(f"{label}SessionMissing")
-                return None
-            try:
-                if legacy_effect:
-                    delivery = _normalize_legacy_effect_delivery(item, delivery, state)
-                elif continuation and "version" not in delivery:
-                    delivery = _normalize_legacy_continuation(item, delivery, state)
-                if delivery is None:
-                    return TelegramSendResult(False, error=f"{label}IdentityChanged", status_code=503)
-                delivery = _agent_delivery_identity(delivery)
-                key_matches = (item["event_key"].startswith(AGENT_CONTINUATION_EVENT_PREFIX + _continuation_digest(
-                    owner, session_id, delivery["delivery_id"],
-                ) + ":") if continuation else item["event_key"] == _event_key(
-                    "event", "agent", _effect_delivery_key(delivery), item["chat_id"],
-                ))
-                stored_route = json.loads(item["event_json"]).get("_delivery_route") or {"chat_id": item["chat_id"]}
-                if (not key_matches or delivery["delivery_route"] != normalize_delivery_route(stored_route, owner=owner)):
-                    raise ValueError(f"Invalid{label}Identity")
-            except (KeyError, TypeError, ValueError) as exc:
-                suppress(str(exc) if str(exc).startswith(label) else f"Invalid{label}Identity")
-                return None
-            if delivery["lifecycle_id"] != state.lifecycle_id:
-                suppress(f"{label}LifecycleChanged")
-                return None
-            access = telegram_owner_route_access(owner, chat_id=delivery["delivery_route"]["chat_id"])
-            if access != "allowed":
-                return TelegramSendResult(
-                    False, error="AgentDeliveryUnauthorized" if access == "unauthorized" else "AgentDeliveryDisabled",
-                    status_code=403 if access == "unauthorized" else 503,
-                )
         except Exception as exc:
             # 尚未触达 Bot；锁忙或临时读取/补身份失败不属于发送结果未知。
             return TelegramSendResult(False, error=type(exc).__name__, status_code=503)
@@ -768,6 +773,12 @@ def _dispatch_item(item: dict) -> bool:
             if continuation_outcome is None:
                 return False
             outcome = continuation_outcome
+            if outcome.error == "AgentPlanPageObsolete":
+                suppress_agent_continuation_group(
+                    notification_id, lease_generation=generation, claimed_revision=claimed_revision,
+                    reason=outcome.error,
+                )
+                return False
             if not outcome.ok:
                 logger.warning(
                     "Telegram Agent 续行投递未完成 key=%s status=%s error=%s",
@@ -864,7 +875,6 @@ def _publish(
     agent_interaction: bool = False,
     agent_interaction_attempt_id: str = "",
     delivery_route: Mapping[str, Any] | None = None,
-    agent_continuation_delivery: Mapping[str, Any] | None = None,
     agent_effect_delivery: Mapping[str, Any] | None = None,
     expected_confirmation_delivery: tuple[int, int] | None = None,
     expected_revision: int | None = None,
@@ -873,16 +883,6 @@ def _publish(
 ) -> NotificationPublishResult:
     normalized_importance = NotificationImportance(_importance(importance))
     normalized_topic = _topic(topic)
-    agent_continuation = agent_continuation_delivery is not None
-    if agent_continuation:
-        if (
-            normalized_topic != NotificationTopic.AGENT.value or thread
-            or not logical_key.startswith(_AGENT_CONTINUATION_KEY_PREFIX)
-            or event.state != _AGENT_CONTINUATION_STATE
-        ):
-            return NotificationPublishResult(False, status="invalid_continuation")
-        if not _agent_interaction_enabled():
-            return NotificationPublishResult(False, status="disabled")
     if agent_interaction:
         normalized_logical_key = _bounded_logical_key(logical_key)
         if (
@@ -917,7 +917,7 @@ def _publish(
     existing = get_notification(key) if thread else None
     if update_existing_only and (not existing or not expected_revision):
         return NotificationPublishResult(False, status="invalid", event_key=key)
-    allowed = agent_interaction or agent_continuation or allows_notification(
+    allowed = agent_interaction or allows_notification(
         normalized_importance, topic_enabled=topic_enabled,
     )
     if not allowed and existing:
@@ -950,7 +950,7 @@ def _publish(
             # 生命周期更新只重建展示字段；物理话题地址沿用 outbox 中的原地址。
             delivery_route = json.loads(existing["event_json"]).get("_delivery_route")
         event_json = serialize_notification_event(event)
-        if agent_interaction_attempt_id or delivery_route or agent_continuation or agent_effect_delivery:
+        if agent_interaction_attempt_id or delivery_route or agent_effect_delivery:
             payload = json.loads(event_json)
             if agent_interaction_attempt_id:
                 payload["_agent_interaction_attempt_id"] = agent_interaction_attempt_id
@@ -959,9 +959,6 @@ def _publish(
                 if route.get("chat_id") != target:
                     raise ValueError("Telegram delivery route mismatch")
                 payload["_delivery_route"] = route
-            if agent_continuation:
-                assert agent_continuation_delivery is not None
-                payload["_agent_continuation_delivery"] = dict(agent_continuation_delivery)
             if agent_effect_delivery is not None:
                 payload["_agent_effect_delivery"] = dict(agent_effect_delivery)
             event_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -1120,6 +1117,7 @@ def publish_agent_interaction_reply(
 
 def publish_agent_continuation_parts(
     payload: Mapping[str, Any], *, deliver_now: bool = False, allow_seed_recovery: bool = False,
+    wake: bool = True,
 ) -> NotificationPublishResult:
     """前台和续行共用原 outbox；完整分段原子登记，每段仍使用既有幂等键。"""
     try:
@@ -1163,21 +1161,35 @@ def publish_agent_continuation_parts(
     except Exception as exc:
         logger.warning("Telegram Agent 完整结果登记失败 type=%s", type(exc).__name__)
         return NotificationPublishResult(False, status="persist_failed")
+    return _finish_agent_continuation_group(persisted, deliver_now=deliver_now, wake=wake)
+
+
+def deliver_agent_continuation_group(event_key: str) -> NotificationPublishResult:
+    """进度移交后领取已登记的回复，沿用同一租约和队列。"""
+    return _finish_agent_continuation_group(get_agent_continuation_group(event_key), deliver_now=True, wake=True)
+
+
+def _finish_agent_continuation_group(
+    persisted: list[dict[str, Any]], *, deliver_now: bool, wake: bool,
+) -> NotificationPublishResult:
+    if not persisted:
+        return NotificationPublishResult(False, status="missing_delivery")
+    event_key = persisted[-1]["event_key"]
     if deliver_now and not _dispatch_stop.is_set():
         for row in persisted:
             if not drain_telegram_notifications(limit=1, event_key=row["event_key"]):
                 break
-        persisted = get_agent_continuation_group(rows[0]["event_key"])
+        persisted = get_agent_continuation_group(event_key)
     states = {row["status"] for row in persisted}
     queued = bool(states & {"pending", "retry_wait", "sending"})
-    if queued:
+    if queued and wake:
         wake_telegram_notification_dispatcher()
     status = next(
         (state for state in ("outcome_unknown", "failed", "suppressed", "retry_wait", "sending", "pending") if state in states),
         "sent",
     )
     return NotificationPublishResult(
-        True, delivered=states == {"sent"}, queued=queued, status=status, event_key=rows[-1]["event_key"],
+        True, delivered=states == {"sent"}, queued=queued, status=status, event_key=event_key,
     )
 
 

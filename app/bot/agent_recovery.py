@@ -5,11 +5,14 @@ import asyncio
 import html
 import logging
 import re
+from contextlib import aclosing, suppress
 from typing import Any
 
 from app.agent.kernel.adapters import consume_events
+from app.agent.kernel.events import AgentEvent, AgentEventType
 from app.agent.kernel.references import ReferenceError
 from app.agent.owner_routes import normalize_delivery_route
+from app.bot.progress import TelegramProgress
 from app.modules.telegram_topic_routing import (
     create_session_callback_route,
     resolve_session_callback_route,
@@ -74,6 +77,8 @@ def task_text(task: dict) -> str:
     grant = task.get("grant") or {}
     if task.get("reason") == "confirmation_pending":
         lines.append("已有冻结计划等待确认，请用 /agent_plan 查看或取消；本次不追加预算。")
+    elif task.get("reason") == "no_active_task":
+        pass  # 已结算的任务只展示真实状态和历史用量。
     elif task.get("budget_exhausted"):
         if grant.get("available"):
             lines.append("当前任务预算已用完。点击“追加一轮预算并继续”才会增加本任务的受限额度；已保存的结果继续沿用。")
@@ -128,8 +133,8 @@ def handle_agent_task(bot: Any, message: Any, telebot: Any) -> None:
 
 def handle_task_callback(bot: Any, call: Any, telebot: Any, *, owner: str, message_thread_id: Any) -> None:
     from app.bot.agent_adapter import (
+        AGENT_CANCELLATION,
         _delivery_route,
-        _ExistingMessageProgress,
         _TelegramEventObserver,
         get_agent_kernel_runtime,
     )
@@ -156,16 +161,44 @@ def handle_task_callback(bot: Any, call: Any, telebot: Any, *, owner: str, messa
         bot.answer_callback_query(call.id, "恢复按钮已过期、任务已重置或不属于当前话题，请用 /agent_task 刷新。", show_alert=True)
         return
     bot.answer_callback_query(call.id, "正在核对任务及本次明确授权的额度" if snapshot["grant"] else "正在恢复已保存的任务")
-    progress = _ExistingMessageProgress(bot, call.message)
-    progress.update("正在恢复任务…")
+    progress = TelegramProgress(
+        bot, telebot, route["chat_id"], "Agent 任务续行", source_message=call.message,
+        timeout_seconds=1800, prefer_persistent_message=True,
+    ).begin("正在恢复任务…")
     observer = _TelegramEventObserver(progress)
+    request_id = f"tgcb_{call.id}"[:128]
+    cancellation = AGENT_CANCELLATION.get()
     try:
         async def resume():
-            return await consume_events(runtime.session.resume_task(
+            stop_task = None
+
+            async def cancel_on_stop():
+                assert cancellation is not None
+                await cancellation.wait()
+                try:
+                    await runtime.session.cancel(owner=owner, session_id=session_id, request_id=request_id)
+                except Exception as exc:
+                    logger.warning("Telegram Agent 停机取消暂无法核实 type=%s", type(exc).__name__)
+
+            async def observe(event: AgentEvent):
+                nonlocal stop_task
+                if cancellation is not None and event.type is AgentEventType.TURN_STARTED:
+                    stop_task = asyncio.create_task(cancel_on_stop())
+                await observer(event)
+
+            events = runtime.session.resume_task(
                 owner=owner, session_id=session_id, task_id=snapshot["task_id"], epoch=snapshot["epoch"],
-                revision=snapshot["revision"], grant=snapshot["grant"], request_id=f"tgcb_{call.id}"[:150],
+                revision=snapshot["revision"], grant=snapshot["grant"], request_id=request_id,
                 channel="telegram", delivery_route=route,
-            ), observe=observer)
+            )
+            try:
+                async with aclosing(events):
+                    return await consume_events(events, observe=observe)
+            finally:
+                if stop_task is not None:
+                    stop_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await stop_task
 
         view = asyncio.run(observer.consume(resume()))
         published = publish_foreground_turn(runtime, view, owner=owner, session_id=session_id, delivery_route=route, progress=progress)

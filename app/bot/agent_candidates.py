@@ -170,6 +170,7 @@ def handle_callback(
         _delivery_route,
         _edit_final,
         _render_turn,
+        _thread_kwargs,
     )
     from app.bot.agent_delivery import publish_foreground_turn
 
@@ -243,9 +244,10 @@ def handle_callback(
         published = publish_foreground_turn(runtime, result, owner=owner, session_id=session_id,
             delivery_route=_delivery_route(call, owner=owner), progress=progress)
         if not published.accepted:
-            progress.finish("预检已结束，但交付登记失败。请用 /agent_plan 查看原计划；尚未确认下载。", clear_reply_markup=True)
+            bot.reply_to(call.message, "预检已结束，但交付登记失败。请用 /agent_plan 查看原计划；尚未确认下载。",
+                         **_thread_kwargs(call.message))
     except Exception:  # noqa: BLE001 - 预检或投递中断，不把未知状态伪造成执行成功
-        _edit_final(bot, call.message, "预检响应中断；尚未确认下载。请查询当前计划或重新发起选择。")
+        bot.reply_to(call.message, "预检响应中断；尚未确认下载。请查询当前计划或重新发起选择。", **_thread_kwargs(call.message))
 
 
 async def settle_draft(runtime: Any, *, owner: str, session_id: str, plan_id: str, result_html: str, next_plan_id: str = "") -> None:

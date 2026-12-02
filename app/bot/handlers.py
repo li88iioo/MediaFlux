@@ -2132,9 +2132,10 @@ def _register_commands(bot, telebot):
             handle_agent_patrol_callback,
         )
 
-        patrol = str(call.data).startswith("agp:")
+        data = str(call.data)
+        patrol = data.startswith("agp:")
         handler = handle_agent_patrol_callback if patrol else handle_agent_callback
-        submit_agent(handler, bot, call, telebot, source=call, control=not patrol)
+        submit_agent(handler, bot, call, telebot, source=call, control=not data.startswith(("agp:", "agk:t:")))
 
     @bot.callback_query_handler(
         func=lambda call: str(getattr(call, "data", "")).startswith("gys:")
