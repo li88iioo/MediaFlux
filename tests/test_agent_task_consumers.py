@@ -139,7 +139,7 @@ def test_telegram_approval_callers_preserve_buttons_and_html(native_snapshots, t
         ):
             owner, sid = adapter.telegram_agent_owner(-100, 7), adapter.telegram_agent_session_id(-100, 7)
             store = SQLiteKernelStore()
-            lease, _ = asyncio.run(store.begin_turn(owner=owner, session_id=sid, request_id="consumer"))
+            lease, state = asyncio.run(store.begin_turn(owner=owner, session_id=sid, request_id="consumer"))
             effects = ConfirmationEffectPlanStore(SQLiteConfirmationStore(token_factory=lambda: "plan_1234567890abcdef"))
             plan = effects.freeze(owner=owner, session_id=sid, generation=lease.generation,
                 tool_name="rss.create_subscription", effect=ToolEffect.WRITE, arguments={"target": "qb"},
@@ -151,8 +151,9 @@ def test_telegram_approval_callers_preserve_buttons_and_html(native_snapshots, t
             pipeline = ToolPipeline(catalog=ToolCatalog([]), state_store=cold,
                 effect_store=ConfirmationEffectPlanStore(SQLiteConfirmationStore()))
             approval = adapter._approval_from_delivery(plan.public_approval_dict())
+            # 复用 Web 任务快照内容，回合归属取自这一轮真实 Telegram 会话。
             view = replace(base, session_id=sid, turn_id="consumer-confirm" if confirm else "consumer-query",
-                status="approval_required", approval=approval, task=task,
+                lifecycle_id=state.lifecycle_id, status="approval_required", approval=approval, task=task,
                 effect_result={"ok": True, "summary": "前项已执行"} if confirm else {},
                 error_code="confirmation_stale" if confirm else "")
             transport = FakeTelegramTransport(view, confirm_view=view)
@@ -162,7 +163,8 @@ def test_telegram_approval_callers_preserve_buttons_and_html(native_snapshots, t
                     adapter.handle_agent_callback(bot, Call(f"agk:c:{plan.plan_id}", Message("preview", user_id=0)), TELEBOT)
                 else:
                     adapter._execute_query(bot, TELEBOT, Message(), chat_id="-100", user_id="7", text="检查")
-            delivered_foreground_parts(owner=owner, session_id=sid, turn_id=view.turn_id)
+            parts = delivered_foreground_parts(owner=owner, session_id=sid, turn_id=view.turn_id)
+            assert {part["lifecycle_id"] for _, part in parts} == {state.lifecycle_id}
             pending = asyncio.run(pipeline.get_pending_plan(owner=owner, session_id=sid))
             assert pending is not None and pending.plan_id == plan.plan_id
             assert len(transport.confirmations) == int(confirm) and len(transport.queries) == int(not confirm)
