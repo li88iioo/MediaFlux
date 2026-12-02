@@ -119,6 +119,16 @@ class OrganizeTaskSettlementTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertEqual(self.thread_errors, [])
 
+    def test_staging_cleanup_failure_is_reported_separately_from_media_settlement(self):
+        request_id = self._request("已入库")
+        with patch.object(self.manager, "_cleanup_download_staging", return_value={"unavailable": 1}):
+            self._start([request_id])
+            self._join()
+        row = self._request_row(request_id)
+        self.assertEqual((row["organize_status"], row["organize_started"]), ("partial", -1))
+        self.assertIn("下载目录清理", row["organize_error"])
+        self.assertNotIn("未入库", row["organize_error"])
+
     def test_request_failure_is_isolated_and_restart_only_settles_receipt(self):
         first, second = self._request("first"), self._request("second")
         with db.get_conn() as conn:

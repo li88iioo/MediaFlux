@@ -2123,7 +2123,7 @@ class OrganizeTaskManager:
                     cleanup_failures = sum(int(cleanup.get(key) or 0) for key in ("scan_failures", "delete_failures", "unsupported", "unavailable"))
                     if cleanup_failures:
                         aggregate["empty_dir_cleanup_failed"] = int(aggregate.get("empty_dir_cleanup_failed") or 0) + cleanup_failures
-                        partial, status, message = True, "partial", "整理已结束，下载目录清理仍需核验"
+                        status, message = "partial", "整理已结束，下载目录清理仍需核验"
             # 任务汇总可以是 partial，但单个下载仍按自己的来源结果收尾。
             request_base_status = status
             # 变更已结算：联动拒绝只能补同步，不能反向标记移动失败或重跑下载整理。
@@ -2166,7 +2166,7 @@ class OrganizeTaskManager:
                 elif request_id in unresolved_downloads and request_id not in pending_downloads:
                     unresolved, moved = unresolved_downloads[request_id]
                     fields.update({
-                        "organize_status": "partial" if moved or partial else "failed",
+                        "organize_status": "partial" if moved or request_base_status == "partial" else "failed",
                         "organize_started": -1,
                         "organize_error": (
                             f"仍有 {unresolved} 项媒体未匹配到元数据，未完成入库；"
@@ -2183,6 +2183,8 @@ class OrganizeTaskManager:
                             "请核对整理日志后人工处理"
                         ),
                     })
+                elif request_base_status == "partial" and request_id not in pending_downloads:
+                    fields.update(organize_started=-1, organize_error="媒体整理已结束，请核验本次任务的下载目录清理记录")
                 # 显式跳过由整理结算，已接管的请求由 STRM 调度器回写。
                 if not strm_result.get("ok") or strm_result.get("skipped"):
                     if stopped:

@@ -1,6 +1,7 @@
 """下载隔离目录清理闭环：只在临时数据库与显式 fake 云盘运行。"""
 from __future__ import annotations
 
+from copy import copy
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -108,6 +109,112 @@ class DownloadStagingCleanupLifecycleTests(IsolatedDatabaseTestCase):
         self.assertEqual(report['cleaned'], 3)
         self.assertEqual(self.cloud.deleted, ['inner', 'season', 'stage'])
         self.assertIn('source', self.cloud.nodes)
+
+    def test_parent_version_after_confirmed_child_delete_is_revalidated(self):
+        self.cloud.add_dir('child', 'stage')
+        add_audit = db.add_organize_delete_audit
+
+        def publish_delayed_version(**kwargs):
+            audit_id = add_audit(**kwargs)
+            if kwargs['file_id'] == 'stage':
+                self.assertEqual(self.cloud.deleted, ['child'])
+                self.cloud.nodes['stage'].etag = 'after-child'
+                self.cloud.nodes['stage'].updated_at = 101
+            return audit_id
+
+        with patch.object(db, 'add_organize_delete_audit', side_effect=publish_delayed_version), \
+                patch.object(self.cloud, 'delete_empty_directory', wraps=self.cloud.delete_empty_directory) as delete:
+            report = self.clean()
+        self.assertEqual(report['cleaned'], 2)
+        self.assertFalse(report['_blocked'])
+        self.assertEqual(self.cloud.deleted, ['child', 'stage'])
+        self.assertEqual(delete.call_count, 2)
+        delete.assert_called_with('stage', expected_etag='after-child', expected_updated_at=101)
+        row = download_requests_repo.get_download_request(self.request_id)
+        assert row is not None
+        self.assertEqual(row['gy_staging_cleanup_status'], 'completed')
+        with db.get_conn() as conn:
+            audits = conn.execute('SELECT file_id,status FROM organize_delete_audit ORDER BY id')
+            self.assertEqual([tuple(audit) for audit in audits], [('child', 'success'), ('stage', 'success')])
+        self.assertEqual(self.clean()['cleaned'], 0)
+
+    def test_parent_version_refresh_rechecks_for_new_files_before_delete(self):
+        self.cloud.add_dir('child', 'stage')
+        checking_parent = False
+        add_audit = db.add_organize_delete_audit
+        list_dir = self.cloud.list_dir
+
+        def publish_delayed_version(**kwargs):
+            nonlocal checking_parent
+            audit_id = add_audit(**kwargs)
+            if kwargs['file_id'] == 'stage':
+                self.cloud.nodes['stage'].etag = 'after-child'
+                checking_parent = True
+            return audit_id
+
+        def receive_new_file(id_):
+            members = list_dir(id_)
+            if checking_parent and id_ == 'stage' and not members:
+                self.cloud.add_file('new.mkv', 'stage')
+            return members
+
+        with patch.object(db, 'add_organize_delete_audit', side_effect=publish_delayed_version), \
+                patch.object(self.cloud, 'list_dir', side_effect=receive_new_file):
+            report = self.clean()
+        self.assertEqual(report['not_empty'], 1)
+        self.assertEqual(self.cloud.deleted, ['child'])
+        self.assertEqual(self.cloud.children['stage'], ['new.mkv'])
+        self.assertEqual(db.list_organize_delete_audits(limit=1)[0]['status'], 'blocked')
+
+    def test_parent_version_refresh_stops_if_the_version_changes_again(self):
+        self.cloud.add_dir('child', 'stage')
+        checking_parent = False
+        root_checks = 0
+        add_audit = db.add_organize_delete_audit
+        list_dir = self.cloud.list_dir
+        file_info = self.cloud.file_info
+
+        def publish_delayed_version(**kwargs):
+            nonlocal checking_parent
+            audit_id = add_audit(**kwargs)
+            if kwargs['file_id'] == 'stage':
+                self.cloud.nodes['stage'].etag = 'after-child'
+                checking_parent = True
+            return audit_id
+
+        def advance_version_after_first_snapshot(id_):
+            nonlocal root_checks
+            if checking_parent and id_ == 'stage':
+                root_checks += 1
+                if root_checks == 1:
+                    self.cloud.nodes['stage'].etag = 'changed-again'
+            return list_dir(id_)
+
+        with (
+            patch.object(db, 'add_organize_delete_audit', side_effect=publish_delayed_version),
+            patch.object(self.cloud, 'list_dir', side_effect=advance_version_after_first_snapshot),
+            patch.object(self.cloud, 'file_info', side_effect=lambda id_: copy(file_info(id_))),
+        ):
+            report = self.clean()
+        self.assertEqual(root_checks, 2)
+        self.assertTrue(report['_blocked'])
+        self.assertEqual(self.cloud.deleted, ['child'])
+        audit = db.list_organize_delete_audits(limit=1)[0]
+        self.assertEqual((audit['status'], audit['provider_result']), ('blocked', '未调用光鸭 provider；对象保留'))
+
+    def test_empty_root_without_confirmed_child_delete_still_blocks_changed_version(self):
+        add_audit = db.add_organize_delete_audit
+
+        def change_during_audit(**kwargs):
+            audit_id = add_audit(**kwargs)
+            self.cloud.nodes['stage'].etag = 'external-change'
+            return audit_id
+
+        with patch.object(db, 'add_organize_delete_audit', side_effect=change_during_audit):
+            report = self.clean()
+        self.assertEqual(self.cloud.deleted, [])
+        self.assertTrue(report['_blocked'])
+        self.assertEqual(db.list_organize_delete_audits(limit=1)[0]['status'], 'blocked')
 
     def test_nonmedia_file_prevents_any_staging_delete(self):
         self.cloud.add_dir('season', 'stage')

@@ -249,8 +249,9 @@ def cleanup_download_staging(
             ):
                 raise _RetainDirectory('unavailable', '下载请求或待确认状态已变化，未执行清理')
             directory_chain = {id_: (parent, name) for id_, parent, name in nodes}
+            recycled_child_parents: set[str] = set()
 
-            def validate_write(current_id, *, expected_version=None, chain=directory_chain,
+            def validate_write(current_id, *, chain=directory_chain,
                                expected_row=row, current_request_id=request_id, current_root=root_id):
                 if cancel_check is not None and cancel_check():
                     raise _RetainDirectory('protected', '任务已停止，已保留剩余下载目录')
@@ -284,9 +285,6 @@ def cleanup_download_staging(
                 current = _identity(client, current_id, parent, name)
                 if client.list_dir(current_id):
                     raise _RetainDirectory('not_empty', '目录出现新文件，已停止后续清理')
-                version = _version(current)
-                if expected_version is not None and version != expected_version:
-                    raise _RetainDirectory('unavailable', '目录版本在清理准备期间已变化，未执行删除')
                 # 这是最终 provider 前的配置检查；只检查本次自有树内祖先，
                 # 不能把树外的永久来源父目录误当成禁止删除其下载子目录。
                 current_protected = _current_permanent_roots(original_protected)
@@ -295,21 +293,28 @@ def cleanup_download_staging(
                     if ancestor in current_protected:
                         raise _RetainDirectory('protected', '目录或其自有祖先已成为永久来源或归档根，已停止')
                     ancestor = chain[ancestor][0]
-                return version
+                return _version(current)
 
             for id_, parent, name in nodes:
-                etag, updated_at = validate_write(id_)
+                version = validate_write(id_)
                 # 每个节点单独进入不可重放写边界；前序 success 审计不是当前节点未知写。
                 if not update_staging_cleanup(row, status='failed', error='清理写入已开始，结果未确认前禁止重复删除'):
                     raise _RetainDirectory('unavailable', '下载目录状态已变化，未执行清理')
                 row['gy_staging_cleanup_status'] = 'failed'
 
-                def delete_current(current_id=id_, current_etag=etag, current_time=updated_at,
+                def delete_current(current_id=id_, expected_version=version,
+                                   child_recycled=id_ in recycled_child_parents,
                                    operation=delete_empty, validate=validate_write):
                     nonlocal write_in_flight
                     # 审计pending落盘也可能耗时；在真正provider调用前再次检查全部权限/状态。
                     try:
-                        validate(current_id, expected_version=(current_etag, current_time))
+                        current_version = validate(current_id)
+                        if current_version != expected_version and child_recycled:
+                            # 自己回收子目录后，父目录版本可能延迟更新。仅复核一次，重新确认全套写入条件。
+                            expected_version = current_version
+                            current_version = validate(current_id)
+                        if current_version != expected_version:
+                            raise _RetainDirectory('unavailable', '目录版本在清理准备期间已变化，未执行删除')
                     except _RetainDirectory:
                         raise
                     except Exception as exc:
@@ -318,7 +323,8 @@ def cleanup_download_staging(
                             'scan_failures', '删除前读取失败，尚未调用云盘删除，将退避复核', retryable=True,
                         ) from exc
                     write_in_flight = True
-                    result = operation(current_id, expected_etag=current_etag, expected_updated_at=current_time)
+                    etag, updated_at = current_version
+                    result = operation(current_id, expected_etag=etag, expected_updated_at=updated_at)
                     if result is False:
                         raise RuntimeError('云盘未确认空目录回收结果')
                     return result
@@ -339,6 +345,7 @@ def cleanup_download_staging(
                         raise _RetainDirectory('unavailable', '前序目录已回收但请求发生变化，已停止后续清理')
                     row['gy_staging_cleanup_status'] = 'retained'
                     row['gy_staging_cleanup_error'] = checkpoint
+                    recycled_child_parents.add(parent)
             if not update_staging_cleanup(row, status='completed'):
                 raise _RetainDirectory('unavailable', '目录已回收但请求记录发生变化，未覆盖新状态')
             report['_cleaned_roots'].append(root_id)
