@@ -258,26 +258,37 @@ def test_telegram_in_place_multiselect_previews_and_finishes_once(store, monkeyp
         assert draft["phase"] == "approval" and model.requests == []
         execute.assert_not_called()
         plan = draft["plan_id"]
+        assert bot.sent == [] and bot.deleted == []
+        progress_message_id = bot._next
+        before_terminal = len(bot.edits)
         agent_adapter.handle_agent_callback(bot, Call(f"agk:{terminal_action}:{plan}", message), TELEBOT)
         assert execute.call_count == (1 if terminal_action == "c" else 0)
         if terminal_action == "c":
             assert "结果未知" in bot.edits[-1][0] and "#81" in bot.edits[-1][0]
             delivered_foreground_parts(owner=owner, session_id=session_id)
+            (progress,) = bot.sent
+            chat_id, text, options = progress
+            assert (chat_id, text, options["reply_to_message_id"]) == ("-100", "正在核对确认计划…", message.message_id)
+            assert bot.deleted == [("-100", progress_message_id)]
         else:
             assert "已取消" in bot.edits[-1][0]
+            assert bot.sent == [] and bot.deleted == []
+        original_card_edits = [edit for edit in bot.edits[before_terminal:] if edit[2] == message.message_id]
+        assert original_card_edits == [bot.edits[-1]]
         assert bot.edits[-1][3]["reply_markup"] is None
         assert "继续挑选本批资源" not in bot.edits[-1][0]
         ended = asyncio.run(states.load(owner=owner, session_id=session_id)).metadata["ux_candidate_draft"]
         assert ended["phase"] == "result" and ended["positions"] == [] and ended["plan_id"] == ""
         assert agent_candidates.render(TELEBOT, view, ended)[1] is None
-        assert bot.sent == []
         assert len(model.requests) == (1 if terminal_action == "c" else 0)
         count = len(bot.edits)
+        sent, deleted = list(bot.sent), list(bot.deleted)
         agent_adapter.handle_agent_callback(bot, Call(f"agk:c:{plan}", message), TELEBOT)
         assert len(bot.edits) == count
         assert execute.call_count == (1 if terminal_action == "c" else 0)
         click("b", ended["handle"])
         assert len(bot.edits) == count
+        assert bot.sent == sent and bot.deleted == deleted
         assert draft["phase"] == "result"
 
 
