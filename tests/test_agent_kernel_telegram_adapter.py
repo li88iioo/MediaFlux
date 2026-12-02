@@ -199,8 +199,31 @@ class FakeLifecycle:
             raise self.error
 
 
+def terminal(_runtime, view, *, owner, session_id, delivery_route, progress,
+             candidate=None, extra_text="", body_html=""):
+    body = body_html or (adapter._render_approval_turn(view) if view.approval else adapter._render_turn(view))
+    chunks = list(filter(None, adapter.split_telegram_html(body, limit=adapter._MAX_MESSAGE))) or ["Agent 未返回可显示的回答，请重试。"]
+    markup = adapter._approval_markup(TELEBOT, view.approval, owner=owner, session_id=session_id,
+                                     message_thread_id=delivery_route.get("message_thread_id")) if view.approval else None
+    if candidate:
+        source = dict(view.candidate_view or {})
+        draft = {"handle": candidate["handle"], "positions": source.get("recommended_positions", []),
+                 "target": source.get("target", "guangya"), "expanded": False, "phase": "select"}
+        _body, markup = agent_candidates.render(TELEBOT, source, draft, owner=owner,
+                                               session_id=session_id, message_thread_id=delivery_route.get("message_thread_id"))
+        chunks.append(candidate["html"])
+    elif extra_text:
+        chunks.append(extra_text)
+    delivered = progress.finish_many(chunks, reply_markup=markup, clear_reply_markup=True)
+    return types.SimpleNamespace(accepted=True, delivered=delivered, status="sent" if delivered else "retry_wait")
+
+
 class AgentKernelTelegramAdapterTests(unittest.TestCase):
     def setUp(self):
+        # 本组隔离终态持久交付边界，聚焦事件呈现/入口与进度；真实分段 outbox、
+        # 重启恢复和票据复验由 test_agent_foreground_delivery 覆盖。
+
+        self.enterContext(patch("app.bot.agent_delivery.publish_foreground_turn", side_effect=terminal))
         cadence = patch.object(adapter, "_STREAM_EDIT_INTERVAL_SECONDS", 0.001)
         cadence.start()
         self.addCleanup(cadence.stop)
@@ -743,7 +766,8 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
         markup = bot.edits[-1][3]["reply_markup"]
         self.assertEqual(
             [button.callback_data for button in markup.buttons],
-            ["agk:c:plan_1234567890abcdef", "agk:x:plan_1234567890abcdef", "agk:e:plan_1234567890abcdef"],
+            ["agk:c:plan_1234567890abcdef", "agk:x:plan_1234567890abcdef", "agk:e:plan_1234567890abcdef",
+             "agk:d:plan_1234567890abcdef:0", "agk:r:plan_1234567890abcdef"],
         )
         self.assertIn("等待确认", bot.edits[-1][0])
         self.assertIn("创建 RSS 订阅", bot.edits[-1][0])
@@ -1588,6 +1612,7 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
 
 class TelegramAgentExecutorTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("app.bot.agent_delivery.publish_foreground_turn", side_effect=terminal))
         model_preference = patch(
             "app.modules.telegram_model_preferences.get_telegram_model_preference",
             return_value="",
@@ -1950,7 +1975,8 @@ class TelegramAgentExecutorTests(unittest.TestCase):
                     self.assertEqual(
                         [(button.text, button.callback_data) for button in final_card[3]["reply_markup"].buttons],
                         [("确认执行", f"agk:c:{new_plan}"), ("取消", f"agk:x:{new_plan}"),
-                         ("只解释影响", f"agk:e:{new_plan}")],
+                         ("只解释影响", f"agk:e:{new_plan}"), ("查看完整计划", f"agk:d:{new_plan}:0"),
+                         ("重发确认卡", f"agk:r:{new_plan}")],
                     )
                     self.assertEqual(bot.sent, [])
                     self.assertEqual(bot.replies, [])

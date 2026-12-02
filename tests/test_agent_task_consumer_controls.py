@@ -190,7 +190,7 @@ def test_reused_complete_snapshot_does_not_rewrite_partial_turn():
     builder = TurnViewBuilder()
     builder.apply(event)
     assert builder.build().status == "partial"
-    assert "已声明检查项已核验" in _render_turn(builder.build())
+    assert "检查记录已齐备，完整业务目标仍需核验" in _render_turn(builder.build())
 
 
 def test_metrics_exhaustion_exceptions_close_and_last_terminal():

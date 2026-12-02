@@ -260,6 +260,7 @@ def _build_agent_kernel_runtime(
             # 推理 token 计入输出额度；放宽到既有上限，避免思考挤掉工具调用。
             max_output_tokens=16_000 if settings["reasoning_effort"] else 6_000,
         )
+    from app.bot.agent_delivery import interaction_status
     session = AgentSession(
         model=active_model,
         model_factory=model_factory,
@@ -273,6 +274,7 @@ def _build_agent_kernel_runtime(
         model_selector=select_channel_model,
         stream_display=lambda: config.get_bool("AGENT_STREAM_DISPLAY_ENABLED"),
         user_memory=owner_memory,
+        interaction_status_provider=interaction_status,
     )
     session.continuation_binding = creation_binding
     lifecycle = AgentSessionLifecycle(

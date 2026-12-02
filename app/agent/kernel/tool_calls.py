@@ -150,6 +150,8 @@ class ToolCallContext:
     current_task: dict | None = None
     task_control: Callable[[TaskPatch | None], Awaitable[dict | None]] | None = None
     task_budget: Callable[[], Awaitable[None]] | None = None
+    interaction_status: Callable[[str], Awaitable[dict]] | None = None
+    task_effect_receipt: Callable[[EffectPlan, Mapping[str, Any]], Awaitable[None]] | None = None
     read_execution: tuple[Timeout, ToolPipelineError] | None = None
     active_effect_plan: EffectPlan | None = None
     batch_progress: dict | None = None

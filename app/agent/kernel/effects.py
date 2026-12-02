@@ -653,6 +653,8 @@ class EffectExecutor:
         prepared_value = replace(prepared_value, metadata={
             **prepared_value.metadata,
             "confirmation_input": normalized,
+            "task_identity": ({key: context.current_task[key] for key in ("task_id", "epoch")}
+                              if context.current_task else None),
             "editing": confirmation_editing(tool, normalized),
             "trust_eligible": trust_scope is not None,
             "trust_scope": trust_scope,
@@ -1010,6 +1012,8 @@ class EffectExecutor:
         outcome = replace(outcome, effect_plan=plan)
         await self._commit_updates(context.lease, updates)
         await remember_failure(outcome.public_content)
+        if context.task_effect_receipt is not None:
+            await context.task_effect_receipt(plan, outcome.public_content)
         return PipelineResult(
             tool=tool,
             arguments=dict(plan.arguments),
@@ -1034,6 +1038,11 @@ class EffectExecutor:
         except ToolPipelineError as exc:
             exc.mark_execution_started(False)
             raise
+        # Invalidate old READ materials before the admitted handler can change
+        # anything, including cancellation/unknown outcomes without a receipt.
+        if context.task_effect_receipt is not None:
+            await context.task_effect_receipt(plan, {"ok": False, "status": "execution_started",
+                "summary": "冻结计划开始执行", "data": {"execution_started": True}})
         try:
             # WRITE/DANGER 的处理函数已由 KernelToolSpec 校验。
             assert tool.execute_confirmed is not None

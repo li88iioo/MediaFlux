@@ -28,16 +28,30 @@
 | SDK 方法 | 边界 |
 |---|---|
 | `session.task()` | 只读当前验收任务及真实证据；没有任务返回 `empty`。 |
-| `session.start_task(root_goal, constraints, obligations, *, source)` | `source` 必须是已接纳用户完整原文；义务包含 `id/description/required=true/acceptance`，不预猜工具名、不授业务写权。 |
+| `session.start_task(root_goal, constraints, obligations, *, source)` | `source` 必须是已接纳用户完整原文；义务包含 `id/description/required=true/acceptance`。严格验收需依据真实 SDK 方法、对象范围和预期结果声明类型化条件，不授业务写权。 |
 | `session.revise_task(root_goal, constraints, obligations, *, source)` | 按当前用户原文修订；保留任务 ID、推进 epoch、使旧证据失效，累计预算不重置。 |
-| `session.checkpoint_task(evidence_ids, blockers, *, read_evidence=None)` | 只关联本任务、本 epoch 已登记的真实成功 READ 证据；`read_evidence` 为义务 ID 到证据 ID 的映射，不能用笔记或 `result_handle` 代替。 |
+| `session.checkpoint_task(evidence_ids, blockers, *, read_evidence=None)` | 只关联本任务、本 epoch 已登记的宿主证据；`read_evidence` 为义务 ID 到读取或冻结执行回执 ID 的映射。方法、参数与结果必须满足声明条件，笔记、模型自述或 `result_handle` 不能代替核验。 |
 | `session.cancel_task(source)` | 取消持久验收跟踪；不取消确认卡、不停止后台业务、不撤销已执行操作。 |
+| `session.task_stage(stage_id, *, stages=None, cursor=None)` | 保存原任务的当前阶段及有界游标。首次阶段定义引用已有检查项，最多 8 阶段；游标最多 1 KiB，只是处理进度，不是完成证据。更换阶段集合需修订任务范围。 |
+| `session.remember_material(key, evidence_id, *, stage_id="")` | 将完整、未过期的宿主读取证据关联到已有结果快照，最多 12 项材料。`session.task()` 核对引用可用性，之后用 `session.result(handle)` 读取；不接受任意文件路径或模型摘要冒充资料。 |
 | `session.pending_plan(operation="inspect")` | `inspect/cancel` 查看或取消当前未执行确认卡；不接受模型指定 owner、plan_id 或确认指令。 |
 | `session.batch(steps)` | 将已声明可组合的写方法 `method/arguments` 冻结为一张确认卡，沿原逐项额度、快照和确认执行器；失败或 unknown 停止后项，不回滚或重放。 |
 | `skills.list()` / `skills.get(name)` | 读取当前身份的长期技能；正文按需获取，不改变业务权限。 |
 | `skills.save(...)` / `skills.restore(...)` | 保存或恢复身份隔离的技能版本；更新需提供版本号，属于工作区本地资料写入，不授予远端写权。 |
 
 `session.batch` 是业务确认写入口；任务方法仅更新会话验收状态。普通生产模型不再获得 `agent.task`。默认模型轮次与工具总次数均无额外次数上限，仍受 `SessionLimits` 的累计估算 Token、活跃时间、写调用限制及业务限流约束；具体预算见 [架构与使用实战](08_Agent架构与使用实战.md#32-一轮请求如何运行)。
+
+任务 `acceptance` 支持以下验收范围：
+
+| `kind` | 必要内容与实际证明 |
+|---|---|
+| `scoped_read` | `method`、`arguments` 和 `expected`。宿主匹配规范化后的实际查询；`expected` 用 JSON Pointer 的 `path` 配合标量 `equals` 或集合 `count` 校验返回值，最多 16 条。 |
+| `file_manifest` | `cloud.list` 或 `cloud.info` 的方法和参数，以及 `files`、`exact`。逐个核对真实 `file_id/name` 和 `parent_id` 或 `path`；拒绝不完整、截断、后续还有页、重复 ID 或错误位置的结果。单条件最多 100 个文件；较大范围应拆成明确覆盖的条件。 |
+| `effect_completed` | 真实写方法与完整 `arguments`。只接受该任务 epoch 中原冻结计划的成功终态，受理或排队不算完成；声明此项不会创建计划或授权执行。 |
+| `observed_component` | 指定受支持的配置组件，沿既有宿主配置检查器验收。 |
+| `observed_read` | 兼容旧任务的读取回执。自由文本 `criterion` 不会被解释为业务验证器，完成后仍是 `receipt_only`，不能证明改名、移动或入库已完成。 |
+
+任务 `status=complete` 表示已声明检查项齐备。只有宿主明确投影 `verification_scope=scoped_contracts` 且 `goal_verified=true` 时，界面才显示“已核验约定结果”；它只覆盖已列入的条件。实际效果仍应以冻结执行回执及必要的文件回读为准。
 
 | SDK 方法 | 用途 |
 |---|---|

@@ -167,6 +167,20 @@
         return task.status;
     }
 
+    function taskVerificationView(task, status) {
+        const scoped = task?.verification_scope === 'scoped_contracts';
+        const verified = status === 'complete' && scoped && task?.goal_verified === true;
+        return {
+            scope: verified ? 'verified' : scoped ? 'scoped_contracts' : 'receipt_only',
+            completeLabel: verified ? '已核验约定结果' : '检查记录已齐备',
+            detail: verified
+                ? '已按记录的对象、查询范围和预期结果完成核验；未列入检查项的后续操作仍需另行核对。'
+                : scoped
+                    ? '按记录的对象、查询范围和预期结果核验；尚未取得全部结果证明。'
+                    : '这些检查项只记录已取得的读取回执；完整业务目标仍需核验。',
+        };
+    }
+
     function clearTaskSnapshot() {
         document.getElementById('agentTaskSnapshot')?.remove();
     }
@@ -187,8 +201,9 @@
             clearTaskSnapshot();
             return;
         }
+        const verification = taskVerificationView(task, status);
         const labels = {
-            complete: '已核验全部检查项', partial: `${task?.remaining_obligation_ids?.length} 项待核验`,
+            complete: verification.completeLabel, partial: `${task?.remaining_obligation_ids?.length} 项待核验`,
             blocked: '任务有阻塞', cancelled: '任务已取消', unknown: '任务进度待核对',
         };
         let panel = document.getElementById('agentTaskSnapshot');
@@ -201,6 +216,7 @@
         if (panel.dataset.taskId !== taskId) panel.open = false;
         panel.dataset.taskId = taskId;
         panel.dataset.taskStatus = status;
+        panel.dataset.verificationScope = status === 'unknown' ? 'unknown' : verification.scope;
         panel.firstElementChild.textContent = labels[status];
         const details = panel.lastElementChild;
         const scrollTop = details.scrollTop;
@@ -208,7 +224,7 @@
             details.replaceChildren(element('p', '', '暂时无法读取任务进度，请核对会话记录后再继续。'));
         } else {
             details.replaceChildren(element('p', '', `目标：${clipText(task.root_goal, 240)}`));
-            details.append(element('p', 'text-muted', '仅反映本会话记录的检查项，不代表其他后续操作已完成。'));
+            details.append(element('p', 'text-muted', verification.detail));
             const remaining = new Set(task.remaining_obligation_ids);
             const descriptions = task.obligations.filter(item => remaining.has(item.id));
             descriptions.slice(0, 4).forEach(item => details.append(element('p', '', `待核验：${clipText(item.description, 240)}`)));
@@ -2722,6 +2738,8 @@
         sendButton?.setAttribute('aria-busy', String(busy));
         syncSend();
         syncCandidateButtons();
+        if (busy) clearTaskRecovery();
+        else void loadTaskRecovery();
     }
 
     function updatePendingSessionEffects(payload) {
@@ -2785,6 +2803,130 @@
                     ...(receiptIds.length ? {download_request_ids: receiptIds} : {})})}),
             signal,
         });
+    }
+
+    let taskRecoveryBar = null;
+    let taskRecoveryLoad = 0;
+
+    function clearTaskRecovery() {
+        ++taskRecoveryLoad;
+        taskRecoveryBar?.remove();
+        taskRecoveryBar = null;
+    }
+
+    async function loadTaskRecovery() {
+        if (viewingChannel || busy || initialRestore) return;
+        const owner = {sessionId, sessionGeneration: sessionLoadGeneration};
+        const revision = ++taskRecoveryLoad;
+        try {
+            const payload = await fetchJSON(`/api/agent/sessions/${encodeURIComponent(owner.sessionId)}/task-recovery`, {cache: 'no-store'});
+            if (revision !== taskRecoveryLoad || !isCurrentSessionOwner(owner) || viewingChannel || busy) return;
+            renderTaskRecovery(payload.task_recovery, owner);
+        } catch (_) {
+            if (revision === taskRecoveryLoad && isCurrentSessionOwner(owner)) clearTaskRecovery();
+        }
+    }
+
+    function renderTaskRecovery(task, owner) {
+        taskRecoveryBar?.remove();
+        taskRecoveryBar = null;
+        if (!task?.task_id || (!task.can_resume && !task.budget_exhausted) || viewingChannel
+            || ['complete', 'completed', 'cancelled'].includes(task.status)) return;
+        const bar = document.createElement('div');
+        bar.className = 'agent-task-recovery';
+        bar.setAttribute('role', 'status');
+        const description = document.createElement('p');
+        const grant = Boolean(task.budget_exhausted);
+        const allowed = grant ? Boolean(task.grant?.available) : Boolean(task.can_resume);
+        description.textContent = task.reason === 'confirmation_pending'
+            ? '已有冻结计划等待确认，请先查看当前确认卡或取消计划。'
+            : task.grant?.blocked_reason === 'configured_limit_below_spent'
+                ? '宿主已收紧任务限额，追加一轮仍不足以继续；本次未消耗追加次数。请调整预算设置或缩小剩余任务范围。'
+            : allowed
+            ? (grant ? '当前任务预算已用完。可明确追加一轮受限预算，从已保存进度继续。' : '任务已保存进度，可继续处理尚未完成的部分。')
+            : '当前任务预算已用完，不能再次追加。请查看已完成结果并缩小剩余任务范围。';
+        if (allowed && grant) {
+            const increment = task.grant?.increment || {};
+            const additions = [['model', '模型轮次'], ['tool', '工具调用'], ['token', '估算 Token 额度'], ['active', '活跃执行秒']]
+                .filter(([key]) => Number.isFinite(increment[key])).map(([key, label]) => `${label} ${increment[key]}`);
+            if (additions.length) description.textContent += ` 本次追加上限：${additions.join('，')}。`;
+        }
+        const budget = task.budget || {};
+        const usage = [['model', '模型轮次'], ['tool', '工具调用'], ['token', '估算 Token 额度'], ['active', '活跃执行秒']]
+            .filter(([key]) => Number.isFinite(budget.used?.[key]) && Number.isFinite(budget.limit?.[key]))
+            .map(([key, label]) => `${label} ${Math.round(budget.used[key])}/${budget.limit[key]}`);
+        if (usage.length) description.textContent += ` 已用/上限：${usage.join('，')}。`;
+        if (Number.isFinite(budget.limit?.token) || Number.isFinite(task.grant?.increment?.token)) {
+            description.textContent += ' Token 是任务预算的估算额度，不代表实际计费用量。';
+        }
+        bar.append(description);
+        if (allowed) {
+            const resume = document.createElement('button');
+            resume.type = 'button';
+            resume.className = 'agent-retry-immediate';
+            resume.textContent = grant ? `追加一轮预算并继续（剩余 ${task.grant.remaining_grants} 次）` : '从已保存进度继续';
+            resume.addEventListener('click', () => {
+                if (isCurrentSessionOwner(owner) && !viewingChannel) void resumeSavedTask(task, grant);
+            });
+            bar.append(resume);
+        }
+        const refresh = document.createElement('button');
+        refresh.type = 'button';
+        refresh.className = 'agent-retry-draft';
+        refresh.textContent = '刷新任务状态';
+        refresh.addEventListener('click', () => { void loadTaskRecovery(); });
+        bar.append(refresh);
+        composer?.before(bar);
+        taskRecoveryBar = bar;
+    }
+
+    async function resumeSavedTask(task, grant) {
+        if (!canSendQuery()) return;
+        clearReceiptObserverForNewRequest();
+        clearTaskRecovery();
+        ++sessionLoadGeneration;
+        appendUser(grant ? '追加一轮预算并继续已保存任务' : '从已保存进度继续', {at: Math.floor(Date.now() / 1000)});
+        const turn = createAssistantTurn();
+        turn.boundSelection = true;
+        const active = {
+            controller: new AbortController(), requestId: createId('resume'), turn, sessionId,
+            sessionGeneration: sessionLoadGeneration, kind: 'resume', turnId: '',
+            pollTimer: null, observerController: null, observing: false, protected: false, cancelAccepted: false,
+        };
+        activeRequest = active;
+        setBusy(true);
+        announce(responseStatus, '正在核对已保存任务及本次明确授权');
+        try {
+            const response = await fetch('/api/agent/tasks/resume', {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, signal: active.controller.signal,
+                body: JSON.stringify({session_id: active.sessionId, request_id: active.requestId,
+                    task_id: task.task_id, epoch: task.epoch, revision: task.revision, grant, stream: true}),
+            });
+            if (!isCurrentActiveRequest(active)) return;
+            const terminal = await readEventStream(response, event => {
+                if (!isCurrentActiveRequest(active) || (event.request_id && String(event.request_id) !== active.requestId)) return;
+                active.turnId = active.turnId || String(event.turn_id || '');
+                applyEvent(turn, event);
+            });
+            if (!isCurrentActiveRequest(active)) return;
+            if (!terminal) { startActiveObservation(active); return; }
+            await reconcilePendingApprovals(active);
+            if (!isCurrentActiveRequest(active)) return;
+            startReceiptObservation(active);
+            announce(responseStatus, turnNotice(turn.failed ? 'failed' : terminal.payload?.status));
+        } catch (error) {
+            if (!isCurrentActiveRequest(active)) return;
+            if (Number.isInteger(error?.httpStatus) && error.httpStatus >= 400 && error.httpStatus < 500) {
+                finalizeError(turn, error.message || '任务状态已变化，请刷新后核对。');
+            } else startActiveObservation(active);
+        } finally {
+            if (activeRequest === active && !active.observing) {
+                activeRequest = null;
+                clearActiveObservation(active);
+                setBusy(false);
+                refreshSessions({quiet: true});
+            }
+        }
     }
 
     async function sendQuery(text, actionKey = '') {
@@ -3342,6 +3484,7 @@
     function renderSessionSnapshot(payload, {active = null, terminalTurn = null, preserveScroll = false} = {}) {
         renderScopedTrust(payload.scoped_trust);
         renderTaskSnapshot(payload.task);
+        void loadTaskRecovery();
         const previousFollow = followOutput;
         const previousScrollTop = transcript?.scrollTop || 0;
         const focusedDraft = preserveScroll
@@ -3467,6 +3610,7 @@
         saveDraft();
         setReply('');
         clearTaskSnapshot();
+        clearTaskRecovery();
         invalidateActiveRequest();
         clearDownloadCards();
         pendingSessionEffects = false;
@@ -3697,6 +3841,7 @@
 
     function setChannelMode(key) {
         viewingChannel = key;
+        if (key) clearTaskRecovery();
         consoleNode?.classList.toggle('is-channel', Boolean(key));
         if (composer) composer.hidden = Boolean(key);
         if (channelNotice) channelNotice.hidden = !key;
@@ -4076,6 +4221,7 @@
         consoleNode?.setAttribute('aria-busy', 'false');
         hideRestoreNotice();
         syncSend();
+        void loadTaskRecovery();
     }
 
     async function restoreInitialSession() {

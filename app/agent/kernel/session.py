@@ -147,6 +147,7 @@ class AgentSession:
         stream_display: Callable[[], bool] | None = None,
         user_memory: Callable[[str], str] | None = None,
         model_factory: Callable[[], ModelAdapter] | None = None,
+        interaction_status_provider: Callable[..., Mapping[str, Any]] | None = None,
     ) -> None:
         if pipeline.catalog is not catalog:
             raise ValueError("AgentSession and ToolPipeline must share one catalog")
@@ -171,6 +172,7 @@ class AgentSession:
         self.stream_display = stream_display
         # 按身份返回用户经确认保存的长期记忆文本；内核只做数据框，不解释其领域含义。
         self.user_memory = user_memory
+        self.interaction_status_provider = interaction_status_provider
         self.turn_admission = turn_admission or AllowAllTurnAdmission()
         self.model_selector = model_selector
         self.continuation_binding = None
@@ -206,6 +208,71 @@ class AgentSession:
         async with aclosing(self._run_background(
             lambda queue: AgentTurn(self, agent_input, queue).run(),
             cancel_on_consumer_close=agent_input.channel != "web",
+        )) as events:
+            async for event in events:
+                yield event
+
+    async def task_recovery(self, *, owner: str, session_id: str) -> dict:
+        """Read-only authenticated host view; no model initialization or calls."""
+        from .task_recovery import recovery_view
+        state = await self.state_store.load(owner=owner, session_id=session_id)
+        view = recovery_view(state, self.state_store._clock(), self.limits.budget())
+        if state.metadata.get("task"):
+            from .task_state import task_projection
+            from .task_workflow import material_availability
+            availability = await material_availability(state.metadata["task"], self.pipeline.reference_store,
+                owner=owner, session_id=session_id)
+            view["task"] = task_projection(state.metadata["task"], material_availability=availability)
+        return view
+
+    async def interaction_status(self, *, owner: str, session_id: str, channel: str,
+                                 delivery_route: Mapping[str, Any] | None = None, plan_id: str = "") -> dict:
+        """Only allowlisted host facts enter model context; no route or identity."""
+        result: dict[str, Any] = {"channel": channel,
+            "capabilities": {}, "delivery": {"state": "unknown", "parts_total": 0, "parts_delivered": 0},
+            "recovery": {"budget_grant_requires_explicit_user_action": True}}
+        provider = self.interaction_status_provider
+        if provider is None:
+            return result
+        try:
+            raw = await asyncio.to_thread(provider, owner=owner, session_id=session_id, channel=channel,
+                                          delivery_route=delivery_route, plan_id=plan_id)
+            if not isinstance(raw, Mapping):
+                return result
+            capabilities = raw.get("capabilities")
+            if isinstance(capabilities, Mapping):
+                result["capabilities"] = {key: value for key, value in capabilities.items() if key in {
+                    "plan_inspect", "plan_republish", "plan_details", "explicit_confirmation", "web_mirror_read_only"
+                } and type(value) is bool}
+            delivery = raw.get("delivery")
+            if isinstance(delivery, Mapping) and delivery.get("state") in {
+                "unpublished", "queued", "sending", "delivered", "retry_wait", "outcome_unknown", "failed", "suppressed", "unknown"
+            }:
+                result["delivery"]["state"] = delivery["state"]
+                for key in ("parts_total", "parts_delivered"):
+                    if type(delivery.get(key)) is int and 0 <= delivery[key] <= 100_000:
+                        result["delivery"][key] = delivery[key]
+            recovery = raw.get("recovery")
+            if isinstance(recovery, Mapping):
+                for key, value in (("plan_command", "/agent_plan"), ("task_command", "/agent_task")):
+                    if recovery.get(key) == value:
+                        result["recovery"][key] = value
+        except Exception as exc:
+            logger.info("Agent interaction status unavailable type=%s", type(exc).__name__)
+        return result
+
+    async def resume_task(self, *, owner: str, session_id: str, task_id: str, epoch: int,
+                          revision: int, grant: bool = False, request_id: str,
+                          channel: str = "api", delivery_route: Mapping[str, Any] | None = None) -> AsyncGenerator[AgentEvent, None]:
+        """Host-only explicit user action. Not exported through session SDK."""
+        from .task_recovery import TaskResumeRequest
+        request = TaskResumeRequest(task_id, epoch, revision, grant, request_id, channel)
+        agent_input = AgentInput(message="追加一份额度并继续原任务" if grant else "继续原任务",
+            owner=owner, session_id=session_id, request_id=request_id, channel=channel,
+            delivery_route=delivery_route or {})
+        async with aclosing(self._run_background(
+            lambda queue: AgentTurn(self, agent_input, queue, task_resume=request).run(),
+            cancel_on_consumer_close=channel != "web",
         )) as events:
             async for event in events:
                 yield event

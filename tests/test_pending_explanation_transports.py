@@ -321,11 +321,14 @@ def test_telegram_actual_callback_preserves_card(agent_llm_enabled, monkeypatch,
         )
         monkeypatch.setattr(agent_adapter, "is_agent_enabled", lambda: True)
         bot = Mock()
+        bot.send_message.return_value = SimpleNamespace(message_id=701)
+        monkeypatch.setattr("app.notifier.get_bot", lambda: bot)
+        monkeypatch.setattr("app.modules.telegram_notification_center.wake_telegram_notification_dispatcher", lambda: False)
         markup = agent_adapter._approval_markup(
             TELEBOT, approval, owner=owner, session_id=session_id, message_thread_id=7
         )
         callbacks = [button.callback_data for button in markup.buttons]
-        assert len(callbacks) == 3
+        assert len(callbacks) == 5
         message = SimpleNamespace(
             chat=SimpleNamespace(id=123),
             message_id=7,
@@ -344,8 +347,8 @@ def test_telegram_actual_callback_preserves_card(agent_llm_enabled, monkeypatch,
             runtime.now = frozen.expires_at + 1
         agent_adapter.handle_agent_callback(bot, call)
         bot.send_message.assert_called_once()
-        chat, reply = bot.send_message.call_args.args
-        assert chat == 123 and bot.send_message.call_args.kwargs["message_thread_id"] == 7
+        reply = bot.send_message.call_args.kwargs["text"]
+        assert str(bot.send_message.call_args.kwargs["chat_id"]) == "123" and bot.send_message.call_args.kwargs["message_thread_id"] == 7
         assert (
             not bot.edit_message_text.called
             and not bot.edit_message_reply_markup.called

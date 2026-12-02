@@ -14,7 +14,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from contextvars import ContextVar, copy_context
@@ -29,6 +29,7 @@ from app.agent.feature_gate import (
 from app.agent.kernel.adapters import ApprovalView, TurnView
 from app.agent.kernel.bootstrap import get_agent_kernel_runtime
 from app.agent.kernel.events import AgentEvent, AgentEventType
+from app.agent.kernel.references import ReferenceError
 from app.agent.kernel.state_types import (
     CancellationToken,
     SelectionInvalidError,
@@ -69,8 +70,8 @@ _MAX_MESSAGE = 3900
 _QUERY_LIMIT_PER_MINUTE = 12
 _CALLBACK_LIMIT_PER_MINUTE = 40
 _CALLBACK_RE = re.compile(
-    r"^agk:(?P<action>[cxe]):(?:(?P<route>[A-Za-z0-9_-]{8,16}):)?"
-    r"(?P<plan>[A-Za-z0-9_-]{16,96})$"
+    r"^agk:(?P<action>[cxerd]):(?:(?P<route>[A-Za-z0-9_-]{8,16}):)?"
+    r"(?P<plan>[A-Za-z0-9_-]{16,96})(?::(?P<page>[0-9]{1,5}))?$"
 )
 _PATROL_PROMPTS = {
     "agp:summary": "查看最近一次全库缺集巡检的完整结果。",
@@ -338,6 +339,8 @@ def _preview_lines(
     *,
     tool_calls: tuple[str, ...] | list[str] = (),
 ) -> list[str]:
+    from app.bot.agent_delivery import compact_path, expiry_label, operation_lines
+
     preview = dict(approval.preview)
     result = dict(approval.result)
     confirmation = dict(approval.confirmation)
@@ -349,6 +352,7 @@ def _preview_lines(
         or "系统已完成写入前检查。"
     )
     lines = ["⚠️ <b>等待确认</b>", f"<b>{html.escape(action)}</b>", html.escape(summary)]
+    lines.append("<b>有效期至</b>：" + html.escape(expiry_label(approval.expires_at)))
     data = preview.get("data")
     if isinstance(data, dict):
         if approval.tool_name in {"subscriptions.create", "subscriptions.update", "subscriptions.delete"}:
@@ -358,22 +362,32 @@ def _preview_lines(
         if target_label:
             lines.append(f"<b>目标</b>：{html.escape(target_label)}")
         for folder in data.get("receiving_folders", [])[:3]:
-            lines.append(f"<b>接收目录</b>：{html.escape(_safe_text(folder, limit=240))}")
+            lines.append(f"<b>接收目录</b>：{html.escape(compact_path(folder, limit=240))}")
         count = data.get("count")
         if type(count) is int:
             lines.append(f"<b>对象</b>：{count} 项")
         resources = data.get("resources")
-        if isinstance(resources, list) and resources:
+        operations = data.get("operations")
+        if isinstance(operations, list) and operations:
+            if type(count) is not int:
+                lines.append(f"<b>对象</b>：{len(operations)} 项")
+            lines.append("\n<b>将处理</b>")
+            for item in operations[:5]:
+                if isinstance(item, Mapping):
+                    lines.append("• " + "\n".join(operation_lines(item, compact=True)))
+            if len(operations) > 5:
+                lines.append(f"• 另有 {len(operations) - 5} 项，可点“查看完整计划”逐页查看")
+        elif isinstance(resources, list) and resources:
             lines.append("\n<b>将处理</b>")
             for item in resources[:5]:
                 if not isinstance(item, dict):
                     continue
-                title = _safe_text(item.get("title"), limit=180) or "未命名资源"
+                title = compact_path(item.get("title"), limit=240) or "未命名资源"
                 site = _safe_text(item.get("site_name"), limit=60)
                 suffix = f" · {site}" if site else ""
                 lines.append(f"• {html.escape(title + suffix)}")
             if len(resources) > 5:
-                lines.append(f"• 另有 {len(resources) - 5} 项")
+                lines.append(f"• 另有 {len(resources) - 5} 项，可点“查看完整计划”逐页查看")
         effects = data.get("effects")
         if isinstance(effects, list) and effects:
             lines.append("\n<b>执行内容</b>")
@@ -399,7 +413,12 @@ def _task_summary(task: Any) -> str:
     if status == "untracked":
         return ""
     labels = {
-        "complete": "已声明检查项已核验",
+        "complete": (
+            "已核验约定结果"
+            if isinstance(task, Mapping) and task.get("goal_verified") is True
+            and task.get("verification_scope") == "scoped_contracts"
+            else "检查记录已齐备，完整业务目标仍需核验"
+        ),
         "partial": "已声明检查项尚未全部核验",
         "blocked": "存在阻塞",
         "cancelled": "会话声明任务已取消",
@@ -665,6 +684,12 @@ def _approval_markup(
         telebot_module.types.InlineKeyboardButton(
             "只解释影响", callback_data=callback_prefix.format(action="e") + approval.plan_id
         ),
+        telebot_module.types.InlineKeyboardButton(
+            "查看完整计划", callback_data=callback_prefix.format(action="d") + approval.plan_id + ":0"
+        ),
+        telebot_module.types.InlineKeyboardButton(
+            "重发确认卡", callback_data=callback_prefix.format(action="r") + approval.plan_id
+        ),
     )
     return markup
 
@@ -702,10 +727,16 @@ def prepare_agent_continuation_delivery(
         raise TransportInputError("后台 Telegram 结果不是可交付终态")
     body = _render_approval_turn(turn) if turn.approval else _render_turn(turn)
     # 预留失效计划的事实提示空间；确认按钮只放在最后一段。
-    chunks = split_telegram_html(body, limit=_MAX_MESSAGE - 200 if turn.approval else _MAX_MESSAGE)
+    task_controls = bool(turn.task and turn.status in {"partial", "waiting", "failed"})
+    chunks = split_telegram_html(body, limit=_MAX_MESSAGE - 300 if turn.approval or task_controls else _MAX_MESSAGE)
     parts: list[dict[str, Any]] = [{"html": chunk} for chunk in (chunks or ["本轮处理已结束。"])]
     if turn.approval:
+        for part in parts:
+            part["plan_id"] = turn.approval.plan_id
         parts[-1]["approval"] = turn.approval.to_dict()
+    elif task_controls:
+        parts[-1]["task_controls"] = True
+        parts[-1]["task_identity"] = {key: turn.task.get(key) for key in ("task_id", "epoch", "revision")} if turn.task else {}
     return json.loads(json.dumps({
         "version": 1, "owner": owner, "session_id": session_id,
         "delivery_id": delivery_id, "lifecycle_id": lifecycle_id, "delivery_route": route, "parts": parts,
@@ -718,19 +749,22 @@ async def publish_agent_continuation_delivery(
     """所有分段已持久入既有 outbox 才 accepted；不把入队当成实际送达。"""
     from app.modules.telegram_notification_center import (
         NotificationPublishResult,
-        publish_agent_continuation_parts,
     )
+    from app.bot.agent_delivery import publish_saved_continuation
 
     try:
-        return await asyncio.to_thread(publish_agent_continuation_parts, payload)
+        return await asyncio.to_thread(publish_saved_continuation, payload)
     except Exception as exc:  # noqa: BLE001 - 核心保留 pending，以同一 identity 重试
         logger.warning("Telegram Agent 结果入队失败 type=%s", type(exc).__name__)
         return NotificationPublishResult(False, status="persist_failed")
 
 
-def _send_agent_continuation_part(payload: Mapping[str, Any]) -> TelegramSendResult:
+def _send_agent_continuation_part(
+    payload: Mapping[str, Any], *, message_id: int = 0,
+    reject_message: Callable[[], bool] | None = None,
+) -> TelegramSendResult:
     """outbox 使用原生 Bot 回执与按钮协议；不运行模型、不改变 Agent 状态。"""
-    from app.notifier import TelegramSendResult, call_telegram_delivery, get_bot
+    from app.notifier import TelegramSendResult, call_telegram_delivery, get_bot, telegram_edit_fallback_allowed
 
     if payload.get("version") != 1 or any(
         not isinstance(payload.get(key), str) or not payload[key].strip()
@@ -751,23 +785,84 @@ def _send_agent_continuation_part(payload: Mapping[str, Any]) -> TelegramSendRes
         return TelegramSendResult(False, error="TelegramUnavailable", status_code=503)
     body = str(payload["html"])
     markup = None
-    if payload.get("approval"):
-        approval = _approval_from_delivery(payload["approval"])
+    if payload.get("approval") or payload.get("plan_id"):
+        approval = _approval_from_delivery(payload["approval"]) if payload.get("approval") else None
+        plan_id = approval.plan_id if approval else payload["plan_id"]
         try:
             runtime = get_agent_kernel_runtime()
             plan = asyncio.run(runtime.session.pipeline.get_pending_plan(owner=owner, session_id=session_id))
-            if plan is not None and plan.plan_id == approval.plan_id:
+            if plan is not None and plan.plan_id == plan_id:
                 import telebot
+                from app.repositories.telegram_notifications import original_agent_plan_route
 
-                markup = _approval_markup(
-                    telebot, approval, owner=owner, session_id=session_id,
-                    message_thread_id=route.get("message_thread_id"), bind_session=True,
+                original_route = original_agent_plan_route(
+                    owner=owner, session_id=session_id, lifecycle_id=payload["lifecycle_id"], plan_id=plan_id,
                 )
+                if original_route and original_route != route:
+                    return TelegramSendResult(False, error="AgentPlanThreadChanged", status_code=403)
+
+                if approval is not None:
+                    markup = _approval_markup(
+                        telebot, approval, owner=owner, session_id=session_id,
+                        message_thread_id=route.get("message_thread_id"), bind_session=True,
+                    )
+                    if "detail_page" in payload:
+                        from app.bot.agent_delivery import plan_detail_pages
+                        from app.modules.telegram_topic_routing import create_session_callback_route
+
+                        page = int(payload["detail_page"])
+                        pages = plan_detail_pages(approval)
+                        token = create_session_callback_route(owner, session_id, route.get("message_thread_id"))
+                        for label, position in (("上一页", page - 1), ("下一页", page + 1)):
+                            if 0 <= position < len(pages):
+                                markup.add(telebot.types.InlineKeyboardButton(
+                                    label, callback_data=f"agk:d:{token}:{plan_id}:{position}",
+                                ))
             else:
                 body = body.replace("⚠️ <b>等待确认</b>", "<b>原计划事实（已失效）</b>", 1)
-                body += "\n\n<i>该确认计划已失效或已被处理；以上仅为事实记录，没有执行新操作。</i>"
+                body = body.replace("确认后才会执行；取消不会写入任何变更。", "原计划仅供回看，不能继续确认。")
+                body += "\n\n<i>原计划已过期、被替代或已处理；以上仅为事实记录，不代表执行结果。没有执行新操作，请用 /agent_plan 查看当前计划。</i>"
         except Exception as exc:  # 计划读取与按钮路由写入都在请求 Telegram 之前。
             return TelegramSendResult(False, error=f"AgentPlanUnavailable:{type(exc).__name__}", status_code=503)
+    elif payload.get("candidate_handle"):
+        try:
+            import telebot
+            from app.bot.agent_candidates import load_draft, render
+            runtime = get_agent_kernel_runtime()
+            candidate_view, draft = asyncio.run(load_draft(
+                runtime, owner=owner, session_id=session_id,
+                handle=str(payload["candidate_handle"]), message_id=message_id,
+            ))
+            body, markup = render(telebot, candidate_view, draft, owner=owner, session_id=session_id,
+                                  message_thread_id=route.get("message_thread_id"))
+        except (SelectionInvalidError, ReferenceError):
+            body += "\n\n候选已过期或已更新，请重新搜索后选择。"
+        except Exception as exc:
+            return TelegramSendResult(False, error=f"AgentCandidateUnavailable:{type(exc).__name__}", status_code=503)
+    elif payload.get("task_controls"):
+        try:
+            import telebot
+            from app.bot.agent_recovery import task_markup
+
+            runtime = get_agent_kernel_runtime()
+            task = asyncio.run(runtime.session.task_recovery(owner=owner, session_id=session_id))
+            if payload.get("task_identity") == {key: task.get(key) for key in ("task_id", "epoch", "revision")}:
+                markup = asyncio.run(task_markup(runtime, telebot, owner=owner, session_id=session_id, route=route, task=task))
+            else:
+                body += "\n\n任务或检查点已经变化，这份旧回执不提供续行授权。"
+            body += "\n\n/agent_task 查看已保存进度与预算；/agent_plan 查看当前冻结计划。"
+        except Exception as exc:
+            logger.info("Telegram Agent 恢复入口暂不可用 type=%s", type(exc).__name__)
+            body += "\n\n请用 /agent_task 查看最新任务状态。"
+    if message_id > 0:
+        result, _ = call_telegram_delivery(
+            lambda: bot.edit_message_text(body, route["chat_id"], message_id, parse_mode="HTML", reply_markup=markup),
+            message_id=message_id, edit=True,
+        )
+        if result.ok or not telegram_edit_fallback_allowed(result):
+            return result
+        if reject_message is None or not reject_message():
+            return TelegramSendResult(False, error="NotificationLeaseLost", status_code=503)
     result, _ = call_telegram_delivery(
         lambda: bot.send_message(text=body, parse_mode="HTML", reply_markup=markup, **route)
     )
@@ -877,29 +972,32 @@ def _execute_query(
                 cancellation=AGENT_CANCELLATION.get(),
             )
         ))
-        body = _render_approval_turn(view) if view.approval else _render_turn(view)
-        chunks = list(filter(None, split_telegram_html(body, limit=_MAX_MESSAGE))) or ["Agent 未返回可显示的回答，请重试。"]
-        markup = None
+        from app.bot.agent_delivery import publish_foreground_turn
+
+        candidate = None
+        extra_text = ""
         candidates = dict(view.candidate_view or {})
-        if view.approval:
-            markup = _approval_markup(
-                telebot_module, view.approval, owner=owner, session_id=session_id, message_thread_id=thread_id,
-            )
-        elif view.status in {"success", "partial"} and candidates.get("items") and (
+        if not view.approval and view.status in {"success", "partial"} and candidates.get("items") and (
             candidates.get("recommended_positions") or candidates.get("explicit_selection") is True
         ):
             from app.bot.agent_candidates import render, start_draft
 
             try:
                 draft = asyncio.run(start_draft(runtime, owner=owner, session_id=session_id, view=candidates))
-                card, markup = render(
+                card, _markup = render(
                     telebot_module, candidates, draft, owner=owner, session_id=session_id, message_thread_id=thread_id,
                 )
+                candidate = {"html": card, "handle": draft["handle"]}
             except Exception as exc:  # 候选卡独立于已完成的查询，正文仍须送达。
                 logger.warning("Telegram Agent 候选卡不可用 type=%s", type(exc).__name__)
-                card = "候选按钮暂不可用，请重新搜索后选择。"
-            chunks.append(card)
-        progress.finish_many(chunks, reply_markup=markup)
+                extra_text = "候选按钮暂不可用，请重新搜索后选择。"
+        published = publish_foreground_turn(
+            runtime, view, owner=owner, session_id=session_id,
+            delivery_route=_delivery_route(source, owner=owner), progress=progress,
+            candidate=candidate, extra_text=extra_text,
+        )
+        if not published.accepted:
+            progress.finish("本轮结果已形成，但 Telegram 交付登记失败。请用 /agent_plan 查看现有计划，或 /agent_task 查看任务；没有因此重新执行操作。")
         return view
     except Exception:
         with suppress(Exception):
@@ -983,8 +1081,16 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
     from app.modules.telegram_topic_routing import resolve_session_callback_route
 
     data = str(getattr(call, "data", "") or "")
+    if data.startswith("agk:t:"):
+        from app.bot.agent_recovery import handle_task_callback
+
+        handle_task_callback(bot, call, telebot_module, owner=owner, message_thread_id=message_thread_id)
+        return
     candidate = data.startswith("agk:s:")
     match = (candidate_pattern if candidate else _CALLBACK_RE).fullmatch(data)
+    if match is not None and not candidate:
+        if (match.group("action") == "d") != (match.group("page") is not None):
+            match = None
     if match is None:
         if candidate:
             bot.answer_callback_query(call.id, "候选按钮已失效，请重新搜索。", show_alert=True)
@@ -1037,7 +1143,32 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
         bot.answer_callback_query(call.id, "当前计划暂时无法核对，请稍后重试。", show_alert=True)
         return
     if not plan_matches:
-        bot.answer_callback_query(call.id, "该计划已处理或被替代，请使用当前消息中的按钮。", show_alert=True)
+        bot.answer_callback_query(call.id, "该计划已处理或被替代，请用 /agent_plan 查看当前计划。", show_alert=True)
+        return
+    if match.group("action") in {"d", "r"}:
+        from app.bot.agent_delivery import publish_current_plan
+
+        page_text = match.group("page")
+        if match.group("action") == "d" and page_text is None:
+            bot.answer_callback_query(call.id, "页码无效，请用 /agent_plan 重新查看。", show_alert=True)
+            return
+        bot.answer_callback_query(call.id, "读取原冻结计划，不重新规划，也不延长有效期")
+        try:
+            result = publish_current_plan(
+                runtime, owner=owner, session_id=session_id, delivery_route=envelope.delivery_route,
+                request_id=envelope.request_id, expected_plan_id=envelope.plan_id,
+                page=int(page_text) if match.group("action") == "d" else None,
+                edit_message_id=call.message.message_id if match.group("action") == "d" else 0,
+            )
+            if result is None:
+                bot.send_message(chat_id, "原计划已过期、已处理或被替代，请用 /agent_plan 查看当前状态；没有执行任何新操作。",
+                                 **_thread_kwargs(call.message))
+            elif not result.accepted:
+                bot.send_message(chat_id, "本次投递未能登记，请稍后重试 /agent_plan 核实当前计划；没有创建或执行新的写入。",
+                                 **_thread_kwargs(call.message))
+        except Exception as exc:
+            logger.warning("Telegram Agent 原计划查看失败 type=%s", type(exc).__name__)
+            bot.send_message(chat_id, "原计划暂时无法读取，请稍后重试 /agent_plan。", **_thread_kwargs(call.message))
         return
     if match.group("action") == "e":
         bot.answer_callback_query(call.id, "只解释，不执行或修改计划，有效期不延长")
@@ -1047,8 +1178,12 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
                 request_id=envelope.request_id, channel="telegram",
                 message="请只解释这张冻结计划的影响、范围和可撤销性，不执行或修改计划。",
             )))
-            for text in split_telegram_html(_render_turn(view), limit=_MAX_MESSAGE):
-                bot.send_message(call.message.chat.id, text, parse_mode="HTML", message_thread_id=message_thread_id)
+            from app.bot.agent_delivery import publish_foreground_turn
+
+            result = publish_foreground_turn(runtime, view, owner=owner, session_id=session_id,
+                delivery_route=envelope.delivery_route, progress=None)
+            if not result.accepted:
+                bot.send_message(chat_id, "解释结果投递未能登记，请稍后重试；原计划未执行或修改。", **_thread_kwargs(call.message))
         except Exception as exc:  # noqa: BLE001 - Telegram transport boundary
             logger.warning("Telegram Agent 解释失败 type=%s", type(exc).__name__)
             bot.send_message(call.message.chat.id, "解释未完成，未执行或修改计划。", message_thread_id=message_thread_id)
@@ -1094,24 +1229,26 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
             notice = "⚠️ 这次确认未被接受\n" + _render_turn(view)
             notice += "\n\n请先查询任务状态；若尚未执行，请重新生成预览后确认。"
             _settle_candidate_draft(owner, session_id, envelope.plan_id, notice)
-            progress.finish_many(split_telegram_html(notice, limit=_MAX_MESSAGE), clear_reply_markup=True)
-            return
-        if view.approval is not None:
-            body = _render_approval_turn(view)
-            markup = _approval_markup(
-                telebot_module,
-                view.approval,
-                owner=owner,
-                session_id=session_id,
-                message_thread_id=message_thread_id,
-                bind_session=bool(route_token),
+            from app.bot.agent_delivery import publish_foreground_turn
+
+            published = publish_foreground_turn(
+                runtime, view, owner=owner, session_id=session_id,
+                delivery_route=envelope.delivery_route, progress=progress, body_html=notice,
             )
-        else:
-            body = _render_turn(view)
-            markup = None
+            if not published.accepted:
+                progress.finish("确认回执交付登记失败，请用 /agent_task 核实状态，勿重复提交。", clear_reply_markup=True)
+            return
+        from app.bot.agent_delivery import publish_foreground_turn
+
+        body = _render_approval_turn(view) if view.approval else _render_turn(view)
         _settle_candidate_draft(owner, session_id, envelope.plan_id, body,
             next_plan_id=view.approval.plan_id if view.approval else "")
-        progress.finish_many(split_telegram_html(body, limit=_MAX_MESSAGE), reply_markup=markup, clear_reply_markup=True)
+        published = publish_foreground_turn(
+            runtime, view, owner=owner, session_id=session_id,
+            delivery_route=envelope.delivery_route, progress=progress,
+        )
+        if not published.accepted:
+            progress.finish("确认回执已形成，但 Telegram 交付登记失败。请用 /agent_task 核对结果，勿重复提交。", clear_reply_markup=True)
     except Exception as exc:  # noqa: BLE001 - Telegram transport boundary
         logger.warning("Telegram Agent 确认执行失败 type=%s", type(exc).__name__)
         progress.finish("确认执行状态尚未核实，请先查询任务状态，勿重复提交。", clear_reply_markup=True)
@@ -1210,7 +1347,11 @@ def handle_agent_guide(
         "直接发送自然语言即可查询和规划；真实写操作会先显示预览并等待按钮确认。"
     )
     if enabled and telegram_enabled:
-        text += "\n\n要让 Agent 选集，请在 .torrent 文件的附言中写 /agent 加处理说明。"
+        text += (
+            "\n\n/agent_plan — 查看或重发原冻结计划，查看完整分页详情"
+            "\n/agent_task — 查看已保存进度和预算，明确选择继续"
+            "\n\n要让 Agent 选集，请在 .torrent 文件的附言中写 /agent 加处理说明。"
+        )
     markup = (
         _control_markup(
             telebot_module,

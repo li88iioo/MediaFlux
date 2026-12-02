@@ -108,6 +108,8 @@ class ToolPipeline(EffectExecutor):
         if not tool.metadata.get("kernel_utility"):
             observed = read_observations(context.current_task, tool.name, normalized, projected.public_content)
             if observed:
+                from .task_workflow import attach_snapshot
+                observed = await attach_snapshot(observed, executor=self, context=context, result=projected.public_content)
                 combined = {**(patch.payload["observations"] if patch else {}), **observed}
                 patch = observation_patch(context.current_task, owner=context.owner,
                     session_id=context.session_id, tool=tool.name, call_id=context.call_id,

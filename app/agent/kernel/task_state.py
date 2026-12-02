@@ -12,10 +12,12 @@ import time
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, overload
 
 from app.sensitive_data import contains_sensitive_credential
 from app.sdk import METHOD_EFFECTS
+
+from .task_evidence import READ_KINDS, SCOPED_KINDS, compact_contract, fingerprint, read_proofs, validate_contract
 
 COMPONENTS = frozenset({"tmdb", "qbittorrent"})
 IDENTITY = ("task_id", "epoch", "revision")
@@ -25,6 +27,8 @@ _OPERATION_FIELDS = {
     "checkpoint": ("evidence_ids", "blockers"),
     "revise": ("source", "root_goal", "constraints", "obligations"),
     "cancel": ("source",),
+    "stage": ("stage_id", "stages", "cursor"),
+    "material": ("key", "evidence_id", "stage_id"),
 }
 
 
@@ -110,6 +114,7 @@ def identity(task: dict | None) -> dict | None:
 
 
 def validate_proposal(value: dict) -> dict:
+    value = deepcopy(value)
     operation = value.get("operation")
     if operation not in _OPERATION_FIELDS:
         raise ValueError("invalid task operation")
@@ -137,6 +142,8 @@ def validate_proposal(value: dict) -> dict:
                 _object(acceptance, {"kind", "component"})
                 if acceptance["component"] not in COMPONENTS:
                     raise ValueError("unsupported component verifier")
+            elif kind in SCOPED_KINDS:
+                obligation["acceptance"] = validate_contract(acceptance)
             else:
                 _object(acceptance, {"kind", "criterion"})
                 _text(acceptance["criterion"])
@@ -153,6 +160,9 @@ def validate_proposal(value: dict) -> dict:
             _text(evidence, 64)
         for blocker in _array(value["blockers"], 16):
             _text(blocker)
+    if operation in {"stage", "material"}:
+        from .task_workflow import validate_workflow
+        validate_workflow(operation, value)
     return deepcopy(value)
 
 
@@ -192,9 +202,9 @@ def _read_source(tool: str) -> bool:
 
 def tracks_read(task: dict | None, tool: str) -> bool:
     return bool(task and task["status"] not in {"complete", "cancelled"}
-                and _read_source(tool) and any(
-                    o["acceptance"]["kind"] == "observed_read" and o["state"] != "verified"
-                    for o in task["obligations"]))
+                and _read_source(tool) and (task.get("workflow") or any(
+                    o["acceptance"]["kind"] in READ_KINDS and o["state"] != "verified"
+                    for o in task["obligations"])))
 
 
 def configuration_observations(value: Mapping[str, Any] | None, arguments: dict) -> dict:
@@ -230,15 +240,19 @@ def read_observations(task: dict | None, tool: str, arguments: dict, result: Map
         return configuration
     from app.agent.public_safety import sanitize_public_text
     from app.agent.public_view import public_result_state
-    if (str(result.get("status", "success")).strip().casefold() not in {
+    assert task is not None
+    scoped = bool(task.get("workflow")) or any(item["acceptance"]["kind"] in {"scoped_read", "file_manifest"} for item in task["obligations"])
+    successful = (str(result.get("status", "success")).strip().casefold() in {
             "ok", "success", "completed", "healthy", "ready", "found", "not_found", "empty"}
-            or public_result_state(result) != "success"):
+            and public_result_state(result) == "success")
+    if not successful and not scoped:
         return configuration
     encoded = json.dumps([tool, arguments], sort_keys=True, ensure_ascii=False,
                          separators=(",", ":"), allow_nan=False)
     key = "read:" + hashlib.sha256(encoded.encode()).hexdigest()
-    return {**configuration, key: {"query_key": key, "status": "success",
-                  "summary": sanitize_public_text(result.get("summary") or tool, limit=240) or tool}}
+    return {**configuration, key: {"query_key": key, "status": "success" if successful else "partial",
+                  "summary": sanitize_public_text(result.get("summary") or tool, limit=240) or tool,
+                  **({"proofs": read_proofs(task, tool, arguments, result)} if scoped else {})}}
 
 
 def _read_key(key: str) -> bool:
@@ -246,14 +260,26 @@ def _read_key(key: str) -> bool:
             and all(c in "0123456789abcdef" for c in key[5:]))
 
 
+def _effect_key(key: str) -> bool:
+    return (isinstance(key, str) and len(key) == 71 and key.startswith("effect:")
+            and all(c in "0123456789abcdef" for c in key[7:]))
+
+
 def _fact_key(fact: dict) -> str:
     return fact["component"] if fact["verifier_version"] == "configuration-v1" else fact["query_key"]
 
 
-def _matches(fact: dict, acceptance: dict) -> bool:
+def _matches(fact: dict, acceptance: dict, task: dict | None = None) -> bool:
     if acceptance["kind"] == "observed_component":
         return fact["verifier_version"] == "configuration-v1" and fact["component"] == acceptance["component"]
-    return acceptance["kind"] == "observed_read" and fact["verifier_version"] == "read-v1"
+    if acceptance["kind"] == "observed_read":
+        return fact["verifier_version"] in {"read-v1", "read-v2"} and fact["status"] == "success"
+    if acceptance["kind"] in SCOPED_KINDS:
+        if acceptance["kind"] != "effect_completed" and (fact.get("snapshot") or {}).get("generation", 0) != (task or {}).get("material_generation", 0):
+            return False
+        version = "effect-v1" if acceptance["kind"] == "effect_completed" else "read-v2"
+        return fact["verifier_version"] == version and fingerprint(acceptance) in fact["proofs"]
+    return False
 
 
 def observation_patch(
@@ -270,7 +296,8 @@ def observation_patch(
     facts = {}
     for component, fact in observations.items():
         configuration = component in COMPONENTS
-        if not configuration and (not _read_key(component) or not tracks_read(task, tool)):
+        effect = _effect_key(component)
+        if not configuration and not effect and (not _read_key(component) or not tracks_read(task, tool)):
             continue
         selector = "component" if configuration else "query_key"
         facts[component] = None if fact is None else {
@@ -278,7 +305,8 @@ def observation_patch(
             "evidence_id": secrets.token_urlsafe(18),
             "task_id": task["task_id"], "epoch": task["epoch"],
             "tool": tool, "call_id": call_id,
-            "verifier_version": "configuration-v1" if configuration else "read-v1", "observed_at": time.time(),
+            "verifier_version": ("configuration-v1" if configuration else "effect-v1" if effect
+                                 else "read-v2" if "proofs" in fact else "read-v1"), "observed_at": time.time(),
             "scope": {"owner": owner, "session_id": session_id, "task_id": task["task_id"],
                       "epoch": task["epoch"], selector: component},
         }
@@ -286,13 +314,19 @@ def observation_patch(
 
 
 def valid_fact(fact: dict, task: dict, *, owner: str, session_id: str) -> bool:
-    if type(fact) is not dict or fact.get("verifier_version") not in {"configuration-v1", "read-v1"}:
+    if type(fact) is not dict or fact.get("verifier_version") not in {"configuration-v1", "read-v1", "read-v2", "effect-v1"}:
         return False
     configuration = fact["verifier_version"] == "configuration-v1"
     selector = "component" if configuration else "query_key"
     keys = {selector, "status", "evidence_id", "task_id", "epoch", "tool", "call_id",
             "verifier_version", "observed_at", "scope"}
     keys |= {"enabled", "probe_mode", "network_accessed"} if configuration else {"summary"}
+    if fact["verifier_version"] in {"read-v2", "effect-v1"}:
+        keys.add("proofs")
+    if fact["verifier_version"] == "effect-v1":
+        keys.add("plan_id")
+    if fact["verifier_version"] == "read-v2" and "snapshot" in fact:
+        keys.add("snapshot")
     if set(fact) != keys:
         return False
     for key in ("evidence_id", "task_id", "tool", "call_id", "verifier_version"):
@@ -304,9 +338,27 @@ def valid_fact(fact: dict, task: dict, *, owner: str, session_id: str) -> bool:
                          and type(fact["enabled"]) is bool and fact["network_accessed"] is False
                          and fact["probe_mode"] == "configuration_only")
     else:
-        valid_payload = (_read_key(fact["query_key"]) and fact["status"] == "success"
-                         and _read_source(fact["tool"])
+        effect = fact["verifier_version"] == "effect-v1"
+        valid_payload = ((_effect_key(fact["query_key"]) if effect else _read_key(fact["query_key"]))
+                         and fact["status"] in ({"success", "partial"} if fact["verifier_version"] == "read-v2" else {"success"})
+                         and (METHOD_EFFECTS.get(fact["tool"]) == "write" if effect else _read_source(fact["tool"]))
                          and type(fact["summary"]) is str and 0 < len(fact["summary"]) <= 240)
+        if effect:
+            valid_payload = valid_payload and type(fact["plan_id"]) is str and 0 < len(fact["plan_id"]) <= 128
+        if "proofs" in keys:
+            valid_payload = (valid_payload and type(fact["proofs"]) is list and len(fact["proofs"]) <= 16
+                             and all(type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+                                     for value in fact["proofs"]))
+        if "snapshot" in keys:
+            snapshot = fact["snapshot"]
+            valid_payload = (valid_payload and type(snapshot) is dict
+                and set(snapshot) == {"handle", "digest", "complete", "expires_at", "generation"}
+                and type(snapshot["handle"]) is str and snapshot["handle"].startswith("ref_") and len(snapshot["handle"]) <= 200
+                and type(snapshot["digest"]) is str and len(snapshot["digest"]) == 64
+                and all(c in "0123456789abcdef" for c in snapshot["digest"])
+                and type(snapshot["complete"]) is bool and type(snapshot["expires_at"]) in (int, float)
+                and 0 < snapshot["expires_at"] < float("inf")
+                and type(snapshot["generation"]) is int and snapshot["generation"] >= 0)
     return (valid_payload and type(fact["observed_at"]) in (float, int)
             and type(fact["epoch"]) is int and fact["epoch"] == task["epoch"]
             and fact["task_id"] == task["task_id"]
@@ -332,9 +384,12 @@ def reduce_task(
             raise TaskConflict("task is not active")
         task = deepcopy(current)
     if operation in {"create", "revise"}:
-        validate_proposal(args)
+        args = validate_proposal(args)
         if operation == "revise":
             task["epoch"] += 1
+        task.pop("workflow", None)
+        task.pop("material_generation", None)
+        task.pop("material_invalidations", None)
         task.update(
             source_request_id=patch.source_request_id,
             source_quote=patch.source,
@@ -345,7 +400,7 @@ def reduce_task(
             blockers=[],
             status="partial",
             obligations=[
-                {**deepcopy(o), "state": "pending", "evidence_ids": []}
+                {**deepcopy(o), "acceptance": compact_contract(o["acceptance"]), "state": "pending", "evidence_ids": []}
                 for o in args["obligations"]
             ],
         )
@@ -353,7 +408,7 @@ def reduce_task(
         task["status"] = "cancelled"
     elif operation == "observe":
         for component, fact in args["observations"].items():
-            if component not in COMPONENTS and not _read_key(component):
+            if component not in COMPONENTS and not _read_key(component) and not _effect_key(component):
                 raise ValueError("unsupported observation component")
             marker = {"origin": "query", "component": component, "epoch": task["epoch"],
                       "text": "query:" + component}
@@ -365,6 +420,23 @@ def reduce_task(
             else:
                 if not valid_fact(fact, task, owner=owner, session_id=session_id) or _fact_key(fact) != component:
                     raise ValueError("invalid observation evidence")
+                # A newer scoped observation can invalidate earlier success for
+                # that exact query.  Generic legacy receipts keep their meaning.
+                prior = {f["evidence_id"]: f for f in task["verified_facts"]}
+                workflow = task.get("workflow")
+                if workflow and any(material["query_key"] == component and material["snapshot_digest"] !=
+                                    (fact.get("snapshot") or {}).get("digest") for material in workflow["materials"]):
+                    workflow["cursor"] = {}
+                for obligation in task["obligations"]:
+                    if obligation["acceptance"]["kind"] in {"scoped_read", "file_manifest"} and any(
+                        prior.get(eid, {}).get("query_key") == component for eid in obligation["evidence_ids"]
+                    ):
+                        obligation["evidence_ids"] = []
+                        if workflow:
+                            stage = next((s for s in workflow["stages"] if obligation["id"] in s["obligation_ids"]), None)
+                            if stage:
+                                workflow["current_stage"] = stage["id"]
+                            workflow["cursor"] = {}
                 task["verified_facts"].append(deepcopy(fact))
                 task["blockers"] = [b for b in task["blockers"] if not (
                     b["origin"] == "query" and b["component"] == component and b["epoch"] == task["epoch"])]
@@ -374,8 +446,8 @@ def reduce_task(
         read_links = args.get("read_evidence", {})
         obligations = {o["id"]: o for o in task["obligations"]}
         for oid in read_links:
-            if oid not in obligations or obligations[oid]["acceptance"]["kind"] != "observed_read":
-                raise ValueError("read evidence must name a declared READ obligation")
+            if oid not in obligations or obligations[oid]["acceptance"]["kind"] not in READ_KINDS | SCOPED_KINDS:
+                raise ValueError("read evidence must name a declared observation obligation")
         for evidence_id in {*args["evidence_ids"], *read_links.values()}:
             fact = facts.get(evidence_id)
             if not fact or not valid_fact(
@@ -390,6 +462,21 @@ def reduce_task(
         task["blockers"] = [
             b for b in task["blockers"] if b["origin"] == "query"
         ] + [{"origin": "reported", "text": text} for text in args["blockers"]]
+    elif operation in {"stage", "material"}:
+        from .task_workflow import reduce_workflow
+        reduce_workflow(task, operation, args)
+    elif operation == "invalidate_materials":
+        marker = _text(args.get("receipt_key"), 128)
+        prior = task.setdefault("material_invalidations", [])
+        if marker not in prior:
+            prior.append(marker)
+            del prior[:-16]
+            task["material_generation"] = task.get("material_generation", 0) + 1
+            if task.get("workflow"):
+                task["workflow"]["cursor"] = {}
+            for obligation in task["obligations"]:
+                if obligation["acceptance"]["kind"] in {"scoped_read", "file_manifest"}:
+                    obligation["evidence_ids"] = []
     else:
         raise ValueError("invalid patch")
     if task["status"] != "cancelled":
@@ -400,11 +487,11 @@ def reduce_task(
                 if (
                     not fact
                     or not valid_fact(fact, task, owner=owner, session_id=session_id)
-                    or not _matches(fact, obligation["acceptance"])
+                    or not _matches(fact, obligation["acceptance"], task)
                 ):
                     raise ValueError("invalid linked evidence")
             if evidence_id := read_links.get(obligation["id"]):
-                if not _matches(facts[evidence_id], obligation["acceptance"]):
+                if not _matches(facts[evidence_id], obligation["acceptance"], task):
                     raise ValueError("read obligation requires actual READ evidence")
                 obligation["evidence_ids"] = [evidence_id]
             # 先完整校验旧关联，再按登记顺序规范化；不能自动关联新观察。
@@ -416,7 +503,7 @@ def reduce_task(
                     obligation["evidence_ids"] = [evidence_id]
             obligation["state"] = (
                 "blocked"
-                if obligation["acceptance"]["kind"] not in {"observed_component", "observed_read"}
+                if obligation["acceptance"]["kind"] not in {"observed_component", "observed_read"} | SCOPED_KINDS
                 else "verified"
                 if obligation["evidence_ids"]
                 else "pending"
@@ -429,8 +516,17 @@ def reduce_task(
             if all(o["state"] == "verified" for o in task["obligations"])
             else "partial"
         )
+        if workflow := task.get("workflow"):
+            pending = {o["id"] for o in task["obligations"] if o["state"] != "verified"}
+            current_stage = next((s for s in workflow["stages"] if s["id"] == workflow["current_stage"]), None)
+            if current_stage and not pending.intersection(current_stage["obligation_ids"]):
+                following = next((s for s in workflow["stages"] if pending.intersection(s["obligation_ids"])), None)
+                if following:
+                    workflow["current_stage"] = following["id"]
+                workflow["cursor"] = {}
         # 状态快照不是审计日志：保留所有义务引用和每个组件最新登记的观察。
-        linked = {eid for o in task["obligations"] for eid in o["evidence_ids"]}
+        from .task_workflow import material_evidence
+        linked = {eid for o in task["obligations"] for eid in o["evidence_ids"]} | material_evidence(task)
         latest = {_fact_key(f): f["evidence_id"] for f in task["verified_facts"]}
         task["verified_facts"] = [
             f for f in task["verified_facts"]
@@ -439,7 +535,8 @@ def reduce_task(
     task["revision"] += 1
     _array(task["blockers"], 16)
     # 清单不是审计日志：按数量和字节统一淘汰最早的未关联回执，不能丢掉完成依据。
-    linked = {eid for o in task["obligations"] for eid in o["evidence_ids"]}
+    from .task_workflow import material_evidence
+    linked = {eid for o in task["obligations"] for eid in o["evidence_ids"]} | material_evidence(task)
     while (len(task["verified_facts"]) > 32
            or len(json.dumps(task, ensure_ascii=False, separators=(",", ":")).encode()) > 16 * 1024):
         oldest = next((f for f in task["verified_facts"] if f["evidence_id"] not in linked), None)
@@ -449,7 +546,15 @@ def reduce_task(
     return task
 
 
-def task_projection(task: Mapping | None) -> dict | None:
+@overload
+def task_projection(task: None, *, material_availability: dict[str, bool] | None = None) -> None: ...
+
+
+@overload
+def task_projection(task: Mapping, *, material_availability: dict[str, bool] | None = None) -> dict: ...
+
+
+def task_projection(task: Mapping | None, *, material_availability: dict[str, bool] | None = None) -> dict | None:
     if task is None:
         return None
     result = deepcopy(dict(task))
@@ -457,6 +562,12 @@ def task_projection(task: Mapping | None) -> dict | None:
         fact.pop("scope", None)
         fact.pop("call_id", None)
     result["acceptance_scope"] = "declared_obligations"
+    scoped = all(o["acceptance"]["kind"] in SCOPED_KINDS | {"observed_component"} for o in result["obligations"])
+    result["verification_scope"] = "scoped_contracts" if scoped else "receipt_only"
+    result["goal_verified"] = bool(result["status"] == "complete" and scoped)
+    if "workflow" in result:
+        from .task_workflow import project_workflow
+        result["workflow"] = project_workflow(dict(task), availability=material_availability)
     result["remaining_obligation_ids"] = [
         o["id"] for o in result["obligations"] if o["state"] != "verified"
     ]

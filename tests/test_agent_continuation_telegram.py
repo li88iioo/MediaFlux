@@ -132,6 +132,7 @@ class AgentContinuationTelegramTests(unittest.TestCase):
         self.addCleanup(center._dispatch_stop.set if was_stopped else center._dispatch_stop.clear)
         _, state = asyncio.run(SQLiteKernelStore().begin_turn(owner=OWNER, session_id=SESSION, request_id="delivery-fixture"))
         self.lifecycle_id = state.lifecycle_id
+        self.runtime.store.load.return_value.lifecycle_id = self.lifecycle_id
 
     def rows(self):
         with db.get_conn() as conn:
@@ -209,7 +210,8 @@ class AgentContinuationTelegramTests(unittest.TestCase):
         self.assertEqual(self.session.last_input.metadata["selection"]["positions"], [1])
         self.assertTrue(any("候选已预检" in text for text, *_ in self.bot.edits))
         markups = [kwargs["reply_markup"] for *_, kwargs in self.bot.edits if kwargs.get("reply_markup")]
-        self.assertEqual([button.text for button in markups[-1].buttons], ["确认执行", "取消", "只解释影响"])
+        self.assertEqual([button.text for row in markups[-1].keyboard for button in row],
+                         ["确认执行", "取消", "只解释影响", "查看完整计划", "重发确认卡"])
 
     def test_envelopes_validate_owner_channel_and_physical_ids(self):
         invalid = [
@@ -292,7 +294,7 @@ class AgentContinuationTelegramTests(unittest.TestCase):
         self.assertTrue(center.drain_telegram_notifications())
         _, _, kwargs = self.bot.sent[-1]
         buttons = [button for row in kwargs["reply_markup"].keyboard for button in row]
-        self.assertEqual([button.text for button in buttons], ["确认执行", "取消", "只解释影响"])
+        self.assertEqual([button.text for button in buttons], ["确认执行", "取消", "只解释影响", "查看完整计划", "重发确认卡"])
         for button in buttons:
             match = adapter._CALLBACK_RE.fullmatch(button.callback_data)
             assert match is not None
@@ -322,6 +324,7 @@ class AgentContinuationTelegramTests(unittest.TestCase):
 
         async def confirm(**kwargs):
             self.session.last_confirmation = kwargs
+            self.session.pipeline.get_pending_plan.return_value = types.SimpleNamespace(plan_id=next_plan)
             factory = EventFactory(session_id=kwargs["session_id"], turn_id="next-card", request_id=kwargs["request_id"])
             yield factory.create(AgentEventType.TURN_STARTED)
             yield factory.create(AgentEventType.EFFECT_APPROVAL_REQUIRED, {"plan": {
@@ -338,7 +341,7 @@ class AgentContinuationTelegramTests(unittest.TestCase):
         assert self.session.last_confirmation is not None
         self.assertEqual(self.session.last_confirmation["session_id"], SESSION)
         markup = self.bot.edits[-1][3]["reply_markup"]
-        cancel = next(b for b in markup.buttons if b.callback_data.startswith("agk:x:"))
+        cancel = next(b for row in markup.keyboard for b in row if b.callback_data.startswith("agk:x:"))
         match = adapter._CALLBACK_RE.fullmatch(cancel.callback_data)
         assert match is not None
         self.assertTrue(match.group("route"), "后续确认卡丢失了显式会话路由")
@@ -425,22 +428,16 @@ class AgentContinuationTelegramTests(unittest.TestCase):
         self.assertIsNone(self.bot.sent[0][2]["reply_markup"])
         assert (self.bot.sent[-1][2]["reply_markup"]) is not None
 
-    def test_partial_persist_failure_retains_pending_and_retry_fills_missing_parts(self):
+    def test_partial_persist_failure_rolls_back_whole_reply_and_original_identity_can_retry(self):
         payload = self.prepare(answer="长结果。" * 2000)
-        original = center.upsert_notification
-        count = 0
-
-        def fail_second(*args, **kwargs):
-            nonlocal count
-            count += 1
-            if count == 2:
-                raise RuntimeError("fixture DB interruption")
-            return original(*args, **kwargs)
-
-        with patch.object(center, "upsert_notification", side_effect=fail_second):
-            result = self.publish(payload)
+        with db.get_conn() as conn:
+            conn.execute("CREATE TRIGGER fixture_agent_part_failure BEFORE INSERT ON telegram_notification_outbox "
+                         "WHEN NEW.event_key LIKE '%:1:%' BEGIN SELECT RAISE(ABORT,'fixture interruption'); END")
+        result = self.publish(payload)
         self.assertFalse(result.accepted)
-        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.rows(), [], "正文和确认尾段必须一起持久化")
+        with db.get_conn() as conn:
+            conn.execute("DROP TRIGGER fixture_agent_part_failure")
         self.assertTrue(self.publish(payload).accepted)
         self.assertEqual(len(self.rows()), len(payload["parts"]))
 

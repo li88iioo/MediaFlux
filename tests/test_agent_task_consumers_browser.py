@@ -291,7 +291,8 @@ class TaskConsumerBrowserTests(AgentShellBrowserCase):
         for task, label in (
             (None, None),
             ({"status": "complete", "root_goal": "DO NOT DISPLAY"}, "任务进度待核对"),
-            (captured["payload"]["task"], "已核验全部检查项"),
+            (captured["payload"]["task"], "检查记录已齐备"),
+            ({**captured["payload"]["task"], "verification_scope": "scoped_contracts", "goal_verified": True}, "已核验约定结果"),
         ):
             payload = {**captured["payload"], "task": task}
             page.evaluate(
@@ -391,7 +392,7 @@ class TaskConsumerBrowserTests(AgentShellBrowserCase):
             page.locator("#agentPrompt").fill("继续")
             page.locator("#agentSend").click()
             page.wait_for_function(
-                "document.querySelector('#agentTaskSnapshot')?.textContent.includes('已核验全部检查项')"
+                "document.querySelector('#agentTaskSnapshot')?.textContent.includes('已核验约定结果')"
             )
             self.assertNotIn("会话声明任务快照", panel.inner_text())
             # A new same-session question retains the committed session snapshot.
@@ -401,9 +402,9 @@ class TaskConsumerBrowserTests(AgentShellBrowserCase):
             )
             page.locator("#agentPrompt").fill("一个无关问题")
             page.locator("#agentSend").click()
-            self.assertIn("已核验全部检查项", panel.inner_text())
+            self.assertIn("已核验约定结果", panel.inner_text())
             page.wait_for_function("document.querySelector('#agentSend').getAttribute('aria-busy') === 'false'")
-            self.assertIn("已核验全部检查项", panel.inner_text())
+            self.assertIn("已核验约定结果", panel.inner_text())
             self.assertNotIn(
                 "Media Agent 已完成", page.locator("#agentResponseStatus").inner_text()
             )

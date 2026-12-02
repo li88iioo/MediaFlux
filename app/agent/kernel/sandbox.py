@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from .pipeline import ToolPipeline
     from .tool_calls import ToolCallContext
 
-_TASK_METHODS = frozenset({"task", "start_task", "revise_task", "checkpoint_task", "cancel_task"})
+_TASK_METHODS = frozenset({"task", "start_task", "revise_task", "checkpoint_task", "cancel_task", "task_stage", "remember_material"})
 _CHILD = Path(__file__).with_name("sandbox_child.py")
 _CLIENT = Path(__file__).with_name("workspace_client.py")
 _SKILLS = Path(__file__).parent.parent / "skills"
@@ -679,10 +679,14 @@ class _SDKRequests:
             await self.context.report_progress({"activity": activity})
         if observation:
             call["called_at"] = observation["called_at"]
+            observations = {} if identity(current_task) != identity(self.context.current_task) else read_observations(
+                current_task, method, observation["arguments"], read_result)
+            if observations:
+                from .task_workflow import attach_snapshot
+                observations = await attach_snapshot(observations, executor=self.effects, context=self.context, result=read_result)
             patch = observation_patch(current_task, owner=self.context.owner, session_id=self.context.session_id,
                 tool=method, call_id=name,
-                observations={} if identity(current_task) != identity(self.context.current_task) else read_observations(
-                    current_task, method, observation["arguments"], read_result))
+                observations=observations)
             if patch is not None:
                 self.patches.append(patch)
         self.write(name, encoded)

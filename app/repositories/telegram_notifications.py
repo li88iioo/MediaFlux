@@ -205,6 +205,104 @@ def get_notification(event_key: str) -> dict[str, Any] | None:
     return notification
 
 
+def enqueue_agent_delivery_parts(
+    parts: list[dict[str, Any]], *, allow_seed_recovery: bool = False,
+) -> list[dict[str, Any]]:
+    """完整回复一次提交；不能留下已入队的前半段而丢失正文/确认尾段。"""
+    if not parts:
+        raise ValueError("empty Agent delivery")
+    group = _continuation_group(parts[0]["event_key"])
+    if any(_continuation_group(part["event_key"]) != group for part in parts):
+        raise ValueError("mixed Agent delivery groups")
+    stamp = db.now()
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = [dict(row) for row in conn.execute(
+            "SELECT * FROM telegram_notification_outbox WHERE event_key>=? AND event_key<? ORDER BY id",
+            (group, group + ":"),
+        )]
+        if existing:
+            expected = {part["event_key"]: json.loads(part["event_json"]) for part in parts}
+            actual = {row["event_key"]: json.loads(row["event_json"]) for row in existing}
+            if expected == actual:
+                return existing
+            # 只有组合层已从签名会话原 seed 重建并比对的后台投递可迁移旧半组。
+            # 新组有 manifest 后即永久冻结；普通相同 ID 请求不能补段或换参数。
+            legacy = all("reply_parts_total" not in row["_agent_continuation_delivery"]
+                         and "reply_digest" not in row["_agent_continuation_delivery"] for row in actual.values())
+            prefix = {int(key[len(group):].split(":", 1)[0]) for key in actual} == set(range(len(actual)))
+            matches = set(actual) <= set(expected)
+            if matches:
+                for key, stored in actual.items():
+                    proposed = json.loads(json.dumps(expected[key]))
+                    proposed_delivery = proposed["_agent_continuation_delivery"]
+                    proposed_delivery.pop("reply_parts_total", None)
+                    proposed_delivery.pop("reply_digest", None)
+                    # 新版派生的 plan_id 只用于逐段票据复核，不改变旧正文或按钮。
+                    if "plan_id" not in stored["_agent_continuation_delivery"]:
+                        proposed_delivery.pop("plan_id", None)
+                    if proposed != stored:
+                        matches = False
+                        break
+            if not (allow_seed_recovery and legacy and prefix and matches):
+                raise ValueError("Agent delivery identity already binds a different immutable reply")
+            for row in existing:
+                conn.execute("UPDATE telegram_notification_outbox SET event_json=? WHERE id=?",
+                             (json.dumps(expected[row["event_key"]], ensure_ascii=False, separators=(",", ":")), row["id"]))
+        for part in parts:
+            conn.execute(
+                "INSERT OR IGNORE INTO telegram_notification_outbox("
+                "event_key,thread_key,topic,importance,chat_id,event_json,message_id,"
+                "revision,delivered_revision,status,attempts,lease_generation,"
+                "next_attempt_at,last_error,created_at,updated_at) "
+                "VALUES(?,'','agent','result',?,?,?,1,0,'pending',0,0,?,'',?,?)",
+                (part["event_key"], part["chat_id"], part["event_json"],
+                 part.get("message_id") or None, stamp, stamp, stamp),
+            )
+        return [dict(row) for row in conn.execute(
+            "SELECT * FROM telegram_notification_outbox WHERE event_key>=? AND event_key<? ORDER BY id",
+            (group, group + ":"),
+        )]
+
+
+def latest_agent_delivery(
+    *, owner: str, session_id: str, lifecycle_id: str, route: Mapping[str, Any], plan_id: str = "",
+) -> list[dict[str, Any]]:
+    """只按宿主给出的完整身份读取实际投递；不把票据存在当作消息已送达。"""
+    clauses = [
+        "topic='agent'", "chat_id=?", "event_key LIKE ?", "json_valid(event_json)",
+        "json_extract(event_json,'$._agent_continuation_delivery.owner')=?",
+        "json_extract(event_json,'$._agent_continuation_delivery.session_id')=?",
+        "json_extract(event_json,'$._agent_continuation_delivery.lifecycle_id')=?",
+        "COALESCE(json_extract(event_json,'$._delivery_route.message_thread_id'),0)=?",
+    ]
+    values: list[Any] = [str(route.get("chat_id") or ""), AGENT_CONTINUATION_EVENT_PREFIX + "%",
+                         owner, session_id, lifecycle_id, int(route.get("message_thread_id") or 0)]
+    if plan_id:
+        clauses.append("json_extract(event_json,'$._agent_continuation_delivery.approval.plan_id')=?")
+        values.append(plan_id)
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT event_key FROM telegram_notification_outbox WHERE " + " AND ".join(clauses)
+            + " ORDER BY id DESC LIMIT 1", values,
+        ).fetchone()
+    return get_agent_continuation_group(row["event_key"]) if row else []
+
+
+def original_agent_plan_route(*, owner: str, session_id: str, lifecycle_id: str, plan_id: str) -> dict[str, Any]:
+    """同一冻结计划的首次发布物理地址；会话共用时也不将卡片搬到另一话题。"""
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT event_json FROM telegram_notification_outbox WHERE topic='agent' AND json_valid(event_json) "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.owner')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.session_id')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.lifecycle_id')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.approval.plan_id')=? ORDER BY id LIMIT 1",
+            (owner, session_id, lifecycle_id, plan_id),
+        ).fetchone()
+    return dict(json.loads(row["event_json"])["_delivery_route"]) if row else {}
+
+
 def list_recovered_organize_refresh_notifications(
     *, after_id: int = 0, limit: int = 100,
 ) -> list[dict[str, Any]]:

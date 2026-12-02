@@ -311,7 +311,13 @@ def apply_actions(state, lease, updates, now, conn=None):
                 "state": "idle", "terminal_reason": "", "wait_id": "",
                 "owner": state.owner, "session_id": state.session_id,
                 "budget": deepcopy(value["budget"]),
+                "original_limits": {kind + "_limit": value["budget"].get(kind + "_limit")
+                                    for kind in (*BUDGET_COUNTERS, "active")},
             }
+            continue
+        if operation == "task_resume":
+            from .task_recovery import apply_resume
+            apply_resume(state, lease, value["request"], now, value["limits"])
             continue
         if not record or not task or record["task_id"] != task["task_id"]:
             raise ValueError("trusted task budget unavailable")
@@ -447,6 +453,8 @@ def effect_origin(state, context, plan):
         "model_limit": policy["model_limit"], "tool_limit": policy["tool_limit"],
         "model_spent": 0, "tool_spent": 0, "wait_segments": 0, "wait_seconds_spent": 0}
     return {"goal": deepcopy(goal), "arguments": dict(plan.arguments),
+            "task_identity": deepcopy(plan.metadata.get("task_identity")),
+            "confirmation_input": deepcopy(plan.metadata.get("confirmation_input")),
             "budget": deepcopy(budget), "budget_task_id": frozen.get("task_id", policy.get("budget_task_id", "")),
             **({"reobservation_source": deepcopy(plan.metadata["reobservation_source"])}
                if plan.metadata.get("reobservation_source") is not None else {}),
@@ -651,9 +659,11 @@ def confirmed_result(catalog, state, record):
                       tool.name, tool.effect, origin["arguments"], batch.get("snapshot", ""), {}, 0,
                       owner_generation=batch.get("owner_generation", 0),
                       confirmation_contract=deepcopy(batch.get("confirmation_contract", {})),
-                      metadata=deepcopy(batch["metadata"]) if batch else
-                               ({"reobservation_source": deepcopy(origin["reobservation_source"])}
-                                if origin.get("reobservation_source") is not None else {}))
+                      metadata=deepcopy(batch["metadata"]) if batch else {
+                          "task_identity": deepcopy(origin.get("task_identity")),
+                          "confirmation_input": deepcopy(origin.get("confirmation_input")),
+                          **({"reobservation_source": deepcopy(origin["reobservation_source"])}
+                             if origin.get("reobservation_source") is not None else {})})
     return PipelineResult(tool, origin["arguments"], ToolOutcome(
         model_content=json.dumps(result, ensure_ascii=False), public_content=result,
     ), effect_plan=plan)

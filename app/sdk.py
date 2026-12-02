@@ -136,7 +136,13 @@ class Session:
     @staticmethod
     @sdk_method('control')
     def start_task(root_goal: str, constraints: list[str], obligations: list[dict], *, source: str) -> dict:
-        """仅为需要跨回合恢复/严格证据验收的目标建持久任务；普通查询、计划笔记无需调用。source须为已接纳用户完整原文。obligations保留原验收合同：id/description/required=true/acceptance；配置检查用observed_component(component=tmdb|qbittorrent)，其它只读检查用observed_read(criterion=具体标准)。不授业务写权，不预猜工具名，不覆盖未完成任务；身份、lease、版本由宿主填充。"""
+        """仅为跨回合恢复/严格验收建任务；普通查询无需创建。source为获准用户原文。每项id/description/required=true/acceptance。
+        acceptance: observed_component含component=tmdb|qbittorrent；scoped_read含method、arguments、expected（JSON Pointer的path配equals标量或count，最多16项）；
+        file_manifest含method=cloud.list|cloud.info、arguments、files（真实file_id/name及parent_id或path）、exact布尔值；
+        effect_completed含method、arguments，须先声明再提交该写预检，只有宿主冻结计划成功终态可验收。
+        method必须为现有SDK，参数按签名补默认值；scoped_read/file_manifest拒绝不完整结果。文件path核验需include_path。
+        旧observed_read(criterion)只证明收到READ回执，不能证明文字目标，goal_verified始终为false。不授写权，身份/版本由宿主填充。
+        """
         call = _SESSION_CALL.get()
         if call is None:
             raise ValueError("该方法需要宿主绑定当前会话")
@@ -154,7 +160,7 @@ class Session:
     @staticmethod
     @sdk_method('control')
     def checkpoint_task(evidence_ids: list[str], blockers: list[str], *, read_evidence: dict[str, str] | None = None) -> dict:
-        """仅在原持久验收场景关联任务中已登记的真实evidence_id和阻塞；不必每次业务RPC调用。配置验收传evidence_ids；其它只读验收用read_evidence={义务id:真实evidence_id}。证据须来自本任务、本epoch真实成功READ，不能用笔记勾选、result_handle或编造回执宣称完成。并行读取一次合并，完成仍由原reducer判定。"""
+        """关联本task/epoch已登记的真实evidence_id；配置验收传evidence_ids，scoped_read/file_manifest/effect_completed用read_evidence={义务id:证据id}。宿主核对声明范围/结果条件，冻结执行仅接受真实终态；笔记、result_handle及模型JSON不能充当完成证据。旧observed_read仅回执验收，不验证criterion文字。"""
         call = _SESSION_CALL.get()
         if call is None:
             raise ValueError("该方法需要宿主绑定当前会话")
@@ -168,6 +174,24 @@ class Session:
         if call is None:
             raise ValueError("该方法需要宿主绑定当前会话")
         return call("cancel_task", {"source": source})
+
+    @staticmethod
+    @sdk_method('control')
+    def task_stage(stage_id: str, *, stages: list[dict] | None = None, cursor: dict | None = None) -> dict:
+        """保存当前任务阶段/游标。首次stages为1–8项{id,description,obligation_ids}，引用已声明义务；以后仅传stage_id/cursor即可。cursor为≤1KiB JSON处理进度，不是完成证据、不授写权。阶段由真实义务验收推进；改范围用revise_task会清除旧材料，不需要重建任务。"""
+        call = _SESSION_CALL.get()
+        if call is None:
+            raise ValueError("该方法需要宿主绑定当前会话")
+        return call("task_stage", {"stage_id": stage_id, "stages": stages, "cursor": cursor})
+
+    @staticmethod
+    @sdk_method('control')
+    def remember_material(key: str, evidence_id: str, *, stage_id: str = "") -> dict:
+        """将任务内真实READ证据的完整结果快照登记为可复用材料，最多12项；不接受模型JSON或自造handle。先声明阶段或typed验收再读业务，session.task()可见宿主snapshot/evidence_id。材料沿session.result原TTL；新快照、改范围、丢失/过期后不复用。"""
+        call = _SESSION_CALL.get()
+        if call is None:
+            raise ValueError("该方法需要宿主绑定当前会话")
+        return call("remember_material", {"key": key, "evidence_id": evidence_id, "stage_id": stage_id})
 
 
 class Subscriptions:

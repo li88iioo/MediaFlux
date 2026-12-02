@@ -24,6 +24,7 @@ from app.bot.agent_adapter import (
 )
 from app.bot.client import TopicRoutingBot
 from app.bot.progress import TelegramProgress, recover_stale_operations
+from app.modules import telegram_notification_center as notification_center
 from app.modules import telegram_topic_routing as routing
 from tests.support import IsolatedDatabaseTestCase
 from tests.test_agent_kernel_core import ScriptedModel
@@ -125,7 +126,7 @@ class TelegramTopicIngressTests(IsolatedDatabaseTestCase):
 
     def test_agent_query_survives_rejected_placeholder_and_recovers_in_original_topic(self):
         def open_store():
-            return SQLiteKernelStore(secret_provider=lambda: "telegram-placeholder-test")
+            return SQLiteKernelStore()
 
         def submit(function, *args, **_kwargs):
             function(*args)
@@ -158,7 +159,9 @@ class TelegramTopicIngressTests(IsolatedDatabaseTestCase):
                     "chat": {"id": 100, "type": "private"}, "text": params["text"]}
 
         self.bot.message_handlers.clear()
+        settings = {"TG_CHAT_ID": "100", "TG_AGENT_ALLOWED_USER_IDS": "100", "TG_AGENT_ENABLED": "1", "AGENT_LLM_ENABLED": "1"}
         with (
+            patch.object(agent_adapter.config, "get", side_effect=lambda key, default="": settings.get(key, default)),
             patch.object(agent_adapter, "telegram_agent_access", return_value="allowed"),
             patch.object(agent_adapter, "agent_rate_limiter", AgentRateLimiter()),
             patch.object(agent_adapter, "get_agent_kernel_runtime", return_value=runtime),
@@ -167,6 +170,9 @@ class TelegramTopicIngressTests(IsolatedDatabaseTestCase):
             patch.object(handlers, "get", side_effect=lambda key, default="": "100" if key == "TG_CHAT_ID" else default),
             patch.object(routing, "auto_name_private_topic"),
             patch.object(TelegramProgress, "_typing_heartbeat"),
+            patch.object(notifier, "get_bot", return_value=self.bot),
+            patch.object(notification_center, "wake_telegram_notification_dispatcher", return_value=False),
+            patch.object(notification_center._dispatch_stop, "is_set", return_value=False),
             patch("telebot.apihelper._make_request", side_effect=request),
         ):
             handlers._register_commands(self.bot, telebot)
@@ -188,12 +194,15 @@ class TelegramTopicIngressTests(IsolatedDatabaseTestCase):
             self.assertEqual(delivered, [])
 
             pending_key = "telegram_pending_operations_v1"
-            pending, = json.loads(db.kv_get(pending_key, "[]"))
-            self.assertEqual((pending["terminal_delivery_state"], pending["message_thread_id"]), ("retry_wait", 500))
-            with patch("app.bot.progress.time.time", return_value=pending["retry_not_before"] + 1):
-                db.init_db()
-                self.assertEqual(recover_stale_operations(self.bot, telebot), 1)
-                self.assertEqual(recover_stale_operations(self.bot, telebot), 0)
+            self.assertEqual(json.loads(db.kv_get(pending_key, "[]")), [])
+            with db.get_conn() as conn:
+                pending, = conn.execute("SELECT * FROM telegram_notification_outbox").fetchall()
+                self.assertEqual(pending["status"], "retry_wait")
+                self.assertEqual(json.loads(pending["event_json"])["_delivery_route"]["message_thread_id"], 500)
+                conn.execute("UPDATE telegram_notification_outbox SET next_attempt_at='2000-01-01 00:00:00'")
+            db.init_db()
+            self.assertEqual(recover_stale_operations(self.bot, telebot), 0)
+            self.assertTrue(notification_center.drain_telegram_notifications())
             self.bot.process_new_updates([question])
 
         self.assertEqual(len(model.requests), 1)

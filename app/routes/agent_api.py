@@ -262,6 +262,55 @@ async def query(request: Request, data: Annotated[Any, Body()] = None):
         return _error(exc)
 
 
+@router.get("/sessions/{session_id}/task-recovery")
+async def task_recovery(request: Request, session_id: str):
+    """当前登录主体的持久任务恢复事实；不加载模型，也不映射 Telegram owner。"""
+    require_api_login(request)
+    try:
+        _require_enabled()
+        runtime = await run_in_threadpool(get_agent_kernel_runtime)
+        normalized = _session_id(session_id)
+        view = await runtime.session.task_recovery(owner=_owner(), session_id=normalized)
+        response = api_response({"session_id": normalized, "task_recovery": view})
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+    except Exception as exc:  # noqa: BLE001 - HTTP fault boundary
+        return _error(exc)
+
+
+@router.post("/tasks/resume")
+async def resume_task(request: Request, data: Annotated[Any, Body()] = None):
+    """只有认证用户的明确动作可追加有界预算；模型 SDK 没有本授权入口。"""
+    require_api_login(request)
+    fields = {"session_id", "task_id", "epoch", "revision", "request_id", "grant", "stream"}
+    if not isinstance(data, dict) or set(data) - fields or fields - {"stream"} - set(data):
+        return api_error("请求字段无效", 400)
+    try:
+        _require_enabled()
+        _check_rate_limit("task-resume", limit=8)
+        task_id = data["task_id"]
+        request_id = _request_id(data["request_id"])
+        if (not isinstance(task_id, str) or not _REQUEST_RE.fullmatch(task_id) or not request_id
+                or any(type(data[key]) is not int or data[key] <= 0 for key in ("epoch", "revision"))
+                or type(data["grant"]) is not bool or ("stream" in data and type(data["stream"]) is not bool)):
+            raise TransportInputError("任务身份、版本、授权或请求编号无效")
+        runtime = await run_in_threadpool(get_agent_kernel_runtime)
+        events = runtime.session.resume_task(
+            owner=_owner(), session_id=_session_id(data["session_id"]), task_id=task_id,
+            epoch=data["epoch"], revision=data["revision"], grant=data["grant"], request_id=request_id,
+            channel="web", delivery_route={},
+        )
+        from app.agent.kernel.adapters import consume_events, iter_ndjson
+
+        if data.get("stream", True):
+            return StreamingResponse(iter_ndjson(events), media_type="application/x-ndjson",
+                                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        view = await consume_events(events)
+        return api_response(view.to_dict(), 409 if view.status == "failed" else 200)
+    except Exception as exc:  # noqa: BLE001 - HTTP fault boundary
+        return _error(exc)
+
+
 @router.post("/query/cancel")
 async def cancel_query(request: Request, data: Annotated[Any, Body()] = None):
     require_api_login(request)

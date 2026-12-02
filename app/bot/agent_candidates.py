@@ -166,12 +166,12 @@ def handle_callback(
     from app.agent.transports import QueryEnvelope
     from app.bot.agent_adapter import (
         AGENT_CANCELLATION,
-        _approval_markup,
+        _ExistingMessageProgress,
         _delivery_route,
         _edit_final,
-        _preview_lines,
         _render_turn,
     )
+    from app.bot.agent_delivery import publish_foreground_turn
 
     match = CALLBACK_RE.fullmatch(str(call.data or ""))
     if not match:
@@ -236,28 +236,14 @@ def handle_callback(
         if result.approval:
             draft.update(phase="approval", plan_id=result.approval.plan_id)
             asyncio.run(save_draft(runtime, owner=owner, session_id=session_id, view=view, draft=draft, expected=draft["handle"]))
-            _edit_final(
-                bot,
-                call.message,
-                "\n".join(_preview_lines(result.approval)),
-                reply_markup=_approval_markup(
-                    telebot,
-                    result.approval,
-                    owner=owner,
-                    session_id=session_id,
-                    message_thread_id=message_thread_id,
-                ),
-                rendered_html=True,
-            )
         else:
             draft.update(phase="result", result_html=_render_turn(result))
-            draft = asyncio.run(save_draft(runtime, owner=owner, session_id=session_id, view=view, draft=draft, expected=draft["handle"]))
-            body, markup = render(
-                telebot, view, draft,
-                owner=owner, session_id=session_id,
-                message_thread_id=message_thread_id,
-            )
-            _edit_final(bot, call.message, body, reply_markup=markup, rendered_html=True)
+            asyncio.run(save_draft(runtime, owner=owner, session_id=session_id, view=view, draft=draft, expected=draft["handle"]))
+        progress = _ExistingMessageProgress(bot, call.message)
+        published = publish_foreground_turn(runtime, result, owner=owner, session_id=session_id,
+            delivery_route=_delivery_route(call, owner=owner), progress=progress)
+        if not published.accepted:
+            progress.finish("预检已结束，但交付登记失败。请用 /agent_plan 查看原计划；尚未确认下载。", clear_reply_markup=True)
     except Exception:  # noqa: BLE001 - 预检或投递中断，不把未知状态伪造成执行成功
         _edit_final(bot, call.message, "预检响应中断；尚未确认下载。请查询当前计划或重新发起选择。")
 

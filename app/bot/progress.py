@@ -819,6 +819,17 @@ class TelegramProgress:
                 _remove_pending(self.operation_id)
             return success
 
+    def bind_delivery(self, event_key: str) -> None:
+        """终态入 outbox 前登记接管意图；重启不能再用普通进度覆写结果卡。"""
+        with self._io_lock:
+            _update_pending(self.operation_id, terminal_delivery_key=event_key)
+
+    def handoff(self) -> None:
+        """完整终态已持久化后移交消息所有权，保留原消息供 outbox 安全编辑。"""
+        with self._io_lock:
+            self._claim_finished()
+            _remove_pending(self.operation_id)
+
 
 def _clear_stale_draft(bot: Any, telebot_module: Any, row: dict[str, Any]) -> bool:
     mode = str(row.get("mode") or "")
@@ -995,6 +1006,17 @@ def recover_stale_operations(
         chat_id = row.get("chat_id")
         if not operation_id or not chat_id:
             continue
+        if row.get("terminal_delivery_key"):
+            from app.repositories.telegram_notifications import get_notification
+
+            try:
+                handed_off = get_notification(str(row["terminal_delivery_key"]))
+            except Exception:
+                continue  # 无法核实接管时保留记录，不拿旧进度覆盖潜在的已送达结果。
+            if handed_off is not None:
+                recovered_ids.add(operation_id)
+                recovered += 1
+                continue
         if _retry_wait_seconds(row) > 0:
             continue
         _clear_stale_draft(bot, telebot_module, row)

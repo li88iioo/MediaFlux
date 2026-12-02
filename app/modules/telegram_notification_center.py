@@ -40,6 +40,7 @@ from app.repositories.telegram_notifications import (
     bind_agent_effect_delivery,
     claim_due_notifications,
     complete_notification,
+    enqueue_agent_delivery_parts,
     fail_notification,
     get_notification,
     get_agent_continuation_group,
@@ -755,7 +756,14 @@ def _dispatch_item(item: dict) -> bool:
             from app.bot.agent_adapter import _send_agent_continuation_part
 
             continuation_outcome = _send_agent_delivery_item(
-                item, continuation_delivery, continuation=True, send=_send_agent_continuation_part,
+                item, continuation_delivery, continuation=True,
+                send=lambda delivery: _send_agent_continuation_part(
+                    delivery, message_id=max(0, int(item.get("message_id") or 0)),
+                    reject_message=lambda: reject_notification_message(
+                        notification_id, lease_generation=generation,
+                        message_id=int(item.get("message_id") or 0),
+                    ),
+                ),
             )
             if continuation_outcome is None:
                 return False
@@ -1110,8 +1118,10 @@ def publish_agent_interaction_reply(
     return published
 
 
-def publish_agent_continuation_parts(payload: Mapping[str, Any]) -> NotificationPublishResult:
-    """续行结果只复用现有 outbox；分段分别幂等，部分入队失败可用原 payload 重试。"""
+def publish_agent_continuation_parts(
+    payload: Mapping[str, Any], *, deliver_now: bool = False, allow_seed_recovery: bool = False,
+) -> NotificationPublishResult:
+    """前台和续行共用原 outbox；完整分段原子登记，每段仍使用既有幂等键。"""
     try:
         if payload["version"] != 1:
             raise ValueError("unsupported delivery version")
@@ -1125,27 +1135,49 @@ def publish_agent_continuation_parts(payload: Mapping[str, Any]) -> Notification
             raise ValueError("invalid delivery payload")
         if any(not isinstance(part, dict) or not isinstance(part.get("html"), str) or not part["html"] for part in parts):
             raise ValueError("invalid delivery parts")
+        if any(type(part.get("edit_message_id", 0)) is not int or part.get("edit_message_id", 0) < 0 for part in parts):
+            raise ValueError("invalid edit target")
         digest = _continuation_digest(owner, session_id, identity)
+        reply_digest = hashlib.sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True,
+                                                separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     except (KeyError, TypeError, ValueError):
         return NotificationPublishResult(False, status="invalid_delivery")
-    results = []
+    if not _agent_interaction_enabled():
+        return NotificationPublishResult(False, status="disabled")
+    rows = []
     for index, part in enumerate(parts):
         delivery = {**part, "version": 1, "owner": owner, "session_id": session_id,
-                    "delivery_id": identity, "lifecycle_id": lifecycle_id, "delivery_route": route}
-        result = _publish(
-            f"{_AGENT_CONTINUATION_KEY_PREFIX}{digest}:{index}",
+                    "delivery_id": identity, "lifecycle_id": lifecycle_id, "delivery_route": route,
+                    "reply_parts_total": len(parts), "reply_digest": reply_digest}
+        stored = json.loads(serialize_notification_event(
             NotificationEvent("Media Agent", state=_AGENT_CONTINUATION_STATE),
-            topic=NotificationTopic.AGENT, importance=NotificationImportance.RESULT,
-            chat_id=route["chat_id"], thread=False, topic_enabled=True, deliver_now=False,
-            delivery_route=route, agent_continuation_delivery=delivery,
-        )
-        if not result.accepted:
-            return result
-        results.append(result)
-    status = next((r.status for r in results if r.status in {"failed", "outcome_unknown", "suppressed"}), results[-1].status)
+        ))
+        stored.update(_delivery_route=route, _agent_continuation_delivery=delivery)
+        rows.append({
+            "event_key": _event_key("event", "agent", f"{_AGENT_CONTINUATION_KEY_PREFIX}{digest}:{index}", route["chat_id"]),
+            "chat_id": route["chat_id"], "message_id": part.get("edit_message_id", 0),
+            "event_json": json.dumps(stored, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+        })
+    try:
+        persisted = enqueue_agent_delivery_parts(rows, allow_seed_recovery=allow_seed_recovery)
+    except Exception as exc:
+        logger.warning("Telegram Agent 完整结果登记失败 type=%s", type(exc).__name__)
+        return NotificationPublishResult(False, status="persist_failed")
+    if deliver_now and not _dispatch_stop.is_set():
+        for row in persisted:
+            if not drain_telegram_notifications(limit=1, event_key=row["event_key"]):
+                break
+        persisted = get_agent_continuation_group(rows[0]["event_key"])
+    states = {row["status"] for row in persisted}
+    queued = bool(states & {"pending", "retry_wait", "sending"})
+    if queued:
+        wake_telegram_notification_dispatcher()
+    status = next(
+        (state for state in ("outcome_unknown", "failed", "suppressed", "retry_wait", "sending", "pending") if state in states),
+        "sent",
+    )
     return NotificationPublishResult(
-        True, delivered=all(r.delivered for r in results), queued=any(r.queued for r in results),
-        status=status, event_key=results[-1].event_key,
+        True, delivered=states == {"sent"}, queued=queued, status=status, event_key=rows[-1]["event_key"],
     )
 
 

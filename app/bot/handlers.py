@@ -1270,6 +1270,8 @@ def _command_menu_specs() -> list[tuple[str, str]]:
     if _telegram_agent_available():
         commands.extend(
             [
+                ("agent_plan", "查看或重发当前冻结计划"),
+                ("agent_task", "查看任务并恢复已保存进度"),
                 ("agent_reset", "重置 Agent 会话"),
                 ("model", "选择当前会话模型"),
                 ("stop", "停止当前会话任务"),
@@ -1611,6 +1613,8 @@ def _register_commands(bot, telebot):
             "/agent — 查看状态并开启或关闭 Agent",
         ]
         if _telegram_agent_available():
+            agent_lines.append("/agent_plan — 查看、重发原冻结计划和完整分页详情")
+            agent_lines.append("/agent_task — 查看任务及预算，明确选择从已保存进度继续")
             agent_lines.append("/agent_reset — 重置 Agent 会话")
             agent_lines.append("/model — 查看并选择当前会话模型")
             agent_lines.append("/stop — 请求停止当前会话任务")
@@ -1671,6 +1675,20 @@ def _register_commands(bot, telebot):
         from app.bot.agent_adapter import handle_agent_reset
 
         submit_agent(handle_agent_reset, bot, msg, source=msg, control=True)
+
+    @bot.message_handler(commands=["agent_plan"])
+    @require_auth
+    def cmd_agent_plan(msg):
+        from app.bot.agent_delivery import handle_agent_plan
+
+        submit_agent(handle_agent_plan, bot, msg, telebot, source=msg, control=True)
+
+    @bot.message_handler(commands=["agent_task"])
+    @require_auth
+    def cmd_agent_task(msg):
+        from app.bot.agent_recovery import handle_agent_task
+
+        submit_agent(handle_agent_task, bot, msg, telebot, source=msg, control=True)
 
     def matches_command(msg, command: str) -> bool:
         text = str(getattr(msg, "text", "") or "").strip()

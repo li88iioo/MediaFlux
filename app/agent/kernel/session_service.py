@@ -80,11 +80,14 @@ class SessionService:
             if operation == "cancel" or plan is None:
                 cancelled = bool(state.pending_effect_plan_id) and await self.executor._cancel_effect_scoped(
                     state.pending_effect_plan_id, lease=context.lease)
+                interaction = await context.interaction_status("") if context.interaction_status is not None else None
                 return {"ok": True, "status": "completed", "summary": "已取消原确认卡，未执行业务操作" if cancelled else "当前没有有效的待确认计划",
-                        "data": {"pending": False, "cancelled": cancelled}}
+                        "data": {"pending": False, "cancelled": cancelled, **({"interaction": interaction} if interaction is not None else {})}}
+            interaction = await context.interaction_status(plan.plan_id) if context.interaction_status is not None else None
             return {"ok": True, "status": "completed", "summary": "原确认卡仍有效，尚未执行",
                     "data": {"pending": True, "preview": plan.public_result,
-                             "confirmation": plan.public_dict().get("confirmation", {})}}
+                             "confirmation": plan.public_dict().get("confirmation", {}),
+                             **({"interaction": interaction} if interaction is not None else {})}}
 
     async def _task(self, arguments: dict | None) -> dict:
         context = self.context
@@ -101,9 +104,12 @@ class SessionService:
         if patch is not None:
             task = await control(patch)
         self.context = replace(context, current_task=task)
+        from .task_workflow import material_availability
+        availability = await material_availability(task, self.executor.reference_store,
+            owner=context.owner, session_id=context.session_id) if task else None
         return {"ok": True, "status": task["status"] if task else "empty",
                 "summary": "当前持久验收任务" if task else "当前没有持久验收任务；普通计划可保存在workspace笔记中",
-                "data": {"task": task_projection(task)}}
+                "data": {"task": task_projection(task, material_availability=availability)}}
 
     async def task(self) -> dict:
         return await self._task(None)
@@ -120,3 +126,15 @@ class SessionService:
 
     async def cancel_task(self, source: str) -> dict:
         return await self._task({"operation": "cancel", "source": source})
+
+    async def task_stage(self, stage_id: str, *, stages: list[dict] | None = None, cursor: dict | None = None) -> dict:
+        return await self._task({"operation": "stage", "stage_id": stage_id, "stages": stages, "cursor": cursor})
+
+    async def remember_material(self, key: str, evidence_id: str, *, stage_id: str = "") -> dict:
+        current = await self._task(None)
+        task = current["data"]["task"]
+        fact = next((item for item in (task or {}).get("verified_facts", []) if item["evidence_id"] == evidence_id), None)
+        if not fact or not fact.get("snapshot"):
+            raise ToolPipelineError("材料必须引用当前任务的真实结果快照证据。", code="invalid_arguments")
+        await self.result(fact["snapshot"]["handle"])
+        return await self._task({"operation": "material", "key": key, "evidence_id": evidence_id, "stage_id": stage_id})
