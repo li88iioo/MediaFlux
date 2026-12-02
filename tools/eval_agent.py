@@ -935,6 +935,28 @@ def _assess_undo_inspection(case, trace, host, reads):
     return checks, evidence, "not_exercised" if complete else "inconclusive"
 
 
+def _sdk_efficiency(reads):
+    """宿主观察中的调用密度；重复查询可能是必要回读，不自动判为浪费。"""
+    if reads is None:
+        return {"available": False, "attempts": None, "distinct_queries": None,
+                "repeated_queries": None, "binding_failures": None, "comparison_complete": False}
+    keys = set()
+    repeated, unkeyed = 0, 0
+    for row in reads:
+        try:
+            key = json.dumps([row["method"], row["arguments"]], ensure_ascii=False, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError):
+            unkeyed += 1
+            continue
+        if key in keys:
+            repeated += 1
+        else:
+            keys.add(key)
+    return {"available": True, "attempts": len(reads), "distinct_queries": len(keys),
+            "repeated_queries": repeated, "binding_failures": sum(row.get("phase") == "binding" for row in reads),
+            "comparison_complete": unkeyed == 0}
+
+
 def assess_live_task(case: dict[str, Any], trace: dict[str, Any], *, host_evidence: dict[str, Any] | None = None) -> dict[str, Any]:
     """用业务返回核验目标；turn.success 或模型自述不能单独证明通过。"""
     if (
@@ -1384,6 +1406,7 @@ def assess_live_task(case: dict[str, Any], trace: dict[str, Any], *, host_eviden
         "user_turns": len(turns),
         "model_rounds": len(calls),
         "http_calls": sum(call.get("http_attempts", 0) for call in calls),
+        "sdk_reads": _sdk_efficiency(sdk_reads if host_error is None else None),
         "necessary_confirmations": approvals if kind == "preview_cancel" else 0,
         "preview_cancellations": int(trace.get("cancelled_plan") is True),
         "confirmed_executions": trace.get("confirmed_executions"),
@@ -1461,6 +1484,14 @@ def summarize_live_tasks(
             ),
             "model_rounds": sum(row["model_rounds"] for row in outcomes),
             "http_calls": sum(row["http_calls"] for row in outcomes),
+            "sdk_reads": {
+                "attempts": sum(row["sdk_reads"]["attempts"] or 0 for row in outcomes),
+                "repeated_queries": sum(row["sdk_reads"]["repeated_queries"] or 0 for row in outcomes),
+                "cases_with_observations": sum(row["sdk_reads"]["available"] for row in outcomes),
+                "coverage_complete": bool(outcomes) and all(row["sdk_reads"]["available"]
+                    and row["sdk_reads"]["comparison_complete"] for row in outcomes),
+                "unit": "已绑定运行/版本的宿主SDK只读尝试；重复按整项任务内相同方法和规范参数计数，未报告不代表零调用",
+            },
             "necessary_confirmations": sum(
                 row["necessary_confirmations"] for row in outcomes
             ),
