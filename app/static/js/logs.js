@@ -1257,7 +1257,7 @@ else { loadOverview(); loadOrganize(); }
     const reviewStatuses={waiting:'等待发起只读复核',pending:'复核排队中',queued:'复核排队中',running:'只读复核中',approved:'复核已有建议',abstained:'复核弃权',completed:'复核完成',failed:'复核失败',unavailable:'复核不可用',cancelled:'复核已取消'};
     const activeReviewStatuses=new Set(['pending','queued','running']);
     const resolutionStates={verified:'已核验',unresolved:'待补充证据',conflict:'存在冲突',unavailable:'资料暂不可用',pending:'待核验',not_applicable:'不涉及季集编号'};
-    const resolutionReasons={candidate_not_revalidated:'候选详情尚未核验',source_identity_unverified:'来源与作品的对应仍需证明',source_title_mismatch:'文件标题与作品不一致',source_year_mismatch:'来源年份与作品不一致',source_tmdb_marker_conflict:'来源作品标记冲突',source_position_conflict:'来源季集编号冲突',source_multi_episode_file:'文件可能包含多集',episode_position_incomplete:'来源季集信息不完整',episode_boundary_unverified:'目标季集范围尚未核验'};
+    const resolutionReasons={candidate_not_revalidated:'候选详情尚未核验',source_identity_unverified:'来源与作品的对应仍需证明',source_title_mismatch:'文件标题与作品不一致',source_year_mismatch:'来源年份与作品不一致',source_tmdb_marker_conflict:'来源作品标记冲突',source_position_conflict:'来源季集编号冲突',source_multi_episode_file:'文件可能包含多集',episode_position_incomplete:'来源季集信息不完整',episode_boundary_unverified:'目标季集范围尚未核验',research_daily_budget:'今日季集研究额度已用完，等待额度重置',tmdb_request_budget:'单次元数据查询额度不足，尚未完成核验',research_timeout:'季集研究超时，等待服务重试',tmdb_unavailable:'TMDB 暂时不可用',case_coverage_incomplete:'整组文件尚未全部核验',case_position_conflict:'整组存在重复的目标季集'};
     const textValue=value=>typeof value==='object'&&value!==null?String(value.title||value.name||value.path||JSON.stringify(value)):String(value??'');
     const evidenceLabels={number:'番号',release_date:'发行日期',actors:'演员',maker:'制作商',label:'厂牌',series:'系列'};
     const evidenceValue=value=>Array.isArray(value)?value.map(textValue).join('、'):textValue(value);
@@ -1278,6 +1278,8 @@ else { loadOverview(); loadOrganize(); }
     }
     function reviewStatusLabel(item){
         const status=item.review_status;
+        if(item.status==='pending'&&item.review_phase==='daily_budget_wait')return '等待次日研究额度';
+        if(item.status==='pending'&&item.review_phase==='continuation_wait')return '整组复核继续排队';
         if(item.status==='pending'&&item.review_phase==='retry_wait')return '等待自动重试';
         if(!hasCandidates(item)){
             if(canDiscoverCandidates(item)&&activeReviewStatuses.has(status)){
@@ -1447,9 +1449,9 @@ else { loadOverview(); loadOrganize(); }
         const suggestionTitle=suggestion?.source==='human'?'已保存人工选择':suggestion?
             (item.review_only===true?'Agent 候选建议（只读）':'Agent 候选建议'):
             (reviewStarted?reviewStatusLabel(item):'')||(candidates.length?'尚无候选建议':'Agent 复核结果');
-        const retryWaiting=item.status==='pending'&&item.review_phase==='retry_wait';
+        const retryWaiting=item.status==='pending'&&['retry_wait','daily_budget_wait','continuation_wait'].includes(item.review_phase);
         const resolutionSummary=reviewResolutionSummary(item);
-        const reviewSummary=retryWaiting?`${item.review_summary||'依赖服务暂时不可用，将自动继续。'}${item.review_retry_at?` 下次重试：${item.review_retry_at}`:''}`:reviewing?'':suggestion?.summary||item.review_summary||
+        const reviewSummary=retryWaiting?`${item.review_summary||'正在等待自动继续。'}${item.review_retry_at?` 继续时间：${item.review_retry_at}`:''}`:reviewing?'':suggestion?.summary||item.review_summary||
             (candidates.length&&!reviewStarted?(state.reviewEnabled?'选择候选，或对已选媒体组发起 Agent 只读复核。':'请核对后选择候选。'):'');
         detail.innerHTML=`<h3>${_esc(title(item))}</h3>
             <div class="confirmation-review-context"><span class="status-pill ${statusClass(item)}">${_esc(statuses[item.status]||item.status)}</span><span>${_esc(item.source||'未知来源')}</span><span>任务 ${_esc(item.task_id||'—')}</span></div>

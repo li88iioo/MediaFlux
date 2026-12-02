@@ -103,7 +103,8 @@ def _view(row) -> dict:
     retry = review.get("retry") if isinstance(review.get("retry"), dict) else {}
     retry_at = retry.get("next_attempt_at") if status == "pending" and row["review_status"] == "pending" else ""
     retry_at = retry_at if isinstance(retry_at, str) else ""
-    review_phase = "retry_wait" if retry_at and retry_at > db.now() else row["review_status"]
+    waiting_phase = {"daily_budget": "daily_budget_wait", "continuation": "continuation_wait"}.get(str(retry.get("kind") or ""), "retry_wait")
+    review_phase = waiting_phase if retry_at and retry_at > db.now() else row["review_status"]
     return {
         "confirmation_id": row["token"], "task_id": row["organize_task_id"],
         "batch_id": str(payload.get("_confirmation_batch") or ""),
@@ -268,6 +269,10 @@ def _episode_mappings(row, index: int) -> list[dict]:
     receipt = confirmations.episode_research_receipt_from_row(row)
     if receipt is None:
         return []
+    if receipt.get("kind") == "chunked":
+        from app.modules.recognition_review_cases import cached_chunked_mappings
+        return cached_chunked_mappings(confirmations.decode_row(row), receipt,
+                                       confirmations.decode_json_object(row["review_result_json"]), index)
     from app.modules.episode_research_service import POLICY_VERSION, proposal_receipt
     from app.repositories.episode_research import get_episode_research_cache
     stored = get_episode_research_cache(str(receipt.get("cache_key") or ""), policy_version=POLICY_VERSION)

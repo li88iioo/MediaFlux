@@ -203,7 +203,7 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
             }],
         )
 
-    def test_proactive_single_and_batch_notifications_do_not_queue_empty_groups(self):
+    def test_proactive_single_and_batch_notifications_queue_empty_groups_readonly(self):
         known = self._unmatched_series("known")
         known["candidates"] = [{"title": "已识别剧集", "provider": "tmdb", "tmdb_id": "7653", "media_type": "tv"}]
         scenarios = {
@@ -227,17 +227,23 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
                     with self.subTest(task=task_id, group=item["identity"]):
                         has_candidates = item["identity"] == known["identity"]
                         self.assertEqual(item["status"], "pending")
-                        self.assertEqual(item["review_status"], "pending" if has_candidates else "")
+                        self.assertEqual(item["review_status"], "pending")
                         self.assertIs(item["can_discover_candidates"], not has_candidates)
                         payload = confirmations.decode_row(self.row(item["confirmation_id"]))
-                        self.assertFalse(payload.get("discover_candidates"))
+                        self.assertIs(bool(payload.get("discover_candidates")), not has_candidates)
+                        if not has_candidates:
+                            self.assertIs(payload["review_only"], True)
+                            self.assertNotIn("_batch_auto_confirm", payload)
         single.assert_called_once()
         self.assertEqual(multiple.call_count, 2)
         manual_request.assert_not_called()
-        claimed = organize_confirmations_repo.claim_next_organize_confirmation_review()
-        assert claimed is not None
-        self.assertEqual(confirmations.decode_row(claimed)["identity"], known["identity"])
-        self.assertIsNone(organize_confirmations_repo.claim_next_organize_confirmation_review())
+        claimed_identities = []
+        while claimed := organize_confirmations_repo.claim_next_organize_confirmation_review():
+            claimed_identities.append(confirmations.decode_row(claimed)["identity"])
+            self.assertIsNotNone(organize_confirmations_repo.save_organize_confirmation_review(
+                claimed, status="abstained", result={"candidate_index": None},
+            ))
+        self.assertCountEqual(claimed_identities, [group["identity"] for groups in scenarios.values() for group in groups])
 
     def test_manual_discovery_saves_suggestion_and_requires_confirmation_for_an_eight_episode_group(self):
         from fastapi import FastAPI
@@ -262,13 +268,13 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         views = {item["confirmation_id"]: item for item in before.json()["items"]}
         self.assertEqual({key: item["can_discover_candidates"] for key, item in views.items()},
                          {token: True, "ordinary": False, excluded: False})
-        self.assertIsNone(organize_confirmations_repo.claim_next_organize_confirmation_review())
+        self.assertEqual(self.row(token)["review_status"], "pending")
 
         entries = [{"confirmation_id": token, "candidate_index": 0}]
         self.assertEqual(client.post(f"{endpoint}/preview", json={"entries": entries}).status_code, 400)
         requested = client.post(f"{endpoint}/review", json=selection)
         self.assertEqual(requested.status_code, 200, requested.text)
-        self.assertEqual(requested.json(), {"requested": 2, "unchanged": 0, "unavailable": 1})
+        self.assertEqual(requested.json(), {"requested": 1, "unchanged": 1, "unavailable": 1})
         discovered_request = confirmations.decode_row(self.row(token))
         self.assertIs(discovered_request["review_only"], True)
         self.assertIs(discovered_request["discover_candidates"], True)
@@ -353,7 +359,7 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         [batch_id] = {item["batch_id"] for item in batch["items"]}
         self.assertTrue(batch_id)
         self.assertEqual(batches.request_reviews(batch["confirmation_ids"]),
-                         {"requested": 8, "unchanged": 0, "unavailable": 0})
+                         {"requested": 0, "unchanged": 8, "unavailable": 0})
 
         available = set(range(1, 9)) - {missing_episode}
         detail = {
@@ -368,15 +374,19 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         stop, wake = Event(), Event()
         remaining = len(groups)
 
-        def skip_wait(_timeout: float) -> bool:
+        native_process = confirmations._process_recognition_review_row
+
+        def finish_review(*args, **kwargs):
             nonlocal remaining
+            result = native_process(*args, **kwargs)
             remaining -= 1
             if remaining == 0:
                 stop.set()
-            return True
+                wake.set()
+            return result
 
         with patch("app.modules.scraper.TMDBClient", return_value=tmdb), \
-                patch.object(wake, "wait", side_effect=skip_wait):
+                patch.object(confirmations, "_process_recognition_review_row", side_effect=finish_review):
             confirmations._recognition_review_loop(stop_event=stop, wakeup_event=wake)
 
         items = batches.list_confirmations(batch_id=batch_id)["items"]
@@ -410,7 +420,7 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
             with self.subTest(state=state):
                 group = self._unmatched_series(f"late-{state}")
                 token = self._schedule_unmatched_group(group, state)
-                self.assertEqual(batches.request_reviews([token])["requested"], 1)
+                self.assertEqual(batches.request_reviews([token]), {"requested": 0, "unchanged": 1, "unavailable": 0})
                 claimed = organize_confirmations_repo.claim_next_organize_confirmation_review()
                 assert claimed is not None
                 self.assertEqual(claimed["token"], token)
@@ -446,6 +456,8 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
                     self.assertEqual(json.loads(row["result_json"])["resolution"], state)
                 if replacement is not None:
                     self.assertEqual(confirmations.decode_row(self.row(replacement))["candidates"], [])
+                    self.assertEqual(self.row(replacement)["review_status"], "pending")
+                    self.assertEqual(batches.skip_confirmations([replacement])["skipped"], 1)
                 if state == "abstained":
                     self.assertEqual(row["review_status"], "abstained")
 
@@ -453,7 +465,8 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.enterContext(patch.object(feature_gate, "recognition_review_enabled", return_value=True))
         fixtures: dict[str, dict] = {
             "max": self._unmatched_series("max", count=80),
-            "over-limit": self._unmatched_series("over-limit", count=81),
+            "windowed": self._unmatched_series("windowed", count=81),
+            "over-limit": self._unmatched_series("over-limit", count=1501),
             "empty": self._unmatched_series("empty", count=0),
             "unnamed": {**self._unmatched_series("unnamed"), "files": [{"name": "  "}]},
             "retry": {**self._unmatched_series("retry"), organize_confirmations_repo.RETRY_SELECTED_INDEX_KEY: 0},
@@ -468,13 +481,18 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         tokens = list(fixtures)
         views = batches.list_confirmations(confirmation_ids=tokens)["items"]
         self.assertEqual({view["confirmation_id"]: view["can_discover_candidates"] for view in views},
-                         {token: token == "max" for token in fixtures if token != "local"})
-        self.assertEqual(batches.request_reviews(tokens), {"requested": 1, "unchanged": 0, "unavailable": 5})
-        claimed = organize_confirmations_repo.claim_next_organize_confirmation_review()
-        assert claimed is not None
-        self.assertEqual(claimed["token"], "max")
+                         {token: token in {"max", "windowed"} for token in fixtures if token != "local"})
+        self.assertEqual(batches.request_reviews(tokens), {"requested": 2, "unchanged": 0, "unavailable": 5})
+        for token in ("max", "windowed"):
+            claimed = organize_confirmations_repo.claim_next_organize_confirmation_review()
+            assert claimed is not None
+            self.assertEqual(claimed["token"], token)
+            payload = confirmations.decode_row(claimed)
+            self.assertIs(payload["review_only"], True)
+            self.assertIs(payload["discover_candidates"], True)
+            self.assertNotIn("_batch_auto_confirm", payload)
         self.assertIsNone(organize_confirmations_repo.claim_next_organize_confirmation_review())
-        for token in fixtures.keys() - {"max"}:
+        for token in fixtures.keys() - {"max", "windowed"}:
             self.assertFalse(confirmations.decode_row(self.row(token)).get("discover_candidates"))
 
     def test_discovery_candidate_and_suggestion_writes_roll_back_together(self):
@@ -488,7 +506,7 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
             with self.subTest(boundary=boundary):
                 group = self._unmatched_series(f"failure-{boundary}")
                 token = self._schedule_unmatched_group(group, boundary)
-                self.assertEqual(batches.request_reviews([token])["requested"], 1)
+                self.assertEqual(batches.request_reviews([token]), {"requested": 0, "unchanged": 1, "unavailable": 0})
                 decision = self._discovered_series(group["identity"])
                 self._run_review_with_failing_write(condition, decision)
                 stored = self.row(token)

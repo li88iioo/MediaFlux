@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+from app.clients.ai_recognition import _MISSING_EVIDENCE_TYPES
 from app.modules.episode_mapping import infer_episode_mapping
 from app.modules.media_identity import normalize_tmdb_id
 from app.modules.recognition.resolver import _resolve_explicit_tmdb_marker
@@ -18,6 +19,13 @@ from app.modules.scraper import (
     resolve_chapter_position,
     score_candidate,
 )
+
+
+def evidence_requirements(value: object) -> list[str]:
+    """只接受结构化缺证类别；诊断说明和文件名从不产生工具指令。"""
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [kind for kind in _MISSING_EVIDENCE_TYPES if kind in value]
 
 
 def project_tmdb_season(detail: dict[str, Any], *, season: int) -> dict[str, Any]:
@@ -184,6 +192,21 @@ def source_candidate_evidence(
                         reason = chapter.reason
                     elif unresolved:
                         position_reasons.append("episode_position_incomplete")
+                    else:
+                        # 裸集号/BOX 发行只有在真实目录明确仅有 S01 且本集在该季
+                        # 范围内时补 S01；多季、未公布集数、篇章冲突都不能套用。
+                        regular = [item for item in detail.get("seasons") or []
+                                   if isinstance(item, dict) and type(item.get("season_number")) is int
+                                   and item["season_number"] > 0]
+                        declared_count = detail.get("number_of_seasons")
+                        valid_seasons = all(isinstance(item, dict) and type(item.get("season_number")) is int
+                                            and 0 <= item["season_number"] <= 99 for item in detail.get("seasons") or [])
+                        if (valid_seasons and (declared_count is None or type(declared_count) is int and declared_count == 1)
+                                and len(regular) == 1 and regular[0]["season_number"] == 1
+                                and type(regular[0].get("episode_count")) is int
+                                and 0 < effective["episode"] <= regular[0]["episode_count"]):
+                            effective = {"season": 1, "episode": effective["episode"]}
+                            reason = "single_declared_season"
             if effective["season"] is None or effective["episode"] is None:
                 position_reasons.append("episode_position_incomplete")
 
@@ -234,3 +257,51 @@ def source_candidate_evidence(
         "position_reasons": sorted(set(position_reasons)),
         "files": rows,
     }
+
+
+def revalidate_standard_chunk(scraper: TMDBScraper, payload: dict, candidate_index: int, *, refresh: bool = False,
+                              fresh_seasons: set[int] | None = None) -> list[dict]:
+    """复合研究回执中的标准编号窗口也必须重新读取宿主身份证据和季详情。"""
+    from app.repositories.organize_confirmations import MAX_REVIEW_FILES
+
+    files, candidates = payload.get("files") or [], payload.get("candidates") or []
+    if not 1 <= len(files) <= MAX_REVIEW_FILES or type(candidate_index) is not int or not 0 <= candidate_index < len(candidates):
+        raise ValueError("case_coverage_incomplete")
+    candidate = candidates[candidate_index]
+    if candidate.get("media_type") != "tv" or candidate.get("provider", "tmdb") != "tmdb":
+        raise ValueError("research_candidate_changed")
+    tmdb_id = str(candidate.get("tmdb_id") or "")
+    detail = scraper.get_detail(tmdb_id, "tv", force_refresh=refresh)
+    if str(detail.get("id") or "") != tmdb_id:
+        raise ValueError("candidate_not_revalidated")
+    enriched, valid = scraper._enrich_candidate_for_scoring({"id": tmdb_id}, "tv")
+    if valid:
+        detail = {**detail, **enriched}
+    projected = project_tmdb_detail(detail, media_type="tv")
+    def title_key(value):
+        return "".join(character.casefold() for character in str(value or "") if character.isalnum())
+    titles = {title_key(value) for value in (projected["title"], projected["original_title"], *projected["aliases"])} - {""}
+    if title_key(candidate.get("title")) not in titles:
+        raise ValueError("candidate_title_mismatch")
+    if candidate.get("year") and str(candidate["year"]) != str(projected["date"])[:4]:
+        raise ValueError("candidate_year_mismatch")
+    evidence = source_candidate_evidence(scraper, payload, candidate, detail)
+    if evidence["identity"] != "verified" or evidence["position_reasons"]:
+        raise ValueError("source_identity_unverified" if evidence["identity"] != "verified" else evidence["position_reasons"][0])
+    seasons = {}
+    for row in evidence["files"]:
+        season = row["effective_position"]["season"]
+        if season not in seasons:
+            refresh_season = season not in fresh_seasons if fresh_seasons is not None else refresh
+            seasons[season] = project_tmdb_season(scraper.get_tv_season_detail(tmdb_id, season, force_refresh=refresh_season), season=season)
+            if fresh_seasons is not None:
+                fresh_seasons.add(season)
+    mappings = []
+    for index, row in enumerate(evidence["files"]):
+        source, target = row["source_position"], row["effective_position"]
+        season = seasons[target["season"]]
+        if not season["complete"] or target["episode"] not in season["episode_numbers"]:
+            raise ValueError("episode_boundary_unverified")
+        mappings.append({"file_index": index, "source_season": source["season"], "source_episode": source["episode"],
+                         "target_season": target["season"], "target_episode": target["episode"]})
+    return mappings

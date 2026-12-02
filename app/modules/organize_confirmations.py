@@ -12,11 +12,11 @@ import re
 import secrets
 import threading
 import time
-from contextlib import ExitStack
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from sqlite3 import Row
-from typing import Callable
+from typing import Any, Callable
 
 from app import database as db
 from app.agent import feature_gate
@@ -45,6 +45,7 @@ from app.modules.organize import (
     restore_organize_rules_snapshot,
 )
 from app.modules.organize_results import organize_strm_error
+from app.modules.recognition_review_evidence import evidence_requirements
 from app.modules.scraper import MatchResult, TMDBScraper, extract_recognition_context
 from app.modules.telegram_notification_center import (
     deserialize_notification_event,
@@ -74,6 +75,10 @@ _CONFIRMATION_MAINTENANCE_SECONDS = 5 * 60.0
 _DELIVERY_LEASE_SECONDS = 120
 _DELIVERY_RETRY_SECONDS = (2, 8, 30, 120, 600)
 _REVIEW_RETRY_SECONDS = (60, 180)
+_REVIEW_CONCURRENCY = 2
+_review_slots = threading.BoundedSemaphore(_REVIEW_CONCURRENCY)
+_review_claim_guard = threading.Lock()
+_review_inflight: set[tuple[str, str]] = set()
 _dispatch_guard = threading.Lock()
 _dispatch_stop = threading.Event()
 _dispatch_wakeup = threading.Event()
@@ -360,6 +365,8 @@ def episode_research_receipt_from_row(row) -> dict | None:
     if not isinstance(audit, dict) or audit.get("entry_mode") != "episode_research":
         return None
     receipt = audit.get("episode_research_receipt")
+    if receipt is None and audit.get("candidate_index") is None and row["review_status"] in {"pending", "waiting", "running", "abstained", "failed", "cancelled"}:
+        return None  # 未形成研究建议仍可普通手动选片；不能隐式采用任何改号映射。
     if not isinstance(receipt, dict):
         raise DirectoryScrapeConflictError("季集研究缺少有效证据回执")
     return receipt
@@ -515,6 +522,12 @@ def _persist_confirmation_actions(
     allow_skip_terminal = bool(persisted_payload.get("allow_skip_terminal"))
     if not files or (not candidates and not allow_skip_terminal):
         return ()
+    review_enabled = feature_gate.recognition_review_enabled()
+    discover = review_enabled and organize_confirmations_repo.can_discover_candidates(persisted_payload)
+    if discover:
+        # 主动复核开关只授予无候选案例的只读补搜，发现结果不能继承写授权。
+        persisted_payload.update(review_only=True, discover_candidates=True)
+        persisted_payload.pop("_batch_auto_confirm", None)
     resolved_chat = (chat_id or get("TG_CHAT_ID", "") or "").strip()
     token = secrets.token_urlsafe(12)
     organize_confirmations_repo.create_organize_confirmation(
@@ -529,7 +542,7 @@ def _persist_confirmation_actions(
             + timedelta(hours=_CONFIRMATION_TTL_HOURS)
         ),
         organize_task_id=str(persisted_payload.get("organize_task_id") or ""),
-        review_requested=bool(candidates) and feature_gate.recognition_review_enabled(),
+        review_requested=review_enabled and (bool(candidates) or discover),
         review_ready=review_ready,
     )
     if review_ready:
@@ -786,7 +799,7 @@ def create_confirmation_actions(
         )
     else:
         effective_rules = enforce_fixed_organize_rules(OrganizeRules(**asdict(rules)))
-    payload = {
+    payload: dict[str, Any] = {
         "version": 2,
         "allow_skip_terminal": True,
         "source_dir_id": str(group.get("source_dir_id") or ""),
@@ -801,6 +814,8 @@ def create_confirmation_actions(
         "candidates": candidates,
         "rules": organize_rules_snapshot(effective_rules),
     }
+    if required := evidence_requirements(group.get("evidence_requirements")):
+        payload["evidence_requirements"] = required
     organize_task_id = str(group.get("organize_task_id") or "").strip()
     organize_rollup = group.get("organize_rollup")
     if organize_task_id:
@@ -1730,8 +1745,11 @@ def _process_recognition_review_row(row, *, discovery_scraper: TMDBScraper | Non
     payload = decode_row(row)
     from app.modules.agent_recognition_review import review_confirmation_payload
 
-    decision = (review_confirmation_payload(payload, discovery_scraper=discovery_scraper)
-                if discovery_scraper is not None else review_confirmation_payload(payload))
+    review_options: dict[str, Any] = {"discovery_scraper": discovery_scraper} if discovery_scraper is not None else {}
+    checkpoint = decode_json_object(row["review_result_json"]).get("continuation")
+    if isinstance(checkpoint, dict) and checkpoint:
+        review_options["checkpoint"] = checkpoint
+    decision = review_confirmation_payload(payload, **review_options)
     audit = decision.audit_payload()
     readonly_result = {**audit, "summary": redact_sensitive_text(decision.summary)[:500]}
     if not decision.approved and getattr(decision, "retryable", False) is True:
@@ -1741,17 +1759,19 @@ def _process_recognition_review_row(row, *, discovery_scraper: TMDBScraper | Non
                 "summary": "Agent 主动复核已关闭，未安排后续自动重试",
             })
         attempt = max(1, int(row["review_attempts"]))
+        wait_kind = getattr(decision, "wait_kind", "") or "provider"
         delay = _REVIEW_RETRY_SECONDS[min(attempt - 1, len(_REVIEW_RETRY_SECONDS) - 1)]
         provider_delay = getattr(decision, "retry_after_seconds", None)
         if type(provider_delay) is int and provider_delay > 0:
-            delay = max(delay, min(provider_delay, 86400))
+            delay = min(provider_delay, 86400) if wait_kind != "provider" else max(delay, min(provider_delay, 86400))
         deferred = organize_confirmations_repo.defer_organize_confirmation_review(
-            row, result=audit, delay_seconds=delay,
+            row, result=audit, delay_seconds=delay, wait_kind=wait_kind,
+            retry_at=getattr(decision, "retry_at", ""),
         )
         if deferred is None:
             return "ownership_lost"
         _notify_recognition_review(deferred)
-        return "retry_wait" if deferred["review_status"] == "pending" else "failed"
+        return (f"{wait_kind}_wait" if wait_kind != "provider" else "retry_wait") if deferred["review_status"] == "pending" else "failed"
     current = organize_confirmations_repo.get_organize_confirmation(token)
     if decision.discovered_candidates or (current is not None and decode_row(current).get("review_only")):
         return _finish_recognition_review(row, decision.status, readonly_result, candidates=decision.discovered_candidates)
@@ -1822,7 +1842,10 @@ def _recognition_review_loop(
     stop_event = stop_event or _review_stop
     wakeup_event = wakeup_event or _review_wakeup
     try:
-        recovered, failed = organize_confirmations_repo.recover_interrupted_organize_confirmation_reviews()
+        with _review_claim_guard:
+            recovered, failed = organize_confirmations_repo.recover_interrupted_organize_confirmation_reviews(
+                exclude_claims=tuple(_review_inflight),
+            )
         if recovered:
             logger.info("恢复 Agent 主动识别复核 count=%s", recovered)
         for row in failed:
@@ -1832,50 +1855,89 @@ def _recognition_review_loop(
             "恢复 Agent 主动识别复核失败 type=%s", type(exc).__name__
         )
 
-    current_batch = ""
-    batch_scraper = None
-    with ExitStack() as resources:
-        while not stop_event.is_set():
-            row = None
+    readers: dict[str, dict[str, Any]] = {}
+    active: dict[Future, str] = {}
+
+    def run(row, scraper, claim_key):
+        try:
+            return _process_recognition_review_row(row, discovery_scraper=scraper)
+        except Exception as exc:  # 单组故障不阻断另一批只读复核。
+            logger.warning("Agent 主动识别复核队列异常 type=%s", type(exc).__name__, exc_info=True)
             try:
-                row = organize_confirmations_repo.claim_next_organize_confirmation_review()
-                # 同批共享只读查询及受证据约束的作品身份判断；每张卡仍按
-                # 自己的原文件和季集核验、保存建议，执行权也独立领取。
-                payload = decode_row(row) if row is not None else {}
-                batch_id = str(payload.get("_confirmation_batch") or "")
-                if batch_id != current_batch:
-                    resources.close()
-                    batch_scraper = None
-                    current_batch = ""
-                    if batch_id:
-                        batch_scraper = TMDBScraper()
-                        resources.callback(batch_scraper.close)
-                        current_batch = batch_id
-                if row is None:
+                return _finish_recognition_review(row, "failed", {
+                    "reason_code": "worker_error", "summary": "Agent 复核异常，已保留人工确认",
+                    "failure_code": type(exc).__name__,
+                })
+            except Exception:
+                logger.warning("Agent 复核失败回执保存异常 token=%s", str(row["token"])[:6], exc_info=True)
+        finally:
+            with _review_claim_guard:
+                _review_inflight.discard(claim_key)
+            _review_slots.release()
+
+    def retire(key):
+        readers.pop(key)["scraper"].close()
+
+    try:
+        with ThreadPoolExecutor(max_workers=_REVIEW_CONCURRENCY, thread_name_prefix="recognition-read") as executor:
+            while not stop_event.is_set() or active:
+                for future, key in list(active.items()):
+                    if future.done():
+                        future.result()
+                        active.pop(future)
+                        if key in readers:
+                            readers[key]["in_use"] -= 1
+                            readers[key]["used"] = time.monotonic()
+                for key, entry in list(readers.items()):
+                    if not entry["in_use"] and time.monotonic() - entry["used"] >= 300:
+                        retire(key)
+                while not stop_event.is_set() and len(active) < _REVIEW_CONCURRENCY:
+                    # 全局信号量跨 dispatcher 热重启生效；旧线程尚在收尾时也
+                    # 不会额外扩张 Provider 并发，领取状态仍由数据库原子保护。
+                    if not _review_slots.acquire(blocking=False):
+                        break
+                    row = None
+                    claim_key = None
+                    try:
+                        with _review_claim_guard:
+                            row = organize_confirmations_repo.claim_next_organize_confirmation_review()
+                            if row is not None:
+                                claim_key = (str(row["token"]), str(row["review_started_at"] or ""))
+                                _review_inflight.add(claim_key)
+                        if row is None:
+                            _review_slots.release()
+                            break
+                        payload = decode_row(row)
+                        key = str(payload.get("_confirmation_batch") or "")
+                        if not key and len(payload.get("files") or []) > organize_confirmations_repo.MAX_REVIEW_FILES:
+                            key = "case:" + str(row["token"])
+                        if key and key not in readers:
+                            idle = [name for name, entry in readers.items() if not entry["in_use"]]
+                            if len(readers) >= 8 and idle:
+                                retire(min(idle, key=lambda name: readers[name]["used"]))
+                            readers[key] = {"scraper": TMDBScraper(), "in_use": 0, "used": time.monotonic()}
+                        scraper = readers[key]["scraper"] if key else None
+                        future = executor.submit(run, row, scraper, claim_key)
+                        active[future] = key
+                        if key:
+                            readers[key]["in_use"] += 1
+                        future.add_done_callback(lambda _future: wakeup_event.set())
+                    except Exception as exc:
+                        if claim_key is not None:
+                            with _review_claim_guard:
+                                _review_inflight.discard(claim_key)
+                        _review_slots.release()
+                        logger.warning("Agent 复核领取异常 type=%s", type(exc).__name__, exc_info=True)
+                        if row is not None:
+                            _finish_recognition_review(row, "failed", {"reason_code": "worker_error", "summary": "只读复核资源不可用"})
+                        break
+                if not stop_event.is_set() or active:
                     wakeup_event.wait(_DISPATCH_POLL_SECONDS)
                     wakeup_event.clear()
-                    continue
-                _process_recognition_review_row(row, discovery_scraper=batch_scraper)
-            except Exception as exc:  # noqa: BLE001 - 失败关闭，保留人工按钮
-                logger.warning(
-                    "Agent 主动识别复核队列异常 type=%s",
-                    type(exc).__name__,
-                    exc_info=True,
-                )
-                if row is not None:
-                    try:
-                        _finish_recognition_review(row, "failed", {
-                            "reason_code": "worker_error", "summary": "Agent 复核异常，已保留人工确认",
-                            "failure_code": type(exc).__name__,
-                        })
-                    except Exception:
-                        logger.warning(
-                            "Agent 复核失败回执保存异常 token=%s",
-                            str(row["token"])[:6],
-                            exc_info=True,
-                        )
-            wakeup_event.wait(_DISPATCH_POLL_SECONDS)
-            wakeup_event.clear()
+    finally:
+        # executor 已等待运行中的只读任务退出；不会关闭仍被使用的 Client。
+        for key in list(readers):
+            retire(key)
 
 
 def start_recognition_review_dispatcher() -> None:

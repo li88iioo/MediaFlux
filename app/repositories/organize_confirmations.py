@@ -14,6 +14,7 @@ from app.repositories import telegram_notifications
 RETRY_SELECTED_INDEX_KEY = "_retry_selected_index"
 MANUAL_SEASON_CORRECTION_KEY = "_manual_season_correction"
 MAX_REVIEW_FILES = 80
+MAX_REVIEW_CASE_FILES = 1500
 MAX_REVIEW_ATTEMPTS = 3
 _MAX_CORRECTION_LOGS = 50
 
@@ -342,7 +343,7 @@ def query_organize_confirmations(
 
 
 def can_discover_candidates(payload: dict) -> bool:
-    """无候选时，只允许用户为普通光鸭媒体请求 TMDB 补搜。"""
+    """普通光鸭无候选案例可在主动复核或手动请求下只读补搜。"""
     files = payload.get("files")
     rules = payload.get("rules", {})
     return (
@@ -350,7 +351,7 @@ def can_discover_candidates(payload: dict) -> bool:
         and not payload.get("candidates") and RETRY_SELECTED_INDEX_KEY not in payload
         and MANUAL_SEASON_CORRECTION_KEY not in payload
         and isinstance(rules, dict) and not rules.get("nsfw_exclusive")
-        and isinstance(files, list) and 0 < len(files) <= MAX_REVIEW_FILES
+        and isinstance(files, list) and 0 < len(files) <= MAX_REVIEW_CASE_FILES
         and all(isinstance(item, dict) and isinstance(item.get("name"), str)
                 and item["name"].strip() for item in files)
     )
@@ -434,7 +435,7 @@ def activate_organize_confirmation_reviews(tokens: list[str]) -> int:
         return cursor.rowcount
 
 
-def recover_interrupted_organize_confirmation_reviews() -> tuple[int, list[sqlite3.Row]]:
+def recover_interrupted_organize_confirmation_reviews(*, exclude_claims: Iterable[tuple[str, str]] = ()) -> tuple[int, list[sqlite3.Row]]:
     """恢复未决复核，回读仍待人工的中断回执以补发原消息。"""
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -445,9 +446,12 @@ def recover_interrupted_organize_confirmation_reviews() -> tuple[int, list[sqlit
                 review_result_json=CASE WHEN review_attempts>=3 THEN :result ELSE review_result_json END,
                 review_completed_at=CASE WHEN review_attempts>=3 THEN :now END, updated_at=:now
             WHERE review_status='running' AND status='pending'
+              AND NOT EXISTS (SELECT 1 FROM json_each(:live) claim
+                  WHERE json_extract(claim.value,'$[0]')=organize_confirmations.token
+                    AND json_extract(claim.value,'$[1]')=organize_confirmations.review_started_at)
         """, {"now": timestamp, "result": json.dumps({
             "reason_code": "repeated_interruption", "summary": "Agent 复核连续中断，已保留人工确认",
-        }, ensure_ascii=False)}).rowcount
+        }, ensure_ascii=False), "live": json.dumps(list(exclude_claims))}).rowcount
         failed = conn.execute("""
             SELECT * FROM organize_confirmations WHERE status='pending' AND expires_at>?
               AND review_status='failed' AND json_valid(review_result_json)
@@ -457,19 +461,26 @@ def recover_interrupted_organize_confirmation_reviews() -> tuple[int, list[sqlit
 
 
 def claim_next_organize_confirmation_review() -> sqlite3.Row | None:
-    """原子领取最早的待确认识别复核；只读模型调用不占用整理写队列。"""
+    """按批次最久未服务优先原子领取；同批只运行一个窗口以复用身份。"""
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         timestamp = db.now()
-        row = conn.execute(
-            "SELECT id,review_started_at FROM organize_confirmations "
-            "WHERE review_status='pending' AND status='pending' "
-            "AND review_attempts<? AND expires_at>? "
-            "AND COALESCE(CASE WHEN json_valid(review_result_json) THEN "
-            "json_extract(review_result_json,'$.retry.next_attempt_at') END,'')<=? "
-            "ORDER BY id ASC LIMIT 1",
-            (MAX_REVIEW_ATTEMPTS, timestamp, timestamp),
-        ).fetchone()
+        row = conn.execute("""
+            WITH scoped AS (
+                SELECT *, COALESCE(NULLIF(CASE WHEN json_valid(payload_json)
+                    THEN json_extract(payload_json,'$._confirmation_batch') END,''),'case:'||token) AS review_scope
+                FROM organize_confirmations WHERE expires_at>:now
+            )
+            SELECT c.id,c.review_started_at FROM scoped c
+            WHERE c.review_status='pending' AND c.status='pending' AND c.review_attempts<:attempts
+              AND COALESCE(CASE WHEN json_valid(c.review_result_json)
+                    THEN json_extract(c.review_result_json,'$.retry.next_attempt_at') END,'')<=:now
+              AND NOT EXISTS (SELECT 1 FROM scoped running WHERE running.review_scope=c.review_scope
+                    AND running.review_status='running' AND running.status='pending')
+            ORDER BY COALESCE((SELECT MAX(previous.review_started_at) FROM scoped previous
+                       WHERE previous.review_scope=c.review_scope),'') ASC,
+                     COALESCE(c.review_started_at,''),c.id ASC LIMIT 1
+        """, {"now": timestamp, "attempts": MAX_REVIEW_ATTEMPTS}).fetchone()
         if row is None:
             return None
         # 保留上次时间，重启或时钟回拨后仍能生成严格更新的领取标记。
@@ -487,6 +498,7 @@ def claim_next_organize_confirmation_review() -> sqlite3.Row | None:
 
 def defer_organize_confirmation_review(
     claim: sqlite3.Row, *, result: dict, delay_seconds: int,
+    wait_kind: str = "provider", retry_at: str = "",
 ) -> sqlite3.Row | None:
     """当前领取的临时失败按期重排；重试计划与审计同一事务持久化。
 
@@ -495,6 +507,8 @@ def defer_organize_confirmation_review(
     """
     if type(delay_seconds) is not int or not 1 <= delay_seconds <= 86400:
         raise ValueError("复核重试等待时间无效")
+    if wait_kind not in {"provider", "daily_budget", "continuation"}:
+        raise ValueError("复核等待类型无效")
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         timestamp = db.now()
@@ -506,8 +520,19 @@ def defer_organize_confirmation_review(
         if current is None:
             return None
         next_attempt = (datetime.fromisoformat(timestamp) + timedelta(seconds=delay_seconds)).isoformat(sep=" ", timespec="seconds")
+        if retry_at:
+            target = datetime.fromisoformat(retry_at)
+            now = datetime.fromisoformat(timestamp)
+            if wait_kind == "daily_budget" and target.tzinfo is None and target <= now:
+                target = now + timedelta(seconds=1)
+            if target.tzinfo is not None or not now < target <= now + timedelta(days=1):
+                raise ValueError("复核恢复时间无效")
+            next_attempt = target.isoformat(sep=" ", timespec="seconds")
         attempts = int(current["review_attempts"])
-        exhausted = attempts >= MAX_REVIEW_ATTEMPTS
+        # 等额度或已完成一块不是服务故障，不能吃掉仅三次的故障重试额度。
+        if wait_kind != "provider":
+            attempts = max(0, attempts - 1)
+        exhausted = wait_kind == "provider" and attempts >= MAX_REVIEW_ATTEMPTS
         expires_before_retry = next_attempt >= current["expires_at"]
         terminal = exhausted or expires_before_retry
         payload = dict(result)
@@ -515,16 +540,19 @@ def defer_organize_confirmation_review(
             "attempt": attempts, "max_attempts": MAX_REVIEW_ATTEMPTS,
             "next_attempt_at": "" if terminal else next_attempt,
             "exhausted": exhausted, "expires_before_retry": expires_before_retry,
+            "kind": wait_kind,
         }
         payload["summary"] = (
             f"临时故障已连续出现 {attempts} 次，自动重试已停止；可稍后重新复核。" if exhausted
-            else "确认有效期不足以等待服务恢复，自动重试已停止；请重新扫描后复核。" if expires_before_retry
+            else "确认有效期不足以等待继续，自动复核已停止；请重新扫描后复核。" if expires_before_retry
+            else "今日季集研究额度已用完，已保存进度；额度重置后自动继续。" if wait_kind == "daily_budget"
+            else "本组已完成部分文件核验，进度已保存，将继续核验其余文件。" if wait_kind == "continuation"
             else f"依赖服务暂时不可用，已安排自动重试（第 {attempts + 1}/{MAX_REVIEW_ATTEMPTS} 次）。"
         )
         return conn.execute(
-            "UPDATE organize_confirmations SET review_status=?,review_result_json=?,"
+            "UPDATE organize_confirmations SET review_status=?,review_result_json=?,review_attempts=?,"
             "review_completed_at=?,updated_at=? WHERE id=? RETURNING *",
-            ("failed" if terminal else "pending", json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            ("failed" if terminal else "pending", json.dumps(payload, ensure_ascii=False, separators=(",", ":")), attempts,
              timestamp if terminal else None, timestamp, current["id"]),
         ).fetchone()
 

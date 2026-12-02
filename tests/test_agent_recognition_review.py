@@ -763,7 +763,7 @@ class RecognitionReviewDispatcherTests(IsolatedDatabaseTestCase):
     def tearDown(self) -> None:
         organize_confirmations.stop_recognition_review_dispatcher(timeout=1)
 
-    def test_restart_refuses_a_late_result_from_the_timed_out_worker(self) -> None:
+    def test_hot_restart_preserves_live_claim_without_repeating_provider_work(self) -> None:
         organize_confirmations.stop_recognition_review_dispatcher(timeout=1)
         organize_confirmations_repo.create_organize_confirmation(
             token="restart", fingerprint="restart", chat_id="", source_name="fixture", directory_path="/fixture",
@@ -791,14 +791,14 @@ class RecognitionReviewDispatcherTests(IsolatedDatabaseTestCase):
                 self.assertTrue(started[0].wait(timeout=2))
                 self.assertFalse(organize_confirmations.stop_recognition_review_dispatcher(timeout=0))
                 organize_confirmations.start_recognition_review_dispatcher()
-                self.assertTrue(started[1].wait(timeout=2))
+                self.assertFalse(started[1].wait(timeout=0.1))
                 release[0].set()
                 workers[0].join(timeout=2)
                 self.assertFalse(workers[0].is_alive())
                 row = organize_confirmations_repo.get_organize_confirmation("restart")
                 assert row is not None
-                self.assertEqual((row["review_attempts"], row["review_status"]), (2, "running"))
-                self.assertNotIn("第 1 轮", row["review_result_json"])
+                self.assertEqual((row["review_attempts"], row["review_status"]), (1, "abstained"))
+                self.assertIn("第 1 轮", row["review_result_json"])
             finally:
                 for event in release:
                     event.set()
@@ -808,4 +808,5 @@ class RecognitionReviewDispatcherTests(IsolatedDatabaseTestCase):
         settled = organize_confirmations_repo.get_organize_confirmation("restart")
         assert settled is not None
         self.assertEqual(settled["review_status"], "abstained")
-        self.assertEqual(json.loads(settled["review_result_json"])["summary"], "第 2 轮暂缓")
+        self.assertEqual(len(workers), 1)
+        self.assertEqual(json.loads(settled["review_result_json"])["summary"], "第 1 轮暂缓")

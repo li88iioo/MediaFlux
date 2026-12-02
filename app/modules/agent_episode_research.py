@@ -149,7 +149,7 @@ def _safe_data(value):
 
 def _case_projection(case):
     # 不把完整 case 或原始 payload 拼入消息，连 case_key 也留在服务器侧。
-    projection = {
+    projection: dict[str, Any] = {
         "files": [{key: row[key] for key in ("index", "name", "source_season", "source_episode", "source_title", "episode_evidence") if key in row}
                   for row in case["files"]],
         "candidates": [{key: row[key] for key in ("index", "tmdb_id", "title", "year", "media_type")}
@@ -157,6 +157,9 @@ def _case_projection(case):
     }
     if "context_titles" in case:
         projection["context_titles"] = case["context_titles"]
+    if "coverage_files" in case:
+        projection["whole_case_file_count"] = len(case["coverage_files"])
+        projection["window_start"] = case["coverage_start"]
     return _safe_data(projection)
 
 
@@ -538,7 +541,8 @@ def _verified_proposal(proposal, case, selection):
     return json.loads(json.dumps(proposal, ensure_ascii=False, allow_nan=False))
 
 
-async def research_episode_case_async(payload: dict[str, Any], *, model=None, reader=None) -> dict[str, Any]:
+async def research_episode_case_async(payload: dict[str, Any], *, model=None, reader=None,
+                                      normalized_case: dict | None = None) -> dict[str, Any]:
     """独立只读研究；注入模型时不读取ProviderSettings，不触及真实LLM。
 
     返回 verified/abstained/failed。外部取消传播CancelledError；无论结果如何均
@@ -554,6 +558,10 @@ async def research_episode_case_async(payload: dict[str, Any], *, model=None, re
     try:
         contract = _load_contract()
         case = contract.normalize_case(payload)
+        if normalized_case is not None:
+            if any(normalized_case.get(key) != case[key] for key in ("files", "candidates", "context_titles", "version")):
+                raise _error("research_case_changed")
+            case = normalized_case
         _case_projection(case)
         if model is None:
             settings = ProviderSettings.from_config()

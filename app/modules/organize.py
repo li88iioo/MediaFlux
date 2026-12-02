@@ -3766,7 +3766,9 @@ class Organizer:
         rules: OrganizeRules | None = None,
     ) -> list[dict]:
         """把逐文件低置信度结果聚合为可由 Telegram 一次确认的媒体组。"""
-        groups: dict[tuple[str, str], dict] = {}
+        from app.modules.recognition_review_evidence import evidence_requirements
+
+        groups: dict[tuple[str, ...], dict] = {}
         for plan in plans:
             match = plan.match
             if plan.action != "skip" or match is None or not match.need_confirm:
@@ -3783,7 +3785,17 @@ class Organizer:
             if not identity:
                 identity = (match.title or plan.original_path or plan.original_name).strip()
             identity_key = _normalize_media_identity(identity) or plan.file_id
-            key = ((plan.original_path or "/"), identity_key)
+            is_nsfw = bool(rules and rules.nsfw_exclusive) or match.provider in {"metatube", "clean_title"}
+            # 作品名相同不等于同一作品。电影的来源年份、类型和显式 ID 都是
+            # 身份边界；电视剧的发布年份不参与分组，避免拆散跨年多季合集。
+            source = extract_recognition_context(plan.original_name, plan.original_path)
+            media_type = str(match.media_type or getattr(context, "media_type", "") or source.media_type)
+            source_year = (source.filename_year or source.folder_year) if media_type == "movie" and not is_nsfw else ""
+            explicit_id, id_conflict = _resolve_explicit_tmdb_marker(plan.original_name)
+            parent_id, parent_conflict = _resolve_explicit_tmdb_marker(plan.original_path, nearest_first=True)
+            id_conflict = id_conflict or parent_conflict or bool(explicit_id and parent_id and explicit_id != parent_id)
+            marker_scope = f"conflict:{plan.file_id}" if id_conflict else explicit_id or parent_id
+            key = ((plan.original_path or "/"), identity_key, media_type, source_year, marker_scope if not is_nsfw else "")
             group = groups.setdefault(key, {
                 "source_dir_id": source_dir_id,
                 "source_name": (source_name or ""),
@@ -3797,6 +3809,13 @@ class Organizer:
                 "_candidate_map": {},
                 "multipart_strategy": "",
             })
+            diagnostic = getattr(match, "ai_diagnostic", None)
+            if isinstance(diagnostic, dict) and diagnostic.get("reason") == "needs_evidence":
+                required = evidence_requirements(diagnostic.get("missing_evidence"))
+                if required:
+                    group["evidence_requirements"] = evidence_requirements([
+                        *group.get("evidence_requirements", []), *required,
+                    ])
             if bool(
                 dict(getattr(match, "metadata", None) or {}).get(
                     "nsfw_multipart_confirmation"
@@ -3805,7 +3824,6 @@ class Organizer:
                 group["multipart_strategy"] = "sequence"
             season = episode = None
             parse_source_position = getattr(self.scraper, "parse_source_position", None)
-            is_nsfw = bool(rules and rules.nsfw_exclusive) or match.provider in {"metatube", "clean_title"}
             if not is_nsfw and callable(parse_source_position):
                 try:
                     season, episode = self.scraper.parse_source_position(

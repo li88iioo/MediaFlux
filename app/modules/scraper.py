@@ -2117,6 +2117,7 @@ def _folder_context(
             continue
         if (
             _GENERIC_FOLDER.fullmatch(parse_part)
+            or re.fullmatch(r"(?i)(?:box|disc|disk|bd|dvd)[ ._-]*\d{1,3}", parse_part)
             or _CHINESE_SEASON_TOKEN.fullmatch(parse_part)
             or is_special_directory_name(parse_part)
         ):
@@ -4154,7 +4155,8 @@ class TMDBScraper:
                 return True
             if self._owns_client and not close_tmdb_client(self.client):
                 return False
-            self.recognition_review_identity_cache.clear()
+            with self.recognition_review_identity_lock:
+                self.recognition_review_identity_cache.clear()
             self._closed = True
             return True
 
@@ -4176,6 +4178,7 @@ class TMDBScraper:
         self._closed = False
         # 仅供同一批次内部复审复用有证据的身份决定；整理器不把它当人工映射。
         self.recognition_review_identity_cache: dict[str, dict[str, Any]] = {}
+        self.recognition_review_identity_lock = threading.RLock()
         self.api_key = str(getattr(self.client, "api_key", "") or "")
         self.base_url = str(getattr(self.client, "base_url", "") or "").rstrip("/")
         self.match_mode = get("TMDB_MATCH_MODE", "strict")  # strict / loose

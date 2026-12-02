@@ -127,7 +127,8 @@ def _digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def normalize_case(payload: dict[str, Any]) -> dict[str, Any]:
+def normalize_case(payload: dict[str, Any], *, coverage_payload: dict | None = None,
+                   coverage_start: int = 0) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise EpisodeResearchError("invalid_case")
     raw_files = payload.get("files")
@@ -190,8 +191,29 @@ def normalize_case(payload: dict[str, Any]) -> dict[str, Any]:
             title = _source_title(_text(value, limit=500), context_title=True)
             if title:
                 context_titles.append(title)
-    value = {"files": files, "candidates": candidates, "context_titles": context_titles, "version": POLICY_VERSION}
-    return {**value, "case_key": _digest(value)}
+    normalized: dict[str, Any] = {"files": files, "candidates": candidates, "context_titles": context_titles, "version": POLICY_VERSION}
+    if coverage_payload is not None:
+        from app.modules.recognition_review_cases import case_fingerprint
+        from app.repositories.organize_confirmations import MAX_REVIEW_CASE_FILES
+        coverage = coverage_payload.get("files")
+        if (not isinstance(coverage, list) or not MAX_FILES < len(coverage) <= MAX_REVIEW_CASE_FILES
+                or type(coverage_start) is not int or coverage_start < 0
+                or coverage[coverage_start:coverage_start + len(raw_files)] != raw_files
+                or case_fingerprint({**payload, "files": coverage}) != case_fingerprint(coverage_payload)):
+            raise EpisodeResearchError("research_case_changed")
+        complete_files = []
+        complete_positions = set()
+        for offset in range(0, len(coverage), MAX_FILES):
+            window = normalize_case({**coverage_payload, "files": coverage[offset:offset + MAX_FILES]})
+            for row in window["files"]:
+                position = (row["source_season"], row["source_episode"])
+                if position in complete_positions:
+                    raise EpisodeResearchError("duplicate_source_position")
+                complete_positions.add(position)
+                complete_files.append({**row, "index": row["index"] + offset})
+        normalized.update(coverage_files=complete_files, coverage_start=coverage_start,
+                     coverage_fingerprint=case_fingerprint(coverage_payload))
+    return {**normalized, "case_key": _digest(normalized)}
 
 
 def _candidate(case: dict, index: int) -> dict:
@@ -247,7 +269,7 @@ def _group_positions(data: dict) -> dict[int, list[dict]]:
 def _map_group(case: dict, data: dict, *, require_complete: bool = True) -> list[dict] | None:
     groups = _group_positions(data)
     by_season: dict[int, list[int]] = defaultdict(list)
-    for item in case["files"]:
+    for item in case.get("coverage_files", case["files"]):
         by_season[item["source_season"]].append(item["source_episode"])
     for season, numbers in by_season.items():
         rows = groups.get(season)
@@ -278,16 +300,19 @@ def _map_group(case: dict, data: dict, *, require_complete: bool = True) -> list
 
 class EpisodeEvidenceReader:
     """固定 TMDB 路径、有限请求、独立生命周期的服务端证据读取器。"""
-    def __init__(self, case: dict, *, client=None, max_requests: int = 16, timeout_seconds: float = 90):
+    def __init__(self, case: dict, *, client=None, max_requests: int | None = None, timeout_seconds: float = 90):
         self.case = copy.deepcopy(case)
         self.client = client if client is not None else TMDBClient(timeout=10, retries=0)
         self._owns_client = client is None
         self._deadline = time.monotonic() + min(120, max(0.001, timeout_seconds))
-        self._max_requests = _integer(max_requests, minimum=1, maximum=24)
+        self._default_request_budget = max_requests is None
+        self._max_requests = _integer(16 if max_requests is None else max_requests, minimum=1, maximum=24)
+        self._catalog_request_ceiling = self._max_requests
         self._requests = 0
         self._closed = False
         self._resources_closed = False
         self._responses: dict[str, dict] = {}
+        self._response_snapshot: dict[str, dict] | None = None
         self._listed: dict[int, list[dict]] = {}
         self._details: dict[int, dict] = {}
 
@@ -308,6 +333,17 @@ class EpisodeEvidenceReader:
         self._deadline = min(self._deadline, float(deadline_at))
         self._check()
 
+    def allow_catalog_expansion(self, maximum: int = 64) -> None:
+        """默认16次的宿主案例可按真实季目录扩展；显式小预算仍严格执行。"""
+        if self._default_request_budget:
+            self._catalog_request_ceiling = _integer(maximum, minimum=16, maximum=64)
+        self._check()
+
+    def use_response_snapshot(self, snapshot: dict[str, dict]) -> None:
+        """宿主的一次整组 fresh 重验可共享响应；不接受模型提供或持久旧缓存。"""
+        self._check()
+        self._response_snapshot = snapshot
+
     def _check(self) -> None:
         if self._closed:
             raise EpisodeResearchError("reader_closed")
@@ -317,6 +353,9 @@ class EpisodeEvidenceReader:
     def _get(self, path: str) -> dict:
         self._check()
         if path in self._responses:
+            return copy.deepcopy(self._responses[path])
+        if self._response_snapshot is not None and path in self._response_snapshot:
+            self._responses[path] = copy.deepcopy(self._response_snapshot[path])
             return copy.deepcopy(self._responses[path])
         if self._requests >= self._max_requests:
             raise EpisodeResearchError("tmdb_request_budget")
@@ -348,6 +387,10 @@ class EpisodeEvidenceReader:
                 raise
             raise EpisodeResearchError("tmdb_invalid_response") from exc
         self._responses[path] = copy.deepcopy(data)
+        if self._response_snapshot is not None:
+            if path not in self._response_snapshot and len(self._response_snapshot) >= 64:
+                raise EpisodeResearchError("tmdb_request_budget")
+            self._response_snapshot[path] = copy.deepcopy(data)
         return data
 
     def inspect_candidate(self, index: int) -> dict:
@@ -479,6 +522,13 @@ class EpisodeEvidenceReader:
             counts[season] = count
         if sum(counts.values()) > MAX_GROUP_EPISODES:
             raise EpisodeResearchError("series_episode_limit")
+        item = _candidate(self.case, index)
+        available = set(self._responses) | set(self._response_snapshot or {})
+        missing_reads = sum(f"/tv/{item['tmdb_id']}/season/{season}" not in available for season in counts)
+        required = self._requests + missing_reads
+        if required > self._catalog_request_ceiling:
+            raise EpisodeResearchError("tmdb_request_budget", "完整季目录超过本轮有界证据查询额度")
+        self._max_requests = max(self._max_requests, required)
         live: dict[int, dict[int, dict]] = {}
         seen_ids: set[int] = set()
         for season, count in sorted(counts.items()):

@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -29,6 +30,54 @@ from app.modules.media_identity import normalize_tmdb_id
 logger = get_logger(__name__)
 _SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._~/-]+$")
 _DEFAULT_TMDB_API_URL = "https://api.themoviedb.org/3"
+
+
+class TMDBReadBudgetExceeded(ValueError):
+    """宿主只读案例预算耗尽，不是 TMDB 服务健康故障。"""
+
+
+class TMDBReadBudget:
+    def __init__(self, *, deadline_at: float, max_requests: int):
+        self.deadline_at = deadline_at
+        self.max_requests = max_requests
+        self.requests = 0
+        self.exhausted = ""
+        self.cancellation = None
+        self._lock = threading.Lock()
+
+    def reserve(self) -> None:
+        if self.cancellation is not None:
+            self.cancellation.raise_if_cancelled()
+        with self._lock:
+            if time.monotonic() >= self.deadline_at:
+                self.exhausted = "deadline"
+            elif self.requests >= self.max_requests:
+                self.exhausted = "requests"
+            if self.exhausted:
+                raise TMDBReadBudgetExceeded(self.exhausted)
+            self.requests += 1
+
+
+_read_budget: ContextVar[TMDBReadBudget | None] = ContextVar("tmdb_read_budget", default=None)
+
+
+def current_tmdb_read_budget() -> TMDBReadBudget | None:
+    return _read_budget.get()
+
+
+@contextmanager
+def bounded_tmdb_reads(*, deadline_at: float, max_requests: int = 16):
+    """每个复核案例独立计数，async/to_thread 拷贝上下文后仍共享安全计数器。"""
+    existing = _read_budget.get()
+    if existing is not None:
+        yield existing
+        return
+    budget = TMDBReadBudget(deadline_at=deadline_at, max_requests=max_requests)
+    token = _read_budget.set(budget)
+    try:
+        yield budget
+    finally:
+        _read_budget.reset(token)
 
 
 def _normalize_path(path: str) -> str:
@@ -165,8 +214,14 @@ class TMDBClient:
         query.setdefault("language", self.language)
 
         attempts = (self.retries if retries is None else max(0, min(retries, 2))) + 1
+        budget = _read_budget.get()
+        if budget is not None:
+            deadline_at = min(deadline_at, budget.deadline_at) if deadline_at is not None else budget.deadline_at
+            attempts = 1  # 重试由持久队列负责，读作用域不叠加客户端隐式重试。
         last_error: Exception | None = None
         for attempt in range(attempts):
+            if budget is not None:
+                budget.reserve()
             try:
                 request_timeout: TimeoutValue = self.timeout
                 if deadline_at is not None:

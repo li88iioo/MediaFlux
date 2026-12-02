@@ -370,14 +370,28 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
                 self.assertEqual(before.message_id, 77)
                 self.assertIn("暂无候选", render_event(before.event))
                 self.assertEqual([action.callback_data for action in before.event.actions], [f"orgc:{token}:skip"])
+                queued = self._confirmation(token)
+                queued_payload = json.loads(queued["payload_json"])
+                self.assertEqual((queued["status"], queued["review_status"], queued["review_attempts"]),
+                                 ("pending", "pending", 0))
+                self.assertTrue(queued_payload["review_only"] and queued_payload["discover_candidates"])
+                self.assertNotIn("_batch_auto_confirm", queued_payload)
+                self.assertIsNone(queued["selected_index"])
 
+                # 建卡已授权只读补搜。Web 重复请求复用同一轮，不重新排队、扩期或选中候选。
                 request = {"confirmation_ids": [token]}
                 offered = client.post("/api/logs/organize/confirmations/review", json=request)
                 self.assertEqual(offered.status_code, 200, offered.text)
-                self.assertEqual(offered.json()["requested"], 1)
+                self.assertEqual(offered.json(), {"requested": 0, "unchanged": 1, "unavailable": 0})
+                still_queued = self._confirmation(token)
+                self.assertEqual(
+                    tuple(still_queued[key] for key in ("payload_json", "expires_at", "review_attempts", "selected_index")),
+                    tuple(queued[key] for key in ("payload_json", "expires_at", "review_attempts", "selected_index")),
+                )
                 claimed = organize_confirmations_repo.claim_next_organize_confirmation_review()
                 assert claimed is not None
                 self.assertEqual(claimed["token"], token)
+                self.assertEqual(claimed["review_attempts"], 1)
                 decision = RecognitionReviewDecision(
                     status=status, candidate_index=0 if approved else None, summary=summary,
                     discovered_candidates=[candidate] if approved else [],
@@ -416,6 +430,12 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
             ],
         )
         token = confirmations.create_confirmation_actions(group, self.rules, chat_id="100")[0].callback_data.split(":")[1]
+        created = self._confirmation(token)
+        created_payload = json.loads(created["payload_json"])
+        self.assertEqual(created["review_status"], "waiting")
+        self.assertTrue(created_payload["review_only"] and created_payload["discover_candidates"])
+        self.assertNotIn("_batch_auto_confirm", created_payload)
+        self.assertIsNone(organize_confirmations_repo.claim_next_organize_confirmation_review())
         self.assertTrue(batch.publish_batch_summary(self.batch_id, chat_id="100", deliver_now=True))
         summary = self._snapshot().event
         self.assertIn(("媒体组", "1"), summary.fields)
@@ -425,9 +445,11 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertIn("纠正识别", str(summary.footer))
         self.assertIn("整组文件", str(summary.footer))
         self.assertNotIn("手动选择", str(summary.footer))
-        self.assertNotIn("Agent 复核", dict(summary.fields))
+        self.assertIn("已完成 0/1 组", str(dict(summary.fields)["Agent 复核"]))
+        self.assertIn("查找候选待发起", render_event(summary))
         self.assertIn("查找候选", str(summary.footer))
-        self.assertEqual(self._confirmation(token)["review_status"], "")
+        # 低层建卡先保留 waiting；显式复核按钮可激活尚未由任务投递流程激活的记录。
+        self.assertEqual(self._confirmation(token)["review_status"], "waiting")
 
         notice = self._callback(self._action("请求 Agent 只读复核（1 组）"))
         self.assertIn("新请求 1 组", notice)
@@ -435,6 +457,8 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
         payload = json.loads(requested["payload_json"])
         self.assertTrue(payload["review_only"] and payload["discover_candidates"])
         self.assertEqual(requested["review_status"], "pending")
+        self.assertEqual(requested["expires_at"], created["expires_at"])
+        self.assertIsNone(requested["selected_index"])
         queued = self._snapshot().event
         self.assertIn("查找候选已排队", render_event(queued))
         self.assertIn("已完成 0/1 组", str(dict(queued.fields)["Agent 复核"]))
@@ -500,14 +524,18 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
         before = self._snapshot()
         self.assertIn("查找候选已排队", render_event(before.event))
 
-        # 第一组的终态已由旧进程保存。第二组在最后一次领取中被打断。
-        for token in tokens:
-            for attempt in range(1, 4):
+        # 调度按最近领取时间轮转，每组仍累计三次中断；第一组终态已落盘，第二组最后一次尚在运行。
+        for attempt in range(1, 4):
+            for token in tokens:
                 claimed = organize_confirmations_repo.claim_next_organize_confirmation_review()
                 assert claimed is not None
                 self.assertEqual((claimed["token"], claimed["review_attempts"]), (token, attempt))
+                self.assertIsNone(organize_confirmations_repo.claim_next_organize_confirmation_review())
                 if token == tokens[0] or attempt < 3:
-                    organize_confirmations_repo.recover_interrupted_organize_confirmation_reviews()
+                    recovered, _failed = organize_confirmations_repo.recover_interrupted_organize_confirmation_reviews()
+                    self.assertEqual(recovered, 1)
+        self.assertEqual([self._confirmation(token)["review_status"] for token in tokens], ["failed", "running"])
+        self.assertTrue(all(self._confirmation(token)["review_attempts"] == 3 for token in tokens))
 
         stop = Event()
         stop.set()
@@ -517,6 +545,8 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertEqual(render_event(after.event).count("Agent 复核连续中断"), 2)
         self.assertTrue(all(self._confirmation(token)["review_status"] == "failed" for token in tokens))
         self.assertTrue(all(self._confirmation(token)["status"] == "pending" for token in tokens))
+        self.assertTrue(all(self._confirmation(token)["selected_index"] is None for token in tokens))
+        self.assertIsNone(organize_confirmations_repo.claim_next_organize_confirmation_review())
         confirmations._recognition_review_loop(stop_event=stop)
         self.assertEqual(self._snapshot().revision, after.revision)
         key = notifications.notification_thread_event_key(

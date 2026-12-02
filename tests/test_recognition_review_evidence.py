@@ -215,6 +215,26 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
         self.assertFalse(result.retryable)
         self.assertEqual(scraper.recognition_review_identity_cache, {})
 
+    def test_verified_identity_crosses_box_and_bare_episode_names_but_positions_are_fresh(self):
+        scraper, _ = self._scraper()
+        payload = _review_payload()
+        payload.update(_confirmation_batch="same-work", directory="/动漫/测试动画/BOX 01")
+        payload["files"][0].update(name="测试动画 - 01.mkv", season=None)
+        with patch.object(review, "OpenAICompatibleModelAdapter", side_effect=lambda _settings: _model()) as adapter:
+            first = asyncio.run(review._review_async(payload, discovery_scraper=scraper))
+            self.assertTrue(first.approved, first.reason_code)
+            second = deepcopy(payload)
+            second["directory"] = "/动漫/测试动画/BOX 02"
+            second["files"][0].update(file_id="different-file", parent_id="different-box", name="02.mkv", episode=2)
+            second["candidates"][0].update(score=0.88, support=48)
+            accepted = asyncio.run(review._review_async(second, discovery_scraper=scraper))
+            self.assertTrue(accepted.approved, accepted.reason_code)
+            self.assertEqual(accepted.entry_mode, "verified_identity_reuse")
+            second["files"][0].update(file_id="out-of-range", name="04.mkv", episode=4)
+            rejected = asyncio.run(review._review_async(second, discovery_scraper=scraper))
+            self.assertFalse(rejected.approved)
+            self.assertEqual(adapter.call_count, 2)
+
     def test_metadata_preserves_retry_after_and_does_not_retry_permanent_or_empty_responses(self):
         for result, retry_delay in (
             (ProviderTimeout("暂时不可用"), 60),

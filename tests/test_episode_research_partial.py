@@ -31,6 +31,47 @@ def named_fixture(numbers=(11,)):
 
 
 class EpisodeResearchPartialTests(unittest.TestCase):
+    def test_full_title_uniqueness_reads_all_real_seasons_with_bounded_adaptive_budget(self):
+        for season_count, expand, explicit, expected in ((18, False, None, "tmdb_request_budget"), (18, True, None, "verified"),
+                                                       (65, True, None, "tmdb_request_budget"), (18, True, 16, "tmdb_request_budget")):
+            with self.subTest(season_count=season_count, expand=expand, explicit=explicit):
+                payload, client = named_fixture()
+                for season in range(2, season_count):
+                    client.data["/tv/100"]["seasons"].append({"season_number": season, "episode_count": 1})
+                    client.data[f"/tv/100/season/{season}"] = {
+                        "season_number": season, "episodes": [{"id": 100000 + season, "season_number": season,
+                            "episode_number": 1, "name": f"Distinct season {season}", "air_date": "2018-01-01"}],
+                    }
+                reader = EpisodeEvidenceReader(normalize_case(payload), client=client, max_requests=explicit)
+                if expand:
+                    reader.allow_catalog_expansion(64)
+                reader.inspect_candidate(0)
+                reader.list_groups(0)
+                reader.read_group(0, GROUP_ID)
+                try:
+                    if expected == "verified":
+                        self.assertEqual(reader.validate(0, GROUP_ID)["status"], "verified")
+                        self.assertEqual(reader.request_count, season_count + 3)
+                        self.assertIn("/tv/100/season/17", client.requests)
+                    else:
+                        with self.assertRaises(EpisodeResearchError) as caught:
+                            reader.validate(0, GROUP_ID)
+                        self.assertEqual(caught.exception.code, expected)
+                        self.assertLessEqual(reader.request_count, 64)
+                finally:
+                    reader.close()
+
+    def test_explicit_small_catalog_budget_is_not_raised_by_host_expansion(self):
+        payload, client = named_fixture()
+        reader = EpisodeEvidenceReader(normalize_case(payload), client=client, max_requests=1)
+        reader.allow_catalog_expansion(64)
+        reader.inspect_candidate(0)
+        with self.assertRaises(EpisodeResearchError) as caught:
+            reader.list_groups(0)
+        self.assertEqual(caught.exception.code, "tmdb_request_budget")
+        self.assertEqual(reader.request_count, 1)
+        reader.close()
+
     def prove(self, payload, client):
         reader = EpisodeEvidenceReader(normalize_case(payload), client=client)
         try:

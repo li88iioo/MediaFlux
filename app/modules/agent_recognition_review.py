@@ -7,17 +7,20 @@ SessionState、受限只读工具目录和单次会话。模型只能提出候�
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import re
 import secrets
 import time
-from dataclasses import asdict, dataclass, field
+import threading
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import PurePath
 from typing import Any
 
 from app import config
+from app.clients.tmdb import bounded_tmdb_reads, current_tmdb_read_budget
 from app.agent import feature_gate
 from app.agent.errors import ToolPipelineError
 from app.agent.kernel import (
@@ -60,6 +63,7 @@ from app.modules.nsfw_clean_review import (
 from app.modules.organize_identity import _GENERIC_FILENAME_IDENTITY_HINTS
 from app.modules.recognition.resolver import _resolve_explicit_tmdb_marker
 from app.modules.recognition_review_evidence import (
+    evidence_requirements,
     project_tmdb_detail,
     project_tmdb_season,
     source_candidate_evidence,
@@ -74,6 +78,7 @@ from app.modules.scraper import (
 )
 from app.modules.special_media import title_hint_from_path
 from app.repositories.organize_confirmations import MAX_REVIEW_FILES as _MAX_FILES
+from app.repositories.organize_confirmations import MAX_REVIEW_CASE_FILES
 from app.repositories.organize_confirmations import can_discover_candidates
 from app.sensitive_data import contains_sensitive_credential
 
@@ -110,7 +115,7 @@ _SYSTEM_PROMPT = """
 
 必须遵守：
 1. 先调用 recognition.inspect_case；不得凭文件名印象直接决定。
-2. 对可能选择的候选调用 recognition.inspect_candidate。TMDB候选核对真实详情；MetaTube必须读取所有冻结冲突候选的真实详情，比较provider:external_id、精确番号、年份/日期、演员、厂牌等；clean_title仅核对服务器清洗证据，不代表外部元数据匹配。
+2. 对可能选择的候选调用 recognition.inspect_candidate；若 inspect_case 已提供 prepared_candidates 中该候选的完整宿主核验结果，可直接使用，缺证时再读取详情。TMDB候选核对真实详情；MetaTube必须读取所有冻结冲突候选的真实详情，比较provider:external_id、精确番号、年份/日期、演员、厂牌等；clean_title仅核对服务器清洗证据，不代表外部元数据匹配。
 3. inspect_candidate 会准备来源身份、宿主重算的有效季集以及相关逐季证据。证据完整时直接核对；缺少某季时再调用 recognition.inspect_season。逐集ID、标题、日期用于核对内容，不得把“集号存在”等同于未知发行顺序已证实。
 4. 只能从冻结候选中选择；仅可采用宿主提供的有效位置证明，不得自行修改季集、猜测缺失集号或绕过规则。source_position 是原编号，effective_position 是现有解析/人工经验/官方篇章证明的目标，manual_position=false 不代表人工已确认。
 5. TMDB必须有标题/别名、年份、类型及季集的一致证据；MetaTube必须核对源文件和详情的同一精确番号、冻结身份及年份，且有源文件年份/日期/演员等证据唯一排除冲突候选。同番号不同年份不能直接视为等价，不能默认选择候选0；证据不足、详情缺失或冲突未消解必须abstain。clean_title必须有已授权的光鸭成人来源、同一明确番号、无歧义分段以及保留身份的清洗变换才approve。不得把score=1当成外部查证，不能补造演员/剧情/年份；否则abstain。
@@ -138,6 +143,12 @@ class RecognitionReviewDecision:
     resolution: dict[str, Any] = field(default_factory=dict)
     retryable: bool = False
     retry_after_seconds: int = 0
+    wait_kind: str = ""
+    retry_at: str = ""
+    budget_date: str = ""
+    continuation: dict[str, Any] = field(default_factory=dict)
+    file_validation: list[dict[str, Any]] = field(default_factory=list)
+    identity_validation: dict[str, Any] = field(default_factory=dict)
 
     @property
     def approved(self) -> bool:
@@ -157,6 +168,9 @@ class RecognitionReviewDecision:
             payload.pop("evidence", None)
         if not self.resolution:
             payload.pop("resolution", None)
+        for key in ("wait_kind", "retry_at", "budget_date", "continuation", "file_validation", "identity_validation"):
+            if not payload[key]:
+                payload.pop(key)
         if not self.retryable:
             payload.pop("retryable", None)
             payload.pop("retry_after_seconds", None)
@@ -409,31 +423,45 @@ def _evidence_digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
+def _file_validation(payload: dict, evidence: list[dict]) -> list[dict]:
+    files = payload.get("files") or []
+    if len(files) != len(evidence):
+        return []
+    return [{
+        "file_index": index, "snapshot": _evidence_digest(file),
+        "source_season": row["source_position"].get("season"),
+        "source_episode": row["source_position"].get("episode"),
+        "target_season": row["effective_position"].get("season"),
+        "target_episode": row["effective_position"].get("episode"),
+    } for index, (file, row) in enumerate(zip(files, evidence, strict=True))]
+
+
 def _identity_reuse_key(payload: dict[str, Any], settings: ProviderSettings) -> tuple[str, dict[str, str]]:
-    """同批标准发行格式才复用身份裁决；位置和文件快照从不从缓存继承。"""
-    if not payload.get("_confirmation_batch") or not payload.get("directory"):
+    """同批同作品只复用身份；发行目录/文件编号独立重算，不继承位置证明。"""
+    batch = payload.get("_confirmation_batch") or payload.get("_recognition_case_key")
+    if not batch or not payload.get("directory"):
         return "", {}
     candidates = payload.get("candidates") or []
     if not candidates or any(_candidate_provider(item) != "tmdb" or item.get("media_type") != "tv" for item in candidates):
         return "", {}
-    patterns: set[tuple[str, str]] = set()
+    identities: set[str] = set()
     snapshots: dict[str, str] = {}
     for item in payload.get("files") or []:
         name = str(item.get("name") or "")
-        positions = list(re.finditer(r"(?i)(?<![A-Za-z0-9])S(\d{1,2})[ ._-]*E(\d{1,4})(?!\d)", name))
-        if len(positions) != 1 or int(positions[0].group(1)) == 0 or not item.get("file_id"):
+        context = extract_recognition_context(name, str(payload["directory"]))
+        identity = _normalized_title(context.normalized_title)
+        if not identity or _low_information_query(context.normalized_title) or not item.get("file_id"):
             return "", {}
-        marker = positions[0]
-        pattern = name[:marker.start()] + "<season_episode>" + name[marker.end():]
-        patterns.add((str(item.get("parent_id") or ""), pattern))
-        snapshots[_evidence_digest(item["file_id"])] = _evidence_digest(item)
-    if not patterns:
+        identities.add(identity)
+        snapshots[_evidence_digest(item["file_id"])] = _evidence_digest({"file": item, "directory": payload["directory"]})
+    if len(identities) != 1:
         return "", {}
+    identity_candidates = [{key: item.get(key) for key in ("tmdb_id", "media_type", "title", "year")}
+                           for item in candidates]
     key = {
-        "version": 1, "batch": payload["_confirmation_batch"], "kind": payload.get("kind"),
-        "directory": payload["directory"], "patterns": sorted(patterns), "rules": payload.get("rules"),
-        "reason": payload.get("reason"),
-        "candidates": sorted((_candidate_summary(item, 0) for item in candidates), key=lambda item: item["tmdb_id"]),
+        "version": 2, "batch": batch, "kind": payload.get("kind"),
+        "source_dir_id": payload.get("source_dir_id"), "source_identity": sorted(identities), "rules": payload.get("rules"),
+        "candidates": sorted(identity_candidates, key=lambda item: str(item["tmdb_id"])),
         "generation": feature_gate.current_agent_runtime_generation(),
         "provider": provider_fingerprint(
             base_url=getattr(settings, "api_url", ""), model=settings.model,
@@ -470,6 +498,20 @@ class _ReviewModel:
 
 
 async def _review_async(
+    payload: dict[str, Any], *, discovery_scraper: TMDBScraper | None = None,
+) -> RecognitionReviewDecision:
+    with bounded_tmdb_reads(deadline_at=time.monotonic() + 90, max_requests=16) as budget:
+        result = await _review_window_async(payload, discovery_scraper=discovery_scraper)
+        if budget.exhausted:
+            return RecognitionReviewDecision(
+                status="abstained", reason_code="review_read_timeout" if budget.exhausted == "deadline" else "review_read_budget",
+                summary="本轮只读证据查询达到时间限制" if budget.exhausted == "deadline" else "本轮只读证据查询额度已用完，尚未形成完整证明",
+                retryable=budget.exhausted == "deadline", retry_after_seconds=60 if budget.exhausted == "deadline" else 0,
+            )
+        return result
+
+
+async def _review_window_async(
     payload: dict[str, Any], *, discovery_scraper: TMDBScraper | None = None,
 ) -> RecognitionReviewDecision:
     started = time.monotonic()
@@ -574,6 +616,25 @@ async def _review_async(
                 "复核决定提交后不能继续读取证据", code="decision_already_proposed"
             )
         case_inspected = True
+        if _context is not None and (budget := current_tmdb_read_budget()) is not None:
+            budget.cancellation = _context.cancellation
+        required = evidence_requirements(payload.get("evidence_requirements"))
+        prepared = []
+        if required:
+            # 固定枚举只决定补取冻结候选的详情/别名/年份/真实季集；不解析
+            # reason、文件名或模型说明中的动作、URL、命令，也不扩大候选集。
+            for index, candidate in enumerate(candidates):
+                if _candidate_provider(candidate) != "tmdb":
+                    continue
+                inspect_candidate({"candidate_index": index}, _context)
+                failure, resolution = validate_tmdb_selection(index)
+                detail = inspected_details.get(index, {})
+                prepared.append({
+                    "candidate_index": index,
+                    "title": detail.get("title", ""), "original_title": detail.get("original_title", ""),
+                    "date": detail.get("date", ""), "aliases": detail.get("aliases", []),
+                    "verified": not failure, "reason_code": failure, "resolution": resolution,
+                })
         return {
             "ok": True,
             "status": "success",
@@ -589,6 +650,8 @@ async def _review_async(
                     _candidate_summary(item, index)
                     for index, item in enumerate(candidates)
                 ],
+                "evidence_requirements": required,
+                "prepared_candidates": prepared,
                 "metatube_source": {
                     key: value for key, value in metatube_source.items() if key != "text"
                 },
@@ -602,6 +665,8 @@ async def _review_async(
 
     def inspect_candidate(arguments: dict[str, Any], _context) -> dict[str, Any]:
         nonlocal metatube_client
+        if _context is not None:
+            _context.cancellation.raise_if_cancelled()
         if proposed:
             raise ToolPipelineError(
                 "复核决定提交后不能继续读取证据", code="decision_already_proposed"
@@ -728,6 +793,8 @@ async def _review_async(
         }
 
     def inspect_season(arguments: dict[str, Any], _context) -> dict[str, Any]:
+        if _context is not None:
+            _context.cancellation.raise_if_cancelled()
         if proposed:
             raise ToolPipelineError(
                 "复核决定提交后不能继续读取证据", code="decision_already_proposed"
@@ -858,11 +925,13 @@ async def _review_async(
 
     reuse_key, file_snapshots = _identity_reuse_key(payload, settings) if discovery_scraper is not None else ("", {})
     identity_cache = discovery_scraper.recognition_review_identity_cache if discovery_scraper is not None else {}
+    identity_lock = discovery_scraper.recognition_review_identity_lock if discovery_scraper is not None else threading.RLock()
     now = time.monotonic()
-    for key in list(identity_cache):
-        if now - float(identity_cache[key].get("created_at", 0)) >= 300:
-            identity_cache.pop(key, None)
-    cached = identity_cache.get(reuse_key) if reuse_key else None
+    with identity_lock:
+        for key in list(identity_cache):
+            if now - float(identity_cache[key].get("created_at", 0)) >= 300:
+                identity_cache.pop(key, None)
+        cached = copy.deepcopy(identity_cache.get(reuse_key)) if reuse_key else None
     if cached is not None:
         previous_files = cached.get("file_snapshots") or {}
         unchanged = all(key not in previous_files or previous_files[key] == value for key, value in file_snapshots.items())
@@ -873,18 +942,25 @@ async def _review_async(
             inspect_candidate({"candidate_index": index}, None)
             guard_failure, resolution = validate_tmdb_selection(index)
             if not guard_failure and detail_digests.get(index) == cached.get("metadata_digest"):
-                cached["file_snapshots"] = {**previous_files, **file_snapshots}
-                # 同一批最多记住 80 个文件快照；越界不扩大内存，也不复用未知变更。
-                if len(cached["file_snapshots"]) > _MAX_FILES:
-                    identity_cache.pop(reuse_key, None)
+                with identity_lock:
+                    current = identity_cache.get(reuse_key)
+                    if current is not None and current.get("metadata_digest") == cached.get("metadata_digest"):
+                        snapshots = {**current.get("file_snapshots", {}), **file_snapshots}
+                        if len(snapshots) > MAX_REVIEW_CASE_FILES:
+                            identity_cache.pop(reuse_key, None)
+                        else:
+                            current["file_snapshots"] = snapshots
                 return RecognitionReviewDecision(
                     status="approved", candidate_index=index, confidence=float(cached["confidence"]),
                     reason_code="verified_identity_reused", entry_mode="verified_identity_reuse",
                     summary="已复用同批作品身份，并重新核验当前文件与有效季集",
                     model=str(cached.get("model") or ""), resolution=resolution,
+                    file_validation=_file_validation(payload, source_evidence[index]["files"]),
+                    identity_validation={"metadata_digest": detail_digests[index]},
                     duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                 )
-        identity_cache.pop(reuse_key, None)
+        with identity_lock:
+            identity_cache.pop(reuse_key, None)
         # 未通过复用时，模型仍必须读取本案例；已经准备的证据留在本轮缓存中。
         case_inspected = False
 
@@ -1109,14 +1185,17 @@ async def _review_async(
             retryable=retry_after > 0,
             retry_after_seconds=retry_after,
         )
-    if reuse_key and resolution.get("identity") == "verified" and resolution.get("position") == "verified":
-        if len(identity_cache) >= 64:
-            identity_cache.pop(next(iter(identity_cache)))
-        identity_cache[reuse_key] = {
-            "created_at": time.monotonic(), "tmdb_id": str(candidate.get("tmdb_id") or ""),
-            "metadata_digest": detail_digests[index], "file_snapshots": file_snapshots,
-            "model": model_name, "confidence": confidence,
-        }
+    unambiguous_identity = all(other == index or source_evidence.get(other, {}).get("identity") == "conflict"
+                              for other in range(len(candidates)))
+    if reuse_key and unambiguous_identity and resolution.get("identity") == "verified" and resolution.get("position") == "verified":
+        with identity_lock:
+            if len(identity_cache) >= 64:
+                identity_cache.pop(next(iter(identity_cache)))
+            identity_cache[reuse_key] = {
+                "created_at": time.monotonic(), "tmdb_id": str(candidate.get("tmdb_id") or ""),
+                "metadata_digest": detail_digests[index], "file_snapshots": file_snapshots,
+                "model": model_name, "confidence": confidence,
+            }
     return RecognitionReviewDecision(
         status="approved",
         entry_mode="clean_title" if _candidate_provider(candidate) == "clean_title" else "",
@@ -1129,6 +1208,8 @@ async def _review_async(
         duration_ms=elapsed_ms,
         evidence=review_evidence,
         resolution=resolution,
+        file_validation=_file_validation(payload, source_evidence.get(index, {}).get("files", [])),
+        identity_validation={"metadata_digest": detail_digests[index]} if index in detail_digests else {},
     )
 
 
@@ -1334,7 +1415,10 @@ def _discover_tmdb_candidate(
             if decision.approved:
                 if not _model_visible_payload_is_safe(payload, decision.discovered_candidates):
                     return _discovery_abstention("unsafe_input")
-                return decision
+                return replace(decision, file_validation=_file_validation(payload, [{
+                    "source_position": {"season": context.season, "episode": context.episode},
+                    "effective_position": {"season": context.season, "episode": context.episode},
+                } for context in contexts]))
             if decision.reason_code not in _DISCOVERY_FALLBACK_REASONS:
                 return decision
             if _DISCOVERY_MISS_REASONS.index(decision.reason_code) < _DISCOVERY_MISS_REASONS.index(best_miss.reason_code):
@@ -1355,6 +1439,11 @@ def _should_research_episodes(payload: dict, decision: RecognitionReviewDecision
         return False
     if decision is not None and decision.reason_code in {"episode_boundary_unverified", "episode_position_incomplete"}:
         return True
+    if (decision is not None and set(evidence_requirements(payload.get("evidence_requirements")))
+            & {"episode_position", "release_order"}
+            and decision.resolution.get("identity") == "verified"
+            and decision.resolution.get("position") in {"unresolved", "pending"}):
+        return True
     # 多个同名候选中可能有一个能直接满足标准季集：先保留原复核选择它的机会。
     # 只有单一候选的明确位置硬冲突才跳过不能改号的旧模型回合。
     tv_candidates = [item for item in payload.get("candidates", [])
@@ -1366,18 +1455,24 @@ def _should_research_episodes(payload: dict, decision: RecognitionReviewDecision
     ))
 
 
-def _research_episode_decision(payload: dict) -> RecognitionReviewDecision:
+def _research_episode_decision(payload: dict, *, coverage_payload: dict | None = None,
+                               coverage_start: int = 0) -> RecognitionReviewDecision:
     from app.modules.episode_research_service import research_confirmation_episodes
-    result = research_confirmation_episodes(payload)
+    result = (research_confirmation_episodes(payload, coverage_payload=coverage_payload, coverage_start=coverage_start)
+              if coverage_payload is not None else research_confirmation_episodes(payload))
     verified = result.get("status") == "verified"
     receipt = result.get("receipt") if verified else None
+    mappings = result.get("proposal", {}).get("mappings", []) if verified else []
     return RecognitionReviewDecision(
         status="approved" if verified else "abstained",
         entry_mode="episode_research",
         candidate_index=receipt["candidate_index"] if isinstance(receipt, dict) else None,
         confidence=1.0 if verified else 0.0,
         reason_code=str(result.get("reason_code") or "episode_research_abstained"),
-        summary="已验证逐文件季集对应关系" if verified else "研究证据不足或不可用，保留人工确认",
+        summary=("已验证逐文件季集对应关系" if verified else
+                 "今日季集研究额度已用完，已安排在额度重置后继续" if result.get("wait_kind") == "daily_budget" else
+                 "研究依赖暂不可用，将按已保存的等待时间继续" if result.get("retryable") else
+                 "研究证据不足或不可用，保留人工确认"),
         model=str(result.get("model") or ""),
         tool_calls=int(result.get("tool_calls") or 0), duration_ms=int(result.get("duration_ms") or 0),
         episode_research_receipt=receipt,
@@ -1388,27 +1483,41 @@ def _research_episode_decision(payload: dict) -> RecognitionReviewDecision:
         },
         retryable=result.get("retryable") is True,
         retry_after_seconds=int(result.get("retry_after_seconds") or 0),
+        wait_kind=str(result.get("wait_kind") or ""),
+        retry_at=str(result.get("retry_at") or ""),
+        budget_date=str(result.get("budget_date") or ""),
+        file_validation=[{**mapping, "snapshot": _evidence_digest(payload["files"][mapping["file_index"]])}
+                         for mapping in mappings],
     )
 
 
 def review_confirmation_payload(
     payload: dict[str, Any], *, discovery_scraper: TMDBScraper | None = None,
+    checkpoint: dict[str, Any] | None = None,
+    coverage_payload: dict | None = None, coverage_start: int = 0,
 ) -> RecognitionReviewDecision:
     """同步入口，供持久化后台 Worker 调用。异常一律收敛为人工回退。"""
     if not feature_gate.recognition_review_enabled():
         raise RecognitionReviewUnavailable("Agent 主动复核未启用或模型未配置")
     try:
+        if len(payload.get("files") or []) > _MAX_FILES:
+            from app.modules.recognition_review_cases import review_long_case
+            return review_long_case(payload, checkpoint=checkpoint, discovery_scraper=discovery_scraper)
         if (payload.get("review_only") is True and payload.get("discover_candidates") is True
                 and can_discover_candidates(payload)):
-            return _discover_tmdb_candidate(payload, discovery_scraper)
+            with bounded_tmdb_reads(deadline_at=time.monotonic() + 90, max_requests=16) as budget:
+                decision = _discover_tmdb_candidate(payload, discovery_scraper)
+                if budget.exhausted:
+                    return _discovery_abstention("review_read_budget", "本轮只读证据查询预算已用完，尚未完成核验。")
+                return decision
         if _should_research_episodes(payload):
-            return _research_episode_decision(payload)
+            return _research_episode_decision(payload, coverage_payload=coverage_payload, coverage_start=coverage_start)
         decision = asyncio.run(
             _review_async(dict(payload), discovery_scraper=discovery_scraper)
             if discovery_scraper is not None else _review_async(dict(payload))
         )
         if _should_research_episodes(payload, decision):
-            return _research_episode_decision(payload)
+            return _research_episode_decision(payload, coverage_payload=coverage_payload, coverage_start=coverage_start)
         return decision
     except asyncio.TimeoutError:
         return RecognitionReviewDecision(

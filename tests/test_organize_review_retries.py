@@ -68,7 +68,7 @@ class RecognitionReviewRetryTests(IsolatedDatabaseTestCase):
         self.assertEqual(view["review_retry_at"], (self.clock + timedelta(seconds=120)).isoformat(sep=" "))
         self.assertEqual(view["review_attempts"], 1)
         self.assertNotIn("模型自由文本", self.row()["review_result_json"])
-        self.create("other")
+        self.create("other", batch="independent")
         other = repo.claim_next_organize_confirmation_review()
         assert other is not None
         self.assertEqual(other["token"], "other")
@@ -79,6 +79,60 @@ class RecognitionReviewRetryTests(IsolatedDatabaseTestCase):
         assert second is not None
         self.assertEqual((second["token"], second["review_attempts"]), ("case", 2))
         self.assertNotEqual(second["review_started_at"], claimed["review_started_at"])
+
+    def test_daily_budget_wait_keeps_progress_and_does_not_consume_provider_attempts(self):
+        self.create(ttl=86400)
+        claimed = repo.claim_next_organize_confirmation_review()
+        assert claimed is not None
+        midnight = (self.clock + timedelta(days=1)).replace(hour=0, minute=0, second=0)
+        before = {"reason_code": "research_daily_budget", "budget_date": self.clock.date().isoformat(),
+                  "continuation": {"next_index": 800, "case_fingerprint": "whole-case"}}
+        deferred = repo.defer_organize_confirmation_review(
+            claimed, result=before, delay_seconds=1, wait_kind="daily_budget", retry_at=midnight.isoformat(sep=" "),
+        )
+        assert deferred is not None
+        self.assertEqual(deferred["review_attempts"], 0)
+        self.assertIsNone(repo.claim_next_organize_confirmation_review())
+        view = batches.list_confirmations()["items"][0]
+        self.assertEqual(view["review_phase"], "daily_budget_wait")
+        self.assertEqual(view["review_retry_at"], midnight.isoformat(sep=" "))
+        self.assertEqual(repo.recover_interrupted_organize_confirmation_reviews(), (0, []))
+        self.clock = midnight
+        resumed = repo.claim_next_organize_confirmation_review()
+        assert resumed is not None
+        self.assertEqual(resumed["review_attempts"], 1)
+        self.assertEqual(json.loads(resumed["review_result_json"])["continuation"]["next_index"], 800)
+        self.assertEqual(self.process(resumed), "retry_wait")
+        self.assertEqual(self.row()["review_attempts"], 1)
+
+    def test_budget_wait_does_not_extend_frozen_authorization(self):
+        self.create(ttl=30)
+        claimed = repo.claim_next_organize_confirmation_review()
+        assert claimed is not None
+        deferred = repo.defer_organize_confirmation_review(claimed, result={"reason_code": "research_daily_budget"},
+                                                         delay_seconds=60, wait_kind="daily_budget")
+        assert deferred is not None
+        self.assertEqual(deferred["review_status"], "failed")
+        self.assertEqual(deferred["expires_at"], claimed["expires_at"])
+        self.assertTrue(json.loads(deferred["review_result_json"])["retry"]["expires_before_retry"])
+
+    def test_budget_reset_crossing_midnight_requeues_in_one_second(self):
+        from app.modules import episode_research_service as service
+        self.clock = self.clock.replace(hour=0, minute=0, second=1)
+        yesterday = (self.clock - timedelta(days=1)).date().isoformat()
+        with patch.object(service, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.clock
+            outcome = service._outcome("research_daily_budget", usage_date=yesterday)
+        self.assertEqual(outcome["retry_after_seconds"], 1)
+        self.create()
+        claimed = repo.claim_next_organize_confirmation_review()
+        assert claimed is not None
+        result = repo.defer_organize_confirmation_review(claimed, result=outcome, wait_kind="daily_budget",
+                                                       delay_seconds=1, retry_at=outcome["retry_at"])
+        assert result is not None
+        self.assertEqual(result["review_status"], "pending")
+        self.clock += timedelta(seconds=1)
+        self.assertIsNotNone(repo.claim_next_organize_confirmation_review())
 
     def test_retry_budget_stops_and_explicit_new_review_resets_it(self):
         self.create()
@@ -157,8 +211,8 @@ class RecognitionReviewRetryTests(IsolatedDatabaseTestCase):
     def test_all_reviews_in_a_batch_share_only_the_reader(self):
         self.create("one")
         self.create("two")
-        first = repo.claim_next_organize_confirmation_review()
-        second = repo.claim_next_organize_confirmation_review()
+        first = self.row("one")
+        second = self.row("two")
         stop, wake = Event(), Mock()
         reader = Mock()
         calls = []

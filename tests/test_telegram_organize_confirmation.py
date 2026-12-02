@@ -2259,10 +2259,12 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         self.assertEqual(skip_action.callback_data, f"orgc:{token}:skip")
         row = organize_confirmations_repo.get_organize_confirmation(token)
         assert row is not None
-        self.assertEqual(row["review_status"], "")
+        self.assertEqual(row["review_status"], "pending")
         payload = json.loads(row["payload_json"])
         self.assertNotIn("_confirmation_batch", payload)
-        self.assertFalse(payload.get("discover_candidates"))
+        self.assertIs(payload.get("review_only"), True)
+        self.assertIs(payload.get("discover_candidates"), True)
+        self.assertNotIn("_batch_auto_confirm", payload)
         snapshot = notification_center.get_notification_thread_snapshot(
             f"confirmation:{token}", topic=NotificationTopic.CONFIRMATION, chat_id="100",
         )

@@ -9,6 +9,7 @@ import math
 import re
 import threading
 import time
+from datetime import datetime, timedelta
 from typing import Any
 
 from app import config
@@ -23,6 +24,7 @@ from app.modules.episode_research import (
 )
 
 _TOTAL_TIMEOUT_SECONDS = 95.0
+_EVIDENCE_READER_TYPE = EpisodeEvidenceReader
 
 _flights = KeyedSingleFlight(max_entries=64)
 _running = threading.BoundedSemaphore(2)
@@ -48,6 +50,8 @@ def _reader_with_deadline(case: dict, factory, deadline_at: float):
     reader = (factory or EpisodeEvidenceReader)(case)
     try:
         reader.limit_deadline(deadline_at)
+        if isinstance(reader, _EVIDENCE_READER_TYPE):
+            reader.allow_catalog_expansion(64)
     except Exception:
         reader.close()
         raise
@@ -65,11 +69,23 @@ def episode_research_enabled(*, explicit_approval: bool = False) -> bool:
     )
 
 
-def _outcome(reason: str, *, status: str = "abstained", retry_after_seconds: object = 0) -> dict[str, Any]:
-    retryable = reason in _TRANSIENT_REASONS
+def _outcome(reason: str, *, status: str = "abstained", retry_after_seconds: object = 0,
+             usage_date: str = "") -> dict[str, Any]:
+    retryable = reason in _TRANSIENT_REASONS or reason == "research_daily_budget"
     delay = min(86400, max(_RETRY_SECONDS, retry_after_seconds)) if type(retry_after_seconds) is int else _RETRY_SECONDS
+    retry_at = ""
+    if reason == "research_daily_budget":
+        from app.repositories.agent_web_search import current_agent_web_search_usage_date
+        usage_date = usage_date or current_agent_web_search_usage_date()
+        # 额度与队列都使用部署机器的本地日历；不按“24 小时以后”漂移。
+        now = datetime.now()
+        reset = max(datetime.fromisoformat(usage_date) + timedelta(days=1), now + timedelta(seconds=1))
+        delay = min(86400, max(1, math.ceil((reset - now).total_seconds())))
+        retry_at = reset.isoformat(sep=" ", timespec="seconds")
     return {"status": status, "proposal": None, "reason_code": reason, "tool_calls": 0, "duration_ms": 0, "model": "",
-            "retryable": retryable, "retry_after_seconds": delay if retryable else 0}
+            "retryable": retryable, "retry_after_seconds": delay if retryable else 0,
+            "wait_kind": "daily_budget" if reason == "research_daily_budget" else "provider" if retryable else "",
+            "retry_at": retry_at, "budget_date": usage_date if reason == "research_daily_budget" else ""}
 
 
 def _digest(value: object) -> str:
@@ -113,6 +129,7 @@ def _check_scope(payload: dict, *, explicit_approval: bool = False) -> None:
 def revalidate_episode_research_receipt(
     payload: dict, receipt: dict, *, expected_candidate_index: int | None = None,
     explicit_approval: bool = False, reader_factory=None, deadline_at: float | None = None,
+    coverage_payload: dict | None = None, coverage_start: int = 0,
 ) -> dict:
     """重新核验缓存、原始文件、所选身份和当前TMDB证据；receipt 本身不授写权。
 
@@ -126,8 +143,14 @@ def revalidate_episode_research_receipt(
     deadline_at = time.monotonic() + _TOTAL_TIMEOUT_SECONDS if deadline_at is None else deadline_at
     _remaining(deadline_at)
     _check_scope(payload, explicit_approval=explicit_approval)
+    if isinstance(receipt, dict) and receipt.get("kind") == "chunked":
+        from app.modules.recognition_review_cases import revalidate_chunked_receipt
+        return revalidate_chunked_receipt(
+            payload, receipt, expected_candidate_index=expected_candidate_index,
+            explicit_approval=explicit_approval, reader_factory=reader_factory, deadline_at=deadline_at,
+        )
     _validate_receipt_shape(receipt)
-    case = normalize_case(payload)
+    case = normalize_case(payload, coverage_payload=coverage_payload, coverage_start=coverage_start)
     if case["case_key"] != receipt["cache_key"]:
         raise EpisodeResearchError("research_case_changed")
     if expected_candidate_index is not None and receipt["candidate_index"] != expected_candidate_index:
@@ -155,7 +178,8 @@ def revalidate_episode_research_receipt(
         reader.close()
 
 
-def _cached_outcome(payload: dict, case: dict, *, reader_factory=None, deadline_at: float) -> dict | None:
+def _cached_outcome(payload: dict, case: dict, *, reader_factory=None, deadline_at: float,
+                    coverage_payload: dict | None = None, coverage_start: int = 0) -> dict | None:
     from app.repositories.episode_research import (
         get_episode_research_cache,
         invalidate_episode_research_cache,
@@ -174,7 +198,8 @@ def _cached_outcome(payload: dict, case: dict, *, reader_factory=None, deadline_
         return None
     try:
         receipt = proposal_receipt(stored["payload"].get("proposal"))
-        current = revalidate_episode_research_receipt(payload, receipt, reader_factory=reader_factory, deadline_at=deadline_at)
+        current = revalidate_episode_research_receipt(payload, receipt, reader_factory=reader_factory, deadline_at=deadline_at,
+                                                     coverage_payload=coverage_payload, coverage_start=coverage_start)
         return {"status": "verified", "proposal": current, "receipt": receipt, "reason_code": "episode_group_proven", "cached": True, "tool_calls": 0, "duration_ms": 0, "model": "",
                 "retryable": False, "retry_after_seconds": 0}
     except EpisodeResearchError as exc:
@@ -198,7 +223,8 @@ def _cache_failed_attempt(case_key: str, reason: str, *, retry_after_seconds: in
         pass  # 数据库故障仍失败关闭；不可为了错误缓存掩盖原失败。
 
 
-def research_confirmation_episodes(payload: dict, *, runner=None, reader_factory=None) -> dict:
+def research_confirmation_episodes(payload: dict, *, runner=None, reader_factory=None,
+                                  coverage_payload: dict | None = None, coverage_start: int = 0) -> dict:
     """后台同步入口；同包合并、每日案例预算和并发上限都不能被模型绕过。"""
     deadline_at = time.monotonic() + _TOTAL_TIMEOUT_SECONDS
     from app.repositories import agent_web_search as agent_web_search_repo
@@ -206,7 +232,7 @@ def research_confirmation_episodes(payload: dict, *, runner=None, reader_factory
     try:
         _check_scope(payload)
         ensure_sync_bridge_available()
-        case = normalize_case(payload)
+        case = normalize_case(payload, coverage_payload=coverage_payload, coverage_start=coverage_start)
     except EpisodeResearchError as exc:
         return _outcome(exc.code)
     except Exception:
@@ -217,7 +243,8 @@ def research_confirmation_episodes(payload: dict, *, runner=None, reader_factory
             return _outcome("research_capacity")
         if not lease.owner and not _flights.wait(lease, timeout=_remaining(deadline_at)):
             return _outcome("research_wait_timeout")
-        cached = _cached_outcome(payload, case, reader_factory=reader_factory, deadline_at=deadline_at)
+        cached = _cached_outcome(payload, case, reader_factory=reader_factory, deadline_at=deadline_at,
+                                 coverage_payload=coverage_payload, coverage_start=coverage_start)
         if cached is not None:
             return cached
         if not lease.owner:
@@ -231,9 +258,11 @@ def research_confirmation_episodes(payload: dict, *, runner=None, reader_factory
             except (TypeError, ValueError):
                 limit = 10
             limit = min(100, max(1, limit))
-            if not agent_web_search_repo.reserve_agent_web_search_credits(provider="episode_research", usage_date=agent_web_search_repo.current_agent_web_search_usage_date(), cost=1, daily_limit=limit):
-                return _outcome("research_daily_budget")
-            if runner is None:
+            usage_date = agent_web_search_repo.current_agent_web_search_usage_date()
+            if not agent_web_search_repo.reserve_agent_web_search_credits(provider="episode_research", usage_date=usage_date, cost=1, daily_limit=limit):
+                return _outcome("research_daily_budget", usage_date=usage_date)
+            default_runner = runner is None
+            if default_runner:
                 from app.modules.agent_episode_research import (
                     research_episode_case_async,
                 )
@@ -243,7 +272,8 @@ def research_confirmation_episodes(payload: dict, *, runner=None, reader_factory
             try:
                 async def run_owned():
                     nonlocal handed_off
-                    operation = runner(payload, reader=reader)
+                    operation = (runner(payload, reader=reader, normalized_case=case) if default_runner
+                                 else runner(payload, reader=reader))
                     if not inspect.isawaitable(operation):
                         raise EpisodeResearchError("invalid_research_runner")
                     handed_off = True
