@@ -201,7 +201,7 @@ def _target_options(_owner):
     ]}
 
 
-@pytest.mark.parametrize("terminal_action", ["c", "x"])
+@pytest.mark.parametrize("terminal_action", ["c", "x", "cancel_selection"])
 def test_telegram_in_place_multiselect_previews_and_finishes_once(store, monkeypatch, terminal_action):
     owner = agent_adapter.telegram_agent_owner(-100, 7)
     session_id = agent_adapter.telegram_agent_session_id(-100, 7)
@@ -232,6 +232,11 @@ def test_telegram_in_place_multiselect_previews_and_finishes_once(store, monkeyp
     text, markup = agent_candidates.render(TELEBOT, view, draft)
     assert "请选择需要的版本" in text and "资源推荐与批选" not in text
     assert not any(button.text == "使用推荐组合" for button in markup.buttons)
+    import telebot
+    _, keyboard = agent_candidates.render(telebot, view, draft)
+    assert [[button.text for button in row] for row in keyboard.keyboard] == [
+        ["挑选版本"], ["qBittorrent", "✓ 光鸭", "两个目标"], ["取消", "预览下载 0 项"],
+    ]
     stale = draft["handle"]
     click("e")
     click("i1")
@@ -254,6 +259,21 @@ def test_telegram_in_place_multiselect_previews_and_finishes_once(store, monkeyp
     with offline_telegram_delivery(bot, chat_id=-100, user_id=7, secret=SECRET), \
          patch("app.indexers.downloads.preview_indexer_download_batch", side_effect=_prepare_batch), \
          patch("app.indexers.downloads.submit_indexer_download_batch", side_effect=lambda *a, **kw: _batch_result()) as execute:
+        if terminal_action == "cancel_selection":
+            handle = draft["handle"]
+            click("x")
+            assert draft["phase"] == "result" and draft["positions"] == []
+            assert bot.edits[-1][2] == message.message_id and bot.edits[-1][3]["reply_markup"] is None
+            assert "已取消本次资源选择" in bot.edits[-1][0]
+            edit_count = len(bot.edits)
+            for action in ("p", "x"):
+                answer_count = len(bot.answers)
+                click(action, handle)
+                assert len(bot.answers) == answer_count + 1 and bot.answers[-1][2]["show_alert"]
+            assert len(bot.edits) == edit_count and not model.requests
+            assert not asyncio.run(states.load(owner=owner, session_id=session_id)).pending_effect_plan_id
+            execute.assert_not_called()
+            return
         click("p")
         assert draft["phase"] == "approval" and model.requests == []
         execute.assert_not_called()

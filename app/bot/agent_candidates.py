@@ -20,7 +20,7 @@ from app.agent.kernel.state_types import (
 CALLBACK_RE = re.compile(
     r"^agk:s:(?:(?P<route>[A-Za-z0-9_-]{8,16}):)?"
     r"(?P<handle>ref_[A-Za-z0-9_-]{24}):"
-    r"(?P<action>i(?:[1-9]|[1-4][0-9]|50)|t(?:qb|guangya|both)|[epr])$"
+    r"(?P<action>i(?:[1-9]|[1-4][0-9]|50)|t(?:qb|guangya|both)|[eprx])$"
 )
 _DRAFT_KIND = "ux_telegram_candidate"
 
@@ -86,7 +86,7 @@ def render(
 ) -> tuple[str, Any]:
     if draft.get("phase") == "result":
         return str(draft.get("result_html") or "本次处理已结束，请核对实际下载状态。"), None
-    markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+    markup = telebot.types.InlineKeyboardMarkup(row_width=3)
     handle = draft["handle"]
     if owner and session_id and message_thread_id is not None:
         from app.modules.telegram_topic_routing import create_session_callback_route
@@ -121,10 +121,13 @@ def render(
     if recommended:
         controls.append(button("使用推荐组合", "r"))
     markup.add(*controls)
+    targets = []
     for target in view.get("targets", []):
         label = f"{'✓ ' if target['value'] == draft['target'] else ''}{target['label']}{'' if target['available'] else '（未就绪）'}"
-        markup.add(button(label, f"t{target['value']}"))
-    markup.add(button(f"预览下载 {len(selected)} 项", "p"))
+        targets.append(button(label, f"t{target['value']}"))
+    if targets:
+        markup.add(*targets)
+    markup.add(button("取消", "x"), button(f"预览下载 {len(selected)} 项", "p"))
     labels = {target["value"]: target["label"] for target in view.get("targets", [])}
     lines += [f"\n已选 {len(selected)} 项 · 目标：{html.escape(str(labels.get(draft['target'], draft['target'])))}",
               "选择不会下载，预检后仍需确认一次。也可回复：把 1 和 3 下载到光鸭。"]
@@ -198,6 +201,9 @@ def handle_callback(
             draft["target"] = target
         elif action == "e":
             draft["expanded"] = not draft["expanded"]
+        elif action == "x":
+            selected.clear()
+            draft.update(phase="result", result_html="已取消本次资源选择，未提交下载。")
         elif action == "r":
             if not view["recommended_positions"]:
                 raise SelectionInvalidError("当前没有推荐组合，请展开版本手动选择。")
@@ -217,7 +223,8 @@ def handle_callback(
     except Exception:
         bot.answer_callback_query(call.id, "当前候选暂时无法核对，请稍后重试。", show_alert=True)
         return
-    bot.answer_callback_query(call.id, "正在预检，尚未下载" if action == "p" else "选择已更新")
+    notice = {"p": "正在预检，尚未下载", "x": "已取消选择"}.get(action, "选择已更新")
+    bot.answer_callback_query(call.id, notice)
     if action != "p":
         body, markup = render(
             telebot, view, draft,
