@@ -16,12 +16,7 @@ from app.agent.feature_gate import RuntimeFence, require_runtime_fence
 
 from .batch_progress import observe_batch, restored_effect_tool
 from .completion_receipts import EFFECT_PENDING, _completion_cipher, _late_receipt
-from .continuation_budget import (
-    BUDGET_COUNTERS,
-    active_remaining as active_remaining,
-    exhausted as exhausted,
-    reserve_budget_values as reserve_budget_values,
-)
+from .continuation_budget import BUDGET_COUNTERS, exhausted, reserve_budget_values
 from .conversation_codec import conversation_payload, json_text
 from .conversation_state import commit_conversation
 from .session_guard import publication_execution_active
@@ -414,6 +409,7 @@ def effect_origin(state, context, plan):
         "model_spent": 0, "tool_spent": 0, "wait_segments": 0, "wait_seconds_spent": 0}
     return {"goal": deepcopy(goal), "arguments": dict(plan.arguments),
             "task_identity": deepcopy(plan.metadata.get("task_identity")),
+            "task_input_digest": plan.metadata.get("task_input_digest"),
             "confirmation_input": deepcopy(plan.metadata.get("confirmation_input")),
             "budget": deepcopy(budget), "budget_task_id": frozen.get("task_id", policy.get("budget_task_id", "")),
             **({"reobservation_source": deepcopy(plan.metadata["reobservation_source"])}
@@ -621,6 +617,7 @@ def confirmed_result(catalog, state, record):
                       confirmation_contract=deepcopy(batch.get("confirmation_contract", {})),
                       metadata=deepcopy(batch["metadata"]) if batch else {
                           "task_identity": deepcopy(origin.get("task_identity")),
+                          "task_input_digest": origin.get("task_input_digest"),
                           "confirmation_input": deepcopy(origin.get("confirmation_input")),
                           **({"reobservation_source": deepcopy(origin["reobservation_source"])}
                              if origin.get("reobservation_source") is not None else {})})

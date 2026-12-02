@@ -10,7 +10,7 @@ from app.agent.kernel.state_types import SessionBusyError
 
 from .effects import ConfirmationEffectPlanStore
 from .session import AgentSession
-from .session_guard import guarded_state_call, session_scope_guard
+from .session_guard import delivery_lifecycle_guard, guarded_state_call, session_scope_guard
 from .sandbox import clear_workspace
 
 
@@ -52,7 +52,7 @@ class AgentSessionLifecycle:
         self, change: Callable[..., Awaitable[T]], owner: str, session_id: str,
     ) -> T:
         owner_key, session_key = (owner or "").strip(), (session_id or "").strip()
-        with session_scope_guard(owner_key, session_key):
+        with delivery_lifecycle_guard(owner_key, session_key), session_scope_guard(owner_key, session_key):
             async with self.session._start_lock:
                 if await self.session.coordinator.has_protected_turn(
                     owner=owner_key, session_id=session_key,

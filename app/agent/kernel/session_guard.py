@@ -51,6 +51,18 @@ def _scope_key(owner: str, session_id: str) -> str:
 
 
 @contextmanager
+def delivery_lifecycle_guard(owner: str, session_id: str) -> Generator[None, None, None]:
+    """Prevent reset/delete while Telegram is delivering to this session."""
+    lock = CrossProcessLock("agent-delivery-" + _scope_key(owner, session_id))
+    if not lock.acquire(blocking=False):
+        raise SessionBusyError("session delivery is active")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@contextmanager
 def continuation_execution_guard(owner: str, session_id: str) -> Generator[bool, None, None]:
     """续行执行持有独立 OS 锁；进程退出自动释放，不用 TTL 推断死亡。
 

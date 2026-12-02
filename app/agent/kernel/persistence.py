@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -59,6 +59,9 @@ from .state_types import (
 from .task_state import TaskPatch, reduce_task
 from .ux_display import session_display_patch, session_summary
 
+if TYPE_CHECKING:
+    from .continuation import _ContinuationAction
+
 _EFFECT_NEXT_POLL_AT_SQL = (
     "CASE WHEN json_valid(state_json) THEN "
     "json_extract(state_json,'$.metadata.effect_next_poll_at') END"
@@ -100,6 +103,7 @@ class SQLiteKernelStore:
         self, *, owner: str, session_id: str, request_id: str,
         selection_guard: CandidateSelectionGuard | None = None,
         pending_guard: PendingEffectGuard | None = None,
+        task_resume: _ContinuationAction | None = None,
     ) -> tuple[PublicationLease, SessionState]:
         try:
             return await guarded_state_call(
@@ -109,6 +113,7 @@ class SQLiteKernelStore:
                 request_id,
                 selection_guard,
                 pending_guard,
+                task_resume,
             )
         except SessionBusyError as exc:
             if selection_guard is not None:
@@ -342,19 +347,18 @@ class SQLiteKernelStore:
         session_id: str,
         expected_kind: str = "",
     ) -> Any:
-        value, _ = await session_io(
-            self._resolve_ref_sync,
-            ref,
-            owner,
-            session_id,
-            expected_kind,
-        )
+        value, _ = await self.resolve_with_deadline(ref, owner=owner, session_id=session_id, expected_kind=expected_kind)
         return value
+
+    async def resolve_with_deadline(
+        self, ref: str, *, owner: str, session_id: str, expected_kind: str = "",
+    ) -> tuple[Any, float]:
+        return await session_io(self._resolve_ref_sync, ref, owner, session_id, expected_kind)
 
     async def deadline(
         self, ref: str, *, owner: str, session_id: str, expected_kind: str = "",
     ) -> float:
-        _, deadline = await session_io(self._resolve_ref_sync, ref, owner, session_id, expected_kind)
+        _, deadline = await self.resolve_with_deadline(ref, owner=owner, session_id=session_id, expected_kind=expected_kind)
         return deadline
 
     async def append(self, event: AgentEvent, *, owner: str) -> None:
@@ -707,6 +711,7 @@ class SQLiteKernelStore:
         self, owner: str, session_id: str, request_id: str,
         selection_guard: CandidateSelectionGuard | None = None,
         pending_guard: PendingEffectGuard | None = None,
+        task_resume: _ContinuationAction | None = None,
     ) -> tuple[PublicationLease, SessionState]:
         with session_scope_guard(owner, session_id), db.get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -729,16 +734,9 @@ class SQLiteKernelStore:
                     session_digest=session_digest,
                 ),
             ) + 1
-            turn_id = secrets.token_urlsafe(12)
-            _begin_publication(state, request_id, turn_id)
+            lease = PublicationLease(owner, session_id, state.generation, secrets.token_urlsafe(12), request_id)
+            _begin_publication(state, lease, task_resume=task_resume, now=self._clock(), conn=conn)
             self._write_state(conn, state)
-        lease = PublicationLease(
-            owner=owner,
-            session_id=session_id,
-            generation=state.generation,
-            turn_id=turn_id,
-            request_id=request_id,
-        )
         return lease, state.clone()
 
     def _is_current_sync(self, lease: PublicationLease) -> bool:

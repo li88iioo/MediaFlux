@@ -15,6 +15,8 @@ from .continuation_budget import active_remaining, exhausted, reserve_budget_val
 from .task_state import identity, task_projection
 
 MAX_GRANTS = 2
+TASK_ID_MAX_LENGTH = 64
+REQUEST_ID_MAX_LENGTH = 128
 KINDS = ("model", "tool", "token", "active")
 
 
@@ -28,10 +30,10 @@ class TaskResumeRequest:
     channel: str
 
     def __post_init__(self):
-        if (not isinstance(self.task_id, str) or not 1 <= len(self.task_id) <= 64
+        if (not isinstance(self.task_id, str) or not 1 <= len(self.task_id) <= TASK_ID_MAX_LENGTH
                 or any(type(n) is not int or n < 1 for n in (self.epoch, self.revision))
                 or type(self.grant) is not bool or not isinstance(self.request_id, str)
-                or not 1 <= len(self.request_id) <= 128 or self.channel not in {"web", "telegram", "api"}):
+                or not 1 <= len(self.request_id) <= REQUEST_ID_MAX_LENGTH or self.channel not in {"web", "telegram", "api"}):
             raise ValueError("invalid authenticated task recovery request")
 
     @property
@@ -105,7 +107,7 @@ def recovery_view(state: Any, now: float, defaults: dict | None = None) -> dict:
     }
 
 
-def validate_resume(state: Any, request: TaskResumeRequest) -> None:
+def validate_resume(state: Any, request: TaskResumeRequest, now: float, defaults: dict) -> dict:
     task = state.metadata.get("task")
     record = state.metadata.get("read_wait") or {}
     if any(row.get("request_id") == request.request_id for row in
@@ -115,26 +117,27 @@ def validate_resume(state: Any, request: TaskResumeRequest) -> None:
         raise ToolPipelineError("任务或检查点已变化，请重新查看任务恢复入口。", code="task_resume_stale")
     if state.pending_effect_plan_id:
         raise ToolPipelineError("原任务已有待确认计划，请查看原卡；继续不代表确认执行。", code="task_confirmation_pending")
+    view = recovery_view(state, now, defaults)
+    if view["reason"] == "budget_unavailable":
+        raise ToolPipelineError("原任务缺少可恢复的预算记录，请核对任务历史。", code="task_budget_unavailable")
+    if request.grant and not view["grant"]["available"]:
+        raise ToolPipelineError("当前任务不可再追加额度。", code="task_grant_unavailable")
+    if not request.grant and view["budget_exhausted"]:
+        raise ToolPipelineError("原任务累计额度已耗尽，需要显式追加额度。", code="task_budget_exceeded")
+    return view
 
 
 def apply_resume(state: Any, lease: Any, request: TaskResumeRequest, now: float, defaults: dict) -> None:
     if type(request) is not TaskResumeRequest or request.request_id != lease.request_id:
         raise ValueError("untrusted task resume")
-    validate_resume(state, request)
+    view = validate_resume(state, request, now, defaults)
     task = state.metadata["task"]
-    record = state.metadata.get("read_wait") or {}
-    if record.get("task_id") != task["task_id"]:
-        raise ValueError("trusted task budget unavailable")
+    record = state.metadata["read_wait"]
     budget = record["budget"]
     record.setdefault("original_limits", _base(record))
-    view = recovery_view(state, now, defaults)
     reserve_budget_values(budget, {**budget_limits(record, defaults), "stop": True}, now)
-    out = view["budget_exhausted"]
     if request.grant:
         grants = record.setdefault("budget_grants", [])
-        if not view["grant"]["available"]:
-            raise ToolPipelineError("当前任务不可再追加额度。", code="task_grant_unavailable")
-        record.setdefault("original_limits", _base(record))
         before = {kind: budget.get(kind + "_limit") for kind in KINDS}
         for kind in KINDS:
             increment = view["grant"]["increment"][kind]
@@ -143,9 +146,6 @@ def apply_resume(state: Any, lease: Any, request: TaskResumeRequest, now: float,
         grants.append({"request_id": request.request_id, "at": now, "channel": request.channel,
                        "task": request.expected, "before": before,
                        "after": {kind: budget.get(kind + "_limit") for kind in KINDS}})
-    elif out:
-        raise ToolPipelineError("原任务累计额度已耗尽，需要显式追加额度。", code="task_budget_exceeded")
-    record.setdefault("original_limits", _base(record))
     history = record.setdefault("resume_requests", [])
     history.append({"request_id": request.request_id, "at": now, "channel": request.channel,
                     "task": request.expected, "grant": request.grant, "turn_id": lease.turn_id})

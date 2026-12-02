@@ -2,21 +2,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from app.repositories import discovery as discovery_repo
 from app.agent.errors import ConfirmationClaimError, ToolPipelineError
+from app.agent.feature_gate import RuntimeFenceError
 from app.agent.kernel.capabilities import KernelToolSpec, ToolCatalog, ToolEffect
 from app.agent.kernel.tool_calls import PreparedEffect
 from app.agent.kernel.events import AgentEventType
 from app.agent.kernel.model import ModelEvent, ModelEventType, ModelToolCall
 from app.agent.kernel.pipeline import ToolPipeline
 from app.agent.kernel.state import InMemorySessionStateStore
-from app.agent.kernel.state_types import AgentInput, CancellationToken
+from app.agent.kernel.state_types import AgentInput, CancellationToken, HistoryCapacityError, StalePublicationError
+from app.agent.kernel.task_state import proposal
 from app.agent.kernel.tool_calls import ToolCallContext
 from app.agent.models import ToolResult
+from app.agent.public_view import public_result_state
 from tests.test_agent_kernel_core import ScriptedModel, collect
 from tests.test_agent_tool_argument_ingress import offline as offline
 from tests.test_agent_scoped_trust import (
@@ -162,6 +167,157 @@ def test_receipt_save_failure_preserves_real_write_without_claiming_completion(r
         assert rig.attempts == [arguments(501)] and await rig.remaining() == 4
         assert events[-1].payload['status'] == 'partial'
         assert events[-1].payload['finish_reason'] == 'receipt_unavailable'
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("operation", "fault"), [
+    ("invalidate_materials", ValueError),
+    ("invalidate_materials", OSError),
+    ("observe", ValueError),
+    ("observe", HistoryCapacityError),
+    ("observe", OSError),
+])
+def test_task_commit_failure_reports_actual_write_outcome(rig, monkeypatch, operation, fault):
+    async def run():
+        goal = "收藏指定剧集并核对结果"
+        args = arguments(501)
+        lease, _ = await rig.store.begin_turn(owner=OWNER, session_id=SESSION, request_id="seed-effect-task")
+        state = await rig.store.commit(lease, task_patch=proposal({
+            "operation": "create", "source": goal, "root_goal": goal, "constraints": [],
+            "obligations": [{"id": "write", "description": "完成收藏", "required": True,
+                             "acceptance": {"kind": "effect_completed", "method": TOOL, "arguments": args}}],
+        }, SimpleNamespace(request_id=lease.request_id, user_source=goal, current_task=None), catalog=rig.pipeline.catalog))
+        await rig.store.commit(lease, task_patch=proposal({
+            "operation": "stage", "stage_id": "write", "cursor": {"next": 0},
+            "stages": [{"id": "write", "description": "执行收藏", "obligation_ids": ["write"]}],
+        }, SimpleNamespace(request_id=lease.request_id, user_source=goal, current_task=state.metadata["task"])))
+        session = rig.session([call(args), FINAL])
+        preview = await collect(session.run(AgentInput(owner=OWNER, session_id=SESSION, message=goal)))
+        plan_id = preview[-1].payload["plan_id"]
+        assert preview[-1].payload["status"] == "approval_required" and rig.attempts == []
+        assert (await rig.store.load(owner=OWNER, session_id=SESSION)).metadata["task"]["verified_facts"] == []
+        original = rig.store.commit
+        faults = []
+
+        async def commit(*args, **kwargs):
+            patch = kwargs.get("task_patch")
+            if patch is not None and patch.operation == operation:
+                faults.append(patch.operation)
+                raise fault("task evidence unavailable")
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(rig.store, "commit", commit)
+        events = await collect(session.confirm(owner=OWNER, session_id=SESSION, plan_id=plan_id))
+        written = operation == "observe"
+        assert faults == [operation]
+        effect = [event for event in events if event.type in {AgentEventType.EFFECT_COMPLETED, AgentEventType.EFFECT_FAILED}]
+        assert len(effect) == 1
+        assert effect[0].type is (AgentEventType.EFFECT_COMPLETED if written else AgentEventType.EFFECT_FAILED)
+        if not written:
+            assert effect[0].payload["result"]["data"]["execution_started"] is False
+            assert "本次未执行业务操作" in effect[0].payload["receipt"]
+        assert (discovery_repo.get_media_watchlist("tmdb", "501", "tv") is not None) is written
+        after = await rig.store.load(owner=OWNER, session_id=SESSION)
+        receipt = next(row for row in after.conversation if row.get("completion_receipt_id") == plan_id)
+        expected = "加入探索收藏" if written else "task_conflict" if fault is ValueError else "task_checkpoint_unavailable"
+        assert expected in receipt["content"]
+        assert after.metadata["task"].get("material_generation", 0) == int(written)
+        assert after.metadata["task"]["verified_facts"] == []
+        assert after.metadata["task"]["status"] == "partial"
+        await collect(session.confirm(owner=OWNER, session_id=SESSION, plan_id=plan_id))
+        assert rig.attempts == ([args] if written else []) and faults == [operation]
+    asyncio.run(run())
+
+
+def add_large_effect_receipt(rig, status, ok=True):
+    execute = rig.tool.execute_confirmed
+    assert execute is not None
+
+    def report(*args):
+        value = execute(*args)
+        assert isinstance(value, ToolResult)
+        return replace(value, ok=ok, status=status, data={**value.data, "details": "x" * 28_000})
+
+    rig.pipeline = ToolPipeline(catalog=ToolCatalog([replace(rig.tool, execute_confirmed=report)]),
+                                state_store=rig.store, effect_store=rig.pipeline.effect_store)
+
+
+@pytest.mark.parametrize("phase", ["snapshot", "commit"])
+@pytest.mark.parametrize(("status", "ok", "classification"), [
+    ("completed", True, "success"), ("partial", True, "warning"), ("unknown", False, "warning"),
+])
+def test_confirmed_write_keeps_receipt_when_display_storage_fails(rig, monkeypatch, phase, status, ok, classification):
+    async def run():
+        add_large_effect_receipt(rig, status, ok)
+        args = arguments(501)
+        goal = "收藏指定剧集并核对真实结果"
+        lease, _ = await rig.store.begin_turn(owner=OWNER, session_id=SESSION, request_id="seed-effect-task")
+        await rig.store.commit(lease, task_patch=proposal({
+            "operation": "create", "source": goal, "root_goal": goal, "constraints": [],
+            "obligations": [{"id": "write", "description": "完成收藏", "required": True,
+                             "acceptance": {"kind": "effect_completed", "method": TOOL, "arguments": args}}],
+        }, SimpleNamespace(request_id=lease.request_id, user_source=goal, current_task=None), catalog=rig.pipeline.catalog))
+        session = rig.session([call(args), FINAL])
+        preview = await collect(session.run(AgentInput(owner=OWNER, session_id=SESSION, message=goal)))
+        plan_id = preview[-1].payload["plan_id"]
+        before = await rig.store.load(owner=OWNER, session_id=SESSION)
+        faults = []
+
+        async def reject_snapshot(*_args, **_kwargs):
+            assert rig.attempts == [args]
+            faults.append("snapshot")
+            raise ValueError("write receipt too large for snapshot")
+
+        original_commit = rig.store.commit
+
+        async def commit(*args, **kwargs):
+            if any(item.key == "recent_refs" and item.value for item in kwargs.get("updates", ())):
+                faults.append("commit")
+                raise HistoryCapacityError("write receipt reference index exceeds capacity")
+            return await original_commit(*args, **kwargs)
+
+        if phase == "snapshot":
+            monkeypatch.setattr(rig.pipeline, "save_result", reject_snapshot)
+        else:
+            monkeypatch.setattr(rig.store, "commit", commit)
+        events = await collect(session.confirm(owner=OWNER, session_id=SESSION, plan_id=plan_id))
+        assert faults == [phase]
+        event, = [event for event in events if event.type in {AgentEventType.EFFECT_COMPLETED, AgentEventType.EFFECT_FAILED}]
+        result = event.payload["result"]
+        assert result["ok"] is ok and result["status"] == status
+        assert public_result_state(result) == classification
+        assert "result_handle" not in result and not result.get("refs")
+        assert rig.attempts == [args] and discovery_repo.get_media_watchlist("tmdb", "501", "tv") is not None
+        after = await rig.store.load(owner=OWNER, session_id=SESSION)
+        assert after.recent_refs == before.recent_refs
+        receipt = next(row for row in after.conversation if row.get("completion_receipt_id") == plan_id)
+        body = json.loads(receipt["content"].split("\n", 1)[1])
+        assert body["ok"] is ok and body["status"] == status and "result_handle" not in body
+        assert bool(after.metadata["task"]["verified_facts"]) == (status == "completed")
+        assert after.metadata["task"]["status"] == "partial"
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fault", [StalePublicationError, RuntimeFenceError, asyncio.CancelledError])
+def test_confirmed_write_does_not_publish_after_receipt_materialization_is_revoked(rig, monkeypatch, fault):
+    async def run():
+        add_large_effect_receipt(rig, "completed")
+        args = arguments(501)
+        session = rig.session([call(args)])
+        preview = await collect(session.run(AgentInput(owner=OWNER, session_id=SESSION, message="收藏指定剧集")))
+        plan_id = preview[-1].payload["plan_id"]
+
+        async def reject_snapshot(*_args, **_kwargs):
+            assert rig.attempts == [args]
+            raise fault("publication no longer authorized")
+
+        monkeypatch.setattr(rig.pipeline, "save_result", reject_snapshot)
+        events = await collect(session.confirm(owner=OWNER, session_id=SESSION, plan_id=plan_id))
+        assert events[-1].type is AgentEventType.TURN_CANCELLED
+        assert not any(event.type in {AgentEventType.EFFECT_COMPLETED, AgentEventType.EFFECT_FAILED} for event in events)
+        after = await rig.store.load(owner=OWNER, session_id=SESSION)
+        assert not any(row.get("completion_receipt_id") == plan_id for row in after.conversation)
+        assert discovery_repo.get_media_watchlist("tmdb", "501", "tv") is not None
     asyncio.run(run())
 
 

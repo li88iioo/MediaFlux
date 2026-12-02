@@ -15,6 +15,7 @@ from app.agent.kernel.bootstrap import (
     _capture_creation_binding,
     build_agent_kernel_runtime,
 )
+from app.agent.kernel.conversation_codec import PendingText
 from app.agent.kernel.model import ModelEvent, ModelEventType, ModelToolCall
 from app.agent.kernel.persistence import SQLiteKernelStore
 from app.agent.kernel.state_types import AgentInput
@@ -36,6 +37,75 @@ def code_round(code, *, language="python", call_id="native-task"):
 def final():
     return [ModelEvent(ModelEventType.TEXT_DELTA, text="已记录真实核验。"),
             ModelEvent(ModelEventType.FINISH, finish_reason="stop")]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_task_changes_keep_running_script_checkpoint_paired(task_store, native_workspace, monkeypatch, cancel):
+    entered, release = threading.Event(), threading.Event()
+
+    def component(component):
+        if component == "qbittorrent":
+            entered.set()
+            assert release.wait(10)
+        return {"ok": True, "status": "not_configured", "data": {
+            "component": component, "status": "not_configured", "enabled": False,
+            "probe_mode": "configuration_only", "network_accessed": False}}
+
+    monkeypatch.setitem(sdk.METHODS, "diagnostics.component", component)
+    monkeypatch.setattr(socket.socket, "connect", lambda *_: pytest.fail("禁止外联"))
+    args = declaration()
+    args.pop("operation")
+    code = f"""from mf import session, diagnostics
+session.start_task(**{args!r})
+diagnostics.component('tmdb')
+assert session.task()['data']['task']['verified_facts']
+diagnostics.component('qbittorrent')
+"""
+
+    async def run():
+        initialize_runtime_fence()
+        runtime = build_agent_kernel_runtime(model=ScriptedModel([code_round(code), final()]), store=task_store)
+        runtime.session.continuation_binding = _capture_creation_binding()
+        user = AgentInput(message=GOAL, owner=OWNER, session_id="script-checkpoint")
+        scope = {"owner": OWNER, "session_id": user.session_id}
+        cold = SQLiteKernelStore(secret_provider=lambda: "task-test-only")
+
+        async def persisted_result():
+            state = await cold.load(**scope)
+            assert len(state.metadata["task"]["verified_facts"]) >= 1
+            result = next(row for row in state.conversation if row.get("tool_call_id") == "native-task")
+            return result["content"]
+
+        async def consume():
+            return [event async for event in runtime.session.run(user)]
+
+        driver = asyncio.create_task(consume())
+        try:
+            assert await asyncio.to_thread(entered.wait, 8)
+            assert isinstance(await persisted_result(), PendingText)
+            if cancel:
+                assert await runtime.session.cancel(**scope, request_id=user.request_id)
+            release.set()
+            events = await asyncio.wait_for(driver, 10)
+            assert events[-1].type.value == ("turn.cancelled" if cancel else "turn.completed")
+            result = await persisted_result()
+            if cancel:
+                model = ScriptedModel([final()])
+                restored = build_agent_kernel_runtime(model=model, store=cold)
+                _ = [event async for event in restored.session.run(AgentInput(
+                    message="请看刚才检查到哪里", **scope))]
+                messages = model.requests[0].messages
+                call_id = next(call.call_id for msg in messages for call in msg.tool_calls)
+                assert any(msg.tool_call_id == call_id and msg.role == "tool" for msg in messages)
+            else:
+                assert not isinstance(result, PendingText)
+        finally:
+            release.set()
+            if not driver.done():
+                driver.cancel()
+                await asyncio.gather(driver, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("fail_first", [False, True])

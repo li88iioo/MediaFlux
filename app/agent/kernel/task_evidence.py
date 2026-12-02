@@ -49,13 +49,27 @@ def normalized_arguments(method: str, arguments: Any, *, effect: str = "read") -
     return result
 
 
-def compact_contract(acceptance: dict) -> dict:
+def legacy_effect_input_digest(task: dict | None, method: str, arguments: dict) -> str | None:
+    """Older persisted obligations only have the pre-validation SDK digest."""
+    if not task or not any(o["acceptance"].get("method") == method and
+                           o["acceptance"].get("binding_source") == "host_normalized_sdk_arguments" for o in task["obligations"]):
+        return None
+    try:
+        return fingerprint(normalized_arguments(method, arguments, effect="write"))
+    except ValueError:
+        # Host-only inputs can be valid for execution without representing an SDK obligation.
+        return None
+
+
+def compact_contract(acceptance: dict, validated_digest: str | None) -> dict:
     """Only called after proposal validation; input digests are never accepted."""
     if acceptance["kind"] != "effect_completed":
         return deepcopy(acceptance)
+    if not validated_digest:
+        raise ValueError("missing validated write contract")
     return {"kind": "effect_completed", "method": acceptance["method"],
-            "arguments_digest": fingerprint(acceptance["arguments"]),
-            "binding_source": "host_normalized_sdk_arguments"}
+            "arguments_digest": validated_digest,
+            "binding_source": "host_validated_tool_arguments"}
 
 
 def _text(value: Any, maximum: int) -> bool:
@@ -185,11 +199,15 @@ def effect_observation(task: dict | None, plan: Any, result: Mapping[str, Any]) 
     if (origin.get("task_id"), origin.get("epoch")) != (task["task_id"], task["epoch"]):
         return {}
     arguments = plan.metadata.get("confirmation_input")
+    if not isinstance(arguments, dict):
+        return {}
+    digest = fingerprint(arguments)
+    allowed = {"host_validated_tool_arguments": {digest},
+               "host_normalized_sdk_arguments": {digest, plan.metadata.get("task_input_digest")}}
     proofs = [fingerprint(item["acceptance"]) for item in task["obligations"]
               if item["acceptance"]["kind"] == "effect_completed"
               and item["acceptance"]["method"] == plan.tool_name
-              and item["acceptance"].get("binding_source") == "host_normalized_sdk_arguments"
-              and item["acceptance"]["arguments_digest"] == fingerprint(arguments)]
+              and item["acceptance"]["arguments_digest"] in allowed.get(item["acceptance"].get("binding_source"), set())]
     if not proofs:
         return {}
     key = "effect:" + fingerprint([plan.plan_id, plan.tool_name, arguments])

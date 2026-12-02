@@ -74,6 +74,7 @@ class AgentEvent:
     payload: Mapping[str, Any] = field(default_factory=dict)
     occurred_at: str = field(default_factory=utc_now_iso)
     event_id: str = field(default_factory=lambda: secrets.token_urlsafe(12))
+    lifecycle_id: str = field(default="", repr=False, compare=False, kw_only=True)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,12 +92,13 @@ class AgentEvent:
 class EventFactory:
     """为单个回合生成单调递增的真实事件。"""
 
-    __slots__ = ("_sequence", "request_id", "session_id", "turn_id")
+    __slots__ = ("_sequence", "_lifecycle_id", "request_id", "session_id", "turn_id")
 
-    def __init__(self, *, session_id: str, turn_id: str, request_id: str) -> None:
+    def __init__(self, *, session_id: str, turn_id: str, request_id: str, lifecycle_id: str = "") -> None:
         self.session_id = session_id
         self.turn_id = turn_id
         self.request_id = request_id
+        self._lifecycle_id = lifecycle_id
         self._sequence = 0
 
     def create(
@@ -115,4 +117,5 @@ class EventFactory:
             request_id=self.request_id,
             sequence=self._sequence,
             payload=data,
+            lifecycle_id=self._lifecycle_id,
         )

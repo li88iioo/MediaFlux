@@ -238,7 +238,10 @@
     }
 
     function consumeTerminalTask(event) {
-        if (['turn.completed', 'turn.failed', 'turn.cancelled'].includes(event.type)) renderTaskSnapshot(event.payload?.task);
+        if (!isTerminalEvent(event)) return;
+        const task = event.payload?.task;
+        // 准入拒绝没有任务快照，保留已知任务，结束后重新读取恢复状态。
+        if (event.type !== 'turn.failed' || task != null) renderTaskSnapshot(task);
     }
 
     function readDrafts() {
@@ -2853,7 +2856,9 @@
                 });
                 if (revision !== taskRecoveryLoad || !isCurrentSessionOwner(owner) || viewingChannel || busy || controller.signal.aborted) return;
                 if (payload.session_id !== owner.sessionId) { clearTaskRecovery(); return; }
-                renderTaskRecovery(payload.task_recovery, owner);
+                const recovery = payload.task_recovery;
+                if (recovery && Object.hasOwn(recovery, 'task')) renderTaskSnapshot(recovery.task);
+                renderTaskRecovery(recovery, owner);
             } catch (_) {
                 if (revision === taskRecoveryLoad && isCurrentSessionOwner(owner)) clearTaskRecovery();
             } finally {

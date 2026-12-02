@@ -9,6 +9,10 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
+from app.agent.errors import ToolPipelineError
+from app.agent.public_safety import sanitize_public_text
+from app.agent.schema import validate_json_schema
+
 logger = logging.getLogger(__name__)
 
 
@@ -105,6 +109,25 @@ class KernelToolSpec:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", model_name):
             raise ValueError(f"invalid provider tool name: {model_name!r}")
         object.__setattr__(self, "model_name", model_name)
+
+    def validated_arguments(self, raw_arguments: dict[str, Any]) -> dict[str, Any]:
+        validate_json_schema(raw_arguments, self.input_schema)
+        try:
+            normalized = self.validator(raw_arguments)
+        except ToolPipelineError:
+            raise
+        except Exception as exc:
+            safe_message = sanitize_public_text(
+                getattr(exc, "safe_message", ""),
+                limit=500,
+            )
+            error = ToolPipelineError(safe_message or "工具参数无效", code="invalid_arguments")
+            raise error from exc
+        if not isinstance(normalized, dict):
+            raise ToolPipelineError(
+                "工具参数校验器返回无效结果", code="invalid_arguments"
+            )
+        return normalized
 
     def for_arguments(self, arguments: Mapping[str, Any]) -> KernelToolSpec:
         """参数可提升组合风险，不能把目录声明的风险降级。"""

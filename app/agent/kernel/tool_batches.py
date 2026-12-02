@@ -250,7 +250,7 @@ async def execute_calls(turn: AgentTurn, reply: _ModelRound, round_task: Mapping
                 return True
             staged = [*turn.messages, tool_error_message(call, exc, input_schema=tool.input_schema)]
             done = turn.completed_call_ids | {call.call_id}
-            await persist_conversation(turn, close_pending=True, task_patch=exc.task_patch,
+            await persist_conversation(turn, task_patch=exc.task_patch,
                                        staged_messages=staged, staged_completed=done)
             turn.messages, turn.completed_call_ids = staged, done
             record_result(turn, tool.name, arguments, {"ok": False, "summary": str(exc),
@@ -288,7 +288,7 @@ async def execute_calls(turn: AgentTurn, reply: _ModelRound, round_task: Mapping
             if result.sdk_read_retry is not None and await park_read(turn, call, calls, result=result):
                 return True
             # 回执与任务补丁共同提交成功后，才发布事实、清算错误和计入观察。
-            await persist_conversation(turn, close_pending=True, task_patch=result.task_patch,
+            await persist_conversation(turn, task_patch=result.task_patch,
                                        staged_messages=staged, staged_completed=done,
                                        preserve_capacity=result.effect_plan is not None)
         except ValueError:
@@ -299,7 +299,7 @@ async def execute_calls(turn: AgentTurn, reply: _ModelRound, round_task: Mapping
             error = ToolPipelineError("任务更新被拒绝；此前检查点保持不变。", code="task_conflict")
             staged = [*turn.messages, tool_error_message(call, error)]
             done = turn.completed_call_ids | {call.call_id}
-            await persist_conversation(turn, close_pending=True, staged_messages=staged, staged_completed=done)
+            await persist_conversation(turn, staged_messages=staged, staged_completed=done)
             turn.messages, turn.completed_call_ids = staged, done
             record_result(turn, tool.name, arguments, {"ok": False, "summary": str(error)}, error=error)
             await turn.publish_tool(AgentEventType.TOOL_FAILED, call, code=error.code, message=str(error))
@@ -399,7 +399,7 @@ async def execute_group(turn: AgentTurn, calls: tuple[ModelToolCall, ...], start
             if spec.effect is not ToolEffect.READ:
                 await turn.publish_tool(AgentEventType.EFFECT_PREVIEW_STARTED, canonical)
             await turn.publish_tool(AgentEventType.TOOL_STARTED, canonical, effect=spec.effect.value)
-            await persist_conversation(turn, close_pending=True)
+            await persist_conversation(turn)
             receipt = None
             if spec.effect is ToolEffect.READ:
                 receipt = _CancelledReadInline.capture(turn.tool_context.lease, turn.state.conversation, start + offset, tool=spec)

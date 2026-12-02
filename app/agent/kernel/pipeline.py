@@ -138,6 +138,7 @@ class ToolPipeline(EffectExecutor):
                 outcome = await self._materialize_refs(
                     projected, context=context,
                     preserve_native=snapshot_only,
+                    optional_result_snapshot=tool.name != "agent.run_code",
                 )
                 await self._commit_updates(context.lease, outcome.state_updates)
         except BaseException:

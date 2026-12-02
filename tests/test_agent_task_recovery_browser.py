@@ -62,8 +62,8 @@ RECOVERY_FETCH = r"""
 
 
 class AgentTaskRecoveryBrowserTests(AgentShellBrowserCase):
-    def recovery_page(self, task="missing", *, recovery=None, deferred=False):
-        page, unexpected, errors = self.make_shell({"width": 1280, "height": 800}, history=False)
+    def recovery_page(self, task="missing", *, recovery=None, deferred=False, viewport=None):
+        page, unexpected, errors = self.make_shell(viewport or {"width": 1280, "height": 800}, history=False)
         self.addCleanup(self.assertEqual, unexpected, [])
         self.addCleanup(self.assertEqual, errors, [])
         detail: dict = {"messages": [{"role": "assistant", "content": "任务已保存。"}]}
@@ -135,6 +135,38 @@ class AgentTaskRecoveryBrowserTests(AgentShellBrowserCase):
         self.assertEqual(len(self.recovery_calls(page)), 1)
         self.assertEqual(page.locator(".agent-task-recovery").count(), 0)
         self.assertEqual(page.locator("#agentTaskSnapshot").get_attribute("data-verification-scope"), "verified")
+
+    def test_rejected_resume_reloads_recovery_in_place_and_accepts_updated_revision(self):
+        task = shape()
+        page = self.recovery_page(task, recovery=recovery_view(), viewport={"width": 390, "height": 844})
+        bar = page.locator(".agent-task-recovery")
+        grant = bar.get_by_role("button", name="追加一轮预算并继续（剩余 2 次）", exact=True)
+        grant.wait_for()
+        fresh = recovery_view(revision=3)
+        fresh["grant"]["remaining_grants"] = 1
+        fresh["task"] = {**task, "revision": 3, "root_goal": "核验最新配置"}
+        events = [_event(1, "turn.failed", {"code": "task_resume_stale", "task": None,
+            "message": "任务或检查点已变化，请重新查看任务恢复入口。"})]
+        page.evaluate("""([id, view, events]) => {
+            const config = window.__kernelConfig;
+            config.taskRecoveryBySession[id] = view;
+            config.deferRecovery = true;
+            config.resumeEvents = events;
+        }""", [SESSION, fresh, events])
+        grant.click()
+        page.get_by_text(events[0]["payload"]["message"], exact=True).wait_for()
+        page.wait_for_function("window.__recoveryDeferred.length === 1")
+        self.assertEqual(page.locator("#agentTaskSnapshot").get_attribute("data-task-status"), "partial")
+        page.evaluate("() => { window.__kernelConfig.deferRecovery = false; window.__recoveryDeferred[0].release(); }")
+        updated = bar.get_by_role("button", name="追加一轮预算并继续（剩余 1 次）", exact=True)
+        updated.wait_for()
+        self.assertTrue(bar.get_by_role("button", name="刷新任务状态").is_visible())
+        self.assertEqual(len(self.recovery_calls(page)), 2)
+        self.assertIn("核验最新配置", page.locator("#agentTaskSnapshot").text_content() or "")
+        updated.click()
+        page.wait_for_function("window.__kernelCalls.filter(call => call.url === '/api/agent/tasks/resume').length === 2")
+        requests = page.evaluate("window.__kernelCalls.filter(call => call.url === '/api/agent/tasks/resume')")
+        self.assertEqual([json.loads(request["body"])["revision"] for request in requests], [2, 3])
 
     def test_explicit_empty_and_finished_snapshots_skip_reads_but_legacy_unknown_still_recovers(self):
         complete = copy.deepcopy(shape())

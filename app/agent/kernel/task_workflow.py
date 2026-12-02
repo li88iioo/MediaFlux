@@ -6,6 +6,7 @@ workflow executor nor a cache that silently substitutes for a live query.
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from copy import deepcopy
 from typing import Any
@@ -13,6 +14,8 @@ from typing import Any
 from .references import ReferenceError, ResultSnapshotReader
 from .task_evidence import canonical, complete_result, fingerprint
 from .task_validation import _array, _object, _text
+
+SNAPSHOT_STORAGE_ERRORS = (ValueError, TypeError, OSError, sqlite3.Error)
 
 
 def validate_workflow(operation: str, value: dict) -> None:
@@ -76,7 +79,7 @@ def reduce_workflow(task: dict, operation: str, value: dict) -> None:
                 or snapshot.get("generation", 0) != task.get("material_generation", 0)):
             raise ValueError("material requires a complete unexpired host result snapshot")
         latest = next(item for item in reversed(task["verified_facts"]) if item.get("query_key") == fact["query_key"])
-        if latest.get("snapshot", {}).get("digest") != snapshot["digest"]:
+        if snapshot.get("superseded") or latest.get("snapshot", {}).get("digest") != snapshot["digest"]:
             raise ValueError("material was superseded by a newer query snapshot")
         item = {"key": value["key"], "evidence_id": fact["evidence_id"], "query_key": fact["query_key"],
                 "method": fact["tool"], "stage_id": stage, "result_handle": snapshot["handle"],
@@ -92,7 +95,8 @@ def reduce_workflow(task: dict, operation: str, value: dict) -> None:
 
 
 def material_evidence(task: dict) -> set[str]:
-    return {item["evidence_id"] for item in (task.get("workflow") or {}).get("materials", [])}
+    return {item["evidence_id"] for item in (project_workflow(task) or {}).get("materials", [])
+            if item["status"] == "unchecked"}
 
 
 def project_workflow(task: dict, *, availability: dict[str, bool] | None = None) -> dict | None:
@@ -104,13 +108,14 @@ def project_workflow(task: dict, *, availability: dict[str, bool] | None = None)
         stage["remaining_obligation_ids"] = [oid for oid in stage["obligation_ids"] if obligations[oid]["state"] != "verified"]
         stage["state"] = ("verified" if not stage["remaining_obligation_ids"] else
                           "active" if stage["id"] == result["current_stage"] else "pending")
+    facts_by_id = {item["evidence_id"]: item for item in task["verified_facts"]}
     latest = {item.get("query_key"): item for item in task["verified_facts"] if item.get("query_key")}
     for material in result["materials"]:
         snapshot = latest.get(material["query_key"], {}).get("snapshot") or {}
-        source_fact = next((fact for fact in task["verified_facts"] if fact["evidence_id"] == material["evidence_id"]), {})
-        source_generation = (source_fact.get("snapshot") or {}).get("generation", 0)
+        source = (facts_by_id.get(material["evidence_id"], {}).get("snapshot") or {})
+        source_generation = source.get("generation", 0)
         status = ("write_invalidated" if source_generation != task.get("material_generation", 0)
-                  else "superseded" if snapshot.get("digest") != material["snapshot_digest"]
+                  else "superseded" if not source or source.get("superseded") or snapshot.get("digest") != material["snapshot_digest"]
                   else "expired" if material["expires_at"] <= time.time()
                   else "unavailable" if availability is not None and not availability.get(material["key"], False)
                   else "available" if availability is not None else "unchecked")
@@ -143,11 +148,18 @@ async def attach_snapshot(observations: dict, *, executor: Any, context: Any, re
         return observations
     from .projection import _model_safe
 
-    safe = _model_safe(result)
-    encoded = json.dumps(safe, ensure_ascii=False, allow_nan=False)
-    handle = await executor.save_result(encoded, context)
-    deadline = await executor.reference_store.deadline(handle, owner=context.owner, session_id=context.session_id,
-                                                       expected_kind="tool_result")
+    try:
+        safe = _model_safe(result)
+        encoded = json.dumps(safe, ensure_ascii=False, allow_nan=False)
+        handle = await executor.save_result(encoded, context)
+        deadline = await executor.reference_store.deadline(handle, owner=context.owner, session_id=context.session_id,
+                                                           expected_kind="tool_result")
+    except SNAPSHOT_STORAGE_ERRORS as exc:
+        from app.logger import get_logger
+        get_logger(__name__).warning("Agent 读取已完成，证据快照保存失败 type=%s", type(exc).__name__)
+        # 保留读取回执。缺少快照时不能提供范围证明，也不能复用同一查询的旧材料。
+        return {key: {**fact, "proofs": [], "summary": "读取完成，证据快照未保存"}
+                if isinstance(fact, dict) and "proofs" in fact else fact for key, fact in observations.items()}
     snapshot = {"handle": handle, "digest": fingerprint(safe), "complete": complete_result(result),
                 "expires_at": time.time() + max(0, deadline - time.monotonic()),
                 "generation": (context.current_task or {}).get("material_generation", 0)}

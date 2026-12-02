@@ -7,7 +7,7 @@ import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.concurrency import CrossLoopAsyncLock
 
@@ -33,6 +33,9 @@ from .state_types import (
     _PendingEffectTransition,
 )
 from .task_state import TaskPatch, reduce_task
+
+if TYPE_CHECKING:
+    from .continuation import _ContinuationAction
 
 
 def _consume_delivered_effect_receipts(state: SessionState) -> None:
@@ -119,12 +122,15 @@ def _record_stop_request(state: SessionState, generation: int) -> bool:
     return True
 
 
-def _begin_publication(state: SessionState, request_id: str, turn_id: str) -> None:
+def _begin_publication(state: SessionState, lease: PublicationLease, *,
+                       task_resume: _ContinuationAction | None, now: float, conn=None) -> None:
     """Internal durable request identity, never copied from model metadata."""
-    from .continuation import revoke
+    from .continuation import apply_actions, revoke
     revoke(state, "superseded")
+    if task_resume is not None:
+        apply_actions(state, lease, (task_resume,), now, conn)
     state.metadata["active_publication"] = {
-        "generation": state.generation, "turn_id": turn_id, "request_id": request_id, "status": "running",
+        "generation": lease.generation, "turn_id": lease.turn_id, "request_id": lease.request_id, "status": "running",
     }
 
 
@@ -204,6 +210,7 @@ class InMemorySessionStateStore:
         self, *, owner: str, session_id: str, request_id: str,
         selection_guard: CandidateSelectionGuard | None = None,
         pending_guard: PendingEffectGuard | None = None,
+        task_resume: _ContinuationAction | None = None,
     ) -> tuple[PublicationLease, SessionState]:
         key = (owner, session_id)
         async with self._lock:
@@ -224,18 +231,17 @@ class InMemorySessionStateStore:
                 state.metadata.pop("pending_effect_binding", None)
             _consume_delivered_effect_receipts(state)
             state.generation = generation
-            turn_id = secrets.token_urlsafe(12)
-            _begin_publication(state, request_id, turn_id)
-            if state.execution_capacity or pending_guard is not None:
-                validate_execution_state(state)
-            self._states[key] = state
             lease = PublicationLease(
                 owner=owner,
                 session_id=session_id,
                 generation=generation,
-                turn_id=turn_id,
+                turn_id=secrets.token_urlsafe(12),
                 request_id=request_id,
             )
+            _begin_publication(state, lease, task_resume=task_resume, now=self._clock())
+            if state.execution_capacity or pending_guard is not None or task_resume is not None:
+                validate_execution_state(state)
+            self._states[key] = state
             return lease, state.clone()
 
     async def cancel_publication(self, *, owner: str, session_id: str, request_id: str) -> bool:

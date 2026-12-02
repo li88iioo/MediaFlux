@@ -95,7 +95,7 @@ def record_result(turn: AgentTurn,
 
 
 async def persist_conversation(turn: AgentTurn,
-    *, close_pending: bool = False, preserve_capacity: bool = False,
+    *, preserve_capacity: bool = False,
     task_patch: TaskPatch | None = None,
     staged_messages: list[ModelMessage] | None = None,
     staged_completed: set[str] | None = None,
@@ -106,17 +106,22 @@ async def persist_conversation(turn: AgentTurn,
     async with turn.publication_lock:
         checkpoint_messages = list(turn.messages if staged_messages is None else staged_messages)
         completed = turn.completed_call_ids if staged_completed is None else staged_completed
-        if close_pending:
-            for call in turn.active_calls:
-                if call.call_id in completed:
-                    continue
-                started = call.call_id in turn.started_call_ids
-                checkpoint_messages.append(
-                    ModelMessage(
-                        role="tool", content=pending_content(started),
-                        tool_call_id=call.call_id, tool_name=call.name,
-                    )
+        # Every checkpoint must close the open protocol group, including mid-script task commits.
+        pending = [call for call in turn.active_calls if call.call_id not in completed]
+        if pending:
+            group_end = next(i + 1 for i in range(len(checkpoint_messages) - 1, -1, -1)
+                             if checkpoint_messages[i].tool_calls)
+            present = set()
+            while group_end < len(checkpoint_messages) and checkpoint_messages[group_end].role == "tool":
+                present.add(checkpoint_messages[group_end].tool_call_id)
+                group_end += 1
+            checkpoint_messages[group_end:group_end] = [
+                ModelMessage(
+                    role="tool", content=pending_content(call.call_id in turn.started_call_ids),
+                    tool_call_id=call.call_id, tool_name=call.name,
                 )
+                for call in pending if call.call_id not in present
+            ]
         stored = persisted_conversation(
             checkpoint_messages,
             current_user_index=turn.current_user_index,
@@ -157,9 +162,7 @@ async def persist_conversation(turn: AgentTurn,
             turn.state = await turn.session.state_store.commit(
                 lease,
                 updates=(_ExecutionCapacity(
-                    "", turn.state.execution_capacity if preserve_capacity or turn.diagnosing_effect else close_pending and any(
-                        call.call_id not in completed for call in turn.active_calls
-                    ),
+                    "", turn.state.execution_capacity if preserve_capacity or turn.diagnosing_effect else bool(pending),
                     current_start=start if any(row.get("tool_calls") or row.get("reply_context", {}).get("reference_handle") for row in stored[start:]) else None,
                     receipt_plan_id=receipt_plan_id,
                 ),) + extra_updates,
@@ -264,7 +267,7 @@ async def preserve_checkpoint(turn: AgentTurn) -> None:
     if not turn.checkpoint_ready:
         return
     try:
-        await persist_conversation(turn, close_pending=True)
+        await persist_conversation(turn)
     except StalePublicationError:
         return
     except Exception as exc:  # noqa: BLE001 - 故障收尾不能遮蔽原始错误

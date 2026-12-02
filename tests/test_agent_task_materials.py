@@ -3,6 +3,7 @@ import asyncio
 import json
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -12,7 +13,7 @@ from app.agent.kernel.references import InMemoryReferenceStore
 from app.agent.kernel.session import AgentSession
 from app.agent.kernel.session_service import SessionService
 from app.agent.kernel.state import InMemorySessionStateStore
-from app.agent.kernel.state_types import AgentInput
+from app.agent.kernel.state_types import AgentInput, StalePublicationError
 from app.agent.kernel.task_evidence import normalized_arguments
 from app.agent.kernel.task_state import observation_patch, read_observations, task_projection, validate_proposal
 from app.agent.kernel.task_workflow import attach_snapshot, validate_workflow
@@ -116,6 +117,109 @@ async def close(turn):
     turn.scope.close()
     turn.execution_scope.close()
     await turn.session.coordinator.finish(turn.lease, turn.token)
+
+
+def test_snapshot_storage_failure_preserves_read_and_next_observation(monkeypatch):
+    async def run():
+        turn, service, _ = await setup_turn()
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(turn.session.pipeline, "save_result", AsyncMock(side_effect=ValueError("capacity")))
+                unavailable = await observe(turn, service)
+            assert unavailable["proofs"] == [] and "snapshot" not in unavailable
+            assert unavailable["status"] == "success"
+            assert (await service.checkpoint_task(
+                [], [], read_evidence={"followup": unavailable["evidence_id"]},
+            ))["data"]["task"]["remaining_obligation_ids"] == ["inventory"]
+            fresh = await observe(turn, service)
+            saved = await service.remember_material("inventory", fresh["evidence_id"])
+            assert saved["data"]["task"]["workflow"]["materials"][0]["reusable"]
+        finally:
+            await close(turn)
+    asyncio.run(run())
+
+
+def test_eviction_cannot_reactivate_material_pinned_by_a_read_receipt(monkeypatch):
+    async def run():
+        turn, service, _ = await setup_turn()
+        try:
+            old = await observe(turn, service)
+            await service.remember_material("inventory", old["evidence_id"])
+            await service.checkpoint_task([], [], read_evidence={"followup": old["evidence_id"]})
+            with monkeypatch.context() as patch:
+                patch.setattr(turn.session.pipeline, "save_result", AsyncMock(side_effect=ValueError("capacity")))
+                latest = await observe(turn, service)
+            for index in range(32):
+                await observe(turn, service, args={"parent_id": f"other-directory-{index}"})
+            task = (await service.task())["data"]["task"]
+            evidence = {fact["evidence_id"] for fact in task["verified_facts"]}
+            assert old["evidence_id"] in evidence and latest["evidence_id"] not in evidence
+            [material] = task["workflow"]["materials"]
+            assert (material["status"], material["reusable"]) == ("superseded", False)
+            with pytest.raises(Exception, match="superseded"):
+                await service.remember_material("revive", old["evidence_id"])
+            fresh = await observe(turn, service)
+            saved = await service.remember_material("inventory", fresh["evidence_id"])
+            assert saved["data"]["task"]["workflow"]["materials"][0]["reusable"]
+        finally:
+            await close(turn)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_direct_read_degrades_only_optional_snapshot_errors(monkeypatch, revoked):
+    async def run():
+        turn, _, _ = await setup_turn()
+        pipeline = turn.session.pipeline
+        context = turn.tool_context
+        scope = {"owner": context.owner, "session_id": context.session_id}
+        calls = []
+        result = {"ok": True, "status": "success", "summary": "已取得目录结果",
+                  "data": {"items": FILES, "detail": "目录记录" * 15000}}
+
+        def read(arguments, context):
+            calls.append(arguments)
+            return deepcopy(result)
+
+        pipeline.catalog.register(KernelToolSpec(
+            name="cloud.list", domain="cloud", description="只读列目录", effect=ToolEffect.READ,
+            input_schema={"type": "object", "properties": {"parent_id": {"type": "string"}},
+                          "required": ["parent_id"], "additionalProperties": False},
+            read=read,
+        ))
+        save_result = pipeline.save_result
+        attempts = []
+
+        async def save(content, context):
+            attempts.append(content)
+            if len(attempts) == 1 or not revoked:
+                raise ValueError("capacity")
+            await turn.session.state_store.begin_turn(
+                owner=context.owner, session_id=context.session_id, request_id="new-request",
+            )
+            return await save_result(content, context)
+
+        monkeypatch.setattr(pipeline, "save_result", save)
+        try:
+            if revoked:
+                with pytest.raises(StalePublicationError):
+                    await pipeline.execute("cloud.list", ARGS, context=context)
+            else:
+                prior = await turn.session.state_store.load(**scope)
+                response = await pipeline.execute("cloud.list", ARGS, context=context)
+                for payload in (response.outcome.public_content, json.loads(response.outcome.model_content)):
+                    assert payload["ok"] is True and payload["status"] == "success"
+                    assert payload["truncated"]
+                    assert not {"result_handle", "read_method", "read_tool"} & payload.keys()
+                assert response.task_patch is not None
+                observation, = response.task_patch.payload["observations"].values()
+                assert observation["status"] == "success" and "snapshot" not in observation
+                state = await turn.session.state_store.load(**scope)
+                assert state.recent_refs == prior.recent_refs
+            assert calls == [ARGS] and len(attempts) == 2
+        finally:
+            await close(turn)
+    asyncio.run(run())
 
 
 def test_saved_material_survives_new_service_without_query_and_stages_follow_real_evidence():
@@ -343,9 +447,10 @@ def test_kiva_49_operations_and_48_manifest_fit_existing_task_capacity():
                         "files": files, "exact": True}},
     ]}
     assert len(json.dumps(operations, ensure_ascii=False).encode()) > 16 * 1024
-    patch = proposal(args, SimpleNamespace(request_id="kiva", user_source=GOAL, current_task=None))
+    from app.agent.kernel.bootstrap import build_tool_catalog
+    patch = proposal(args, SimpleNamespace(request_id="kiva", user_source=GOAL, current_task=None), catalog=build_tool_catalog())
     task = reduce_task(None, patch, owner="kiva", session_id="kiva")
     assert len(json.dumps(task, ensure_ascii=False, separators=(",", ":")).encode()) < 16 * 1024
     assert "arguments" not in task["obligations"][0]["acceptance"]
-    assert task["obligations"][0]["acceptance"]["binding_source"] == "host_normalized_sdk_arguments"
+    assert task["obligations"][0]["acceptance"]["binding_source"] == "host_validated_tool_arguments"
     assert task_projection(task)["goal_verified"] is False

@@ -12,6 +12,7 @@ import pytest
 from app.agent.confirmation import SQLiteConfirmationStore
 from app.agent.errors import ToolPipelineError
 from app.agent.kernel import sandbox
+from app.agent.kernel.adapters import TurnViewBuilder
 from app.agent.kernel.capabilities import KernelToolSpec, ToolCatalog, ToolEffect
 from app.agent.kernel.effects import ConfirmationEffectPlanStore
 from app.agent.kernel.events import TERMINAL_EVENT_TYPES, AgentEventType
@@ -216,7 +217,7 @@ def test_cold_explain_confirm_keep_event_and_plan_contract() -> None:
 
 
 @pytest.mark.parametrize("followup", ["clarify", "replace", "cancel"])
-def test_cold_confirmation_waits_for_new_pending_plan_turn(tmp_path, followup):
+def test_cold_confirmation_waits_for_new_pending_plan_turn(tmp_path, followup, monkeypatch):
     async def scenario():
         scope = {"owner": "rename-owner", "session_id": "rename-from-two-tabs"}
         source = tmp_path / "原片名.mkv"
@@ -262,6 +263,8 @@ def test_cold_confirmation_waits_for_new_pending_plan_turn(tmp_path, followup):
             call(tool.name, "preview-original", {"new_name": "周末版.mkv"}),
         ])).run(AgentInput(**scope, request_id="preview", message="把原片名.mkv改成周末版.mkv。")))
         assert original[-1].payload["status"] == "approval_required"
+        lifecycle = original[0].lifecycle_id
+        assert lifecycle and all(event.lifecycle_id == lifecycle for event in original)
         original_id = original[-1].payload["plan_id"]
 
         model_started, release_model = asyncio.Event(), asyncio.Event()
@@ -300,6 +303,7 @@ def test_cold_confirmation_waits_for_new_pending_plan_turn(tmp_path, followup):
             assert writes == [], "旧页的确认抢在新用户消息处理前执行了改名"
             assert [item.type for item in clicked] == [AgentEventType.TURN_FAILED]
             assert clicked[-1].payload["code"] == "effect_in_progress"
+            assert not clicked[-1].lifecycle_id
             warm_click = await collect(live.confirm(**scope, plan_id=original_id, request_id="same-worker-click"))
             assert [item.type for item in warm_click] == [AgentEventType.TURN_FAILED]
             assert warm_click[-1].payload["code"] == "effect_in_progress"
@@ -338,6 +342,7 @@ def test_cold_confirmation_waits_for_new_pending_plan_turn(tmp_path, followup):
         async with aclosing(recovered.confirm(**request)) as stream:
             started = await anext(stream)
             assert started.type is AgentEventType.TURN_STARTED
+            assert started.lifecycle_id == lifecycle
         await asyncio.wait_for(asyncio.gather(*recovered._detached_tasks), timeout=10)
 
         replay_model = ScriptedModel([])
@@ -345,9 +350,35 @@ def test_cold_confirmation_waits_for_new_pending_plan_turn(tmp_path, followup):
         replay = await collect(restarted.confirm(**request))
         assert [event.type for event in replay] == [AgentEventType.EFFECT_COMPLETED, AgentEventType.TURN_COMPLETED]
         assert {(event.turn_id, event.request_id) for event in replay} == {(started.turn_id, "current-click")}
+        assert all(event.lifecycle_id == lifecycle for event in replay)
         assert replay[0].payload["result"]["summary"] == f"已改名为 {expected_name}"
         duplicate = await collect(restarted.confirm(**scope, plan_id=chosen_id, request_id="duplicate-click"))
         assert duplicate[-1].payload["code"] == "confirmation_invalid"
+        assert not duplicate[-1].lifecycle_id
+
+        store = restarted.state_store
+        assert isinstance(store, SQLiteKernelStore)
+        read_events = store.list_events
+
+        async def reset_after_read(**kwargs):
+            saved = await read_events(**kwargs)
+            await store.reset_session(**scope)
+            return saved
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(store, "list_events", reset_after_read)
+            raced = await collect(restarted.confirm(**request))
+        current = await restarted.state_store.load(**scope)
+        assert current.lifecycle_id != lifecycle and not current.conversation
+        builder = TurnViewBuilder()
+        for event in raced:
+            builder.apply(event)
+        view = builder.build()
+        assert view.lifecycle_id == lifecycle and view.status == "effect_completed"
+        assert "lifecycle_id" not in view.to_dict()
+        after_reset = await collect(restarted.confirm(**request))
+        assert [event.type for event in after_reset] == [AgentEventType.TURN_FAILED]
+        assert not after_reset[0].lifecycle_id
         assert writes == [expected_name] and replay_model.requests == []
         assert source.with_name(expected_name).read_bytes() == b"offline rename fixture"
 

@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import secrets
+import sqlite3
 from collections.abc import Mapping
 from copy import deepcopy
 from contextlib import ExitStack
@@ -48,9 +49,8 @@ from . import telegram_reference
 from .adapters import TurnViewBuilder
 from .capabilities import KernelToolSpec, ToolEffect
 from .completion_receipts import replay_confirmation_receipt
-from .continuation import (
-    _ContinuationAction, active_remaining, continuation_record, record_budget, reserve_budget_values,
-)
+from .continuation import _ContinuationAction, continuation_record, record_budget
+from .continuation_budget import active_remaining, reserve_budget_values
 from .conversation_context import (
     contextual_message,
     restore_messages,
@@ -67,7 +67,7 @@ from .model import (
 from .provider_model import ModelConfigurationError, ModelProviderError, OpenAICompatibleModelAdapter, UncommittableModelTurn
 from .session_guard import foreground_execution_guard, publication_execution_active, session_scope_guard
 from .task_state import TaskPatch, identity, observation_patch, task_projection
-from .task_recovery import TaskResumeRequest, budget_limits, recovery_view, validate_resume
+from .task_recovery import TaskResumeRequest, budget_limits, recovery_view
 
 if TYPE_CHECKING:
     from .session import AgentSession
@@ -128,6 +128,7 @@ class AgentTurn:
         self.lease: PublicationLease | None = None
         self.token: CancellationToken | None = None
         self.factory: EventFactory | None = None
+        self._admitted_lifecycle_id = ""
         self.checkpoint_ready = False
         self.scope = ExitStack()
         self.execution_scope = ExitStack()
@@ -333,6 +334,7 @@ class AgentTurn:
             if self.batch_resuming:
                 self.scope.enter_context(session_scope_guard(self.agent_input.owner, self.agent_input.session_id, kind="effect"))
             self.token = await self.session.coordinator.begin(self.lease, protected=self.batch_resuming, task=asyncio.current_task())
+            self._admitted_lifecycle_id = self.state.lifecycle_id
             self.messages = restore_messages(self.state)
             self.current_user_index = None
             self.checkpoint_ready = True
@@ -364,6 +366,7 @@ class AgentTurn:
                     raise SessionBusyError("confirmation publication is already executing")
                 self.reobservation_source = pending_plan.metadata.get("reobservation_source")
                 self.token = await self.session.coordinator.begin(self.lease, protected=True, task=asyncio.current_task())
+                self._admitted_lifecycle_id = self.state.lifecycle_id
             self.messages = restore_messages(self.state)
             plan_start = next((i for i, row in enumerate(self.state.conversation) if row.get("effect_plan_id") == self.plan_id), len(self.state.conversation))
             self.last_user = next((row for row in reversed(self.state.conversation[:plan_start]) if row.get("role") == "user"), None)
@@ -384,44 +387,52 @@ class AgentTurn:
                         raise SessionBusyError("confirmed effect is executing")
                     pending_guard: PendingEffectGuard | None = None
                     selection_guard: CandidateSelectionGuard | None = None
-                    pending_state = await self.session.state_store.load(owner=self.agent_input.owner, session_id=self.agent_input.session_id)
+                    task_resume = None
                     if self.task_resume is not None:
-                        validate_resume(pending_state, self.task_resume)
-                    if self.validated_selection is not None:
-                        self.validated_selection.guard.check(pending_state)
-                    elif self.candidate_context is not None:
-                        self.candidate_context.guard.check(pending_state)
-                    pending_plan = await self.session.pipeline.get_pending_plan(
-                        owner=self.agent_input.owner, session_id=self.agent_input.session_id,
-                    ) if pending_state.pending_effect_plan_id else None
-                    if self.explaining:
-                        if pending_plan is None or pending_plan.plan_id != self.explain_plan_id:
-                            raise ConfirmationClaimError()
-                        self.explanation_plan = pending_plan
-                    if pending_plan is not None:
-                        pending_guard = self.session.pipeline.pending_guard(pending_state, pending_plan)
-                    elif pending_state.pending_effect_plan_id:
-                        await self.session.pipeline._cancel_effect_scoped(
-                            pending_state.pending_effect_plan_id,
-                            lease=PublicationLease(self.agent_input.owner, self.agent_input.session_id,
-                                pending_state.generation, secrets.token_urlsafe(12), self.agent_input.request_id),
-                        )
-                    if self.validated_selection is not None:
-                        selection_guard = self.validated_selection.guard
-                    elif self.candidate_context is not None:
-                        selection_guard = self.candidate_context.guard
+                        if self.session.continuation_binding is None:
+                            raise ToolPipelineError("当前任务恢复运行时不可用。", code="task_runtime_unavailable")
+                        task_resume = _ContinuationAction("", {
+                            "operation": "task_resume", "request": self.task_resume,
+                            "limits": self.session.limits.budget(),
+                        }, binding=self.session.continuation_binding)
+                    else:
+                        pending_state = await self.session.state_store.load(
+                            owner=self.agent_input.owner, session_id=self.agent_input.session_id)
+                        if self.validated_selection is not None:
+                            selection_guard = self.validated_selection.guard
+                        elif self.candidate_context is not None:
+                            selection_guard = self.candidate_context.guard
+                        if selection_guard is not None:
+                            selection_guard.check(pending_state)
+                        pending_plan = await self.session.pipeline.get_pending_plan(
+                            owner=self.agent_input.owner, session_id=self.agent_input.session_id,
+                        ) if pending_state.pending_effect_plan_id else None
+                        if self.explaining:
+                            if pending_plan is None or pending_plan.plan_id != self.explain_plan_id:
+                                raise ConfirmationClaimError()
+                            self.explanation_plan = pending_plan
+                        if pending_plan is not None:
+                            pending_guard = self.session.pipeline.pending_guard(pending_state, pending_plan)
+                        elif pending_state.pending_effect_plan_id:
+                            await self.session.pipeline._cancel_effect_scoped(
+                                pending_state.pending_effect_plan_id,
+                                lease=PublicationLease(self.agent_input.owner, self.agent_input.session_id,
+                                    pending_state.generation, secrets.token_urlsafe(12), self.agent_input.request_id),
+                            )
                     self.lease, self.state = await self.session.state_store.begin_turn(
                         owner=self.agent_input.owner,
                         session_id=self.agent_input.session_id,
                         request_id=self.agent_input.request_id,
                         pending_guard=pending_guard,
                         selection_guard=selection_guard,
+                        task_resume=task_resume,
                     )
                     if not self.execution_scope.enter_context(foreground_execution_guard(
                         self.lease.owner, self.lease.session_id, self.state.lifecycle_id, self.lease.generation,
                     )):
                         raise SessionBusyError("foreground publication is already executing")
                     self.token = await self.session.coordinator.begin(self.lease, task=asyncio.current_task())
+                    self._admitted_lifecycle_id = self.state.lifecycle_id
                     if not self.sensitive_input and self.agent_input.reply_context:
                         self.agent_input = replace(self.agent_input, reply_context=await telegram_reference.prepare(
                             self.agent_input.reply_context, self.lease, self.session.pipeline.reference_store,
@@ -448,6 +459,7 @@ class AgentTurn:
             session_id=self.agent_input.session_id,
             turn_id=self.lease.turn_id,
             request_id=self.agent_input.request_id,
+            lifecycle_id=self._admitted_lifecycle_id,
         )
 
     def prepare_context(self, *, select_model: bool = True) -> None:
@@ -486,10 +498,14 @@ class AgentTurn:
         )
 
     async def prepare_task_recovery(self) -> bool:
-        """Only an unambiguous resume is rejected before the first model call."""
-        explicit = self.task_resume is not None
+        """Resume an admitted task or respond to an unambiguous text continuation."""
         text = self.agent_input.message.strip().rstrip("。.!！ ").casefold()
         task = self.state.metadata.get("task") or {}
+        if self.task_resume is not None:
+            self._task_focus_identity = {key: task[key] for key in ("task_id", "epoch")}
+            self._budget_task_id = self.task_resume.task_id
+            self.sync_budget_context()
+            return True
         focus = self.state.metadata.get("task_focus") or {}
         selected = (task.get("status") in {"partial", "blocked"} and
                     (focus.get("task_id"), focus.get("epoch")) == (task.get("task_id"), task.get("epoch")))
@@ -499,12 +515,12 @@ class AgentTurn:
                 and not self.agent_input.reply_context and not self.agent_input.metadata
                 and not self.agent_input.initial_read_tool and not self.confirming and not self.explaining
                 and self.resume_context is None and self.validated_selection is None)
-        if not explicit and not bare:
+        if not bare:
             return True
         if task:
             self._task_focus_identity = {key: task[key] for key in ("task_id", "epoch")}
         view = recovery_view(self.state, self.session.state_store._clock(), self.session.limits.budget())
-        if view["budget_exhausted"] and not (explicit and self.task_resume is not None and self.task_resume.grant):
+        if view["budget_exhausted"]:
             answer = "原任务的累计额度已用完；已保留检查点、证据和执行记录，本次未调用模型。"
             if view["reason"] == "confirmation_pending":
                 answer += "请先查看并处理原确认卡。"
@@ -519,17 +535,6 @@ class AgentTurn:
                 "finish_reason": "task_budget_exceeded", "model_calls": 0, "tool_calls": 0,
                 "task_recovery": view})
             return False
-        if explicit:
-            if self.session.continuation_binding is None:
-                raise ToolPipelineError("当前任务恢复运行时不可用。", code="task_runtime_unavailable")
-            assert self.lease is not None and self.task_resume is not None
-            self.state = await self.session.state_store.commit(self.lease, updates=(_ContinuationAction("", {
-                "operation": "task_resume", "request": self.task_resume,
-                "limits": self.session.limits.budget(),
-            }, binding=self.session.continuation_binding),))
-            self._budget_task_id = self.task_resume.task_id
-            self.tool_context = replace(self.tool_context, current_task=deepcopy(self.state.metadata.get("task")))
-            self.sync_budget_context()
         # A text-only continuation may still become ordinary discussion.  The
         # existing tool/task admission selects and debits the persisted budget
         # when actual task work starts; only the authenticated resume port
@@ -582,8 +587,9 @@ class AgentTurn:
             if stop_state.metadata.get("stop_requested_generation") == lease.generation:
                 await self.publish(AgentEventType.TURN_CANCELLED, {"reason": "已停止后续步骤；已完成项以原回执为准。"})
                 return False
-        await self.invalidate_effect_materials(result.effect_plan, result.outcome.public_content)
-        await self.observe_effect_task(result)
+        if result.effect_plan is not None:
+            await self.task_effect_receipt(result.effect_plan, result.outcome.public_content,
+                                           after_background_write=not self.batch_resuming)
         self.confirmed_result = dict(result.outcome.public_content)
         self.diagnosing_effect = public_result_state(self.confirmed_result) in {"failed", "warning", "pending"}
         self.tool_context = replace(self.tool_context, confirmed_effect=result,
@@ -632,9 +638,6 @@ class AgentTurn:
             candidate_result=self.session.pipeline.selection.confirmed_result(result, public_result)
                 if self.session.pipeline.selection is not None else None,
         )
-        await self.invalidate_effect_materials(result.effect_plan if result else plan, public_result)
-        if receipt_saved and result is not None:
-            await self.observe_effect_task(result)
         failed = public_result.get("ok") is False
         stopped = public_result.get("status") in {"stopped", "cancelled"}
         await self.publish(AgentEventType.EFFECT_FAILED if failed else AgentEventType.EFFECT_COMPLETED, {
@@ -869,7 +872,13 @@ class AgentTurn:
         failure_factory = self.factory or EventFactory(
             session_id=self.agent_input.session_id, turn_id=self.lease.turn_id if self.lease else secrets.token_urlsafe(12),
             request_id=self.agent_input.request_id,
+            lifecycle_id=self._admitted_lifecycle_id,
         )
+        if self.task_resume is not None and self.lease is None:
+            self.emit(failure_factory.create(AgentEventType.TURN_FAILED, {
+                "code": code, "message": message, "turn_status": "failed", "task": None,
+            }))
+            return
         measurements = {"successful_read_queries": len(getattr(self, "observed_reads", ()))}
         answer: str | None = None
         if self.confirmed_result is not None or self.has_tool_result:
@@ -1129,39 +1138,46 @@ class AgentTurn:
             self.tool_context = replace(self.tool_context, current_task=self.state.metadata.get("task"))
         return deepcopy(self.state.metadata.get("task"))
 
-    async def observe_effect_task(self, result: PipelineResult) -> None:
-        if result.effect_plan is not None:
-            await self.task_effect_receipt(result.effect_plan, result.outcome.public_content)
-
-    async def task_effect_receipt(self, plan: EffectPlan, result: Mapping[str, Any]) -> None:
+    async def task_effect_receipt(self, plan: EffectPlan, result: Mapping[str, Any], *,
+                                  after_background_write: bool = False) -> None:
         from .task_evidence import effect_observation
 
-        await self.invalidate_effect_materials(plan, result)
-        task = self.state.metadata.get("task")
-        patch = observation_patch(task, owner=self.agent_input.owner, session_id=self.agent_input.session_id,
-            tool=plan.tool_name, call_id=self.tool_context.call_id or self.tool_context.turn_id,
-            observations=effect_observation(task, plan, result))
-        if patch is not None:
-            existing = task.get("verified_facts", []) if task else []
-            if any(f.get("plan_id") == plan.plan_id for f in existing):
+        if result.get("status") == "execution_started" and result.get("ok") is False:
+            try:
+                await self.invalidate_effect_materials(plan)
+            except (OSError, sqlite3.Error) as exc:
+                raise ToolPipelineError("无法保存写前任务检查点", code="task_checkpoint_unavailable") from exc
+            return
+        try:
+            data = result.get("data")
+            if after_background_write and not (isinstance(data, Mapping) and data.get("execution_started") is False):
+                await self.invalidate_effect_materials(plan)
+            task = self.state.metadata.get("task")
+            if any(f.get("plan_id") == plan.plan_id for f in (task or {}).get("verified_facts", [])):
                 return
-            await self.control_task(patch)
+            patch = observation_patch(task, owner=self.agent_input.owner, session_id=self.agent_input.session_id,
+                tool=plan.tool_name, call_id=self.tool_context.call_id or self.tool_context.turn_id,
+                observations=effect_observation(task, plan, result))
+            if patch is not None:
+                await self.control_task(patch)
+        except StalePublicationError:
+            raise
+        except Exception as exc:  # A task observation cannot replace the business receipt.
+            logger.warning("Agent 写后任务证据登记失败 type=%s", type(exc).__name__)
 
-    async def invalidate_effect_materials(self, plan: EffectPlan | None, result: Mapping[str, Any]) -> None:
+    async def invalidate_effect_materials(self, plan: EffectPlan) -> None:
         from .task_evidence import fingerprint
         task = self.state.metadata.get("task")
-        if not task or task.get("status") not in {"partial", "blocked"} or plan is None:
+        if not task or task.get("status") not in {"partial", "blocked"}:
             return
-        workflow = task.get("workflow") or {}
-        if (not workflow.get("materials") and not workflow.get("cursor")
-                and not any(fact.get("snapshot") or
-                            fact.get("verifier_version") == "read-v2" and fact.get("proofs")
-                            for fact in task.get("verified_facts", []))):
+        generation = task.get("material_generation", 0)
+        if not (task.get("workflow") or {}).get("cursor") and not any(
+            (fact.get("snapshot") or {}).get("generation", 0) == generation
+            and (fact.get("snapshot") or fact.get("verifier_version") == "read-v2" and fact.get("proofs"))
+            for fact in task.get("verified_facts", [])
+        ):
             return
-        data = result.get("data")
-        if isinstance(data, Mapping) and data.get("execution_started") is False:
-            return
-        receipt_key = fingerprint([plan.plan_id, result])
+        receipt_key = fingerprint([plan.plan_id, self.tool_context.turn_id])
         if receipt_key in task.get("material_invalidations", []):
             return
         await self.control_task(TaskPatch(identity(task), "invalidate_materials", {"receipt_key": receipt_key}, "", ""))

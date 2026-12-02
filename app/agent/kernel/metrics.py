@@ -74,7 +74,7 @@ class _TurnObservation:
             self.tool_calls += 1
         if event.type is AgentEventType.EFFECT_APPROVAL_REQUIRED:
             self.approval_requests += 1
-        if event.type in {AgentEventType.TOOL_COMPLETED, AgentEventType.EFFECT_APPROVAL_REQUIRED}:
+        if event.type in {AgentEventType.TOOL_COMPLETED, AgentEventType.TOOL_FAILED, AgentEventType.EFFECT_APPROVAL_REQUIRED}:
             self.observe_sdk_receipts(event.payload)
         if event.type in TERMINAL_EVENT_TYPES:
             self.last_terminal = event
@@ -177,7 +177,9 @@ class KernelMetrics:
                 repeated_read_tracking_complete=observation.repeated_read_tracking_complete,
                 approval_requests=observation.approval_requests,
                 budget_stopped=(exhausted and observation.last_terminal is not None
-                    and observation.last_terminal.payload.get("finish_reason") in _BUDGET_REASONS),
+                    and observation.last_terminal.payload.get(
+                        "code" if observation.last_terminal.type is AgentEventType.TURN_FAILED else "finish_reason"
+                    ) in _BUDGET_REASONS),
                 reported_usage=_reported_usage(observation.last_terminal) if exhausted else {},
             )
             with self._lock:

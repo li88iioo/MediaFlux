@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .session_state import CandidateSelectionGuard, PendingEffectGuard, SessionState
 from .state_types import PublicationLease, StateUpdate, _CancelledReadInline
 from .task_state import TaskPatch
+
+if TYPE_CHECKING:
+    from .continuation import _ContinuationAction
 
 
 class SessionStateStore(Protocol):
@@ -20,6 +23,7 @@ class SessionStateStore(Protocol):
         self, *, owner: str, session_id: str, request_id: str,
         selection_guard: CandidateSelectionGuard | None = None,
         pending_guard: PendingEffectGuard | None = None,
+        task_resume: _ContinuationAction | None = None,
     ) -> tuple[PublicationLease, SessionState]: ...
 
     async def is_current(self, lease: PublicationLease) -> bool: ...

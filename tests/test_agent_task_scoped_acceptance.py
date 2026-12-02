@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.agent.kernel.bootstrap import build_tool_catalog
 from app.agent.kernel.task_evidence import effect_observation, normalized_arguments
 from app.agent.kernel.task_state import (
     observation_patch, proposal, read_observations, reduce_task, task_projection,
@@ -16,7 +17,7 @@ def apply(task, patch):
 
 def command(task, operation, **value):
     return proposal({"operation": operation, **value}, SimpleNamespace(
-        request_id="request", user_source="核验指定文件", current_task=task))
+        request_id="request", user_source="核验指定文件", current_task=task), catalog=build_tool_catalog())
 
 
 def create(acceptance):
@@ -113,6 +114,46 @@ def test_effect_requires_frozen_task_epoch_and_successful_receipt():
     task = apply(task, observation_patch(task, owner="test", session_id="scope", tool="cloud.change",
                                         call_id="real-effect", observations=observations))
     assert task_projection(complete(task))["goal_verified"] is True
+
+
+@pytest.mark.parametrize(("method", "declared", "submitted", "other"), [
+    ("strm.retry_failures", {"ids": [1, 2]}, {"ids": [2, 1, 2]}, {"ids": [1]}),
+    ("resources.configure_sites", {"site_ids": ["nyaa"]}, {"site_ids": ["nyaa"], "enable_search": None},
+     {"site_ids": ["nyaa"], "enable_search": True}),
+    ("watchlist.add", {"provider": " TMDB ", "media_type": " TV ", "external_id": "42"},
+     {"provider": "tmdb", "media_type": "tv", "external_id": "42"},
+     {"provider": "tmdb", "media_type": "tv", "external_id": "43"}),
+])
+def test_effect_contract_and_real_tool_share_domain_input(method, declared, submitted, other):
+    task = create({"kind": "effect_completed", "method": method, "arguments": declared})
+    tool = build_tool_catalog().get(method)
+    receipt = {"ok": True, "status": "completed"}
+    plan = SimpleNamespace(tool_name=method, plan_id="plan", metadata={
+        "task_identity": {"task_id": task["task_id"], "epoch": task["epoch"]},
+        "confirmation_input": tool.validated_arguments(submitted),
+    })
+    assert effect_observation(task, plan, receipt)
+    plan.metadata["confirmation_input"] = tool.validated_arguments(other)
+    assert not effect_observation(task, plan, receipt)
+
+
+def test_existing_sdk_digest_contract_can_complete_after_upgrade():
+    from app.agent.kernel.task_evidence import fingerprint, legacy_effect_input_digest
+
+    method = "strm.retry_failures"
+    original = {"ids": [2, 1, 2]}
+    canonical = {"ids": [1, 2]}
+    task = create({"kind": "effect_completed", "method": method, "arguments": original})
+    contract = task["obligations"][0]["acceptance"]
+    contract.update(binding_source="host_normalized_sdk_arguments", arguments_digest=fingerprint(original))
+    plan = SimpleNamespace(tool_name=method, plan_id="plan", metadata={
+        "task_identity": {"task_id": task["task_id"], "epoch": task["epoch"]},
+        "task_input_digest": legacy_effect_input_digest(task, method, original),
+        "confirmation_input": canonical,
+    })
+    assert effect_observation(task, plan, {"ok": True, "status": "completed"})
+    contract["arguments_digest"] = fingerprint(canonical)
+    assert effect_observation(task, plan, {"ok": True, "status": "completed"})
 
 
 @pytest.mark.parametrize("acceptance", [

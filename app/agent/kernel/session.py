@@ -216,14 +216,7 @@ class AgentSession:
         """Read-only authenticated host view; no model initialization or calls."""
         from .task_recovery import recovery_view
         state = await self.state_store.load(owner=owner, session_id=session_id)
-        view = recovery_view(state, self.state_store._clock(), self.limits.budget())
-        if state.metadata.get("task"):
-            from .task_state import task_projection
-            from .task_workflow import material_availability
-            availability = await material_availability(state.metadata["task"], self.pipeline.reference_store,
-                owner=owner, session_id=session_id)
-            view["task"] = task_projection(state.metadata["task"], material_availability=availability)
-        return view
+        return recovery_view(state, self.state_store._clock(), self.limits.budget())
 
     async def interaction_status(self, *, owner: str, session_id: str, channel: str,
                                  delivery_route: Mapping[str, Any] | None = None, plan_id: str = "") -> dict:

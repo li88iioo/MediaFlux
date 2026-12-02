@@ -51,7 +51,7 @@ class ApprovalView:
 
 @dataclass(frozen=True, slots=True)
 class TurnView:
-    """一个事件流结束后的规范公开视图。"""
+    """公开回合视图与供可信交接使用的内部生命周期。"""
 
     session_id: str
     turn_id: str
@@ -66,6 +66,7 @@ class TurnView:
     event_count: int = 0
     candidate_view: Mapping[str, Any] | None = None
     task: Mapping[str, Any] | None = None
+    lifecycle_id: str = field(default="", repr=False, compare=False, kw_only=True)
 
     @property
     def terminal(self) -> bool:
@@ -110,6 +111,7 @@ class TurnViewBuilder:
 
     def __init__(self) -> None:
         self._identity: tuple[str, str, str] | None = None
+        self._lifecycle_id = ""
         self._last_sequence = 0
         self._count = 0
         self._status = "running"
@@ -127,8 +129,11 @@ class TurnViewBuilder:
         identity = (event.session_id, event.turn_id, event.request_id)
         if self._identity is None:
             self._identity = identity
+            self._lifecycle_id = event.lifecycle_id
         elif identity != self._identity:
             raise ValueError("一个 TurnView 不能混入不同回合的事件")
+        elif event.lifecycle_id != self._lifecycle_id:
+            raise ValueError("一个 TurnView 不能混入不同会话生命周期的事件")
         if event.sequence <= self._last_sequence:
             raise ValueError("AgentEvent sequence 必须严格递增")
         self._last_sequence = event.sequence
@@ -231,6 +236,7 @@ class TurnViewBuilder:
             event_count=self._count,
             candidate_view=deepcopy(self._candidate_view),
             task=deepcopy(self._task),
+            lifecycle_id=self._lifecycle_id,
         )
 
 

@@ -98,7 +98,7 @@ class SessionService:
         task = await control(None)
         context = replace(context, current_task=task)
         try:
-            patch = proposal(arguments, context) if arguments is not None else None
+            patch = proposal(arguments, context, catalog=self.executor.catalog) if arguments is not None else None
         except ValueError as exc:
             raise ToolPipelineError(str(exc), code="invalid_arguments") from exc
         if patch is not None:
@@ -134,7 +134,13 @@ class SessionService:
         current = await self._task(None)
         task = current["data"]["task"]
         fact = next((item for item in (task or {}).get("verified_facts", []) if item["evidence_id"] == evidence_id), None)
-        if not fact or not fact.get("snapshot"):
+        snapshot = (fact or {}).get("snapshot") or {}
+        if snapshot.get("superseded") or (not fact and any(
+            item["evidence_id"] == evidence_id and item["status"] == "superseded"
+            for item in ((task or {}).get("workflow") or {}).get("materials", [])
+        )):
+            raise ToolPipelineError("material was superseded by a newer query snapshot", code="invalid_arguments")
+        if not snapshot:
             raise ToolPipelineError("材料必须引用当前任务的真实结果快照证据。", code="invalid_arguments")
-        await self.result(fact["snapshot"]["handle"])
+        await self.result(snapshot["handle"])
         return await self._task({"operation": "material", "key": key, "evidence_id": evidence_id, "stage_id": stage_id})

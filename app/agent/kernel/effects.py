@@ -17,7 +17,7 @@ from app.agent.confirmation import ConfirmationExpiredError, ConfirmationStore
 from app.agent.errors import AgentToolError, ConfirmationClaimError, ToolPipelineError, ToolRateLimitError, _ReadPermitRejected
 from app.agent.model_context_budget import compact_tool_content, decode_tool_content
 from app.agent.public_safety import sanitize_public_text
-from app.agent.schema import normalize_read_arguments, validate_json_schema
+from app.agent.schema import normalize_read_arguments
 from app.concurrency import CrossLoopAsyncLock
 from app.sensitive_data import contains_sensitive_credential, is_sensitive_key
 
@@ -562,22 +562,7 @@ class EffectExecutor:
             self.selection.validate_call(tool, raw_arguments, context)
         elif context.selection_arguments is not None:
             raise ToolPipelineError("当前能力没有选择预检协议", code="selection_mismatch")
-        validate_json_schema(raw_arguments, tool.input_schema)
-        try:
-            normalized = tool.validator(raw_arguments)
-        except ToolPipelineError:
-            raise
-        except Exception as exc:
-            safe_message = sanitize_public_text(
-                getattr(exc, "safe_message", ""),
-                limit=500,
-            )
-            error = ToolPipelineError(safe_message or "工具参数无效", code="invalid_arguments")
-            raise error from exc
-        if not isinstance(normalized, dict):
-            raise ToolPipelineError(
-                "工具参数校验器返回无效结果", code="invalid_arguments"
-            )
+        normalized = tool.validated_arguments(raw_arguments)
         tool = tool.for_arguments(normalized)
         return tool, raw_arguments, normalized
 
@@ -646,13 +631,15 @@ class EffectExecutor:
             context=context,
         )
         trust_scope = self.scoped_trust.scope(tool, prepared_value.arguments or normalized, prepared_value.metadata)
-        from .continuation import reserve_budget_values
+        from .continuation_budget import reserve_budget_values
+        from .task_evidence import legacy_effect_input_digest
         frozen_budget = dict((context.continuation_policy or {}).get("budget") or {})
         if frozen_budget:
             reserve_budget_values(frozen_budget, {"stop": True}, self.state_store._clock())
         prepared_value = replace(prepared_value, metadata={
             **prepared_value.metadata,
             "confirmation_input": normalized,
+            "task_input_digest": legacy_effect_input_digest(context.current_task, tool.name, raw_arguments),
             "task_identity": ({key: context.current_task[key] for key in ("task_id", "epoch")}
                               if context.current_task else None),
             "editing": confirmation_editing(tool, normalized),
@@ -1005,12 +992,24 @@ class EffectExecutor:
         # 写操作与写后验证已取得可信终态。先收束审计并推进全局运行代次；
         # 后续 DTO 投影、引用或会话提交失败，不得把已发生的副作用伪装成未执行。
         self._notify_effect("completed", plan=plan, value=value, elapsed_ms=elapsed_ms)
-        outcome = await self._materialize_refs(
-            self.projector.project(value), context=context
-        )
-        updates = tuple(outcome.state_updates)
+        from app.agent.feature_gate import AgentRuntimeDisabled, RuntimeFenceError
+        from .state_types import HistoryCapacityError
+        from .task_workflow import SNAPSHOT_STORAGE_ERRORS
+
+        projected = self.projector.project(value)
+        try:
+            outcome = await self._materialize_refs(projected, context=context, optional_result_snapshot=True)
+            await self._commit_updates(context.lease, outcome.state_updates)
+        except (RuntimeFenceError, AgentRuntimeDisabled) as exc:
+            raise StalePublicationError("runtime authorization revoked before the effect receipt") from exc
+        except SNAPSHOT_STORAGE_ERRORS + (HistoryCapacityError, ToolPipelineError) as exc:
+            # 未发布的引用及状态更新整组舍弃。业务回执继续使用同一份已脱敏的投影。
+            context.cancellation.raise_if_cancelled()
+            await self._commit_updates(context.lease, ())
+            from app.logger import get_logger
+            get_logger(__name__).warning("Agent 写后回执的引用或展示状态未保存 type=%s", type(exc).__name__)
+            outcome = replace(projected, refs=(), state_updates=(), full_model_content="")
         outcome = replace(outcome, effect_plan=plan)
-        await self._commit_updates(context.lease, updates)
         await remember_failure(outcome.public_content)
         if context.task_effect_receipt is not None:
             await context.task_effect_receipt(plan, outcome.public_content)
@@ -1219,6 +1218,7 @@ class EffectExecutor:
         *,
         context: ToolCallContext,
         preserve_native: bool = False,
+        optional_result_snapshot: bool = False,
     ) -> ToolOutcome:
         if not outcome.refs and not outcome.full_model_content:
             return outcome
@@ -1255,19 +1255,30 @@ class EffectExecutor:
         model_content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         # Reference appendices can also become lossy in the later 400-char pass.
         if outcome.full_model_content or len(model_content) > 400:
-            handle = await self.save_result(model_content, context)
-            public.update(result_handle=handle, read_method="session.result")
+            from .task_workflow import SNAPSHOT_STORAGE_ERRORS
+
+            handle = None
             try:
-                payload = decode_tool_content(compact_tool_content(model_content, maximum=self.projector.max_model_chars, trusted=not bool(outcome.full_model_content)))
-                payload.update(result_handle=handle, read_method="session.result")
-                model_content = compact_tool_content(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), maximum=self.projector.max_model_chars, trusted=True)
+                handle = await self.save_result(model_content, context)
+            except SNAPSHOT_STORAGE_ERRORS as exc:
+                if not optional_result_snapshot:
+                    raise
+                from app.logger import get_logger
+                get_logger(__name__).warning("Agent 读取已完成，结果快照保存失败 type=%s", type(exc).__name__)
+            if handle is not None:
+                public.update(result_handle=handle, read_method="session.result")
+            try:
+                model_content = compact_tool_content(model_content, maximum=self.projector.max_model_chars, trusted=not bool(outcome.full_model_content))
+                if handle is not None:
+                    payload = decode_tool_content(model_content)
+                    payload.update(result_handle=handle, read_method="session.result")
+                    model_content = compact_tool_content(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), maximum=self.projector.max_model_chars, trusted=True)
             except ToolPipelineError as exc:
                 # Eager snapshots must not narrow the pre-projected ToolOutcome
                 # domain: atomic status/code facts may fit native history even
                 # when they cannot fit a compact continuation envelope. Keep the
                 # original fact (never infer success from the public summary).
-                # The complete scoped snapshot remains publicly readable; normal
-                # Session/provider/state admission still applies without changes.
+                # Normal Session/provider/state admission still applies.
                 if (exc.code != "context_budget_exceeded" or not preserve_native or exposed
                         or outcome.full_model_content != outcome.model_content):
                     raise

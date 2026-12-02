@@ -148,7 +148,8 @@ async def replay_confirmation_receipt(
     public = _model_safe(result)
     answer = format_public_result(public)
     failed = public["ok"] is False
-    factory = EventFactory(session_id=state.session_id, turn_id=turn_id, request_id=request_id)
+    factory = EventFactory(session_id=state.session_id, turn_id=turn_id, request_id=request_id,
+                           lifecycle_id=state.lifecycle_id)
     error = {"code": public["status"], "message": public.get("error") or public.get("summary")} if failed else {}
     receipt = factory.create(AgentEventType.EFFECT_FAILED if failed else AgentEventType.EFFECT_COMPLETED,
         {"plan_id": plan_id, "tool": tool, "result": public, "receipt": answer, **error})

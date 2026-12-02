@@ -29,6 +29,7 @@ from app.agent.kernel.bootstrap import get_agent_kernel_runtime
 from app.agent.kernel.capabilities import ToolEffect
 from app.agent.kernel.continuation import ACTIVE as READ_WAIT_ACTIVE
 from app.agent.kernel.state_types import SelectionInvalidError, SessionBusyError
+from app.agent.kernel.task_recovery import REQUEST_ID_MAX_LENGTH, TASK_ID_MAX_LENGTH
 from app.agent.kernel.task_state import task_projection
 from app.agent.kernel.turn_display import active_turn_view, last_turn_view
 from app.agent.kernel.ux_display import next_actions_view, session_display_patch
@@ -290,7 +291,8 @@ async def resume_task(request: Request, data: Annotated[Any, Body()] = None):
         _check_rate_limit("task-resume", limit=8)
         task_id = data["task_id"]
         request_id = _request_id(data["request_id"])
-        if (not isinstance(task_id, str) or not _REQUEST_RE.fullmatch(task_id) or not request_id
+        if (not isinstance(task_id, str) or len(task_id) > TASK_ID_MAX_LENGTH or not _REQUEST_RE.fullmatch(task_id)
+                or not 1 <= len(request_id) <= REQUEST_ID_MAX_LENGTH
                 or any(type(data[key]) is not int or data[key] <= 0 for key in ("epoch", "revision"))
                 or type(data["grant"]) is not bool or ("stream" in data and type(data["stream"]) is not bool)):
             raise TransportInputError("任务身份、版本、授权或请求编号无效")

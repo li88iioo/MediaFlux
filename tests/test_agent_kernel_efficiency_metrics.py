@@ -108,3 +108,15 @@ def test_repeated_read_tracking_reports_capacity_limit(monkeypatch):
     record(metrics, receipts=[read(), read("b"), read()])
     assert metrics.snapshot()["sdk"]["repeated_read_executions"] == 1
     assert metrics.snapshot()["sdk"]["repeated_read_tracking_complete"] is False
+
+
+def test_failed_run_code_keeps_sdk_receipts_and_terminal_budget_reason():
+    metrics = KernelMetrics()
+    factory = EventFactory(session_id="s", turn_id="t", request_id="r")
+    with metrics.measure(channel="web") as obs:
+        obs.observe(factory.create(AgentEventType.TOOL_FAILED, {
+            "tool": "agent.run_code", "result": {"data": {"sdk_calls": [read()]}}}))
+        obs.observe(factory.create(AgentEventType.TURN_FAILED, {"code": "task_budget_exceeded"}))
+    snapshot = metrics.snapshot()
+    assert snapshot["sdk"]["read_executions"] == 1
+    assert snapshot["interaction"]["budget_stops"] == 1

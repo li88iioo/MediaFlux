@@ -5,18 +5,18 @@ Task declarations are data, never write authorization or a second execution loop
 
 from __future__ import annotations
 
-import hashlib
 import json
 import secrets
 import time
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, overload
 
 from app.sdk import METHOD_EFFECTS
 
-from .task_evidence import READ_KINDS, SCOPED_KINDS, compact_contract, fingerprint, read_proofs, validate_contract
+from .capabilities import ToolCatalog
+from .task_evidence import READ_KINDS, SCOPED_KINDS, compact_contract, fingerprint, query_key, read_proofs, validate_contract
 from .task_validation import _array, _object, _text
 
 COMPONENTS = frozenset({"tmdb", "qbittorrent"})
@@ -148,9 +148,10 @@ class TaskPatch:
     source: str
     new_id: str = ""
     source_kind: str = "current_user"
+    effect_digests: dict[str, str] = field(default_factory=dict)
 
 
-def proposal(arguments: dict, context: Any) -> TaskPatch:
+def proposal(arguments: dict, context: Any, *, catalog: ToolCatalog | None = None) -> TaskPatch:
     args = validate_proposal(arguments)
     _text(context.request_id, 64)
     source = args.get("source", "")
@@ -158,6 +159,14 @@ def proposal(arguments: dict, context: Any) -> TaskPatch:
         history = getattr(context, "user_history", ()) if args["operation"] == "create" else ()
         if not any(source in text for text in history):
             raise ValueError("task source must be current admitted user text or verified history for create")
+    digests = {}
+    for item in args.get("obligations", []):
+        acceptance = item["acceptance"]
+        if acceptance["kind"] == "effect_completed":
+            if catalog is None or not catalog.has(acceptance["method"]):
+                raise ValueError("task requires an available write tool")
+            tool = catalog.get(acceptance["method"])
+            digests[item["id"]] = fingerprint(tool.validated_arguments(deepcopy(acceptance["arguments"])))
     return TaskPatch(
         identity(context.current_task),
         args["operation"],
@@ -166,6 +175,7 @@ def proposal(arguments: dict, context: Any) -> TaskPatch:
         source,
         secrets.token_urlsafe(18),
         "current_user" if source in context.user_source else "historical_user_quote",
+        effect_digests=digests,
     )
 
 
@@ -220,9 +230,7 @@ def read_observations(task: dict | None, tool: str, arguments: dict, result: Map
             and public_result_state(result) == "success")
     if not successful and not scoped:
         return configuration
-    encoded = json.dumps([tool, arguments], sort_keys=True, ensure_ascii=False,
-                         separators=(",", ":"), allow_nan=False)
-    key = "read:" + hashlib.sha256(encoded.encode()).hexdigest()
+    key = query_key(tool, arguments)
     return {**configuration, key: {"query_key": key, "status": "success" if successful else "partial",
                   "summary": sanitize_public_text(result.get("summary") or tool, limit=240) or tool,
                   **({"proofs": read_proofs(task, tool, arguments, result)} if scoped else {})}}
@@ -325,7 +333,8 @@ def valid_fact(fact: dict, task: dict, *, owner: str, session_id: str) -> bool:
         if "snapshot" in keys:
             snapshot = fact["snapshot"]
             valid_payload = (valid_payload and type(snapshot) is dict
-                and set(snapshot) == {"handle", "digest", "complete", "expires_at", "generation"}
+                and set(snapshot) - {"superseded"} == {"handle", "digest", "complete", "expires_at", "generation"}
+                and ("superseded" not in snapshot or snapshot["superseded"] is True)
                 and type(snapshot["handle"]) is str and snapshot["handle"].startswith("ref_") and len(snapshot["handle"]) <= 200
                 and type(snapshot["digest"]) is str and len(snapshot["digest"]) == 64
                 and all(c in "0123456789abcdef" for c in snapshot["digest"])
@@ -373,7 +382,7 @@ def reduce_task(
             blockers=[],
             status="partial",
             obligations=[
-                {**deepcopy(o), "acceptance": compact_contract(o["acceptance"]), "state": "pending", "evidence_ids": []}
+                {**deepcopy(o), "acceptance": compact_contract(o["acceptance"], patch.effect_digests.get(o["id"])), "state": "pending", "evidence_ids": []}
                 for o in args["obligations"]
             ],
         )
@@ -515,6 +524,15 @@ def reduce_task(
         oldest = next((f for f in task["verified_facts"] if f["evidence_id"] not in linked), None)
         if oldest is None:
             raise ValueError("task capacity exceeded")
+        query = oldest.get("query_key")
+        if query:
+            observations = [fact for fact in task["verified_facts"] if fact.get("query_key") == query]
+            if observations[-1] is oldest:
+                # 新观测即使被淘汰，也不能恢复其之前已经失效的结果快照。
+                digest = (oldest.get("snapshot") or {}).get("digest")
+                for prior in observations[:-1]:
+                    if (snapshot := prior.get("snapshot")) and snapshot["digest"] != digest:
+                        snapshot["superseded"] = True
         task["verified_facts"].remove(oldest)
     return task
 

@@ -65,7 +65,8 @@ class AgentKernelAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(active_turn_view_result["detail"], "正在停止本轮任务")
 
     async def test_web_and_telegram_consume_the_same_event_truth(self) -> None:
-        factory = EventFactory(session_id="s1", turn_id="t1", request_id="r1")
+        lifecycle_id = "private-lifecycle"
+        factory = EventFactory(session_id="s1", turn_id="t1", request_id="r1", lifecycle_id=lifecycle_id)
         events = [
             factory.create(AgentEventType.TURN_STARTED, {"channel": "test"}),
             factory.create(AgentEventType.MODEL_STARTED, {"round": 1}),
@@ -82,6 +83,9 @@ class AgentKernelAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         web_lines = [line async for line in iter_ndjson(event_stream(events))]
         web_events = [json.loads(line) for line in web_lines]
+        self.assertEqual(telegram_view.lifecycle_id, lifecycle_id)
+        self.assertNotIn("lifecycle_id", telegram_view.to_dict())
+        self.assertNotIn(lifecycle_id.encode(), b"".join(web_lines))
 
         self.assertEqual(
             [item.event_id for item in observed],
@@ -225,3 +229,9 @@ class AgentKernelAdapterTests(unittest.IsolatedAsyncioTestCase):
             builder.apply(
                 AgentEvent(AgentEventType.MODEL_STARTED, "s", "other", "r", 2)
             )
+
+    def test_rejects_mixed_lifecycles_for_same_turn(self) -> None:
+        builder = TurnViewBuilder()
+        builder.apply(AgentEvent(AgentEventType.TURN_STARTED, "s", "t", "r", 1, lifecycle_id="old"))
+        with self.assertRaises(ValueError):
+            builder.apply(AgentEvent(AgentEventType.TURN_COMPLETED, "s", "t", "r", 2, lifecycle_id="new"))

@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import os
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 
 from app.agent.kernel import sandbox
@@ -290,6 +291,11 @@ class SiteConfigurationWriteTests(unittest.TestCase):
         async def check():
             for mode in ("cancel", "unknown", "commit"):
                 context = await context_for(SQLiteKernelStore(), owner="webk:v1:indexer-test", session="indexer-" + mode)
+                from tests.test_agent_task_scoped_acceptance import create
+                from app.agent.kernel.task_evidence import effect_observation
+                task = create({"kind": "effect_completed", "method": "resources.configure_sites",
+                               "arguments": {"site_ids": ["tpb"]}})
+                context = replace(context, current_task=task)
                 effects = executor(SQLiteKernelStore())
                 prepared = await effects.prepare("resources.configure_sites", {"site_ids": ["tpb"]}, context=context)
                 plan = prepared.effect_plan
@@ -318,6 +324,7 @@ class SiteConfigurationWriteTests(unittest.TestCase):
                     self.refresh.side_effect = refreshed
                     result = await executor(SQLiteKernelStore()).execute_confirmed(plan.plan_id, context=context)
                     assert result.outcome.public_content["data"]["verification_state"] == "verified"
+                    assert effect_observation(task, result.effect_plan, result.outcome.public_content)
                     assert current_indexer_site_ids() == ("tpb",)
                     with self.assertRaises(ToolPipelineError):
                         await executor(SQLiteKernelStore()).execute_confirmed(plan.plan_id, context=context)

@@ -45,6 +45,10 @@ class ReferenceStore(Protocol):
         ttl_seconds: int = 900,
     ) -> OpaqueReference: ...
 
+    async def resolve_with_deadline(
+        self, ref: str, *, owner: str, session_id: str, expected_kind: str = "",
+    ) -> tuple[Any, float]: ...
+
     async def resolve(
         self,
         ref: str,
@@ -86,8 +90,9 @@ class ResultSnapshotReader:
             parts = []
             deadline = float("inf")
             for part in manifest["parts"]:
-                parts.append(await self.store.resolve(part, **scope, expected_kind="tool_result_part"))
-                deadline = min(deadline, await self.store.deadline(part, **scope, expected_kind="tool_result_part"))
+                value, expiry = await self.store.resolve_with_deadline(part, **scope, expected_kind="tool_result_part")
+                parts.append(value)
+                deadline = min(deadline, expiry)
             content = "".join(parts)
             node = json.loads(content)
             cacheable = len(content) <= _RESULT_CACHE_CHARS
@@ -146,17 +151,17 @@ class InMemoryReferenceStore:
         session_id: str,
         expected_kind: str = "",
     ) -> Any:
-        value, _ = await self._read(ref, owner=owner, session_id=session_id, expected_kind=expected_kind)
+        value, _ = await self.resolve_with_deadline(ref, owner=owner, session_id=session_id, expected_kind=expected_kind)
         return value
 
     async def deadline(
         self, ref: str, *, owner: str, session_id: str, expected_kind: str = "",
     ) -> float:
-        _, deadline = await self._read(ref, owner=owner, session_id=session_id, expected_kind=expected_kind)
+        _, deadline = await self.resolve_with_deadline(ref, owner=owner, session_id=session_id, expected_kind=expected_kind)
         return deadline
 
-    async def _read(
-        self, ref: str, *, owner: str, session_id: str, expected_kind: str,
+    async def resolve_with_deadline(
+        self, ref: str, *, owner: str, session_id: str, expected_kind: str = "",
     ) -> tuple[Any, float]:
         token = (ref or "").strip()
         if not token.startswith("ref_") or len(token) > 200:

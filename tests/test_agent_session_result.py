@@ -68,10 +68,10 @@ def test_small_pointers_load_one_bounded_snapshot_per_workspace(persistent, conc
                 return observe(read_sync(*args, **kwargs))
             monkeypatch.setattr(refs, "_resolve_ref_sync", counted_sync)
         else:
-            read_async = refs._read
+            read_async = refs.resolve_with_deadline
             async def counted_async(*args, **kwargs):
                 return observe(await read_async(*args, **kwargs))
-            monkeypatch.setattr(refs, "_read", counted_async)
+            monkeypatch.setattr(refs, "resolve_with_deadline", counted_async)
 
         def decode(value):
             counts["decodes"] += 1
@@ -87,8 +87,8 @@ def test_small_pointers_load_one_bounded_snapshot_per_workspace(persistent, conc
                 "path": path, "source_kind": "tool_result", "data": f"item-{i}",
             }
         assert counts["decodes"] == 1, counts
-        assert counts["reads"] <= 2 * len(manifest["parts"]) + 10, counts
-        assert counts["bytes"] < 3 * len(content.encode()), counts
+        assert counts["reads"] <= len(manifest["parts"]) + 10, counts
+        assert counts["bytes"] < 2 * len(content.encode()), counts
         print(f"snapshot persistent={persistent} concurrent={concurrent}: {counts}")
         # 新工作区必须重新加载，快照不能驻留在全局或仓储中。
         assert (await SessionService(pipeline, ctx).result(handle, "/items/0/id"))["data"] == "item-0"

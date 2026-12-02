@@ -13,6 +13,7 @@ from app.agent.kernel.adapters import TurnViewBuilder
 from app.agent.kernel.capabilities import KernelToolSpec, ToolCatalog, ToolEffect
 from app.agent.kernel.conversation_context import model_entry_messages
 from app.agent.kernel.model import ModelMessage, ModelToolCall
+from app.agent.kernel.persistence import SQLiteKernelStore
 from app.agent.kernel.pipeline import ToolPipeline
 from app.agent.kernel.session import AgentSession, SessionLimits
 from app.agent.kernel.state_types import AgentInput
@@ -33,6 +34,60 @@ def native_calls(protocol, request):
         return [block for row in request["messages"] for block in row["content"]
                 if isinstance(block, dict) and block.get("type") == "tool_use"]
     return [call for row in request["messages"] for call in row.get("tool_calls", [])]
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_cold_missing_tool_result_projects_unknown_without_replaying_or_rewriting(agent_llm_enabled, store, protocol):
+    async def run():
+        scope = {"owner": "owner-a", "session_id": "entry-orphan"}
+        handler = Mock(side_effect=[
+            {"ok": True, "status": "success", "summary": "有记录的原始结果"},
+            {"ok": True, "status": "success", "summary": "已丢失的原始结果"},
+        ])
+        workspace = read_tool("agent.run_code", handler=handler)
+        catalog = ToolCatalog([workspace])
+        seed = Wire(protocol, [
+            reply(protocol, name=workspace.model_name, arguments={}, index=0, private=True),
+            reply(protocol, name=workspace.model_name, arguments={}, index=1, private=True),
+            reply(protocol),
+        ])
+        old = AgentSession(model=seed.adapter, catalog=catalog, state_store=store,
+                           pipeline=ToolPipeline(catalog=catalog, state_store=store))
+        await collect(old.run(AgentInput(message="分别核对两个对象", **scope)))
+        seed.verify(posts=3)
+        complete = (await store.load(**scope)).conversation
+        # Reproduce the old DB checkpoint with its second signed call but no tool row.
+        legacy = complete[:next(i for i, row in enumerate(complete) if row.get("tool_call_id") == "call-1")]
+        lease, _ = await store.begin_turn(request_id="legacy-checkpoint", **scope)
+        await store.commit(lease, conversation=legacy)
+        assert len([row for row in legacy if row["role"] == "tool"]) == 1
+
+        cold = SQLiteKernelStore(secret_provider=lambda: "offline-invalid-progress")
+        wire = Wire(protocol, [reply(protocol, text="第二个对象需要重新核验。")])
+        session = AgentSession(model=wire.adapter, catalog=catalog, state_store=cold,
+                               pipeline=ToolPipeline(catalog=catalog, state_store=cold))
+        events = await collect(session.run(AgentInput(message="复述此前进展", **scope)))
+        wire.verify()
+        request = wire.requests[0]
+        calls = native_calls(protocol, request)
+        assert [call.get("call_id") or call["id"] for call in calls] == ["call-0", "call-1"]
+        if protocol == "responses":
+            outputs = {row["call_id"]: row["output"] for row in request["input"] if row.get("type") == "function_call_output"}
+        elif protocol == "anthropic_messages":
+            outputs = {part["tool_use_id"]: part["content"] for row in request["messages"] for part in row["content"]
+                       if isinstance(part, dict) and part.get("type") == "tool_result"}
+        else:
+            outputs = {row["tool_call_id"]: row["content"] for row in request["messages"] if row["role"] == "tool"}
+        assert "有记录的原始结果" in str(outputs["call-0"])
+        unknown = json.loads(outputs["call-1"])
+        assert unknown["code"] == "result_unknown" and unknown["ok"] is False
+        assert "先只读核对" in unknown["error"]
+        assert events[-1].payload["status"] == "success" and handler.call_count == 2
+        saved = (await cold.load(**scope)).conversation
+        assert saved[:len(legacy)] == legacy
+        assert not any(row.get("tool_call_id") == "call-1" for row in saved)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)

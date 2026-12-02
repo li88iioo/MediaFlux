@@ -1,6 +1,7 @@
 """认证 Web 恢复协议和真实前端恢复控件；无模型、网络或媒体副作用。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import subprocess
@@ -105,6 +106,93 @@ def test_resume_stream_keeps_native_event_protocol_and_request_identity(recovery
     assert [event["type"] for event in events] == ["turn.started", "turn.completed"]
     assert all(event["request_id"] == "web-explicit-action-1" for event in events)
     assert session.resumes[-1]["grant"] is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_resume_validates_id_lengths_before_starting_the_response(recovery_client, stream):
+    client, session, _ = recovery_client
+    for key, limit in (("task_id", 64), ("request_id", 128)):
+        response = client.post("/api/agent/tasks/resume", json=request_body(stream=stream, **{key: "x" * limit}))
+        assert response.status_code == 200
+        assert session.resumes[-1][key] == "x" * limit
+        for length in (limit + 1, 160):
+            response = client.post("/api/agent/tasks/resume", json=request_body(stream=stream, **{key: "x" * length}))
+            assert response.status_code == 400
+            assert response.headers["content-type"].startswith("application/json")
+    assert len(session.resumes) == 2
+
+
+def test_rejected_resume_preserves_sqlite_conversation_generation_and_events(recovery_client):
+    from app.agent.feature_gate import initialize_runtime_fence
+    from app.agent.kernel.bootstrap import _capture_creation_binding
+    from app.agent.kernel.capabilities import ToolCatalog
+    from app.agent.kernel.continuation import _ContinuationAction
+    from app.agent.kernel.persistence import SQLiteKernelStore
+    from app.agent.kernel.pipeline import ToolPipeline
+    from app.agent.kernel.session import AgentSession, SessionLimits
+    from app.agent.kernel.state_types import _PendingEffectTransition
+    from app.agent.kernel.task_state import identity, proposal
+    from tests.support import isolated_test_database
+    from tests.test_agent_kernel_core import ScriptedModel
+
+    client, _, _ = recovery_client
+    scope = {"owner": OWNER, "session_id": SESSION}
+    with isolated_test_database("task-resume-api.db"):
+        initialize_runtime_fence()
+        binding = _capture_creation_binding()
+        store = SQLiteKernelStore(secret_provider=lambda: "isolated-resume-api-test")
+        catalog = ToolCatalog([])
+        model = ScriptedModel([])
+        limits = SessionLimits(max_model_rounds=1)
+        session = AgentSession(model=model, catalog=catalog, pipeline=ToolPipeline(catalog=catalog, state_store=store),
+                               state_store=store, journal=store, limits=limits)
+        session.continuation_binding = binding
+        lease, _ = asyncio.run(store.begin_turn(request_id="original-request", **scope))
+        task_patch = proposal({
+            "operation": "create", "root_goal": "核对目录", "source": "核对目录", "constraints": [],
+            "obligations": [{"id": "files", "description": "检查目录", "required": True,
+                             "acceptance": {"kind": "observed_read", "criterion": "取得目录回执"}}],
+        }, types.SimpleNamespace(request_id=lease.request_id, user_source="核对目录", current_task=None))
+        original = asyncio.run(store.commit(lease, task_patch=task_patch,
+                                            conversation=[{"role": "user", "content": "核对目录"}]))
+        task_id = identity(original.metadata["task"])
+        assert task_id is not None
+
+        def rejection(code, **changes):
+            before = asyncio.run(store.load(**scope))
+            events_before = asyncio.run(store.list_events(**scope))
+            body = request_body(stream=True, **task_id)
+            body.update(request_id=f"resume-{code}", **changes)
+            response = client.post("/api/agent/tasks/resume", json=body)
+            assert response.status_code == 200
+            [event] = [json.loads(line) for line in response.text.splitlines()]
+            assert event["type"] == "turn.failed"
+            assert event["payload"]["code"] == code
+            assert event["payload"]["task"] is None
+            assert asyncio.run(store.load(**scope)) == before
+            assert asyncio.run(store.list_events(**scope)) == events_before
+            assert model.requests == []
+
+        with patch.object(agent_api, "get_agent_kernel_runtime", return_value=types.SimpleNamespace(session=session)):
+            session.continuation_binding = None
+            rejection("task_runtime_unavailable")
+            session.continuation_binding = binding
+            rejection("task_resume_stale", revision=task_id["revision"] + 1)
+            rejection("task_budget_unavailable")
+            budget = limits.budget()
+            asyncio.run(store.commit(lease, updates=(_ContinuationAction(
+                "", {"operation": "seed", "budget": budget}, binding=binding,
+            ),)))
+            rejection("task_grant_unavailable")
+            asyncio.run(store.commit(lease, updates=(_ContinuationAction(
+                "", {"operation": "reserve", "model_spent": 1, "stop": True}, binding=binding,
+            ),)))
+            rejection("task_budget_exceeded", grant=False)
+            asyncio.run(store.commit(lease, updates=(_PendingEffectTransition(
+                "pending_effect_plan_id", "original-plan", plan_generation=lease.generation,
+                goal={"role": "user", "content": "核对目录"},
+            ),)))
+            rejection("task_confirmation_pending")
 
 
 def test_web_controls_show_explicit_grant_for_exhaustion_and_never_on_telegram_mirror():
