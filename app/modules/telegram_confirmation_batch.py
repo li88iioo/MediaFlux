@@ -34,6 +34,11 @@ _STATUSES = {
 }
 _ISSUE_STATES = {"partial", "waiting"}
 _REVIEW_PROGRESS = {"waiting": "待发起", "pending": "已排队", "queued": "已排队", "running": "进行中"}
+_REVIEW_WAIT_LABELS = {
+    "retry_wait": "等待自动重试",
+    "daily_budget_wait": "等待次日研究额度",
+    "continuation_wait": "整组复核继续排队",
+}
 _DISCOVERY_OUTCOMES = {
     "abstained": "本轮未提供可用候选，仍待确认。",
     "failed": "查找候选失败，仍待确认。",
@@ -171,13 +176,15 @@ def _can_request_review(item: dict) -> bool:
 
 
 def _review_note(item: dict, limit: int) -> str:
+    phase = str(item.get("review_phase") or "")
+    waiting = _REVIEW_WAIT_LABELS.get(phase) if item.get("status") == "pending" else None
+    if waiting:
+        next_attempt = str(item.get("review_retry_at") or "")
+        return truncate_telegram_text(f"{waiting} · {next_attempt}" if next_attempt else waiting, limit)
     if not _reviewable(item):
         return ""
     stage = str(item.get("review_status") or "")
     has_candidates = bool(item.get("candidates"))
-    if item.get("status") == "pending" and item.get("review_phase") == "retry_wait":
-        next_attempt = str(item.get("review_retry_at") or "")
-        return truncate_telegram_text("等待自动重试" + (f" · {next_attempt}" if next_attempt else ""), limit)
     if item.get("status") == "pending" and stage in _REVIEW_PROGRESS:
         label = "只读复核" if has_candidates else "查找候选"
         return f"{label}{_REVIEW_PROGRESS[stage]}"

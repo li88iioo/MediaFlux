@@ -270,6 +270,26 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertTrue(str(dict(self._snapshot().event.fields)["Agent 复核"]).startswith("已完成 1/2 组"))
         self.assertEqual(self._confirmation(manual)["review_status"], "")
 
+    def test_summary_and_detail_distinguish_scheduled_review_phases(self):
+        next_attempt = "2099-12-01 08:30:00"
+        phases = (("retry", "等待自动重试"), ("daily_budget", "等待次日研究额度"),
+                  ("continuation", "整组复核继续排队"))
+        for token, (kind, _) in zip(self._create(len(phases)), phases, strict=True):
+            organize_confirmations_repo.update_organize_confirmation(
+                token, review_status="pending",
+                review_result_json=json.dumps({"retry": {"kind": kind, "next_attempt_at": next_attempt}}),
+            )
+        batch.publish_batch_summary(self.batch_id, chat_id="100", deliver_now=True)
+        summary = self._snapshot().event
+        for index, (_, label) in enumerate(phases):
+            with self.subTest(label=label):
+                self.assertIn(f"{label} · {next_attempt}", render_event(summary))
+                action, = [action for action in summary.actions
+                           if isinstance(action.label, str) and action.label.endswith(f" · 媒体 {index}")]
+                self._callback(action.callback_data)
+                self.assertIn(f"{label} · {next_attempt}", render_event(self._snapshot().event))
+                self._callback(self._action("返回批次"))
+
     def test_review_progress_keeps_confirmed_groups_in_the_total(self):
         done, running = self._create(2)
         self._review(done)

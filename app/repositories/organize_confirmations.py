@@ -26,6 +26,34 @@ _MAX_CORRECTION_LOGS = 50
 # 真正执行的候选只看 selected_index 与 status，建议槽不代表已确认。
 
 
+def confirmation_retry(row: sqlite3.Row, payload: dict, *, conn: sqlite3.Connection | None = None) -> tuple[int | None, str]:
+    """返回受限候选和历史自动交接原因；无法证明来源时保留旧票约束。"""
+    value = payload.get(RETRY_SELECTED_INDEX_KEY)
+    if value is None:
+        return None, ""
+    try:
+        index = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("确认任务数据损坏，请重新执行整理") from exc
+    batch_id = payload.get("_confirmation_batch")
+    if not batch_id or payload.get("review_only") is not True:
+        return index, ""
+    with (nullcontext(conn) if conn is not None else db.get_conn()) as connection:
+        previous = connection.execute("""
+            SELECT status, selected_index, confirmation_actor, error, payload_json
+            FROM organize_confirmations
+            WHERE fingerprint=? AND id<? AND chat_id=? AND CASE WHEN json_valid(payload_json)
+                THEN json_extract(payload_json,'$._confirmation_batch') END=?
+            ORDER BY id DESC LIMIT 1
+        """, (row["fingerprint"], row["id"], row["chat_id"], batch_id)).fetchone()
+    if (previous is not None and previous["status"] == "failed"
+            and previous["confirmation_actor"] == "agent" and previous["selected_index"] == index):
+        original = json.loads(previous["payload_json"])
+        if original.get("_batch_auto_confirm") is True and not original.get("_explicit_approval"):
+            return None, str(previous["error"] or "")
+    return index, ""
+
+
 def create_organize_confirmation(
     *,
     token: str,
@@ -38,23 +66,26 @@ def create_organize_confirmation(
     organize_task_id: str = "",
     review_requested: bool = False,
     review_ready: bool = False,
+    error: str = "",
+    conn: sqlite3.Connection | None = None,
 ) -> int:
     """持久化一组 Telegram 整理候选，并使同指纹旧按钮失效。"""
-    with db.get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with (nullcontext(conn) if conn is not None else db.get_conn()) as connection:
+        if conn is None:
+            connection.execute("BEGIN IMMEDIATE")
         timestamp = db.now()
         # 日志上界随重试继承。原地纠正沿用日志 ID，每张新卡单独记录操作步骤上界。
         payload = dict(payload)
         if "_organize_log_upper_bound" not in payload:
-            payload["_organize_log_upper_bound"] = conn.execute(
+            payload["_organize_log_upper_bound"] = connection.execute(
                 "SELECT COALESCE(MAX(id),0) FROM organize_log"
             ).fetchone()[0]
-        payload["_organize_step_upper_bound"] = conn.execute(
+        payload["_organize_step_upper_bound"] = connection.execute(
             "SELECT COALESCE(MAX(id),0) FROM organize_operation_steps"
         ).fetchone()[0]
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        _require_no_running_correction(conn, encoded)
-        conn.execute(
+        _require_no_running_correction(connection, encoded)
+        connection.execute(
             "UPDATE organize_confirmations SET status='expired',"
             "result_json=?,error='新的候选卡已替代本次确认',"
             "review_status=CASE WHEN review_status IN ('waiting','pending','running') "
@@ -71,11 +102,11 @@ def create_organize_confirmation(
                 fingerprint,
             ),
         )
-        cursor = conn.execute(
+        cursor = connection.execute(
             "INSERT INTO organize_confirmations("
             "token,fingerprint,chat_id,source_name,directory_path,payload_json,status,"
-            "organize_task_id,rollup_applied,review_status,expires_at,created_at,updated_at"
-            ") VALUES(?,?,?,?,?,?,'pending',?,0,?,?,?,?)",
+            "organize_task_id,rollup_applied,review_status,error,expires_at,created_at,updated_at"
+            ") VALUES(?,?,?,?,?,?,'pending',?,0,?,?,?,?,?)",
             (
                 token,
                 fingerprint,
@@ -85,6 +116,7 @@ def create_organize_confirmation(
                 encoded,
                 (organize_task_id or ""),
                 ("pending" if review_ready else "waiting") if review_requested else "",
+                error,
                 expires_at,
                 timestamp,
                 timestamp,
@@ -291,10 +323,18 @@ def query_organize_confirmations(
             return {"rows": [], "tokens": [], "total": 0, "counts": {}, "log_ids": {}}
         clauses.append("token IN (" + ",".join("?" for _ in tokens) + ")")
         values.extend(tokens)
-    elif not batch_id:
-        clauses.append("NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
-                       "WHERE newer.fingerprint=organize_confirmations.fingerprint "
-                       "AND newer.id>organize_confirmations.id)")
+    else:
+        # 批内只计最新票；新批次重新扫描时仍保留原批次已失效的进度。
+        same_batch = (" AND newer.chat_id=organize_confirmations.chat_id"
+                      " AND CASE WHEN json_valid(newer.payload_json)"
+                      " THEN json_extract(newer.payload_json,'$._confirmation_batch') END=?" if batch_id else "")
+        clauses.append(
+            f"NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
+            f"WHERE newer.fingerprint=organize_confirmations.fingerprint "
+            f"AND newer.id>organize_confirmations.id{same_batch})"
+        )
+        if batch_id:
+            values.append(batch_id)
     where = " FROM organize_confirmations WHERE " + " AND ".join(clauses)
     with db.get_conn() as conn:
         conn.execute("BEGIN")
@@ -404,7 +444,7 @@ def save_organize_confirmation_selection(token: str, candidate_index: int, *, ch
         payload = json.loads(row["payload_json"])
         if type(candidate_index) is not int or not 0 <= candidate_index < len(payload.get("candidates") or []):
             raise ValueError("候选参数无效")
-        retry_index = payload.get(RETRY_SELECTED_INDEX_KEY)
+        retry_index, _ = confirmation_retry(row, payload, conn=conn)
         if retry_index is not None and retry_index != candidate_index:
             raise ValueError("该重试确认已绑定其他候选")
         payload["review_only"] = True
@@ -519,15 +559,18 @@ def defer_organize_confirmation_review(
         ).fetchone()
         if current is None:
             return None
-        next_attempt = (datetime.fromisoformat(timestamp) + timedelta(seconds=delay_seconds)).isoformat(sep=" ", timespec="seconds")
+        now = datetime.now()
+        target = now + timedelta(seconds=delay_seconds)
         if retry_at:
             target = datetime.fromisoformat(retry_at)
-            now = datetime.fromisoformat(timestamp)
             if wait_kind == "daily_budget" and target.tzinfo is None and target <= now:
                 target = now + timedelta(seconds=1)
             if target.tzinfo is not None or not now < target <= now + timedelta(days=1):
                 raise ValueError("复核恢复时间无效")
-            next_attempt = target.isoformat(sep=" ", timespec="seconds")
+        # 队列和公开回执沿用秒级时间；向上取整，避免在临时失败缓存仍有效时提前领取。
+        if target.microsecond:
+            target = target.replace(microsecond=0) + timedelta(seconds=1)
+        next_attempt = target.isoformat(sep=" ", timespec="seconds")
         attempts = int(current["review_attempts"])
         # 等额度或已完成一块不是服务故障，不能吃掉仅三次的故障重试额度。
         if wait_kind != "provider":
@@ -754,6 +797,9 @@ def claim_organize_confirmation(
             )
             claimed = None
         else:
+            retry_index, _ = confirmation_retry(row, json.loads(row["payload_json"]), conn=conn)
+            if retry_index is not None and retry_index != selected_index:
+                raise ValueError("该重试确认已绑定其他候选")
             _require_no_running_correction(conn, row["payload_json"])
             cursor = conn.execute(
                 "UPDATE organize_confirmations SET status='queued',selected_index=?,"
@@ -1080,8 +1126,9 @@ def fail_organize_confirmation_with_delivery(
     message_id: int | None,
     enqueue_delivery: bool = True,
     season_correction_expires_at: str = "",
+    retry: tuple[str, dict, str] | None = None,
 ) -> None:
-    """原子保存失败状态或回到待人工选季，并登记同一条回执。"""
+    """原子保存失败状态、后续确认票及回执，或将原票退回待人工选季。"""
     timestamp = db.now()
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1113,6 +1160,18 @@ def fail_organize_confirmation_with_delivery(
             )
         if cursor.rowcount != 1:
             raise ValueError("确认操作不存在或已失效")
+        if retry is not None:
+            retry_token, retry_payload, expires_at = retry
+            original = conn.execute(
+                "SELECT * FROM organize_confirmations WHERE token=?", (token,),
+            ).fetchone()
+            create_organize_confirmation(
+                token=retry_token, fingerprint=original["fingerprint"],
+                chat_id=chat_id or original["chat_id"], source_name=original["source_name"],
+                directory_path=original["directory_path"], payload=retry_payload,
+                expires_at=expires_at, organize_task_id=original["organize_task_id"],
+                error="" if RETRY_SELECTED_INDEX_KEY in retry_payload else error, conn=conn,
+            )
         if enqueue_delivery:
             telegram_notifications._enqueue_confirmation_delivery(
                 conn,

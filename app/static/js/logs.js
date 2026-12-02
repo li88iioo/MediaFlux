@@ -1257,7 +1257,56 @@ else { loadOverview(); loadOrganize(); }
     const reviewStatuses={waiting:'等待发起只读复核',pending:'复核排队中',queued:'复核排队中',running:'只读复核中',approved:'复核已有建议',abstained:'复核弃权',completed:'复核完成',failed:'复核失败',unavailable:'复核不可用',cancelled:'复核已取消'};
     const activeReviewStatuses=new Set(['pending','queued','running']);
     const resolutionStates={verified:'已核验',unresolved:'待补充证据',conflict:'存在冲突',unavailable:'资料暂不可用',pending:'待核验',not_applicable:'不涉及季集编号'};
-    const resolutionReasons={candidate_not_revalidated:'候选详情尚未核验',source_identity_unverified:'来源与作品的对应仍需证明',source_title_mismatch:'文件标题与作品不一致',source_year_mismatch:'来源年份与作品不一致',source_tmdb_marker_conflict:'来源作品标记冲突',source_position_conflict:'来源季集编号冲突',source_multi_episode_file:'文件可能包含多集',episode_position_incomplete:'来源季集信息不完整',episode_boundary_unverified:'目标季集范围尚未核验',research_daily_budget:'今日季集研究额度已用完，等待额度重置',tmdb_request_budget:'单次元数据查询额度不足，尚未完成核验',research_timeout:'季集研究超时，等待服务重试',tmdb_unavailable:'TMDB 暂时不可用',case_coverage_incomplete:'整组文件尚未全部核验',case_position_conflict:'整组存在重复的目标季集'};
+    const resolutionReasons={
+        candidate_not_revalidated:'候选详情尚未核验',
+        candidate_title_mismatch:'候选标题与 TMDB 详情不一致',
+        candidate_year_mismatch:'候选年份与 TMDB 详情不一致',
+        source_identity_unverified:'来源与作品的对应仍需证明',
+        source_title_mismatch:'文件标题与作品不一致',
+        source_year_mismatch:'来源年份与作品不一致',
+        source_tmdb_marker_conflict:'来源作品标记冲突',
+        source_file_invalid:'来源文件信息无效',
+        source_file_missing:'缺少来源文件记录',
+        source_position_conflict:'来源季集编号冲突',
+        source_position_invalid:'来源季集编号无效',
+        source_multi_episode_file:'文件可能包含多集',
+        multi_episode_file:'文件可能包含多集',
+        source_position_incomplete:'来源季集信息不完整',
+        episode_position_incomplete:'来源季集信息不完整',
+        duplicate_source_position:'多个文件使用相同的来源季集编号',
+        episode_boundary_unverified:'目标季集范围尚未核验',
+        episode_title_evidence_incomplete:'缺少完整的单集题名资料',
+        episode_date_evidence_incomplete:'缺少用于区分同名单集的播出日期',
+        ambiguous_episode_titles:'单集题名对应多个目标条目',
+        ambiguous_episode_groups:'存在多个冲突的发布顺序',
+        release_order_not_proven:'无法证明发布顺序与目标季集的对应',
+        standard_order_conflict:'标准季集和替代顺序均可能成立',
+        standard_season_index_invalid:'标准季目录资料异常',
+        standard_season_index_missing:'缺少标准季目录资料',
+        target_episode_ambiguous:'目标季集对应多个条目',
+        target_episode_identity_changed:'目标单集的元数据已变化',
+        insufficient_evidence:'现有资料不足以确认季集对应',
+        research_daily_budget:'今日季集研究额度已用完，等待额度重置',
+        tmdb_request_budget:'单次元数据查询额度不足，尚未完成核验',
+        review_read_budget:'本轮复核的查询额度已用完',
+        research_timeout:'季集研究超时，等待服务重试',
+        review_read_timeout:'本轮复核查询超时',
+        tmdb_unavailable:'TMDB 暂时不可用',
+        case_coverage_incomplete:'整组文件尚未全部核验',
+        case_position_conflict:'整组存在重复的目标季集',
+        case_file_limit:'文件组超出单次季集研究上限',
+        case_file_limit_exceeded:'文件组超出复核支持的数量',
+        case_file_snapshot_missing:'缺少文件组的原始快照',
+        case_duplicate_file:'整组包含重复文件记录',
+        case_chunking_unsupported_provider:'当前元数据来源不支持分段复核',
+        case_checkpoint_invalid:'无法恢复上次的整组复核进度',
+        case_snapshot_changed:'文件组已变化，需重新核验',
+        case_candidate_changed:'候选作品已变化，需重新核验',
+        case_metadata_changed:'作品元数据已变化，需重新核验',
+        research_mapping_changed:'季集对应已变化，需重新核验',
+        research_evidence_changed:'季集研究证据已变化，需重新核验',
+        research_evidence_expired:'季集研究证据已过期，需重新核验',
+    };
     const textValue=value=>typeof value==='object'&&value!==null?String(value.title||value.name||value.path||JSON.stringify(value)):String(value??'');
     const evidenceLabels={number:'番号',release_date:'发行日期',actors:'演员',maker:'制作商',label:'厂牌',series:'系列'};
     const evidenceValue=value=>Array.isArray(value)?value.map(textValue).join('、'):textValue(value);
@@ -1272,7 +1321,9 @@ else { loadOverview(); loadOrganize(); }
         const parts=[];
         if(resolutionStates[resolution.identity])parts.push(`作品身份：${resolutionStates[resolution.identity]}`);
         if(resolutionStates[resolution.position])parts.push(`文件对应：${resolutionStates[resolution.position]}`);
-        const missing=Array.isArray(resolution.missing_evidence)?resolution.missing_evidence.slice(0,8).map(code=>resolutionReasons[code]).filter(Boolean):[];
+        const missing=Array.isArray(resolution.missing_evidence)?[...new Set(resolution.missing_evidence.slice(0,8).map(
+            code=>Object.hasOwn(resolutionReasons,code)?resolutionReasons[code]:'还有未归类的待核验证据',
+        ))]:[];
         if(missing.length)parts.push(`仍需核对：${missing.join('；')}`);
         return parts.join(' · ');
     }

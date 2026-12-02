@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
-from threading import Event
+from threading import Event, Timer
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -23,6 +23,8 @@ class RecognitionReviewRetryTests(IsolatedDatabaseTestCase):
             conn.execute("DELETE FROM organize_confirmations")
         self.clock = datetime.now().replace(microsecond=0)
         self.enterContext(patch.object(db, "now", side_effect=lambda: self.clock.isoformat(sep=" ")))
+        self.repo_clock = self.enterContext(patch.object(repo, "datetime", wraps=datetime))
+        self.repo_clock.now.side_effect = lambda: self.clock
         self.enterContext(patch.object(confirmations, "_notify_recognition_review"))
         self.enabled = self.enterContext(patch.object(feature_gate, "recognition_review_enabled", return_value=True))
 
@@ -104,6 +106,19 @@ class RecognitionReviewRetryTests(IsolatedDatabaseTestCase):
         self.assertEqual(json.loads(resumed["review_result_json"])["continuation"]["next_index"], 800)
         self.assertEqual(self.process(resumed), "retry_wait")
         self.assertEqual(self.row()["review_attempts"], 1)
+
+    def test_retry_wait_rounds_up_after_a_fractional_cache_deadline(self):
+        self.create()
+        claim = repo.claim_next_organize_confirmation_review()
+        assert claim is not None
+        self.repo_clock.now.side_effect = lambda: self.clock + timedelta(milliseconds=900)
+        self.assertEqual(self.process(claim, delay=120), "retry_wait")
+        self.assertEqual(batches.list_confirmations()["items"][0]["review_retry_at"],
+                         (self.clock + timedelta(seconds=121)).isoformat(sep=" "))
+        self.clock += timedelta(seconds=120)
+        self.assertIsNone(repo.claim_next_organize_confirmation_review())
+        self.clock += timedelta(seconds=1)
+        self.assertIsNotNone(repo.claim_next_organize_confirmation_review())
 
     def test_budget_wait_does_not_extend_frozen_authorization(self):
         self.create(ttl=30)
@@ -229,6 +244,46 @@ class RecognitionReviewRetryTests(IsolatedDatabaseTestCase):
             confirmations._recognition_review_loop(stop, wake)
         self.assertEqual(calls, [("one", reader), ("two", reader)])
         factory.assert_called_once_with()
+        reader.close.assert_called_once_with()
+
+    def test_dispatcher_recovers_claim_when_resource_setup_and_failure_write_both_raise(self):
+        self.create("first")
+        self.create("second")
+        stop, wake = Event(), Event()
+        reader = Mock()
+        saved = repo.save_organize_confirmation_review
+        processed = []
+        receipt_attempts = 0
+
+        def fail_once(*args, **kwargs):
+            nonlocal receipt_attempts
+            receipt_attempts += 1
+            if receipt_attempts == 1:
+                raise RuntimeError("failure receipt")
+            return saved(*args, **kwargs)
+
+        def process(row, *, discovery_scraper):
+            self.assertIs(discovery_scraper, reader)
+            processed.append(row["token"])
+            outcome = confirmations._finish_recognition_review(row, "abstained", {"summary": "等待人工"})
+            if len(processed) == 2:
+                stop.set()
+            return outcome
+
+        timer = Timer(2, stop.set)
+        timer.start()
+        try:
+            with patch.object(confirmations, "_DISPATCH_POLL_SECONDS", 0.01), \
+                    patch.object(confirmations, "TMDBScraper", side_effect=[RuntimeError("reader setup"), reader]), \
+                    patch.object(repo, "save_organize_confirmation_review", side_effect=fail_once), \
+                    patch.object(confirmations, "_process_recognition_review_row", side_effect=process):
+                confirmations._recognition_review_loop(stop, wake)
+        finally:
+            timer.cancel()
+            timer.join()
+        self.assertCountEqual(processed, ["first", "second"])
+        self.assertEqual((self.row("first")["review_attempts"], self.row("second")["review_attempts"]), (2, 1))
+        self.assertTrue(all(self.row(token)["review_status"] == "abstained" for token in processed))
         reader.close.assert_called_once_with()
 
     def test_api_projects_only_explicit_bounded_resolution_without_inferring_from_score(self):

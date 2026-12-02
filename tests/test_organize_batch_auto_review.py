@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import database as db
+from app.modules import organize_confirmation_batches as batches
 from app.modules import organize_confirmations as confirmations
 from app.modules.agent_recognition_review import RecognitionReviewDecision
 from app.modules.directory_scrape_errors import DirectoryScrapeConflictError
@@ -133,6 +134,118 @@ class BatchAutoReviewTests(IsolatedDatabaseTestCase):
             self.assertNotIn("_batch_auto_confirm", payload)
             self.assertEqual(pending[0]["review_status"], "")
             self.assertEqual(case.cloud.deleted, [])
+
+    def test_batch_handoff_projects_conflict_and_all_choices_on_the_new_ticket(self):
+        from app.modules import telegram_confirmation_batch as telegram_batch
+        from app.modules import telegram_notification_center as notifications
+        from app.modules.telegram_notification_policy import NotificationTopic
+
+        with self.build() as case:
+            batch_id = "a" * 32
+            case.payload.update(_confirmation_batch=batch_id, _notification_suppressed=False,
+                                allow_skip_terminal=True)
+            case.payload["candidates"].append({**case.payload["candidates"][0], "tmdb_id": "200", "title": "另一候选"})
+            with patch.object(notifications, "allows_notification", return_value=True), \
+                    patch.object(notifications, "wake_telegram_notification_dispatcher"):
+                self.assertEqual(case.create(self.approved()), "approved")
+                case.values["AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED"] = "0"
+                with self.assertRaisesRegex(DirectoryScrapeConflictError, "未授权或已关闭"):
+                    case.execute()
+
+                groups = batches.list_confirmations(batch_id=batch_id, status="all", chat_id="owner-chat")
+                self.assertEqual(groups["counts"], {"pending": 1})
+                item, = groups["items"]
+                ticket = item["confirmation_id"]
+                self.assertNotEqual(ticket, "episode-case")
+                self.assertIn("未授权或已关闭", item["error"])
+                self.assertEqual([candidate["index"] for candidate in item["candidates"]], [0, 1])
+
+                self.assertTrue(telegram_batch._publish_batch_view(batch_id, chat_id="owner-chat", detail_token=ticket))
+                snapshot = notifications.get_notification_thread_snapshot(
+                    f"confirmation-batch:{batch_id}", topic=NotificationTopic.CONFIRMATION, chat_id="owner-chat",
+                )
+                assert snapshot is not None
+                self.assertTrue(any("未授权或已关闭" in str(line) for line in snapshot.event.lines))
+                callbacks = {action.callback_data for action in snapshot.event.actions}
+                self.assertTrue({f"orgc:{ticket}:0", f"orgc:{ticket}:1", f"orgc:{ticket}:skip"} <= callbacks)
+
+                old, = batches.list_confirmations(confirmation_ids=["episode-case"], status="all")["items"]
+                self.assertEqual(old["status"], "failed")
+                with self.assertRaisesRegex(ValueError, "已处理"):
+                    confirmations.start_confirmation("episode-case", 0, chat_id="owner-chat", dispatch=False)
+                batches.save_selection(ticket, 1, chat_id="owner-chat")
+                entries = [{"confirmation_id": ticket, "candidate_index": 1}]
+                preview = batches.preview_choices(entries, chat_id="owner-chat")
+                self.assertEqual(batches.submit_choices(entries, preview["digest"], chat_id="owner-chat")["accepted"], 1)
+                queued = repo.get_organize_confirmation(ticket)
+                assert queued is not None
+                self.assertEqual((queued["status"], queued["selected_index"], queued["confirmation_actor"]), ("queued", 1, "human"))
+
+    def test_existing_batch_retry_lock_depends_on_original_execution_authority(self):
+        with self.build() as case:
+            for explicit in (False, True):
+                with self.subTest(explicit=explicit):
+                    original_token = f"legacy-{explicit}"
+                    retry_token = f"retry-{explicit}"
+                    payload = copy.deepcopy(case.payload)
+                    payload.update(_confirmation_batch=original_token, _explicit_approval=explicit)
+                    payload["candidates"].append({**payload["candidates"][0], "tmdb_id": "200"})
+                    fingerprint = confirmations._fingerprint(payload)
+                    repo.create_organize_confirmation(
+                        token=original_token, fingerprint=fingerprint, chat_id="owner-chat",
+                        source_name="Fixture Show", directory_path="Fixture Show", payload=payload,
+                        expires_at="2099-01-01 00:00:00",
+                    )
+                    with db.get_conn() as conn:
+                        conn.execute("UPDATE organize_confirmations SET status='failed',confirmation_actor='agent',"
+                                     "selected_index=0,error='原冲突说明' WHERE token=?", (original_token,))
+                    payload.pop("_batch_auto_confirm")
+                    payload.update(review_only=True, _retry_selected_index=0)
+                    repo.create_organize_confirmation(
+                        token=retry_token, fingerprint=fingerprint, chat_id="owner-chat",
+                        source_name="Fixture Show", directory_path="Fixture Show", payload=payload,
+                        expires_at="2099-01-01 00:00:00",
+                    )
+                    view = batches.list_confirmations(batch_id=original_token, status="all")
+                    self.assertEqual(view["counts"], {"pending": 1})
+                    item, = view["items"]
+                    entries = [{"confirmation_id": retry_token, "candidate_index": 1}]
+                    if explicit:
+                        self.assertEqual([candidate["index"] for candidate in item["candidates"]], [0])
+                        with self.assertRaisesRegex(ValueError, "已绑定其他候选"):
+                            batches.save_selection(retry_token, 1)
+                        with self.assertRaisesRegex(ValueError, "已绑定其他候选"):
+                            batches.preview_choices(entries)
+                        with self.assertRaisesRegex(ValueError, "已绑定其他候选"):
+                            confirmations.start_confirmation(retry_token, 1, chat_id="owner-chat", dispatch=False)
+                    else:
+                        self.assertEqual(item["error"], "原冲突说明")
+                        self.assertEqual([candidate["index"] for candidate in item["candidates"]], [0, 1])
+                        batches.save_selection(retry_token, 1)
+                        preview = batches.preview_choices(entries)
+                        self.assertEqual(batches.submit_choices(entries, preview["digest"])["accepted"], 1)
+
+    def test_handoff_rolls_back_ticket_if_failure_receipt_cannot_be_enqueued(self):
+        with self.build() as case:
+            case.payload["_notification_suppressed"] = False
+            self.assertEqual(case.create(self.approved()), "approved")
+            case.values["AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED"] = "0"
+            enqueue = repo.telegram_notifications._enqueue_confirmation_delivery
+
+            def fail_ticket_only(conn, **kwargs):
+                if json.loads(kwargs["event_json"])["actions"]:
+                    raise RuntimeError("cannot write retry receipt")
+                enqueue(conn, **kwargs)
+
+            with patch.object(repo.telegram_notifications, "_enqueue_confirmation_delivery", side_effect=fail_ticket_only), \
+                    patch.object(confirmations, "_dispatch_due_confirmation_delivery"), \
+                    self.assertRaises(DirectoryScrapeConflictError):
+                case.execute()
+
+            self.assertEqual(batches.list_confirmations(batch_id="batch", status="all")["counts"], {"failed": 1})
+            receipt = repo.get_organize_confirmation_delivery("episode-case")
+            assert receipt is not None
+            self.assertFalse(json.loads(receipt["event_json"])["actions"])
 
     def test_revocation_between_files_stops_remaining_writes_without_replaying_success(self):
         with self.build() as case:

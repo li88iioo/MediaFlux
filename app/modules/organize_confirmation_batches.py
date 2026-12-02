@@ -92,8 +92,15 @@ def _view(row) -> dict:
                 "external_id", "source_number_matches", "frozen_identity_matches",
             ) if key in evidence}
     index = review.get("candidate_index")
+    try:
+        bound_index, handoff_error = organize_confirmations_repo.confirmation_retry(row, payload)
+    except ValueError:
+        bound_index = -1  # 损坏的历史票据仍可查看，且不展示无法提交的候选。
+        handoff_error = ""
+    if bound_index is not None:
+        candidates = [candidate for candidate in candidates if candidate["index"] == bound_index]
     suggestion = None
-    if row["review_status"] == "approved" and type(index) is int and 0 <= index < len(candidates):
+    if row["review_status"] == "approved" and type(index) is int and any(candidate["index"] == index for candidate in candidates):
         suggestion = {key: review.get(key, "") for key in (
             "candidate_index", "summary", "reason_code", "confidence",
         )}
@@ -121,7 +128,8 @@ def _view(row) -> dict:
         "review_attempts": row["review_attempts"],
         "review_resolution": _review_resolution_view(review),
         "review_summary": redact_sensitive_text(review.get("summary") or review.get("reason_code") or ""),
-        "selected_index": row["selected_index"], "error": redact_sensitive_text(row["error"] or ""),
+        "selected_index": row["selected_index"],
+        "error": redact_sensitive_text(row["error"] or (handoff_error if status == "pending" else "")),
         "execution": _execution_view(result), "completed_at": row["completed_at"],
         "downstream": result.get("_downstream") or {},
         "downstream_run_id": result.get("_downstream_run_id") or 0,
@@ -239,7 +247,7 @@ def _choices(entries: list[dict], chat_id: str | None) -> list[tuple]:
         candidates = payload.get("candidates") or []
         if type(index) is not int or not 0 <= index < len(candidates):
             raise ValueError("候选参数无效")
-        retry_index = payload.get(organize_confirmations_repo.RETRY_SELECTED_INDEX_KEY)
+        retry_index, _ = organize_confirmations_repo.confirmation_retry(row, payload)
         if retry_index is not None and retry_index != index:
             raise ValueError("该重试确认已绑定其他候选")
         if row["status"] == "pending" and row["expires_at"] <= db.now():

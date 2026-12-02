@@ -550,41 +550,30 @@ def _persist_confirmation_actions(
     return _confirmation_actions(token, candidates, allow_skip_terminal)
 
 
-def _persist_confirmation_retry(
+def _prepare_confirmation_retry(
     payload: dict,
     *,
     selected_index: int,
-    chat_id: str,
-) -> tuple[str, NotificationAction]:
-    """基于冻结 payload 和既有选择签发一张新的单次重试票据。"""
+    manual_handoff: bool,
+) -> tuple[tuple[str, dict, str], tuple[NotificationAction, ...]]:
+    """准备一张新票；人工交接沿用整组候选，显式重试沿用原选择。"""
     candidates = list(payload.get("candidates") or [])
-    if selected_index < 0 or selected_index >= len(candidates):
-        raise ValueError("候选参数无效")
-    candidate = dict(candidates[selected_index])
     retry_payload = dict(payload)
-    if retry_payload.pop("_batch_auto_confirm", None):
-        # 自动任务的失败重试票据只交人工，不重新授予自动写入权限。
+    had_batch_authorization = retry_payload.pop("_batch_auto_confirm", None)
+    if manual_handoff or had_batch_authorization:
         retry_payload["review_only"] = True
-    retry_payload[organize_confirmations_repo.RETRY_SELECTED_INDEX_KEY] = selected_index
-    resolved_chat = (chat_id or get("TG_CHAT_ID", "") or "").strip()
     retry_token = secrets.token_urlsafe(12)
-    organize_confirmations_repo.create_organize_confirmation(
-        token=retry_token,
-        fingerprint=_fingerprint(retry_payload),
-        chat_id=resolved_chat,
-        source_name=str(retry_payload.get("source_name") or ""),
-        directory_path=str(retry_payload.get("directory") or "/"),
-        payload=retry_payload,
-        expires_at=_timestamp(
-            datetime.now(timezone.utc).astimezone()
-            + timedelta(hours=_CONFIRMATION_TTL_HOURS)
-        ),
-        organize_task_id=str(retry_payload.get("organize_task_id") or ""),
-    )
-    return retry_token, NotificationAction(
-        f"重新尝试 · {_safe_label(candidate, selected_index)}",
-        f"orgc:{retry_token}:{selected_index}",
-    )
+    if manual_handoff:
+        retry_payload.pop(organize_confirmations_repo.RETRY_SELECTED_INDEX_KEY, None)
+        actions = _confirmation_actions(retry_token, candidates, bool(retry_payload.get("allow_skip_terminal")))
+    else:
+        retry_payload[organize_confirmations_repo.RETRY_SELECTED_INDEX_KEY] = selected_index
+        actions = (NotificationAction(
+            f"重新尝试 · {_safe_label(candidates[selected_index], selected_index)}",
+            f"orgc:{retry_token}:{selected_index}",
+        ),)
+    expires_at = _timestamp(datetime.now().astimezone() + timedelta(hours=_CONFIRMATION_TTL_HOURS))
+    return (retry_token, retry_payload, expires_at), actions
 
 
 def confirmation_token_from_event(event: NotificationEvent) -> str:
@@ -1841,46 +1830,62 @@ def _recognition_review_loop(
 ) -> None:
     stop_event = stop_event or _review_stop
     wakeup_event = wakeup_event or _review_wakeup
-    try:
-        with _review_claim_guard:
-            recovered, failed = organize_confirmations_repo.recover_interrupted_organize_confirmation_reviews(
-                exclude_claims=tuple(_review_inflight),
-            )
-        if recovered:
-            logger.info("恢复 Agent 主动识别复核 count=%s", recovered)
-        for row in failed:
-            _notify_recognition_review(row)
-    except Exception as exc:  # noqa: BLE001 - 启动恢复失败不影响人工确认
-        logger.warning(
-            "恢复 Agent 主动识别复核失败 type=%s", type(exc).__name__
-        )
-
+    recovery_requested = threading.Event()
     readers: dict[str, dict[str, Any]] = {}
     active: dict[Future, str] = {}
 
-    def run(row, scraper, claim_key):
+    def recover_claims():
         try:
-            return _process_recognition_review_row(row, discovery_scraper=scraper)
+            with _review_claim_guard:
+                recovery_requested.clear()
+                recovered, failed = organize_confirmations_repo.recover_interrupted_organize_confirmation_reviews(
+                    exclude_claims=tuple(_review_inflight),
+                )
+            if recovered:
+                logger.info("恢复 Agent 主动识别复核 count=%s", recovered)
+            for row in failed:
+                _notify_recognition_review(row)
+        except Exception as exc:  # noqa: BLE001 - 下轮继续恢复，保留仍在运行的原领取。
+            recovery_requested.set()
+            logger.warning("恢复 Agent 主动识别复核失败 type=%s", type(exc).__name__)
+
+    def finish_failure(row, exc, summary):
+        try:
+            _finish_recognition_review(row, "failed", {
+                "reason_code": "worker_error", "summary": summary, "failure_code": type(exc).__name__,
+            })
+            return True
+        except Exception:
+            logger.warning("Agent 复核失败回执保存异常 token=%s", str(row["token"])[:6], exc_info=True)
+            return False
+
+    def release_claim(claim_key, recover=False):
+        with _review_claim_guard:
+            if claim_key is not None:
+                _review_inflight.discard(claim_key)
+            if recover:
+                recovery_requested.set()
+        _review_slots.release()
+
+    def run(row, scraper, claim_key):
+        recover = False
+        try:
+            _process_recognition_review_row(row, discovery_scraper=scraper)
         except Exception as exc:  # 单组故障不阻断另一批只读复核。
             logger.warning("Agent 主动识别复核队列异常 type=%s", type(exc).__name__, exc_info=True)
-            try:
-                return _finish_recognition_review(row, "failed", {
-                    "reason_code": "worker_error", "summary": "Agent 复核异常，已保留人工确认",
-                    "failure_code": type(exc).__name__,
-                })
-            except Exception:
-                logger.warning("Agent 复核失败回执保存异常 token=%s", str(row["token"])[:6], exc_info=True)
+            recover = not finish_failure(row, exc, "Agent 复核异常，已保留人工确认")
         finally:
-            with _review_claim_guard:
-                _review_inflight.discard(claim_key)
-            _review_slots.release()
+            release_claim(claim_key, recover)
 
     def retire(key):
         readers.pop(key)["scraper"].close()
 
+    recover_claims()
     try:
         with ThreadPoolExecutor(max_workers=_REVIEW_CONCURRENCY, thread_name_prefix="recognition-read") as executor:
             while not stop_event.is_set() or active:
+                if recovery_requested.is_set() and not stop_event.is_set():
+                    recover_claims()
                 for future, key in list(active.items()):
                     if future.done():
                         future.result()
@@ -1923,13 +1928,9 @@ def _recognition_review_loop(
                             readers[key]["in_use"] += 1
                         future.add_done_callback(lambda _future: wakeup_event.set())
                     except Exception as exc:
-                        if claim_key is not None:
-                            with _review_claim_guard:
-                                _review_inflight.discard(claim_key)
-                        _review_slots.release()
                         logger.warning("Agent 复核领取异常 type=%s", type(exc).__name__, exc_info=True)
-                        if row is not None:
-                            _finish_recognition_review(row, "failed", {"reason_code": "worker_error", "summary": "只读复核资源不可用"})
+                        recover = row is not None and not finish_failure(row, exc, "只读复核资源不可用")
+                        release_claim(claim_key, recover)
                         break
                 if not stop_event.is_set() or active:
                     wakeup_event.wait(_DISPATCH_POLL_SECONDS)
@@ -2084,14 +2085,9 @@ def start_confirmation(
     candidates = list(payload.get("candidates") or [])
     if selected_index < 0 or selected_index >= len(candidates):
         raise ValueError("候选参数无效")
-    retry_selected_index = payload.get(organize_confirmations_repo.RETRY_SELECTED_INDEX_KEY)
-    if retry_selected_index is not None:
-        try:
-            bound_index = int(retry_selected_index)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError("确认任务数据损坏，请重新执行整理") from exc
-        if selected_index != bound_index:
-            raise ValueError("该重试确认已绑定其他候选")
+    retry_index, _ = organize_confirmations_repo.confirmation_retry(preview, payload)
+    if retry_index is not None and selected_index != retry_index:
+        raise ValueError("该重试确认已绑定其他候选")
     candidate = dict(candidates[selected_index])
     status = str(preview["status"] or "pending")
     if (normalized_actor == "agent" and not explicit_approval and status == "pending"
@@ -3299,25 +3295,26 @@ def _execute_guangya_confirmation(
             footer="请重新执行整理生成新候选。",
             layout="relaxed",
         )
-        actions: tuple[NotificationAction, ...] = ()
         clean_handoff = clean_boundary is not None and not clean_boundary.media_write_attempted
         batch_handoff = batch_automatic and not (write_boundary is not None and write_boundary.media_write_attempted)
         automatic_handoff = clean_handoff or batch_handoff
         manual_retry = automatic_handoff and _clean_confirmation_retry_is_current(payload, client)
+        retry_saved = False
+        message_id = _confirmation_message_id(payload)
         if manual_retry or (clean_boundary is None and not batch_automatic and retryable and delivery_enabled):
             try:
-                _retry_token, retry_action = _persist_confirmation_retry(
-                    payload,
-                    selected_index=selected_index,
-                    chat_id=chat_id,
+                retry, actions = _prepare_confirmation_retry(
+                    payload, selected_index=selected_index, manual_handoff=manual_retry,
                 )
-                if automatic_handoff:
-                    actions = (
-                        NotificationAction(f"人工确认 · {_safe_label(candidate, selected_index)}", retry_action.callback_data),
-                        NotificationAction("跳过此组", f"orgc:{_retry_token}:skip"),
-                    )
-                else:
-                    actions = (retry_action,)
+                title = ("⚠️ Agent 批量复核转人工" if batch_handoff else "⚠️ Agent 清洗复核转人工"
+                         if clean_handoff else terminal_failure_event.title)
+                event = replace(terminal_failure_event, title=title, actions=actions,
+                                footer="旧确认已失效；请点击下方新按钮重新确认。")
+                organize_confirmations_repo.fail_organize_confirmation_with_delivery(
+                    token, error=message, event_json=serialize_notification_event(event), chat_id=chat_id,
+                    message_id=message_id, enqueue_delivery=delivery_enabled, retry=retry,
+                )
+                retry_saved = True
             except Exception as retry_exc:  # noqa: BLE001 - 新票据失败必须 fail closed。
                 logger.warning(
                     "Telegram 确认整理新重试票据创建失败 token=%s type=%s",
@@ -3325,29 +3322,14 @@ def _execute_guangya_confirmation(
                     type(retry_exc).__name__,
                 )
 
-        failure_event = NotificationEvent(
-            "⚠️ Agent 批量复核转人工" if batch_handoff else "⚠️ Agent 清洗复核转人工" if clean_handoff else terminal_failure_event.title,
-            fields=terminal_failure_event.fields,
-            footer=(
-                "旧确认已失效；请点击下方新按钮重新确认。"
-                if actions else terminal_failure_event.footer
-            ),
-            actions=actions,
-            layout=terminal_failure_event.layout,
-        )
-        # 旧 token 一旦被选择便永久进入终态；终态和最终按钮卡在同一事务
-        # 写入领域 outbox，再由唯一的 Telegram 通知中心接管发送与重试。
-        organize_confirmations_repo.fail_organize_confirmation_with_delivery(
-            token,
-            error=message,
-            event_json=serialize_notification_event(failure_event),
-            chat_id=chat_id,
-            message_id=_confirmation_message_id(payload),
-            enqueue_delivery=delivery_enabled,
-        )
+        if not retry_saved:
+            organize_confirmations_repo.fail_organize_confirmation_with_delivery(
+                token, error=message, event_json=serialize_notification_event(terminal_failure_event), chat_id=chat_id,
+                message_id=message_id, enqueue_delivery=delivery_enabled,
+            )
         if delivery_enabled:
             _dispatch_due_confirmation_delivery(token)
-        if not actions:
+        if not retry_saved:
             _finalize_guangya_manual_logs(
                 payload, created_at=str(current["created_at"] or "") if current is not None else "",
                 status="failed", error=message, confirmation_actor=actor,

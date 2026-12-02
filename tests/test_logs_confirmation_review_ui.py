@@ -459,6 +459,24 @@ class LogsConfirmationReviewBrowserTests(support.LogsBrowserCase):
         for suffix in ('/selection', '/submit', '/skip'):
             self.assertEqual(self.calls(suffix), [])
 
+    def test_review_shows_missing_evidence_instead_of_dropping_unmapped_reasons(self):
+        item, = groups(1)
+        item.update(suggestion=None, review_status="abstained", review_resolution={
+            "identity": "verified", "position": "unresolved",
+            "missing_evidence": ["episode_title_evidence_incomplete", "standard_order_conflict",
+                                 "case_file_snapshot_missing", "future_review_reason", "constructor"],
+        })
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.open([item])
+        detail = self.page.locator("#confirmationReviewDetail")
+        evidence = detail.locator(".confirmation-review-suggestion").filter(has_text="核验进度").inner_text()
+        for label in ("缺少完整的单集题名资料", "标准季集和替代顺序均可能成立", "缺少文件组的原始快照"):
+            self.assertIn(label, evidence)
+        self.assertEqual(evidence.count("还有未归类的待核验证据"), 1)
+        self.assertNotIn("future_review_reason", evidence)
+        self.assertNotIn("constructor", evidence)
+        self.assertTrue(detail.evaluate("node => node.scrollWidth <= node.clientWidth"))
+
     def test_filters_and_cross_page_selection_use_frozen_post_queries(self):
         self.open()
         for field, value in [('Task', 'task-a'), ('Source', '光鸭来源 A'), ('Reason', '歧'), ('Query', '媒体组')]:
