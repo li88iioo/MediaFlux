@@ -357,6 +357,10 @@ def test_telegram_actual_callback_preserves_card(agent_llm_enabled, monkeypatch,
             button.callback_data for button in message.reply_markup.buttons
         ] == callbacks
         if expired:
+            from app import database as db
+
+            with db.get_conn() as conn:
+                assert conn.execute("SELECT 1 FROM telegram_notification_outbox").fetchone() is None
             assert runtime.writes == [] and len(runtime.prepares) == len(runtime.wires) == 1
             assert asyncio.run(runtime.session.pipeline.get_pending_plan(owner=owner, session_id=session_id)) is None
             assert "已过期或已被使用" in reply

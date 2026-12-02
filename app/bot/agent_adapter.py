@@ -1179,6 +1179,11 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
                 request_id=envelope.request_id, channel="telegram",
                 message="请只解释这张冻结计划的影响、范围和可撤销性，不执行或修改计划。",
             )))
+            if not view.lifecycle_id and view.status == "failed" and view.error_code == "confirmation_invalid":
+                # 准入拒绝只反馈票据失效，不登记前台结果或编辑原卡。
+                bot.send_message(text="确认计划无效、已过期或已被使用，请用 /agent_plan 查看当前计划。",
+                                 **envelope.delivery_route)
+                return
             from app.bot.agent_delivery import publish_foreground_turn
 
             result = publish_foreground_turn(runtime, view, owner=owner, session_id=session_id,
