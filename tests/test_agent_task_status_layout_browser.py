@@ -87,7 +87,8 @@ class TaskStatusLayoutBrowserTests(AgentShellBrowserCase):
                 page.keyboard.press("Enter")
                 self.assertTrue(panel.evaluate("n=>n.open"))
                 self.assertIn("目标：", panel.inner_text())
-                self.assertIn("不代表其他后续操作已完成", panel.inner_text())
+                self.assertEqual(panel.get_attribute("data-verification-scope"), "receipt_only")
+                self.assertIn("这些检查项只记录已取得的读取回执；完整业务目标仍需核验。", panel.inner_text())
                 page.evaluate("""() => {
                     window.__panel = document.querySelector('#agentTaskSnapshot');
                     window.__summary = window.__panel.firstElementChild;

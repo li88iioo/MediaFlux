@@ -144,3 +144,89 @@ def test_web_controls_show_explicit_grant_for_exhaustion_and_never_on_telegram_m
     assert "估算 Token 额度 1000000" in output[4][0]
     assert "活跃执行秒 900" in output[4][0]
     assert "不代表实际计费用量" in output[4][0]
+
+
+def test_web_recovery_reads_coalesce_inflight_and_reject_cancelled_or_foreign_results():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is unavailable")
+    from tests.test_agent_task_consumer_controls import shape
+
+    source = (Path(__file__).resolve().parents[1] / "app/static/js/agent.js").read_text()
+    classifier = "function classifyPublicTask(" + source.split("    function classifyPublicTask(", 1)[1].split(
+        "    function clearTaskSnapshot(", 1
+    )[0]
+    loader = "let taskRecoveryBar = null;" + source.split("    let taskRecoveryBar = null;", 1)[1].split(
+        "    function renderTaskRecovery(", 1
+    )[0]
+    program = """
+        import assert from 'node:assert/strict';
+        const window = globalThis;
+        let sessionId = 'saved-session', sessionLoadGeneration = 1;
+        let viewingChannel = '', busy = false, initialRestore = false;
+        const calls = [], renders = [];
+        function isCurrentSessionOwner(owner) {
+            return owner.sessionId === sessionId && owner.sessionGeneration === sessionLoadGeneration;
+        }
+        function fetchJSON(url, options) {
+            return new Promise(resolve => calls.push({url, options, resolve}));
+        }
+        function renderTaskRecovery(task, owner) { renders.push({task, owner}); }
+    """ + classifier + loader + """
+        let input = '';
+        for await (const chunk of process.stdin) input += chunk;
+        const task = JSON.parse(input);
+        updateTaskRecoverySnapshot(task);
+        const first = loadTaskRecovery(), duplicate = loadTaskRecovery();
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].options.cache, 'no-store');
+        calls[0].resolve({session_id: sessionId, task_recovery: {grant: {remaining_grants: 2}}});
+        await Promise.all([first, duplicate]);
+        assert.equal(renders.length, 1);
+
+        // 在途合并不是缓存：显式刷新同一 task/revision 仍取得最新预算。
+        const refreshed = loadTaskRecovery();
+        assert.equal(calls.length, 2);
+        calls[1].resolve({session_id: sessionId, task_recovery: {grant: {remaining_grants: 1}}});
+        await refreshed;
+        assert.equal(renders.at(-1).task.grant.remaining_grants, 1);
+
+        const oldRevision = loadTaskRecovery();
+        updateTaskRecoverySnapshot({...task, revision: task.revision + 1});
+        assert.equal(calls[2].options.signal.aborted, true);
+        calls[2].resolve({session_id: sessionId, task_recovery: {grant: {remaining_grants: 2}}});
+        await oldRevision;
+        assert.equal(renders.length, 2);
+
+        const oldSession = loadTaskRecovery();
+        sessionId = 'different-session';
+        sessionLoadGeneration++;
+        clearTaskRecovery();
+        assert.equal(calls[3].options.signal.aborted, true);
+        calls[3].resolve({session_id: 'saved-session', task_recovery: {can_resume: true}});
+        await oldSession;
+        assert.equal(renders.length, 2);
+        viewingChannel = 'telegram-mirror';
+        await loadTaskRecovery();
+        assert.equal(calls.length, 4);
+
+        viewingChannel = '';
+        updateTaskRecoverySnapshot(null);
+        await loadTaskRecovery();
+        updateTaskRecoverySnapshot({...task, status: 'complete', remaining_obligation_ids: [],
+            obligations: task.obligations.map(item => ({...item, state: 'verified'}))});
+        await loadTaskRecovery();
+        assert.equal(calls.length, 4);
+
+        // 旧快照未提供 task 仍核对恢复，但跨会话响应没有展示权。
+        updateTaskRecoverySnapshot(undefined);
+        const unknown = loadTaskRecovery();
+        assert.equal(calls.length, 5);
+        calls[4].resolve({session_id: 'foreign-session', task_recovery: {can_resume: true}});
+        await unknown;
+        assert.equal(renders.length, 2);
+        process.stdout.write('verified');
+    """
+    result = subprocess.run([node, "--input-type=module", "-e", program], input=json.dumps(shape()),
+                            text=True, capture_output=True, check=True, timeout=15)
+    assert result.stdout == "verified"

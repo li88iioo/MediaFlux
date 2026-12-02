@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -212,7 +213,8 @@ MOCK_FETCH = r"""
   window.fetch = async (url, options = {}) => {
     const parsed = new URL(String(url), location.href);
     const path = parsed.pathname;
-    window.__kernelCalls.push({url: path, method: options.method || 'GET', body: String(options.body || '')});
+    window.__kernelCalls.push({url: path, method: options.method || 'GET', body: String(options.body || ''),
+      headers: Object.fromEntries(new Headers(options.headers || {}).entries())});
     if (path === '/api/agent/next-actions') {
       if (window.__kernelConfig.nextActionsDelayMs) await new Promise(resolve => setTimeout(resolve, window.__kernelConfig.nextActionsDelayMs));
       return jsonResponse(window.__kernelConfig.nextActions || {actions: [], snapshot_status: 'idle'}, window.__kernelConfig.nextActionsStatus || 200);
@@ -240,22 +242,28 @@ MOCK_FETCH = r"""
       return detail ? jsonResponse(detail) : jsonResponse({error: '渠道会话不存在'}, 404);
     }
     if (path === '/api/agent/sessions') return jsonResponse(sessionList());
-    if (path.startsWith('/api/agent/sessions/') && options.method === 'PATCH') {
-      const id = decodeURIComponent(path.split('/').pop());
+    const recoveryMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)\/task-recovery$/);
+    if (recoveryMatch && (options.method || 'GET') === 'GET') {
+      const id = decodeURIComponent(recoveryMatch[1]);
+      return jsonResponse({session_id: id, task_recovery: window.__kernelConfig.taskRecoveryBySession?.[id] ?? null});
+    }
+    const sessionMatch = path.match(/^\/api\/agent\/sessions\/([^/]+)$/);
+    if (sessionMatch && options.method === 'PATCH') {
+      const id = decodeURIComponent(sessionMatch[1]);
       const item = (window.__kernelConfig.sessions?.sessions || []).find(item => item.session_id === id);
       if (!item) return jsonResponse({error: '会话不存在'}, 404);
       if (window.__kernelConfig.patchStatus) return jsonResponse({error: '会话更新失败'}, window.__kernelConfig.patchStatus);
       Object.assign(item, JSON.parse(options.body));
       return jsonResponse({session: item});
     }
-    if (path.startsWith('/api/agent/sessions/') && (options.method || 'GET') === 'GET') {
-      const id = decodeURIComponent(path.split('/').pop());
+    if (sessionMatch && (options.method || 'GET') === 'GET') {
+      const id = decodeURIComponent(sessionMatch[1]);
       const details = (window.__kernelConfig.sessionDetails || {})[id];
       if (details) return jsonResponse(sessionSnapshot(id, details));
       if (window.__kernelConfig.sessionSnapshotFallback) return jsonResponse(sessionSnapshot(id));
       return jsonResponse({error: '会话不存在'}, 404);
     }
-    if (path.startsWith('/api/agent/sessions/') && options.method === 'DELETE') return jsonResponse({deleted: true});
+    if (sessionMatch && options.method === 'DELETE') return jsonResponse({deleted: true});
     if (path === '/api/agent/query') {
       const request = JSON.parse(String(options.body || '{}'));
       if (request.session_id && request.message) {
@@ -701,7 +709,8 @@ class AgentKernelBrowserTests(unittest.TestCase):
         self.assertEqual(page.locator(".agent-retry-draft, .agent-cancelled, .is-interrupted").count(), 0)
         calls = page.evaluate("window.__kernelCalls")
         query = next(index for index, call in enumerate(calls) if call["url"] == "/api/agent/query")
-        self.assertFalse(any(call["url"].startswith("/api/agent/sessions/") for call in calls[query + 1:]), calls)
+        self.assertFalse(any(re.fullmatch(r"/api/agent/sessions/[^/]+", call["url"])
+                             for call in calls[query + 1:]), calls)
         self.assertNotIn("本轮回复已结束", page.locator("#agentResponseStatus").inner_text())
 
     def test_cold_waiting_snapshot_renders_answer_without_failure_or_query_replay(self):
@@ -722,7 +731,7 @@ class AgentKernelBrowserTests(unittest.TestCase):
             _event(1, "turn.started", {"kind": "query"}),
             _event(2, "turn.completed", {"status": "waiting", "answer": waiting}),
         ]})
-        page.evaluate("""([waiting, final]) => {
+        page.evaluate(r"""([waiting, final]) => {
             const original = window.fetch;
             const schedule = window.setTimeout;
             window.setTimeout = (fn, delay, ...args) => schedule(fn, delay >= 5000 ? 40 : delay, ...args);
@@ -731,7 +740,7 @@ class AgentKernelBrowserTests(unittest.TestCase):
             window.fetch = async (url, options = {}) => {
                 const path = new URL(String(url), location.href).pathname;
                 const query = window.__kernelCalls.find(call => call.url === '/api/agent/query');
-                if (query && path.startsWith('/api/agent/sessions/') && (!options.method || options.method === 'GET')) {
+                if (query && /^\/api\/agent\/sessions\/[^/]+$/.test(path) && (!options.method || options.method === 'GET')) {
                     window.__waitingPolls++;
                     const request = JSON.parse(query.body);
                     const done = window.__waitingFinished;

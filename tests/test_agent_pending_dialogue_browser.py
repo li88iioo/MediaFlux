@@ -1,6 +1,7 @@
 """真实 Agent 页面/Chromium 的待确认卡回归；API/事件均为 mock，不调用真实 LLM。"""
 
 import json
+import re
 
 from tests.test_agent_kernel_browser import _event
 from tests.test_agent_ux_browser import candidate_view
@@ -46,14 +47,14 @@ class AgentPendingDialogueBrowserTests(AgentShellBrowserCase):
         self.addCleanup(self.assertEqual, unexpected, [])
         self.addCleanup(self.assertEqual, errors, [])
         page.evaluate(
-            """plan => {
+            r"""plan => {
                 window.__dialogueSnapshot = {pending_approval: plan};
                 window.__dialogueMode = '';
                 window.__dialogueReads = 0;
                 const fixtureFetch = window.fetch;
                 window.fetch = async (url, options = {}) => {
-                    const path = String(url);
-                    if (!path.startsWith('/api/agent/sessions/') || (options.method || 'GET') !== 'GET') {
+                    const path = new URL(String(url), location.href).pathname;
+                    if (!/^\/api\/agent\/sessions\/[^/]+$/.test(path) || (options.method || 'GET') !== 'GET') {
                         return fixtureFetch(url, options);
                     }
                     // 与真实 HTTP 一样按大小写不敏感的 Headers 读取，支持所有 HeadersInit 形式。
@@ -175,10 +176,11 @@ class AgentPendingDialogueBrowserTests(AgentShellBrowserCase):
             with self.subTest(header_form=header_form):
                 page = self.dialogue_page()
                 page.evaluate(
-                    """headerForm => {
+                    r"""headerForm => {
                         const fixtureFetch = window.fetch;
                         window.fetch = (url, options = {}) => {
-                            if (!String(url).startsWith('/api/agent/sessions/') || (options.method || 'GET') !== 'GET') {
+                            const path = new URL(String(url), location.href).pathname;
+                            if (!/^\/api\/agent\/sessions\/[^/]+$/.test(path) || (options.method || 'GET') !== 'GET') {
                                 return fixtureFetch(url, options);
                             }
                             const normalized = new Headers(options.headers || {});
@@ -197,7 +199,8 @@ class AgentPendingDialogueBrowserTests(AgentShellBrowserCase):
                 self.send(page, read_events(), None, "核对已取消的计划")
                 calls = page.evaluate("window.__kernelCalls")
                 query = next(call for call in reversed(calls) if call["url"] == "/api/agent/query")
-                snapshot = next(call for call in reversed(calls) if call["url"].startswith("/api/agent/sessions/") and call["method"] == "GET")
+                snapshot = next(call for call in reversed(calls)
+                                if re.fullmatch(r"/api/agent/sessions/[^/]+", call["url"]) and call["method"] == "GET")
                 request_id = json.loads(query["body"])["request_id"]
                 self.assertTrue(request_id)
                 self.assertEqual(snapshot["headers"].get("x-agent-request-id"), request_id)
@@ -335,7 +338,7 @@ class AgentPendingDialogueBrowserTests(AgentShellBrowserCase):
                 self.assertNotIn("此详情正文不得重建到当前页面", page.locator("#agentTranscript").inner_text())
                 calls = page.evaluate("window.__kernelCalls.filter(call => call.url === '/api/agent/actions/confirm')")
                 self.assertEqual(len(calls), 1)
-                snapshot = page.evaluate("window.__kernelCalls.filter(call => call.url.startsWith('/api/agent/sessions/') && call.method === 'GET').at(-1)")
+                snapshot = page.evaluate(r"window.__kernelCalls.filter(call => /^\/api\/agent\/sessions\/[^/]+$/.test(call.url) && call.method === 'GET').at(-1)")
                 self.assertEqual(snapshot["headers"]["x-agent-request-id"], json.loads(calls[0]["body"])["request_id"])
                 page.evaluate("events => window.__kernelConfig.confirmEvents = events", [
                     _event(1, "turn.started", {"kind": "confirmation"}),

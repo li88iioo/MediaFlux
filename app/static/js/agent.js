@@ -182,6 +182,7 @@
     }
 
     function clearTaskSnapshot() {
+        updateTaskRecoverySnapshot(null);
         document.getElementById('agentTaskSnapshot')?.remove();
     }
 
@@ -196,9 +197,10 @@
     }
 
     function renderTaskSnapshot(task) {
+        updateTaskRecoverySnapshot(task);
         const status = classifyPublicTask(task);
         if (status === 'untracked') {
-            clearTaskSnapshot();
+            document.getElementById('agentTaskSnapshot')?.remove();
             return;
         }
         const verification = taskVerificationView(task, status);
@@ -2807,24 +2809,59 @@
 
     let taskRecoveryBar = null;
     let taskRecoveryLoad = 0;
+    let taskRecoverySnapshot;
+    let taskRecoveryRequest = null;
+
+    function taskRecoverySnapshotKey(task) {
+        if (task === undefined) return 'unknown';
+        if (task === null) return 'empty';
+        return JSON.stringify([task?.task_id, task?.epoch, task?.revision, task?.status]);
+    }
+
+    function updateTaskRecoverySnapshot(task) {
+        const changed = taskRecoverySnapshotKey(task) !== taskRecoverySnapshotKey(taskRecoverySnapshot);
+        taskRecoverySnapshot = task;
+        if (changed) clearTaskRecovery();
+    }
 
     function clearTaskRecovery() {
         ++taskRecoveryLoad;
+        taskRecoveryRequest?.controller.abort();
+        taskRecoveryRequest = null;
         taskRecoveryBar?.remove();
         taskRecoveryBar = null;
     }
 
     async function loadTaskRecovery() {
         if (viewingChannel || busy || initialRestore) return;
+        // 明确无任务或已结束时无需补读；旧快照未提供 task 时仍向宿主核对恢复入口。
+        if (taskRecoverySnapshot === null || ['complete', 'cancelled'].includes(classifyPublicTask(taskRecoverySnapshot))) return;
         const owner = {sessionId, sessionGeneration: sessionLoadGeneration};
+        const key = JSON.stringify([owner.sessionId, owner.sessionGeneration, taskRecoverySnapshotKey(taskRecoverySnapshot)]);
+        // 同一次快照恢复的多个 UI 收尾只共用在途读取，显式刷新与下一轮仍读取最新额度。
+        if (taskRecoveryRequest?.key === key) return taskRecoveryRequest.promise;
+        taskRecoveryRequest?.controller.abort();
         const revision = ++taskRecoveryLoad;
-        try {
-            const payload = await fetchJSON(`/api/agent/sessions/${encodeURIComponent(owner.sessionId)}/task-recovery`, {cache: 'no-store'});
-            if (revision !== taskRecoveryLoad || !isCurrentSessionOwner(owner) || viewingChannel || busy) return;
-            renderTaskRecovery(payload.task_recovery, owner);
-        } catch (_) {
-            if (revision === taskRecoveryLoad && isCurrentSessionOwner(owner)) clearTaskRecovery();
-        }
+        const controller = new AbortController();
+        const request = {key, controller, promise: null};
+        taskRecoveryRequest = request;
+        request.promise = (async () => {
+            const timeout = window.setTimeout(() => controller.abort(), 5000);
+            try {
+                const payload = await fetchJSON(`/api/agent/sessions/${encodeURIComponent(owner.sessionId)}/task-recovery`, {
+                    cache: 'no-store', signal: controller.signal,
+                });
+                if (revision !== taskRecoveryLoad || !isCurrentSessionOwner(owner) || viewingChannel || busy || controller.signal.aborted) return;
+                if (payload.session_id !== owner.sessionId) { clearTaskRecovery(); return; }
+                renderTaskRecovery(payload.task_recovery, owner);
+            } catch (_) {
+                if (revision === taskRecoveryLoad && isCurrentSessionOwner(owner)) clearTaskRecovery();
+            } finally {
+                window.clearTimeout(timeout);
+                if (taskRecoveryRequest === request) taskRecoveryRequest = null;
+            }
+        })();
+        return request.promise;
     }
 
     function renderTaskRecovery(task, owner) {
@@ -4221,7 +4258,6 @@
         consoleNode?.setAttribute('aria-busy', 'false');
         hideRestoreNotice();
         syncSend();
-        void loadTaskRecovery();
     }
 
     async function restoreInitialSession() {
@@ -4251,6 +4287,7 @@
                 if (!loaded) throw new Error('会话内容暂不可用');
             }
             stopInitialRestore();
+            void loadTaskRecovery();
             setConsoleEmpty(!transcript?.childElementCount);
         } catch (_) {
             if (attempt !== startupAttempt) return;
