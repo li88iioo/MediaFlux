@@ -45,6 +45,7 @@ _EXCLUDED_RESOURCE_TABS = frozenset({"720p", "480p", "other"})
 _MAX_CATALOG_PAGES = 100  # 与公共搜索page上限一致；不缓存无法请求的页面。
 _TRAILING_YEAR = re.compile(r"^(.+?)[ ._\-(（]*((?:18|19|20|21)\d{2}|2200)[)）]?(?:年)?$")
 _SEARCH_TOKEN = re.compile(r"[^0-9a-z\u3400-\u9fff]+", re.IGNORECASE)
+_CHINESE_TITLE_COLON = re.compile(r"(?<=[\u3400-\u9fff])\s*:\s*(?=[\u3400-\u9fff])")
 _ACCESS_BLOCK_MARKERS = (
     "cloudflare",
     "cf-chl-",
@@ -103,7 +104,7 @@ class BTBtlaAdapter(IndexerAdapter):
         self._host_bases = tuple(dict.fromkeys((self.base_url, *self.mirror_base_urls)))
 
     def search_timeout_overhead_seconds(self) -> float:
-        # 每个入口至多原词+去年份检索两次，再读取有界详情；等待不占网络预算。
+        # 为常规片名检索和有界详情请求预留节流时间；冒号回退沿用同一总时限。
         paced_gaps = (self.max_detail_candidates + 2) * len(self._host_bases) - 1
         return self.min_interval_seconds * paced_gaps
 
@@ -212,7 +213,12 @@ class BTBtlaAdapter(IndexerAdapter):
             title = match[1].strip(" ._-(（")
             if title and not title.isdigit():
                 queries.append((title, request.year or int(match[2])))
-        for query, year in queries:
+        # NFKC 会折叠全角冒号。优先用站点中文标点，明确为空后才尝试不同的原词。
+        variants = {}
+        for title, year in queries:
+            variants[_CHINESE_TITLE_COLON.sub("：", title)] = year
+            variants[title] = year
+        for query, year in variants.items():
             search_path = f"/search/{quote(query, safe='')}"
             if request.page > 1:
                 search_path = f"{search_path}/{request.page}"

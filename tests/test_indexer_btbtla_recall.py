@@ -110,6 +110,59 @@ class BTBtlaRecallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(http.calls), 2)
         self.assertTrue(http.calls[1]['url'].endswith('/detail/48532442.html'))
 
+    async def test_chinese_series_title_uses_site_colon_in_search(self):
+        class SiteHttp(FakeHttpClient):
+            def __init__(self, pages):
+                super().__init__(_EMPTY)
+                self.pages = pages
+
+            async def get(self, url, **kwargs):
+                self.body = self.pages.get(unquote(urlsplit(url).path), _EMPTY)
+                return await super().get(url, **kwargs)
+
+        cases = (
+            ('嗜血法医：杀魔复生', '嗜血法医：杀魔复生'),
+            ('小丑回魂：欢迎来到德里镇', '小丑回魂 : 欢迎来到德里镇'),
+        )
+        for site_title, query in cases:
+            with self.subTest(query=query):
+                search, detail = self.catalog_html(1, prefix=site_title)
+                http = SiteHttp({f'/search/{site_title}': search, '/detail/demo.html': detail})
+                request = IndexerSearchRequest.create(query, year=2025, media_type='tv', season=1)
+                result = await BTBtlaAdapter(http=http).search(request)
+                self.assertEqual([item.title for item in result.items], [f'{site_title} S01E01'])
+                self.assertEqual(
+                    [unquote(urlsplit(call['url']).path) for call in http.calls],
+                    [f'/search/{site_title}', '/detail/demo.html'],
+                )
+
+    async def test_chinese_series_title_retries_ascii_after_explicit_empty(self):
+        native_title = '嗜血法医：杀魔复生'
+        raw_title = '嗜血法医:杀魔复生'
+        search, detail = self.catalog_html(1, prefix=raw_title)
+        for suffix in ('', ' (2025)'):
+            with self.subTest(suffix=suffix):
+                queries = [native_title, raw_title]
+                if suffix:
+                    queries = [title + suffix for title in queries] + queries
+                http = FakeHttpClient(_EMPTY)
+                http.responses = [_EMPTY] * (len(queries) - 1) + [search, detail]
+                request = IndexerSearchRequest.create(raw_title + suffix, year=2025, media_type='tv')
+                result = await BTBtlaAdapter(http=http).search(request)
+                self.assertEqual([item.title for item in result.items], [f'{raw_title} S01E01'])
+                self.assertEqual(
+                    [unquote(urlsplit(call['url']).path) for call in http.calls],
+                    [f'/search/{query}' for query in queries] + ['/detail/demo.html'],
+                )
+
+    async def test_chinese_series_title_does_not_retry_ascii_after_invalid_page(self):
+        http = FakeHttpClient(b'<html><body></body></html>')
+        adapter = BTBtlaAdapter(http=http, mirror_base_urls=())
+        with self.assertRaises(IndexerUnavailable):
+            await adapter.search(IndexerSearchRequest.create('嗜血法医:杀魔复生'))
+        self.assertEqual(len(http.calls), 1)
+        self.assertEqual(unquote(urlsplit(http.calls[0]['url']).path), '/search/嗜血法医：杀魔复生')
+
     async def test_raw_trailing_year_retries_title_only_after_explicit_empty(self):
         for query in ('征途2026', '征途 2026', '征途（2026）', '征途 (2026)', '征途2026年'):
             with self.subTest(query=query):
