@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import re
 import shutil
-import subprocess
 import textwrap
 import unittest
 from pathlib import Path
@@ -171,62 +170,6 @@ class GuangYaDirectoryScrapeUiTests(InitializedWebTestCase):
         self.assertIn("const parsed = isDirectory", response.text)
         self.assertIn("title: String(item.name || '')", response.text)
         self.assertIn("tags: []", response.text)
-
-    def test_directory_cards_use_semantic_tags_without_dropping_unknown_brackets(self):
-        if not shutil.which("node"):
-            self.skipTest("node 不可用")
-        html = self.client.get("/guangya").text
-        match = re.search(
-            r"function parseGuangYaDirName\(rawName\) \{([\s\S]*?)\n\}\n\nconst gyNameCollator",
-            html,
-        )
-        assert (match) is not None
-        node_script = textwrap.dedent(
-            f"""
-            function parseGuangYaDirName(rawName) {{{match.group(1)}
-            }}
-            const samples = [
-                '[H-Enc] Isekai Maou to Shoukan Shoujo no Dorei Majutsu (BDRip 1080p HEVC FLAC)',
-                '[KTXP][Isekai_Maou_to_Shoukan_Shoujo_no_Dorei_Majutsu][01-10][GB][1080p][BDrip][HEVC]',
-                'Movie [1080p] [导演剪辑版]',
-            ];
-            process.stdout.write(JSON.stringify(samples.map(parseGuangYaDirName)));
-            """
-        )
-        completed = subprocess.run(
-            ["node", "-e", node_script],
-            text=True,
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        parsed = __import__("json").loads(completed.stdout)
-        self.assertEqual(
-            parsed[0]["title"],
-            "Isekai Maou to Shoukan Shoujo no Dorei Majutsu",
-        )
-        self.assertEqual(
-            [(tag["type"], tag["text"]) for tag in parsed[0]["tags"]],
-            [
-                ("group", "H-Enc"),
-                ("resolution", "1080P"),
-                ("source", "BDRip"),
-                ("video", "HEVC"),
-                ("audio", "FLAC"),
-            ],
-        )
-        self.assertEqual(
-            parsed[1]["title"],
-            "Isekai Maou to Shoukan Shoujo no Dorei Majutsu",
-        )
-        self.assertIn({"type": "season", "text": "01-10"}, parsed[1]["tags"])
-        self.assertEqual(parsed[2]["title"], "Movie [导演剪辑版]")
-        self.assertEqual(parsed[2]["tags"], [{"type": "resolution", "text": "1080P"}])
-
-        self.assertIn("const GY_DIR_VISIBLE_TAG_LIMIT = 3", html)
-        self.assertIn("more.textContent = `+${hiddenTags.length}`", html)
-        self.assertIn("more.title = hiddenTags.map(tag => tag.text).join(' · ')", html)
 
     def test_directory_grid_cards_keep_a_stable_tag_budget(self):
         css = DIRECTORY_CSS.read_text("utf-8")

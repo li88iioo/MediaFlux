@@ -204,6 +204,37 @@ class GuangyaDriveBrowserTests(unittest.TestCase):
             self.writer_finished = True
         self.assertEqual(completed.value.json()["tasks"][0]["status"], "completed")
 
+    def test_directory_cards_use_semantic_tags_without_dropping_unknown_brackets(self):
+        title = "Isekai Maou to Shoukan Shoujo no Dorei Majutsu"
+        samples = {
+            "release": f"[H-Enc] {title} (BDRip 1080p HEVC FLAC)",
+            "episodes": f"[KTXP][{title.replace(' ', '_')}][01-10][GB][1080p][BDrip][HEVC]",
+            "edition": "Movie [1080p] [导演剪辑版]",
+            "codecs": "Movie [HEVC FLAC]",
+        }
+        self.directories["inbox"].extend(
+            drive_item(key, name, "inbox", directory=True) for key, name in samples.items()
+        )
+        self.open_inbox()
+        for key, expected_title, badges, overflow in (
+            ("release", title, (("group", "H-Enc"), ("resolution", "1080P"), ("source", "BDRip")), ["HEVC", "FLAC"]),
+            ("episodes", title, (("group", "KTXP"), ("season", "01-10"), ("resolution", "1080P")), ["BDRip", "HEVC", "GB"]),
+            ("edition", "Movie [导演剪辑版]", (("resolution", "1080P"),), []),
+            ("codecs", "Movie", (("video", "HEVC"), ("audio", "FLAC")), []),
+        ):
+            with self.subTest(directory=key):
+                row = self.drive_list.locator(f'[data-media-id="{key}"]')
+                name = row.locator(".gy-dir-name")
+                expect(name).to_have_text(expected_title)
+                expect(name).to_have_attribute("title", samples[key])
+                expected_labels = [label for _, label in badges]
+                if overflow:
+                    expected_labels.append(f"+{len(overflow)}")
+                    expect(row.locator(".tag-more")).to_have_attribute("title", " · ".join(overflow))
+                expect(row.locator(".gy-dir-tag-badge")).to_have_text(expected_labels)
+                for kind, label in badges:
+                    expect(row.locator(f".tag-{kind}")).to_have_text(label)
+
     def test_enter_searches_entire_drive_and_pagination_can_return_to_sorted_origin(self):
         self.open_inbox()
         sort = self.page.locator("#gySortSelect")
