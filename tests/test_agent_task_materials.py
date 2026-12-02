@@ -14,8 +14,8 @@ from app.agent.kernel.session_service import SessionService
 from app.agent.kernel.state import InMemorySessionStateStore
 from app.agent.kernel.state_types import AgentInput
 from app.agent.kernel.task_evidence import normalized_arguments
-from app.agent.kernel.task_state import observation_patch, read_observations, task_projection
-from app.agent.kernel.task_workflow import attach_snapshot
+from app.agent.kernel.task_state import observation_patch, read_observations, task_projection, validate_proposal
+from app.agent.kernel.task_workflow import attach_snapshot, validate_workflow
 from app.agent.kernel.tool_calls import PreparedEffect
 from app.agent.kernel.turn import AgentTurn
 from tests.test_agent_kernel_core import ScriptedModel
@@ -24,6 +24,37 @@ from tests.test_agent_kernel_core import ScriptedModel
 GOAL = "核对指定目录并改名，保留其他文件"
 FILES = [{"file_id": "ep1", "name": "Kiva - S01E01.mkv", "parent_id": "season"}]
 ARGS = {"parent_id": "season"}
+
+
+@pytest.mark.parametrize("changes", [
+    {"stage_id": True},
+    {"stage_id": " "},
+    {"stage_id": "x" * 65},
+    {"stage_id": "inventory\x00"},
+    {"stage_id": "password=fixture-secret-value"},
+    {"stages": ()},
+    {"stages": []},
+    {"stages": [{"id": "inventory", "description": "盘点", "obligation_ids": ["inventory", "inventory"]}]},
+    {"stages": [{"id": "inventory", "description": "盘点", "obligation_ids": ["inventory"], "authorized": True}]},
+    {"cursor": {"password": "fixture-secret-value"}},
+])
+def test_workflow_and_task_entry_share_strict_bounded_credential_safe_validation(changes):
+    value = {"operation": "stage", "stage_id": "inventory", "stages": [
+        {"id": "inventory", "description": "盘点", "obligation_ids": ["inventory"]},
+    ], "cursor": {}}
+    value.update(changes)
+    with pytest.raises(ValueError):
+        validate_proposal(value)
+    with pytest.raises(ValueError):
+        validate_workflow("stage", value)
+
+
+def test_workflow_retains_valid_user_multiline_text_without_coercion():
+    value = {"operation": "stage", "stage_id": "inventory", "stages": [
+        {"id": "inventory", "description": "盘点目录\n保留\t原文", "obligation_ids": ["inventory"]},
+    ], "cursor": {"next_index": 0}}
+    assert validate_proposal(value) == value
+    validate_workflow("stage", value)
 
 
 def obligations():
@@ -155,6 +186,118 @@ def test_real_frozen_write_receipt_invalidates_old_material_then_fresh_read_can_
             saved = await service.remember_material("inventory", new["evidence_id"])
             assert saved["data"]["task"]["workflow"]["materials"][0]["reusable"] is True
         finally:
+            await close(turn)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", ["completed", "partial", "unknown"])
+def test_frozen_write_keeps_task_without_snapshots_or_materials_unchanged(status):
+    async def run():
+        turn, service, writes = await setup_turn(write_status=status)
+        try:
+            await service.task_stage("inventory", cursor={})
+            before = deepcopy(turn.state.metadata["task"])
+            prepared = await turn.session.pipeline.prepare("cloud.change", {
+                "operations": [{"op": "rename", "file_id": "ep1", "new_name": "new.mkv"}],
+                "trigger_strm": False}, context=turn.tool_context)
+            assert prepared.effect_plan is not None
+            await turn.session.pipeline.execute_confirmed(prepared.effect_plan.plan_id, context=turn.tool_context)
+            assert writes == [prepared.effect_plan.plan_id]
+            assert turn.state.metadata["task"] == before
+        finally:
+            await close(turn)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("read_timing", ["stored", "pending", "inflight", "prepare", "snapshot"])
+def test_sdk_write_then_read_preserves_new_snapshot_without_stale_task_cas(tmp_path, monkeypatch, read_timing):
+    import os
+    import threading
+    from dataclasses import replace
+    from app.agent.kernel import sandbox
+
+    async def run():
+        turn, service, writes = await setup_turn()
+        rpc = None
+        inflight = None
+        started, release = threading.Event(), threading.Event()
+        try:
+            if read_timing in {"inflight", "prepare", "snapshot"}:
+                await service.task_stage("inventory", cursor={})
+            else:
+                old = await observe(turn, service)
+                await service.remember_material("inventory", old["evidence_id"])
+            write_tool = turn.session.catalog.get("cloud.change")
+            async def prepare(arguments, context):
+                if read_timing == "prepare":
+                    release.set()
+                    assert inflight is not None
+                    await inflight
+                assert write_tool.prepare is not None
+                return write_tool.prepare(arguments, context)
+            catalog = ToolCatalog([replace(write_tool, prepare=prepare, metadata={"confirmation_required": False})])
+            turn.session.catalog = turn.session.pipeline.catalog = catalog
+            monkeypatch.setitem(sandbox.METHODS, "cloud.change", lambda operations, trigger_strm: None)
+            def listing(parent_id):
+                name = "new.mkv" if writes else FILES[0]["name"]
+                if read_timing in {"inflight", "prepare"} and not writes:
+                    started.set()
+                    assert release.wait(3), "未释放写前已发起的只读请求"
+                return {"ok": True, "status": "success", "summary": "离线宿主目录结果", "items": [
+                    {**FILES[0], "parent_id": parent_id, "name": name}]}
+            monkeypatch.setitem(sandbox.METHODS, "cloud.list", listing)
+            save_result = turn.session.pipeline.save_result
+            async def paused_snapshot(content, context):
+                if read_timing == "snapshot" and "离线宿主目录结果" in content and not writes:
+                    started.set()
+                    assert await asyncio.to_thread(release.wait, 3), "未释放写前结果快照保存"
+                return await save_result(content, context)
+            monkeypatch.setattr(turn.session.pipeline, "save_result", paused_snapshot)
+            (tmp_path / "run").mkdir()
+            (tmp_path / "output").mkdir()
+            rpc = sandbox._SDKRequests(turn.tool_context, tmp_path, turn.session.pipeline)
+            rpc.uid = os.geteuid()
+
+            async def dispatch(name, method, arguments):
+                (tmp_path / "run/mf-requests" / name).write_text(json.dumps({"method": method, "arguments": arguments}))
+                await rpc.dispatch(name)
+                reply = json.loads((tmp_path / "run/mf-responses" / name).read_text())
+                assert "error" not in reply, reply
+                return reply
+
+            if read_timing == "pending":
+                await dispatch("before", "cloud.list", ARGS)
+            elif read_timing in {"inflight", "prepare", "snapshot"}:
+                inflight = asyncio.create_task(dispatch("before", "cloud.list", ARGS))
+                assert await asyncio.to_thread(started.wait, 3)
+            await dispatch("write", "cloud.change", {"operations": [
+                {"op": "rename", "file_id": "ep1", "new_name": "new.mkv"}], "trigger_strm": False})
+            assert len(writes) == 1
+            if inflight is not None:
+                release.set()
+                await inflight
+                prior = await rpc.session_call("task", {})
+                if read_timing == "prepare":
+                    old_fact = prior["data"]["task"]["verified_facts"][-1]
+                    with pytest.raises(Exception, match="complete unexpired"):
+                        await rpc.session_call("remember_material", {"key": "stale", "evidence_id": old_fact["evidence_id"]})
+                else:
+                    assert prior["data"]["task"]["verified_facts"] == [], "写前在途读取不能变成写后有效材料"
+            await dispatch("after", "cloud.list", ARGS)
+            view = await rpc.session_call("task", {})
+            task = view["data"]["task"]
+            fact = task["verified_facts"][-1]
+            saved = await rpc.session_call("remember_material", {"key": "inventory", "evidence_id": fact["evidence_id"]})
+            material = saved["data"]["task"]["workflow"]["materials"][0]
+            assert material["reusable"] is True
+            body = await rpc.session_call("result", {"handle": material["result_handle"]})
+            assert body["data"]["items"][0]["name"] == "new.mkv"
+        finally:
+            release.set()
+            if inflight is not None:
+                await asyncio.gather(inflight, return_exceptions=True)
+            if rpc is not None:
+                assert await rpc.close() is None
             await close(turn)
     asyncio.run(run())
 

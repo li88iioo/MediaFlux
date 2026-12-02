@@ -29,6 +29,7 @@ from app.agent.transports import QueryEnvelope, TelegramKernelTransport
 from app.bot import agent_adapter, agent_candidates
 from tests import test_agent_ux_backend as ux
 from tests.test_agent_kernel_telegram_adapter import TELEBOT, Call, FakeBot, Message
+from tests.telegram_delivery_test_harness import delivered_foreground_parts, offline_telegram_delivery
 from tests.test_agent_ux_backend import (
     OWNER,
     SECRET,
@@ -208,7 +209,7 @@ def test_telegram_in_place_multiselect_previews_and_finishes_once(store, monkeyp
     from tests.test_agent_kernel_core import ScriptedModel
     model = ScriptedModel([[ModelEvent(ModelEventType.TEXT_DELTA, text="已接受任务请见回执；未知结果请先核验。"), ModelEvent(ModelEventType.FINISH, finish_reason="stop")]])
     session, pipeline, states = _runtime(store, model=model)
-    runtime = SimpleNamespace(store=store, telegram=TelegramKernelTransport(session))
+    runtime = SimpleNamespace(store=store, session=session, telegram=TelegramKernelTransport(session))
     monkeypatch.setattr("app.agent.kernel.bootstrap.get_agent_kernel_runtime", lambda: runtime)
     monkeypatch.setattr(agent_adapter, "get_agent_kernel_runtime", lambda: runtime)
     monkeypatch.setattr(agent_adapter, "telegram_agent_access", lambda *a: "allowed")
@@ -250,7 +251,8 @@ def test_telegram_in_place_multiselect_previews_and_finishes_once(store, monkeyp
         for button in edit[3]["reply_markup"].buttons:
             assert len(button.callback_data.encode()) <= 64
             assert "http" not in button.callback_data
-    with patch("app.indexers.downloads.preview_indexer_download_batch", side_effect=_prepare_batch), \
+    with offline_telegram_delivery(bot, chat_id=-100, user_id=7, secret=SECRET), \
+         patch("app.indexers.downloads.preview_indexer_download_batch", side_effect=_prepare_batch), \
          patch("app.indexers.downloads.submit_indexer_download_batch", side_effect=lambda *a, **kw: _batch_result()) as execute:
         click("p")
         assert draft["phase"] == "approval" and model.requests == []
@@ -260,6 +262,7 @@ def test_telegram_in_place_multiselect_previews_and_finishes_once(store, monkeyp
         assert execute.call_count == (1 if terminal_action == "c" else 0)
         if terminal_action == "c":
             assert "结果未知" in bot.edits[-1][0] and "#81" in bot.edits[-1][0]
+            delivered_foreground_parts(owner=owner, session_id=session_id)
         else:
             assert "已取消" in bot.edits[-1][0]
         assert bot.edits[-1][3]["reply_markup"] is None
@@ -389,13 +392,15 @@ def test_telegram_real_kernel_keeps_empty_update_answer_without_a_zero_selection
     monkeypatch.setattr("app.agent.domains.resources.selection._target_options", _target_options)
     model = Model()
     session, _, _ = _runtime(store, model=model)
-    runtime = SimpleNamespace(store=store, telegram=TelegramKernelTransport(session))
+    runtime = SimpleNamespace(store=store, session=session, telegram=TelegramKernelTransport(session))
     monkeypatch.setattr(agent_adapter, "get_agent_kernel_runtime", lambda: runtime)
     monkeypatch.setattr(agent_adapter, "telegram_agent_access", lambda *args: "allowed")
     monkeypatch.setattr(agent_adapter.agent_rate_limiter, "allow", lambda *args, **kwargs: True)
     bot = FakeBot()
     source = Message("仙逆完美世界有更新吗？4K排除1080")
-    view = agent_adapter._execute_query(bot, TELEBOT, source, chat_id="-100", user_id="7", text=source.text)
+    with offline_telegram_delivery(bot, chat_id=-100, user_id=7, secret=SECRET):
+        view = agent_adapter._execute_query(bot, TELEBOT, source, chat_id="-100", user_id="7", text=source.text)
+        delivered_foreground_parts(turn_id=view.turn_id)
     assert model.calls == 2
     assert view.answer == "目前没有可确认覆盖目标缺集的4K推荐，不能据此断言没有更新。"
     assert view.candidate_view is None

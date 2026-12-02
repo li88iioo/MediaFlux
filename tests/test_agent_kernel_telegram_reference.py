@@ -28,6 +28,7 @@ from app.agent.kernel import sandbox
 from tests import test_agent_session_result as session_result_tests
 from tests.test_agent_kernel_telegram_adapter import TELEBOT, FakeBot, Message
 from tests.support import agent_llm_enabled as agent_llm_enabled  # noqa: PLC0414
+from tests.telegram_delivery_test_harness import delivered_foreground_parts, offline_telegram_delivery
 
 native_workspace = session_result_tests.native_workspace
 
@@ -83,7 +84,7 @@ def runtime(store, wire):
     pipeline = ToolPipeline(catalog=catalog, state_store=store, reference_store=store)
     catalog.register(sandbox.run_code_tool(pipeline))
     session = AgentSession(model=wire.adapter, catalog=catalog,  pipeline=pipeline, state_store=store)
-    return NS(telegram=TelegramKernelTransport(session), state_store=store)
+    return NS(telegram=TelegramKernelTransport(session), session=session, store=store, state_store=store)
 
 def reader_content(payload, protocol):
     if protocol == 'responses':
@@ -107,8 +108,12 @@ def test_full_reference_vertical_cold_reader(agent_llm_enabled, store, protocol,
         value = original(envelope)
         captured.append(dict(value.reply_context))
         return value
-    with patch.object(adapter, 'get_agent_kernel_runtime', return_value=runtime(store, wire)), patch.object(QueryEnvelope, 'to_agent_input', observe):
-        first = adapter._execute_query(FakeBot(), TELEBOT, source, chat_id=str(source.chat.id), user_id=str(source.from_user.id), text=source.text)
+    bot = FakeBot()
+    with (offline_telegram_delivery(bot, chat_id=source.chat.id, user_id=source.from_user.id, secret='id08-offline-key'),
+          patch.object(adapter, 'get_agent_kernel_runtime', return_value=runtime(store, wire)),
+          patch.object(QueryEnvelope, 'to_agent_input', observe)):
+        first = adapter._execute_query(bot, TELEBOT, source, chat_id=str(source.chat.id), user_id=str(source.from_user.id), text=source.text)
+        delivered_foreground_parts(owner=owner, session_id=sid, turn_id=first.turn_id)
     assert captured[0]['text'] == body
     assert first.status == 'success'
     saved = asyncio.run(store.load(owner=owner, session_id=sid))
@@ -130,8 +135,10 @@ def test_full_reference_vertical_cold_reader(agent_llm_enabled, store, protocol,
     assert body not in str(pointer) and 'text' not in pointer
     cold = SQLiteKernelStore(secret_provider=lambda: 'id08-offline-key')
     source2 = Message('再读上一条引用末尾限制', chat_id=source.chat.id, user_id=73, message_id=101)
-    with patch.object(adapter, 'get_agent_kernel_runtime', return_value=runtime(cold, wire)):
-        second = adapter._execute_query(FakeBot(), TELEBOT, source2, chat_id=str(source.chat.id), user_id='73', text=source2.text)
+    with (offline_telegram_delivery(bot, chat_id=source.chat.id, user_id='73', secret='id08-offline-key'),
+          patch.object(adapter, 'get_agent_kernel_runtime', return_value=runtime(cold, wire))):
+        second = adapter._execute_query(bot, TELEBOT, source2, chat_id=str(source.chat.id), user_id='73', text=source2.text)
+        delivered_foreground_parts(owner=owner, session_id=sid, turn_id=second.turn_id)
     assert second.status == 'success'
     assert len(wire.requests) == 4
     assert reader_content(wire.requests[-1], protocol)['data'] == body[wire.offset:]
@@ -144,8 +151,11 @@ def ingress(store, body=LONG, *, field='text', quote='', wire=None):
         source.reply_to_message = NS(text=body if field == 'text' else '', caption=body if field == 'caption' else '', message_id=90, chat=source.chat)
     source.quote = NS(text=quote) if quote else None
     owner, sid, _ = adapter._session_for_source(source.chat.id, source.from_user.id, source)
-    with patch.object(adapter, 'get_agent_kernel_runtime', return_value=runtime(store, wire)):
-        result = adapter._execute_query(FakeBot(), TELEBOT, source, chat_id=str(source.chat.id), user_id='73', text=source.text)
+    bot = FakeBot()
+    with (offline_telegram_delivery(bot, chat_id=source.chat.id, user_id='73', secret='id08-offline-key'),
+          patch.object(adapter, 'get_agent_kernel_runtime', return_value=runtime(store, wire))):
+        result = adapter._execute_query(bot, TELEBOT, source, chat_id=str(source.chat.id), user_id='73', text=source.text)
+        delivered_foreground_parts(owner=owner, session_id=sid, turn_id=result.turn_id)
     return result, wire, owner, sid
 
 

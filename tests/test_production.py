@@ -3356,6 +3356,8 @@ class TelegramBotTests(unittest.TestCase):
                 "rss_dl",
                 "agent",
                 "agent_reset",
+                "agent_plan",
+                "agent_task",
                 "topic",
                 "model",
                 "stop",

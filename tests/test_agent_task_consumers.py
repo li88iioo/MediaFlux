@@ -106,93 +106,93 @@ def test_telegram_approval_callers_preserve_buttons_and_html(native_snapshots, t
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from app.agent.kernel.adapters import ApprovalView
+    from app.agent.confirmation import SQLiteConfirmationStore
+    from app.agent.kernel.capabilities import ToolCatalog, ToolEffect
+    from app.agent.kernel.effects import ConfirmationEffectPlanStore
+    from app.agent.kernel.pipeline import ToolPipeline
+    from app.agent.kernel.state_types import StateUpdate
+    from app.agent.kernel.tool_calls import PreparedEffect
     from app.bot import agent_adapter as adapter
     from app.bot.telegram_markdown import telegram_html_text_length
+    from app.modules.telegram_topic_routing import resolve_session_callback_route
+    from tests.telegram_delivery_test_harness import delivered_foreground_parts, offline_telegram_delivery
     from tests.test_agent_kernel_telegram_adapter import (
         TELEBOT,
         Call,
         FakeBot,
-        FakeStore,
         FakeTelegramTransport,
         Message,
     )
 
-    approval = ApprovalView(
-        plan_id="plan_1234567890abcdef",
-        tool_name="rss.create_subscription",
-        effect="WRITE",
-        preview={"summary": "创建 RSS 订阅 <测试>", "data": {"target": "qb"}},
-        result={},
-        expires_at="2099-01-01T00:00:00Z",
-        confirmation={"action": "创建订阅"},
-    )
     base = native_snapshots[0]["view"]
     task = {"tracked": base.task, "untracked": None, "unknown": {}}[task_mode]
     for confirm in (False, True):
-        view = replace(
-            base,
-            status="approval_required",
-            approval=approval,
-            task=task,
-            effect_result={"ok": True, "summary": "前项已执行"} if confirm else {},
-            error_code="confirmation_stale" if confirm else "",
-        )
-        transport = FakeTelegramTransport(view, confirm_view=view)
-        runtime = SimpleNamespace(telegram=transport, store=FakeStore())
         bot = FakeBot()
         with (
-            patch.object(adapter, "get_agent_kernel_runtime", return_value=runtime),
+            isolated_test_database("telegram-task-consumer.db"),
+            offline_telegram_delivery(bot, chat_id=-100, user_id=7, secret="consumer-test-only"),
             patch.object(adapter.agent_rate_limiter, "allow", return_value=True),
-            patch.object(adapter, "is_agent_enabled", return_value=True),
-            patch.object(
-                adapter.config,
-                "get",
-                side_effect=lambda key, default="": {
-                    "TG_AGENT_ALLOWED_USER_IDS": "7",
-                    "TG_CHAT_ID": "-100",
-                    "TG_AGENT_ENABLED": "1",
-                }.get(key, default),
-            ),
             patch(
                 "app.modules.telegram_model_preferences.get_telegram_model_preference",
                 return_value="",
             ),
         ):
-            if confirm:
-                adapter.handle_agent_callback(
-                    bot,
-                    Call("agk:c:plan_1234567890abcdef", Message("preview", user_id=0)),
-                    TELEBOT,
-                )
+            owner, sid = adapter.telegram_agent_owner(-100, 7), adapter.telegram_agent_session_id(-100, 7)
+            store = SQLiteKernelStore()
+            lease, _ = asyncio.run(store.begin_turn(owner=owner, session_id=sid, request_id="consumer"))
+            effects = ConfirmationEffectPlanStore(SQLiteConfirmationStore(token_factory=lambda: "plan_1234567890abcdef"))
+            plan = effects.freeze(owner=owner, session_id=sid, generation=lease.generation,
+                tool_name="rss.create_subscription", effect=ToolEffect.WRITE, arguments={"target": "qb"},
+                prepared=PreparedEffect(preview={"summary": "创建 RSS 订阅 <测试>", "data": {"target": "qb"}},
+                    snapshot_fingerprint="consumer-frozen", metadata={"confirmation": {"action": "创建订阅"}}))
+            asyncio.run(store.commit(lease, updates=(StateUpdate("pending_effect_plan_id", plan.plan_id),)))
+            # 投递端冷读真实签名会话和真实未消费票据，再生成路由绑定按钮。
+            cold = SQLiteKernelStore()
+            pipeline = ToolPipeline(catalog=ToolCatalog([]), state_store=cold,
+                effect_store=ConfirmationEffectPlanStore(SQLiteConfirmationStore()))
+            approval = adapter._approval_from_delivery(plan.public_approval_dict())
+            view = replace(base, session_id=sid, turn_id="consumer-confirm" if confirm else "consumer-query",
+                status="approval_required", approval=approval, task=task,
+                effect_result={"ok": True, "summary": "前项已执行"} if confirm else {},
+                error_code="confirmation_stale" if confirm else "")
+            transport = FakeTelegramTransport(view, confirm_view=view)
+            runtime = SimpleNamespace(telegram=transport, store=store, session=SimpleNamespace(pipeline=pipeline))
+            with patch.object(adapter, "get_agent_kernel_runtime", return_value=runtime):
+                if confirm:
+                    adapter.handle_agent_callback(bot, Call(f"agk:c:{plan.plan_id}", Message("preview", user_id=0)), TELEBOT)
+                else:
+                    adapter._execute_query(bot, TELEBOT, Message(), chat_id="-100", user_id="7", text="检查")
+            delivered_foreground_parts(owner=owner, session_id=sid, turn_id=view.turn_id)
+            pending = asyncio.run(pipeline.get_pending_plan(owner=owner, session_id=sid))
+            assert pending is not None and pending.plan_id == plan.plan_id
+            assert len(transport.confirmations) == int(confirm) and len(transport.queries) == int(not confirm)
+            bodies = [e[0] for e in bot.edits if e[0]] + [e[1] for e in bot.sent]
+            body = "\n".join(bodies)
+            if task_mode == "tracked":
+                assert "已声明检查项尚未全部核验" in body
+                assert "观察配置 qbittorrent" in body
+            elif task_mode == "unknown":
+                assert "会话声明任务快照：任务验收状态未知" in body
             else:
-                adapter._execute_query(
-                    bot, TELEBOT, Message(), chat_id="-100", user_id="7", text="检查"
-                )
-        bodies = [e[0] for e in bot.edits if e[0]] + [e[1] for e in bot.sent]
-        body = "\n".join(bodies)
-        if task_mode == "tracked":
-            assert "已声明检查项尚未全部核验" in body
-            assert "观察配置 qbittorrent" in body
-        elif task_mode == "unknown":
-            assert "会话声明任务快照：任务验收状态未知" in body
-        else:
-            assert "会话声明任务快照" not in body
-            assert "未建立任务验收清单" not in body
-        assert "<b>" in body and "&lt;测试&gt;" in body
-        assert "&lt;b&gt;" not in body
-        if confirm:
-            assert "前项已执行" in body and "请再次明确确认" in body
-        markups = [e[3].get("reply_markup") for e in bot.edits] + [
-            e[2].get("reply_markup") for e in bot.sent
-        ]
-        assert any(
-            m
-            and [b.callback_data for b in m.buttons]
-            == ["agk:c:plan_1234567890abcdef", "agk:x:plan_1234567890abcdef", "agk:e:plan_1234567890abcdef"]
-            for m in markups
-        )
-        assert all(telegram_html_text_length(b) <= 3900 for b in bodies)
+                assert "会话声明任务快照" not in body
+                assert "未建立任务验收清单" not in body
+            assert "<b>" in body and "&lt;测试&gt;" in body
+            assert "&lt;b&gt;" not in body
+            if confirm:
+                assert "前项已执行" in body and "请再次明确确认" in body
+            markups = [e[3].get("reply_markup") for e in bot.edits] + [e[2].get("reply_markup") for e in bot.sent]
+            cards = [m for m in markups if m]
+            assert cards
+            buttons = [b for row in cards[-1].keyboard for b in row]
+            assert [b.text for b in buttons] == ["确认执行", "取消", "只解释影响", "查看完整计划", "重发确认卡"]
+            for button, action in zip(buttons, ("c", "x", "e", "d", "r"), strict=True):
+                match = adapter._CALLBACK_RE.fullmatch(button.callback_data)
+                assert match is not None and match["action"] == action and match["plan"] == plan.plan_id
+                assert len(button.callback_data.encode()) <= 64
+                assert resolve_session_callback_route(owner, match["route"], None) == sid
+                assert resolve_session_callback_route(adapter.telegram_agent_owner(-100, 8), match["route"], None) == ""
+                assert resolve_session_callback_route(owner, match["route"], 42) == ""
+            assert all(telegram_html_text_length(b) <= 3900 for b in bodies)
 
 
 def test_native_untracked_qa_keeps_turn_success(agent_llm_enabled):
@@ -274,7 +274,7 @@ def test_native_metrics_consumer(native_snapshots):
 
 def test_native_telegram_consumer(native_snapshots):
     for item, label in zip(
-        native_snapshots, ("已声明检查项尚未全部核验", "已声明检查项已核验")
+        native_snapshots, ("已声明检查项尚未全部核验", "已核验约定结果")
     ):
         rendered = _render_turn(item["view"])
         assert "全部任务完成" in rendered

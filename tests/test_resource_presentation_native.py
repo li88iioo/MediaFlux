@@ -737,9 +737,13 @@ def test_real_sandbox_rpc_reaches_event_history_and_original_card_consumers(nati
         message = Message('搜索Example并展示全部候选，不下载', chat_id=-87651, user_id=73)
         bot = FakeBot()
         if channel == 'telegram':
+            from tests.telegram_delivery_test_harness import delivered_foreground_parts, offline_telegram_delivery
+
             owner, sid, _ = agent_adapter._session_for_source(message.chat.id, message.from_user.id, message)
             monkeypatch.setattr(agent_adapter, 'get_agent_kernel_runtime', lambda: runtime)
-            result = agent_adapter._execute_query(bot, TELEBOT, message, chat_id=str(message.chat.id), user_id='73', text=message.text)
+            with offline_telegram_delivery(bot, chat_id=message.chat.id, user_id=73, secret=SECRET):
+                result = agent_adapter._execute_query(bot, TELEBOT, message, chat_id=str(message.chat.id), user_id='73', text=message.text)
+                delivered_foreground_parts(owner=owner, session_id=sid, turn_id=result.turn_id)
             assert result.status == 'success', result
             assert any(kwargs.get('reply_markup') for _, kwargs in bot.replies) or any(kwargs.get('reply_markup') for _, _, kwargs in bot.sent) or any(kwargs.get('reply_markup') for _, _, _, kwargs in bot.edits)
         else:

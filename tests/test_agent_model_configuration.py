@@ -11,6 +11,7 @@ from app import config
 from app.agent.kernel import bootstrap
 from app.bot.agent_adapter import handle_agent_message
 from tests import test_agent_generation_profiles as profiles
+from tests.telegram_delivery_test_harness import delivered_foreground_parts, offline_telegram_delivery
 
 local_config = profiles.local_config
 no_external_io = profiles.no_external_io
@@ -45,8 +46,12 @@ def test_telegram_model_missing_configuration_has_actionable_reply(local_config,
     bot = Bot()
     message = SimpleNamespace(chat=SimpleNamespace(id=1001, type="private"), from_user=SimpleNamespace(id=1001),
         text="查看当前运行状态", message_id=98, message_thread_id=None)
-    with patch.object(bootstrap, "OpenAICompatibleModelAdapter", side_effect=AssertionError("未配置时不能构建模型客户端")) as model:
+    with (offline_telegram_delivery(bot, chat_id=1001, user_id=1001),
+          # 本用例检查模型配置；独立的沙箱探测有专门拒绝回归，且这里不运行代码。
+          patch.object(bootstrap, "workspace_unavailable_reason", return_value=""),
+          patch.object(bootstrap, "OpenAICompatibleModelAdapter", side_effect=AssertionError("未配置时不能构建模型客户端")) as model):
         assert handle_agent_message(bot, telebot, message)
+        delivered_foreground_parts()
     assert bot.messages
     reply = bot.messages[-1]
     assert "模型尚未配置" in reply

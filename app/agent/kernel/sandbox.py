@@ -371,6 +371,7 @@ class _SDKRequests:
         self.refused_reads: dict[str, str] = {}
         self.settled_confirmations: list[str] = []
         self.effect_lock = asyncio.Lock()
+        self.material_write_generation = 0
         self.uid = None
         for name, mode in (("mf-requests", 0o700), ("mf-responses", 0o755)):
             directory = root / "run" / name
@@ -435,15 +436,24 @@ class _SDKRequests:
                 raise error
             deadline.reschedule((self.context.continuation_policy or {}).get("deadline"))
 
+    async def flush_task_observations(self):
+        patch = self.task_observations()
+        if patch is not None:
+            if self.context.task_control is None:
+                raise ToolPipelineError("当前执行未绑定持久任务运行时", code="task_runtime_unavailable")
+            task = await self.context.task_control(patch)
+            self.context = replace(self.context, current_task=task)
+            self.session_service.context = self.context
+
+    async def refresh_task_context(self):
+        if self.context.task_control is not None:
+            task = await self.context.task_control(None)
+            self.context = replace(self.context, current_task=task)
+            self.session_service.context = self.context
+
     async def session_call(self, method, arguments):
         if method in _TASK_METHODS:
-            patch = self.task_observations()
-            if patch is not None:
-                if self.context.task_control is None:
-                    raise ToolPipelineError("当前执行未绑定持久任务运行时", code="task_runtime_unavailable")
-                task = await self.context.task_control(patch)
-                self.context = replace(self.context, current_task=task)
-                self.session_service.context = self.context
+            await self.flush_task_observations()
         result = await getattr(self.session_service, method)(**arguments)
         self.context = self.session_service.context
         self.sync_deadline()
@@ -499,6 +509,7 @@ class _SDKRequests:
         budget_error = None
         activity = None
         current_task = self.context.current_task
+        material_write_generation = self.material_write_generation
         observation: dict[str, Any] = {}
         checkpoint: dict[str, Any] | None = None
         read_key = ""
@@ -564,15 +575,24 @@ class _SDKRequests:
                 async with self.effect_lock:
                     if self.stopping:
                         return
+                    # Publish completed reads before the host write barrier;
+                    # they must not be attached later with a stale task CAS.
+                    await self.flush_task_observations()
                     prepared = await self.effects.prepare(method, normalized, context=self.context)
                     if prepared.effect_plan is not None and prepared.tool.metadata.get("confirmation_required") is False:
                         # 免确认写仍复用冻结、一次领取和持久回执；不终止脚本或生成用户卡片。
+                        self.material_write_generation += 1
                         try:
+                            # Preparation can await while an older READ finishes.
+                            # Freeze its receipt before the admitted write; reads
+                            # still in flight now fail the local generation gate.
+                            await self.flush_task_observations()
                             prepared = await self.effects.execute_confirmed(prepared.effect_plan.plan_id, context=self.context)
                             assert prepared.effect_plan is not None
                             self.settled_confirmations.append(prepared.effect_plan.plan_id)
                         finally:
                             await self.effects.state_store.commit(self.context.lease, updates=(_PublicationUnprotected("", None),))
+                            await self.refresh_task_context()
                         prepared = replace(prepared, effect_plan=None)
                     if prepared.effect_plan is not None:
                         self.proposal = prepared
@@ -679,11 +699,17 @@ class _SDKRequests:
             await self.context.report_progress({"activity": activity})
         if observation:
             call["called_at"] = observation["called_at"]
-            observations = {} if identity(current_task) != identity(self.context.current_task) else read_observations(
+            observations = {} if (identity(current_task) != identity(self.context.current_task)
+                or material_write_generation != self.material_write_generation) else read_observations(
                 current_task, method, observation["arguments"], read_result)
             if observations:
                 from .task_workflow import attach_snapshot
                 observations = await attach_snapshot(observations, executor=self.effects, context=self.context, result=read_result)
+            # Saving result parts can yield across a write even when the read
+            # itself finished earlier.  Publish no stale proof after that await.
+            if (identity(current_task) != identity(self.context.current_task)
+                    or material_write_generation != self.material_write_generation):
+                observations = {}
             patch = observation_patch(current_task, owner=self.context.owner, session_id=self.context.session_id,
                 tool=method, call_id=name,
                 observations=observations)

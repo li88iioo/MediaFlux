@@ -171,7 +171,12 @@ class PendingDialogueTests(unittest.IsolatedAsyncioTestCase):
         for operation in ("inspect", "cancel"):
             events = await self.run_turn((CONTROL, {"operation": operation}), **scope)
             result = self.result(events, CONTROL)
-            self.assertEqual(result["data"], {"pending": False, "cancelled": False})
+            data = dict(result["data"])
+            interaction = data.pop("interaction", None)
+            self.assertEqual(data, {"pending": False, "cancelled": False})
+            if interaction is not None:
+                self.assertEqual(interaction["channel"], "api")
+                self.assertLessEqual(set(interaction), {"channel", "capabilities", "delivery", "recovery"})
             for secret in (hidden_plan.plan_id, hidden_plan.arguments["name"]):
                 self.assertNotIn(secret, str(result))
             self.assertIsNone(await self.pending(**scope))

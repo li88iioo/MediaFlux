@@ -12,11 +12,10 @@ from typing import Any
 
 from .references import ReferenceError, ResultSnapshotReader
 from .task_evidence import canonical, complete_result, fingerprint
+from .task_validation import _array, _object, _text
 
 
 def validate_workflow(operation: str, value: dict) -> None:
-    from .task_state import _array, _object, _text
-
     if operation == "stage":
         _object(value, {"operation", "stage_id", "stages", "cursor"})
         _text(value["stage_id"], 64)

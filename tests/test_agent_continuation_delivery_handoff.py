@@ -234,20 +234,18 @@ def test_interrupted_handoff_survives_new_task_and_cold_retry(agent_llm_enabled,
         answer = "查询回执：" + "完整事实需要保留。" * 600
         runtime, before, script, reads = await _completed_read(clock, answer=answer)
         delivery, = await runtime.store.due_continuations()
-        calls = []
-        publish = notifications._publish
-
-        def fail_second_part(*args, **kwargs):
-            calls.append(args[0])
-            if len(calls) == 2:
-                return notifications.NotificationPublishResult(False, status="persist_failed")
-            return publish(*args, **kwargs)
-
         with patch.object(notifications, "wake_telegram_notification_dispatcher", return_value=False):
             if interruption == "partial_enqueue":
-                with patch.object(notifications, "_publish", side_effect=fail_second_part):
+                # 新版完整回复同事务入队；在第二条真实 INSERT 失败，第一条也必须回滚。
+                with db.get_conn() as conn:
+                    conn.execute("CREATE TRIGGER fixture_handoff_second_insert BEFORE INSERT ON telegram_notification_outbox "
+                                 "WHEN NEW.event_key LIKE '%:1:%' BEGIN SELECT RAISE(ABORT,'fixture handoff interruption'); END")
+                try:
                     assert not await _handoff(runtime.store, delivery)
-                assert len(calls) == 2 and len(_outbox_rows()) == 1
+                finally:
+                    with db.get_conn() as conn:
+                        conn.execute("DROP TRIGGER fixture_handoff_second_insert")
+                assert _outbox_rows() == [], "完整回复入队失败不能留下已入队的前半段"
             else:
                 with patch.object(
                     runtime.store, "update_effect_state", side_effect=RuntimeError("ACK interrupted"),

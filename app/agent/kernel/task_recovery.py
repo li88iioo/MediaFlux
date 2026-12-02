@@ -11,6 +11,7 @@ from typing import Any
 
 from app.agent.errors import ToolPipelineError
 
+from .continuation_budget import active_remaining, exhausted, reserve_budget_values
 from .task_state import identity, task_projection
 
 MAX_GRANTS = 2
@@ -61,8 +62,6 @@ def budget_limits(record: dict, defaults: dict) -> dict:
 
 
 def recovery_view(state: Any, now: float, defaults: dict | None = None) -> dict:
-    from .continuation import active_remaining, exhausted
-
     task = state.metadata.get("task")
     record = state.metadata.get("read_wait") or {}
     active = bool(task and task["status"] in {"partial", "blocked"})
@@ -119,8 +118,6 @@ def validate_resume(state: Any, request: TaskResumeRequest) -> None:
 
 
 def apply_resume(state: Any, lease: Any, request: TaskResumeRequest, now: float, defaults: dict) -> None:
-    from .continuation import reserve_budget_values
-
     if type(request) is not TaskResumeRequest or request.request_id != lease.request_id:
         raise ValueError("untrusted task resume")
     validate_resume(state, request)

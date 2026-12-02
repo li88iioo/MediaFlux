@@ -31,6 +31,7 @@ from tests.test_agent_capacity_recovery import (
     result_rows,
     session,
 )
+from tests.telegram_delivery_test_harness import delivered_foreground_parts, offline_telegram_delivery
 
 store = o.store
 native_workspace = o.native_workspace
@@ -41,9 +42,12 @@ def send(store, message, window=128000):
     wire.reading = True
     runtime = o.runtime(store, wire)
     runtime.telegram.session.limits = SessionLimits(context_window_tokens=window, max_output_tokens=6000)
-    with patch.object(o.adapter, 'get_agent_kernel_runtime', return_value=runtime):
-        result = o.adapter._execute_query(o.FakeBot(), o.TELEBOT, message,
+    bot = o.FakeBot()
+    with (offline_telegram_delivery(bot, chat_id=message.chat.id, user_id=message.from_user.id, secret='id08-offline-key'),
+          patch.object(o.adapter, 'get_agent_kernel_runtime', return_value=runtime)):
+        result = o.adapter._execute_query(bot, o.TELEBOT, message,
             chat_id=str(message.chat.id), user_id=str(message.from_user.id), text=message.text)
+        delivered_foreground_parts(turn_id=result.turn_id)
     return result, wire
 
 

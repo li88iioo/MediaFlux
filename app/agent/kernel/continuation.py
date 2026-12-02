@@ -16,6 +16,12 @@ from app.agent.feature_gate import RuntimeFence, require_runtime_fence
 
 from .batch_progress import observe_batch, restored_effect_tool
 from .completion_receipts import EFFECT_PENDING, _completion_cipher, _late_receipt
+from .continuation_budget import (
+    BUDGET_COUNTERS,
+    active_remaining as active_remaining,
+    exhausted as exhausted,
+    reserve_budget_values as reserve_budget_values,
+)
 from .conversation_codec import conversation_payload, json_text
 from .conversation_state import commit_conversation
 from .session_guard import publication_execution_active
@@ -31,52 +37,6 @@ CLAIM_SECONDS = 30
 ACTIVE_SECONDS = 60
 SCAN_LIMIT = 16
 ACTIVE = {"pending", "claimed", "running"}
-
-# 同一对象用于前台、READ等待与effect续行；usage另行报告，不参与退款。
-BUDGET_COUNTERS = ("model", "tool", "token")
-
-
-def active_remaining(budget, now):
-    since = budget.get("active_since")
-    spent = budget.get("active_spent", 0) + (max(0, now - since) if since is not None else 0)
-    limit = budget.get("active_limit")
-    return None if limit is None else max(0, limit - spent)
-
-
-def reserve_budget_values(budget, value, now):
-    """先扣后请求，不退款；旧有限上限只能收紧，缺失历史成本不补造。"""
-    updated = dict(budget)
-    for kind in (*BUDGET_COUNTERS, "active"):
-        key = kind + "_limit"
-        limits = [v for v in (updated.get(key), value.get(key)) if v is not None]
-        updated[key] = min(limits) if limits else None
-    # 新预算保留前台max_tool_calls的业务调用口径；旧签名记录不追溯减去发现次数。
-    if "discovery_spent" in updated:
-        updated["discovery_spent"] += value.get("discovery_spent", 0)
-    for kind in BUDGET_COUNTERS:
-        key, limit = kind + "_spent", updated[kind + "_limit"]
-        amount = value.get(key, 0)
-        if type(amount) is not int or amount < 0:
-            raise ValueError("invalid budget debit")
-        spent = updated.get(key, 0) + amount
-        counted = spent - (updated.get("discovery_spent", 0) if kind == "tool" else 0)
-        if amount and limit is not None and counted > limit:
-            raise ValueError(kind + "_budget_exceeded")
-        updated[key] = spent
-    since = updated.get("active_since")
-    updated["active_spent"] = updated.get("active_spent", 0) + value.get("active_spent", 0) + (max(0, now - since) if since is not None else 0)
-    updated["active_since"] = None if value.get("stop") else now
-    if not value.get("stop") and active_remaining(updated, now) == 0:
-        raise ValueError("active_time_budget_exceeded")
-    budget.update(updated)
-
-
-def exhausted(budget, now):
-    return active_remaining(budget, now) == 0 or any(
-        budget.get(kind + "_limit") is not None and budget.get(kind + "_spent", 0)
-        - (budget.get("discovery_spent", 0) if kind == "tool" else 0) >= budget[kind + "_limit"]
-        for kind in BUDGET_COUNTERS)
-
 
 def record_budget(state, record):
     # 已有task的effect引用原预算，不能复制出可分别消费的两份余额。

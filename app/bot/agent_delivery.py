@@ -175,9 +175,27 @@ def publish_foreground_turn(
     delivery_route: Mapping[str, Any], progress: Any, candidate: Mapping[str, Any] | None = None,
     extra_text: str = "", body_html: str = "",
 ):
-    from app.bot.agent_adapter import prepare_agent_continuation_delivery
+    from app.bot.agent_adapter import _render_turn, prepare_agent_continuation_delivery
 
     state = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
+    # 准入拒绝发生在 begin_turn 之前，刻意没有持久会话或发布租约。
+    # 只收尾这次请求的无副作用错误，不为它伪造生命周期或可靠投递回执。
+    if (not state.lifecycle_id and view.status == "failed" and view.event_count == 1
+            and not view.approval and not view.effect_result and view.task is None
+            and not view.candidate_view and not view.tool_calls and not view.answer
+            and not candidate and not extra_text and not body_html and progress is not None
+            and view.error_code in {"workspace_unavailable", "model_not_configured", "selection_invalid"}
+            and (state.owner, state.session_id) == (owner, session_id)
+            and view.session_id == session_id):
+        from app.modules.telegram_notification_center import NotificationPublishResult
+
+        route = normalize_delivery_route(delivery_route, owner=owner)
+        progress_route = normalize_delivery_route({"chat_id": str(progress.chat_id),
+            "message_thread_id": progress.message_thread_id}, owner=owner)
+        if not route or route != progress_route or telegram_owner_route_access(owner, chat_id=route["chat_id"]) != "allowed":
+            return NotificationPublishResult(False, status="invalid_delivery")
+        delivered = progress.finish(_render_turn(view), clear_reply_markup=True)
+        return NotificationPublishResult(True, delivered=bool(delivered), status="admission_rejected")
     payload = prepare_agent_continuation_delivery(
         view.to_dict(), owner=owner, session_id=session_id, delivery_route=delivery_route,
         delivery_id="foreground:" + view.turn_id, lifecycle_id=state.lifecycle_id,

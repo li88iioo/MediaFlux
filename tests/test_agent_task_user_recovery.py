@@ -82,6 +82,19 @@ def test_new_topic_still_has_ordinary_turn_budget():
     asyncio.run(run())
 
 
+def test_unexhausted_text_continuation_selects_task_budget_only_when_work_starts():
+    async def run():
+        session, model, before, _ = await fixture(exhausted=False)
+        events = await collect(session.run(AgentInput(message="继续", owner=OWNER, session_id=SID)))
+        assert len(model.requests) == 1
+        assert events[-1].payload["finish_reason"] == "stop"
+        after = await session.state_store.load(owner=OWNER, session_id=SID)
+        assert after.metadata["task"] == before.metadata["task"]
+        assert after.metadata["read_wait"]["budget"] == before.metadata["read_wait"]["budget"]
+        assert after.metadata["task_focus"]["task_id"] == before.metadata["task"]["task_id"]
+    asyncio.run(run())
+
+
 def test_two_explicit_grants_preserve_evidence_and_cost_and_duplicate_is_noop():
     async def run():
         session, model, before, _ = await fixture()

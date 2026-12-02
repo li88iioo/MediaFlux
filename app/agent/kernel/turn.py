@@ -140,7 +140,6 @@ class AgentTurn:
         self.round_index = 0
         self._budget_task_id = ""
         self._task_focus_identity: dict | None = None
-        self._task_focus_saved = False
         self._pending_budget: dict[str, int] = {}
         self._local_budget = session.limits.budget()
         self.confirmed_result: dict[str, Any] | None = None
@@ -277,14 +276,12 @@ class AgentTurn:
                         try:
                             if hasattr(self, "tool_context"):
                                 await self.reserve_budget(stop=True)
-                                if not self._task_focus_saved:
-                                    await self.record_task_focus()
                             if (not self.lease.continuation_id
                                     or continuation_record(self.state, self.lease.continuation_id, self.lease.continuation_kind).get("state") in {"claimed", "running"}):
                                 update = _ContinuationAction("", {
                                     "operation": "finish", "reason": "turn_ended",
                                 }, binding=self.session.continuation_binding) if self.lease.continuation_id else _PublicationFinished("", None)
-                                await self.session.state_store.commit(self.lease, updates=(update,))
+                                await self.session.state_store.commit(self.lease, updates=(*self.task_focus_updates(), update))
                         except (StalePublicationError, SessionBusyError):
                             pass
                         finally:
@@ -533,19 +530,21 @@ class AgentTurn:
             self._budget_task_id = self.task_resume.task_id
             self.tool_context = replace(self.tool_context, current_task=deepcopy(self.state.metadata.get("task")))
             self.sync_budget_context()
-        elif view["can_resume"]:
-            self._budget_task_id = view["task_id"]
-            self.sync_budget_context()
+        # A text-only continuation may still become ordinary discussion.  The
+        # existing tool/task admission selects and debits the persisted budget
+        # when actual task work starts; only the authenticated resume port
+        # selects it before the model.  Exhausted, focused tasks were handled
+        # above without a model call.
         return True
 
     async def interaction_status(self, plan_id: str = "") -> dict:
         return await self.session.interaction_status(owner=self.agent_input.owner, session_id=self.agent_input.session_id,
             channel=self.agent_input.channel, delivery_route=self.agent_input.delivery_route, plan_id=plan_id)
 
-    async def record_task_focus(self) -> None:
-        """Remember host task selection, not a guess at the text's intent."""
-        if self.lease is None or self.token is None or not await self.session.state_store.is_current(self.lease):
-            return
+    def task_focus_updates(self) -> tuple[StateUpdate, ...]:
+        """Attach host task selection to the existing fenced finish transaction."""
+        if self.lease is None or self.token is None:
+            return ()
         task = self.state.metadata.get("task") or {}
         selected_id = self._budget_task_id or (self._task_focus_identity or {}).get("task_id")
         if self.lease.continuation_id:
@@ -553,8 +552,8 @@ class AgentTurn:
             selected_id = record.get("budget_task_id") or record.get("task_id") or selected_id
         focus = ({"task_id": task["task_id"], "epoch": task["epoch"], "request_id": self.agent_input.request_id}
                  if task.get("status") in {"partial", "blocked"} and selected_id == task.get("task_id") else None)
-        self.state = await self.session.state_store.commit(self.lease, updates=(StateUpdate("metadata.task_focus", focus),))
-        self._task_focus_saved = True
+        return (() if self.state.metadata.get("task_focus") == focus
+                else (StateUpdate("metadata.task_focus", focus),))
 
     async def resume_effect(self) -> bool:
         """恢复已确认后台副作用；停止或回执失败就在本阶段终结。"""
@@ -858,7 +857,7 @@ class AgentTurn:
         view = self.continuation_view.build()
         if view.status == "waiting":
             return  # A trusted quota park retains its goal and cumulative budget.
-        self.state = await self.session.state_store.commit(self.lease, updates=(_ContinuationAction("", {
+        self.state = await self.session.state_store.commit(self.lease, updates=(*self.task_focus_updates(), _ContinuationAction("", {
             "operation": "finish", "reason": reason or (
                 ("completed" if self.resume_read_done else "incomplete") if self.is_read_resume else view.status),
             **({"delivery_view": view.to_dict()} if self.resume_context is not None and self.agent_input.channel == "telegram" and self.agent_input.delivery_route else {}),
@@ -883,7 +882,6 @@ class AgentTurn:
             self.messages.append(ModelMessage(role="assistant", content=answer, effect_plan_id=self.plan_id or ""))
         await preserve_checkpoint(self)
         async with self.publication_lock:
-            await self.record_task_focus()
             if answer is not None:
                 event = failure_factory.create(AgentEventType.TURN_COMPLETED, {"status": "partial", "answer": answer, "finish_reason": code, **measurements, **await self.terminal_task("partial")})
             else:
@@ -953,7 +951,6 @@ class AgentTurn:
             ):
                 raise asyncio.CancelledError("runtime_changed")
             if event_type in {AgentEventType.TURN_COMPLETED, AgentEventType.TURN_FAILED, AgentEventType.TURN_CANCELLED}:
-                await self.record_task_focus()
                 payload = {**(payload or {}), "turn_status": (payload or {}).get("status", "failed" if event_type is AgentEventType.TURN_FAILED else "cancelled"),
                            "task": task_projection(self.state.metadata.get("task"))}
             event = self.factory.create(event_type, payload, **extra)
@@ -1153,7 +1150,13 @@ class AgentTurn:
     async def invalidate_effect_materials(self, plan: EffectPlan | None, result: Mapping[str, Any]) -> None:
         from .task_evidence import fingerprint
         task = self.state.metadata.get("task")
-        if not task or task["status"] not in {"partial", "blocked"} or plan is None:
+        if not task or task.get("status") not in {"partial", "blocked"} or plan is None:
+            return
+        workflow = task.get("workflow") or {}
+        if (not workflow.get("materials") and not workflow.get("cursor")
+                and not any(fact.get("snapshot") or
+                            fact.get("verifier_version") == "read-v2" and fact.get("proofs")
+                            for fact in task.get("verified_facts", []))):
             return
         data = result.get("data")
         if isinstance(data, Mapping) and data.get("execution_started") is False:
@@ -1230,7 +1233,9 @@ class AgentTurn:
         value = {key: value for key, value in self.session.limits.budget().items() if key.endswith("_limit")}
         if budget is not None:
             record = self.state.metadata.get("read_wait") or {}
-            if record.get("task_id") == (self.state.metadata.get("task") or {}).get("task_id"):
+            if (record.get("task_id")
+                    and record["task_id"] == (self.state.metadata.get("task") or {}).get("task_id")
+                    and record.get("budget") is budget):
                 value.update(budget_limits(record, value))
         value.update(stop=stop)
         value["discovery_spent"] = 0
