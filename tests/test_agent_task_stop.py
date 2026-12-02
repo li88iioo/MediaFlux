@@ -995,7 +995,10 @@ def test_native_stop_revokes_delivery_approval_then_tg_sends_buttonless_facts(ag
                 assert sent.ok
                 assert bot.sent[-1][2]["reply_markup"] is None
                 assert bot.sent[-1][2]["message_thread_id"] == ROUTE["message_thread_id"]
-                assert "仅为事实记录，没有执行新操作" in bot.sent[-1][1]
+                body = bot.sent[-1][1]
+                assert "仅为事实记录" in body
+                assert "不代表执行结果" in body
+                assert "没有执行新操作" in body
                 assert follow.requests == [] and follow.model_requests == []
                 with db.get_conn() as conn:
                     assert conn.execute("SELECT COUNT(*) FROM organize_operation_jobs").fetchone()[0] == 1
