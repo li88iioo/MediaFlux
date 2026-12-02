@@ -2317,7 +2317,7 @@ class Activity:
 
 class Resources:
     """检索公开资源站。点名站点从首查传 sites（蜜柑用 ["mikan"]）。
-    查某画质是否有资源时，从首查传 resolution（4K 用 "2160p"）。仅说优先某画质时按软偏好排序。
+    只有用户限定画质才传硬条件 resolution（4K 用 "2160p"）。未限定时留空，优先某画质只影响排序。
     search 返回查询数据，present 展示可点选候选，download 生成下载预览，search_missing 按库补集。"""
     @staticmethod
     @sdk_method('control')
@@ -2326,6 +2326,7 @@ class Resources:
         """展示当前会话读到的候选，支持跨作品、查询和分页选择0–50个唯一 result_id；[] 撤卡。
         此方法只更新Web/TG候选卡；下载预览用 resources.download，取消确认用 session.pending_plan("cancel")。
 
+        多页或多个片名合并时按 result_id 去重，保留所选顺序。用户未指定站点且有多个来源或画质的合格候选时，展示有代表性的选项。
         省略规格沿用各项原查询，显式规格继续筛选。候选遵守已存最低画质和屏蔽词。仅本次的显式覆盖随原查询或重排绑定到对应候选。
         有季集条件时只展示匹配单集/范围包；rank_episode 重排结果也可展示。
         工作区回执的 presented 表示实际是否出卡，只有回执里的 result_ids 可点选。另有 queries（条件和覆盖）、coverage_notice、excluded_count。
@@ -2378,12 +2379,15 @@ class Resources:
         *, preference_overrides: dict | None = None,
     ) -> dict:
         """在用户指定站点搜索当前页。sites=None 使用默认站点集，只查蜜柑从首查传 sites=["mikan"]。
-        用户问“有没有 4K”或查指定画质时，从首查传 resolution="2160p" 或对应画质，展示也沿用本次规格。
-        “优先 4K”表示排序偏好。检索条件按本次请求生效，传 season/episode 时同时核对季集。
+        “有没有 4K”传 resolution="2160p"；“优先 4K”只影响排序。用户未限定画质时留空，个人画质偏好不等于精确画质过滤。
+        title 传已核实的中文片名（无中文片名时用已知作品名），英文片名、原名和地区译名分别传 english_title、original_title、aliases。
+        要中文字幕时先用干净的片名及别名检索，把字幕作为候选条件。用 chinese_subtitle_tags 检查发布名标记，勿只搜英文片名拼接“中字”。
+        传 season/episode 时同时核对季集。
 
         返回 items（result_id/title/site_name/size_bytes/seeders）、request（可复用的完整查询条件）、
         site_statuses（各站状态/next_page）、partial/has_more/complete（覆盖）、technical_filter（画质依据）。
-        体积/做种数为 None 表示未知。items 是全部候选；用 present 展示筛好的候选卡，用户可按卡片序号选择。新搜索撤下旧卡，
+        items[].chinese_subtitle_tags 来自发布名，zh 为中文，zh-Hans/zh-Hant 为简体/繁体；空列表表示无肯定标记。实际字幕轨未核验。
+        体积/做种数为 None 表示未知。items 是当前检索和过滤范围内的候选；用 present 展示筛好的候选卡，用户可按卡片序号选择。新搜索撤下旧卡，
         presentation.result_ids 反映当前卡片。指定季集时 items[].quality 给出 match/eligible/tags；
         recommendation 含 target/selected/alternatives/status，selected 可为 None。
         recommendation.matched_count 为 matched_counts 中 exact_episode 单集与 episode_pack 范围包之和，仅计当前范围。
@@ -2399,11 +2403,15 @@ class Resources:
             next_season = resources.search(**{**r["request"], "season": 2})
         """
         from app.indexers.models import IndexerMediaSearchRequest
-        from app.indexers.ranking import filter_technical_candidates, technical_filter_arguments
+        from app.indexers.ranking import (
+            filter_technical_candidates,
+            technical_filter_arguments,
+        )
         from app.indexers.runtime import get_indexer_service, run_indexer_awaitable_sync
         from app.indexers.service import search_payload
         from app.modules.media_preferences import validate_preference_updates
         from app.modules.resource_candidates import CANDIDATE_PREFERENCE_FIELDS
+        from app.modules.subtitle_identity import release_chinese_subtitles
 
         if preference_overrides is not None and (
             not isinstance(preference_overrides, dict)
@@ -2425,6 +2433,8 @@ class Resources:
                                           cancelled=_CALL_CANCELLED.get())
         payload = search_payload(service, result)
         payload["items"], payload["technical_filter"] = filter_technical_candidates(payload["items"], quality)
+        for item in payload["items"]:
+            item["chinese_subtitle_tags"] = sorted(release_chinese_subtitles(item["title"]))
         search = {"request": {**asdict(request), "sites": list(sites) if sites is not None else None, **quality}, **payload}
         if overrides:
             search["request"]["preference_overrides"] = overrides

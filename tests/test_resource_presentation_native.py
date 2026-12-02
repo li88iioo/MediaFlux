@@ -92,6 +92,73 @@ async def display(pipeline, context, identities, **arguments):
     return response, rpc.presentation.view
 
 
+def test_bilingual_resource_search_keeps_other_qualities_and_subtitle_evidence(native, monkeypatch):
+    releases = [
+        ('tpb', 'The Pirate Bay', 'Example Movie 2024 1080p', []),
+        ('aipan', '爱盘', '示例电影 2024 2160p [简繁中字]', ['zh', 'zh-Hans', 'zh-Hant']),
+        ('aipan', '爱盘', '示例电影 2024 720p', []),
+        ('nyaa', 'Nyaa', 'Example Movie 2024 720p [中文字幕]', ['zh']),
+        ('nyaa', 'Nyaa', 'Example Movie 2024 480p [无中字] 7GB', []),
+    ]
+
+    class ReleaseIndexer(DirectResultAdapter):
+        default_enabled = True
+        capabilities = IndexerCapabilities(pagination_supported=False, download_kinds=('magnet',))
+
+        def __init__(self, site_id, site_name, query):
+            self.site_id, self.site_name = site_id, site_name
+            self.base_url = f'https://{site_id}.invalid'
+            self.expected_query = query
+            self.queries = []
+
+        async def search(self, request: IndexerSearchRequest) -> IndexerPage:
+            self.queries.append(request.query)
+            items = [
+                IndexerItem(site_id, site_name, title, download_state='ready', download_kinds=('magnet',),
+                            magnet='magnet:?xt=urn:btih:' + f'{number:040x}')
+                for number, (site_id, site_name, title, _) in enumerate(releases, 1)
+                if site_id == self.site_id and request.query == self.expected_query
+            ]
+            return IndexerPage(items, page=request.page, has_more=False, pagination_supported=False)
+
+    tpb = ReleaseIndexer('tpb', 'The Pirate Bay', 'Example Movie')
+    aipan = ReleaseIndexer('aipan', '爱盘', '示例电影')
+    nyaa = ReleaseIndexer('nyaa', 'Nyaa', 'Example Movie')
+    service = IndexerService(registry=IndexerRegistry({site.site_id: site for site in (tpb, aipan, nyaa)}),
+                             result_store=IndexerResultStore())
+    monkeypatch.setattr('app.indexers.runtime.get_indexer_service', lambda: service)
+
+    async def exercise():
+        pipeline = native.pipeline()
+        context = await context_for(native.store)
+        query = {'english_title': 'Example Movie', 'aliases': ['示例電影'], 'year': 2024}
+
+        narrow = await read(pipeline, context, '示例电影', resolution='1080p', **query)
+        assert [item['site_id'] for item in narrow['items']] == ['tpb']
+
+        broad = await read(pipeline, context, '示例电影', **query)
+        assert broad['request']['resolution'] == ''
+        assert broad['technical_filter']['requested'] == {}
+        assert {item['title']: item['chinese_subtitle_tags'] for item in broad['items']} == {
+            title: tags for _, _, title, tags in releases
+        }
+        assert aipan.queries[0] == '示例电影'
+        assert tpb.queries and set(tpb.queries) == {'Example Movie'}
+        marked = {item['site_id']: item['result_id'] for item in broad['items'] if item['chinese_subtitle_tags']}
+        identities = [marked['nyaa'], marked['aipan']]
+        response, view = await display(pipeline, context, identities)
+        assert response['result']['result_ids'] == identities
+        assert view and [item['site_name'] for item in view['items']] == ['Nyaa', '爱盘']
+
+    async def run():
+        try:
+            await exercise()
+        finally:
+            await service.aclose()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('override_method', ['rank_episode', 'search'])
 def test_card_preserves_saved_constraints_and_explicit_temporary_overrides(native, monkeypatch, override_method):
     from app.database import media_owner_digest

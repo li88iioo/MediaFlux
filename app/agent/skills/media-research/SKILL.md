@@ -31,17 +31,19 @@
 
 ## 候选与确认
 
-普通找资源有可靠匹配即可交付；要求列全、数量不足或无匹配才续页/换来源。按 site_statuses 报告覆盖，has_more 不阻挡交付，不外推全网/官方发行；单集与范围包分列。`exclude_hdr=True` 仅排除已标 HDR，明确 SDR 用 `dynamic_range="SDR"`；未标记不是 SDR。季序未知或与已播进度冲突不推荐；标题、体积、做种不证明实测码率、字幕、官方来源或速度。
+普通找资源有可靠匹配即可交付；要求列全、数量不足或无匹配才续页/换来源。按 site_statuses 报告来源覆盖，用 items 核对过滤后实际有哪些站点和版本；has_more 不阻挡交付，不外推全网/官方发行；单集与范围包分列。`exclude_hdr=True` 仅排除已标 HDR，明确 SDR 用 `dynamic_range="SDR"`；未标记不是 SDR。季序未知或与已播进度冲突不推荐；标题、体积、做种不证明实测码率、字幕、官方来源或速度。
+
+追问“有没有中文字幕”时沿用已核实的同一作品及用户给定的年份、季集、站点和硬规格。`resources.search` 的 title 用已核实的中文片名，有英文名、原名和地区译名时用独立字段。先查片名，再从匹配作品的 items 检查 `chinese_subtitle_tags`，其中 `zh` 是中文标记，`zh-Hans`、`zh-Hant` 分别标简中、繁中。中文片名不证明有中文字幕，空标记也不能断定没有字幕。需要补查时可用已知中文片名加“中字”等作为补充查询；零命中只说明本次词和来源未发现。
 
 补集时，先用返回的 audit 核实库名、日期和实际缺集，再逐条核对候选标题是否标明用户要求的字幕。首选缺少字幕证据或需查下一页时，仅对尚缺的集数补查，沿用已确认的年份、站点和硬规格。全库合计不能证明某个指定库的库存，按今天核对不能证明指定日期的已播范围。
 
-问“这次有没有 4K”时，在 `resources.search` 从首查传 `resolution="2160p"`。其他明确画质也传对应规格。仅本次优先某画质时，用 `resources.rank_episode` 的 `preferences` 合并已存偏好与当次 `preferred_resolution`，或在补集查询中用 `preference_overrides`。长期偏好仅在用户明确要求保存时用 `preferences.update`，只传要求变更的字段。若改口要求撤掉原保存卡，先用 `session.pending_plan("cancel")` 取得撤卡回执再继续本次查询。
+问“这次有没有 4K”时，在 `resources.search` 从首查传 `resolution="2160p"`。用户明确限定其他画质时传对应规格，未限定时留空。追问只承接用户给出的硬规格，前一轮由 Agent 自行填写的画质不应沿用。仅本次优先某画质时，用 `resources.rank_episode` 的 `preferences` 合并已存偏好与当次 `preferred_resolution`，或在补集查询中用 `preference_overrides`。长期偏好仅在用户明确要求保存时用 `preferences.update`，只传要求变更的字段。若改口要求撤掉原保存卡，先用 `session.pending_plan("cancel")` 取得撤卡回执再继续本次查询。
 
 仅本次放宽最低画质或解除屏蔽词时，`resources.search(preference_overrides=...)` 用 `minimum_resolution="any"` 允许低于原门槛，解除指定词时用 `preferences.get` 取得当前 `excluded_keywords` 并仅移除该词。需要重排已有结果可把同样的字段传给 `resources.rank_episode(..., preferences=...)`。这些字段只影响当次结果与候选卡。
 
 搜索结果可作为查询证据。可点选清单只用 `resources.present` 回执中实际展示的 `result_ids`，遵守本次硬规格和生效的最低画质、屏蔽词。需要说明排除情况时，可在正文概括原因或数量，可选编号只对应实际卡片。只有 `presented=true` 才说明已展示。
 
-向用户推荐可选资源时，用 `resources.present` 把筛好的 result_id 发成候选卡，跨查询和分页也可合并。用户说“只查”时可以展示卡片；明确只要文字或数量时直接回答。正文用片名、季集和站点，让用户按卡片序号选择。result_id 和工作区文件路径供会话内部复用。
+向用户推荐可选资源时，用 `resources.present` 把筛好的 result_id 发成候选卡，跨查询和分页合并时按 ID 去重。用户未限定站点或画质时，从符合要求且可下载的候选中兼顾已查到的多个来源和版本；只有一个来源有合格项时，按实际覆盖说明。用户说“只查”时可以展示卡片；明确只要文字或数量时直接回答。正文用片名、季集和站点，让用户按卡片序号选择。result_id 和工作区文件路径供会话内部复用。
 
 `resources.download` 生成整批下载预览，显式传用户目标，省略沿偏好。`search_missing` 的 result_ids/verification_targets 整体保留并传下载，覆盖资源包全部集。出确认卡即结束脚本，确认只执行冻结操作，后续核验用新命令。取消待确认用 `session.pending_plan("cancel")`；`resources.present([])` 仅撤候选卡。
 
