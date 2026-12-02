@@ -559,20 +559,34 @@
                                 <div class="metadata-card-body">
                                     <div class="metadata-option">
                                         <span>
-                                            <strong>Agent 主动复核</strong>
-                                            <small>核验作品身份与季集对应；单组通过快照和季集校验后才可自动确认。不确定则保留人工按钮。多组默认提供建议，可单独授权批量自动处理。</small>
+                                            <span class="metadata-option-title">
+                                                <strong>Agent 主动复核</strong>
+                                                <button type="button" class="metadata-help-trigger" data-help-tooltip="agentReviewTooltip" aria-label="Agent 主动复核说明" aria-describedby="agentReviewDescription">
+                                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/></svg>
+                                                </button>
+                                            </span>
+                                            <span class="metadata-help-tooltip" id="agentReviewTooltip" role="tooltip">
+                                                <span id="agentReviewDescription">核验作品身份与季集对应；单组通过快照和季集校验后才可自动确认。不确定则保留人工按钮。多组默认提供建议，可单独授权批量自动处理。</span>
+                                            </span>
                                         </span>
                                         <label class="toggle">
-                                            <input type="checkbox" data-key="AGENT_RECOGNITION_REVIEW_ENABLED" data-requires="AGENT_LLM_ENABLED AGENT_LLM_API_URL AGENT_LLM_MODEL" data-bool="1" aria-label="启用 Agent 主动识别复核">
+                                            <input type="checkbox" data-key="AGENT_RECOGNITION_REVIEW_ENABLED" data-requires="AGENT_LLM_ENABLED AGENT_LLM_API_URL AGENT_LLM_MODEL" data-bool="1" aria-label="启用 Agent 主动识别复核" aria-describedby="agentReviewDescription">
                                             <span class="toggle-slider"></span>
                                         </label>
                                     </div>
 
                                     <div class="metadata-option metadata-batch-auto-review">
                                         <span>
-                                            <strong>批量复核通过后自动归档</strong>
-                                            <small id="batchAutoReviewDescription">对新产生的普通光鸭 TMDB 待确认批次，逐组核验后自动完成无冲突的新归档。不替换已有文件；不确定或目标冲突的组保留人工审阅。手动只读复核保持只读。</small>
-                                            <small id="batchAutoReviewDependency">需启用「Agent 主动复核」。默认关闭；关闭后阻止后续文件开写，已开写文件按原流程收尾。NSFW 和本地媒体不在此授权范围。</small>
+                                            <span class="metadata-option-title">
+                                                <strong>批量复核通过后自动归档</strong>
+                                                <button type="button" class="metadata-help-trigger" data-help-tooltip="batchAutoReviewTooltip" aria-label="批量复核通过后自动归档说明" aria-describedby="batchAutoReviewDescription batchAutoReviewDependency">
+                                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/></svg>
+                                                </button>
+                                            </span>
+                                            <span class="metadata-help-tooltip" id="batchAutoReviewTooltip" role="tooltip">
+                                                <span id="batchAutoReviewDescription">对新产生的普通光鸭 TMDB 待确认批次，逐组核验后自动完成无冲突的新归档。不替换已有文件；不确定或目标冲突的组保留人工审阅。手动只读复核保持只读。</span>
+                                                <span id="batchAutoReviewDependency">需启用「Agent 主动复核」。默认关闭；关闭后阻止后续文件开写，已开写文件按原流程收尾。NSFW 和本地媒体不在此授权范围。</span>
+                                            </span>
                                         </span>
                                         <label class="toggle">
                                             <input type="checkbox" data-key="AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED" data-requires="AGENT_RECOGNITION_REVIEW_ENABLED" data-bool="1" aria-label="批量复核通过后自动归档" aria-describedby="batchAutoReviewDescription batchAutoReviewDependency" disabled>

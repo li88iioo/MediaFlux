@@ -11,6 +11,14 @@ except ImportError:  # pragma: no cover - 与既有浏览器门禁一致
     expect = None
 
 
+REVIEW_TOOLTIPS = (
+    ("Agent 主动复核", "agentReview"),
+    ("批量复核通过后自动归档", "batchAutoReview"),
+    ("受控季集研究", "episodeResearch"),
+    ("允许光鸭 NSFW 清洗入库", "nsfwCleanReview"),
+)
+
+
 @unittest.skipUnless(fixture.sync_playwright is not None, "未安装 Playwright")
 class SettingsReviewTooltipsBrowserTests(unittest.TestCase):
     @classmethod
@@ -45,7 +53,7 @@ class SettingsReviewTooltipsBrowserTests(unittest.TestCase):
 
     def test_hover_keyboard_escape_and_popup_do_not_shift_rows_or_change_settings(self):
         page, errors = self._ready(1280)
-        for name, prefix in (("受控季集研究", "episodeResearch"), ("允许光鸭 NSFW 清洗入库", "nsfwCleanReview")):
+        for name, prefix in REVIEW_TOOLTIPS:
             with self.subTest(name=name):
                 page.evaluate("document.activeElement?.blur()")
                 page.mouse.move(0, 0)
@@ -82,7 +90,7 @@ class SettingsReviewTooltipsBrowserTests(unittest.TestCase):
         for width in (320, 390, 768):
             with self.subTest(width=width):
                 page, errors = self._ready(width, touch=True)
-                for name, prefix in (("受控季集研究", "episodeResearch"), ("允许光鸭 NSFW 清洗入库", "nsfwCleanReview")):
+                for name, prefix in REVIEW_TOOLTIPS:
                     trigger = page.get_by_role("button", name=f"{name}说明", exact=True)
                     trigger.scroll_into_view_if_needed()
                     rect = trigger.bounding_box()
