@@ -174,6 +174,31 @@ def settle_completed_confirmation_logs(conn: sqlite3.Connection, *, token: str =
     return settled
 
 
+def _has_duplicate_recycle_receipt(
+    conn: sqlite3.Connection, item: sqlite3.Row, original_members: set[str],
+) -> bool:
+    """只认领同一次回收的最新成功审计，且保留版本没有后续删除记录。"""
+    audit = conn.execute(
+        "SELECT * FROM organize_delete_audit WHERE file_id=? AND provider='guangya' ORDER BY id DESC LIMIT 1",
+        (item['file_id'],),
+    ).fetchone()
+    if (audit is None or audit['organize_log_id'] != item['log_id']
+            or audit['trigger'] != 'duplicate_cleanup' or audit['status'] != 'success'
+            or audit['parent_id'] != item['original_parent_id'] or audit['file_name'] != item['original_name']
+            or str(audit['created_at']) < item['log_created_at']
+            or audit['size'] != item['size'] or not audit['gcid']
+            or str(audit['gcid']).casefold() != str(item['etag']).casefold()
+            or not audit['replacement_file_id'] or audit['replacement_file_id'] in original_members
+            or not audit['replacement_name'] or not audit['replacement_gcid']
+            or int(audit['replacement_size'] or 0) <= 0):
+        return False
+    return conn.execute(
+        "SELECT 1 FROM organize_delete_audit WHERE provider='guangya' AND file_id=? AND id>? "
+        "AND status IN ('pending','success','failed','interrupted') LIMIT 1",
+        (audit['replacement_file_id'], audit['id']),
+    ).fetchone() is None
+
+
 def reconcile_reorganized_confirmations(
     source_ids: list[str] | None = None, *, file_ids: list[str] | None = None,
     conn=None, recovery: dict | None = None,
@@ -258,9 +283,16 @@ def reconcile_reorganized_confirmations(
                     "JOIN organize_log l ON l.id=i.log_id WHERE l.source='guangya'", companion_ids,
                 )}
             log_ids: set[int] = set()
+            recycle_logs: set[int] = set()
+            member_ids: set[str] = set()
+            recycled = 0
             for index, item in enumerate([*files, *companions]):
                 if not isinstance(item, dict) or not item.get('file_id') or not item.get('parent_id'):
                     break
+                file_id = str(item['file_id'])
+                if file_id in member_ids:
+                    break
+                member_ids.add(file_id)
                 if index < len(files):
                     # 先用主日志 file_id 索引定位最新操作；缺明细也不能回退到旧成功。
                     evidence = connection.execute(
@@ -268,23 +300,30 @@ def reconcile_reorganized_confirmations(
                         "l.created_at AS log_created_at,l.operation_token AS log_operation_token,"
                         "l.id AS primary_log_id FROM organize_log l LEFT JOIN organize_log_items i "
                         "ON i.log_id=l.id AND i.file_id=l.file_id "
-                        "WHERE l.source='guangya' AND l.file_id=? ORDER BY l.id DESC LIMIT 1", (str(item['file_id']),),
+                        "WHERE l.source='guangya' AND l.file_id=? ORDER BY l.id DESC LIMIT 1", (file_id,),
                     ).fetchone()
                 else:
-                    evidence = companion_evidence.get(str(item['file_id']))
-                if (evidence is None or evidence['log_status'] != 'success'
-                        or evidence['legacy_incomplete'] or evidence['log_id'] is None
+                    evidence = companion_evidence.get(file_id)
+                if (evidence is None or evidence['legacy_incomplete'] or evidence['log_id'] is None
                         or int(evidence['primary_log_id'] or 0) > int(evidence['log_id'])
-                        or evidence['operation_type'] not in ('organize', 'reorganize') or evidence['status'] != 'success'
                         or (str(evidence['source_dir_id']) != source_id and (
                             owners or str(evidence['source_dir_id']) != str(item['parent_id'])))
                         or str(evidence['original_parent_id']) != str(item['parent_id'])
-                        or not evidence['target_parent_id']
-                        or evidence['current_parent_id'] != evidence['target_parent_id']
-                        or evidence['current_parent_id'] == evidence['original_parent_id']
-                        or evidence['current_name'] != evidence['target_name']
                         or (item.get('size') is not None and item['size'] != evidence['size'])
                         or (item.get('etag') and str(item['etag']).lower() != str(evidence['etag']).lower())):
+                    break
+                is_recycled = evidence['log_status'] == 'deleted' and evidence['operation_type'] == 'delete'
+                if is_recycled:
+                    # 只接受隔离下载的冻结原成员，不用旧删除证明未知快照或普通来源。
+                    if (not owners or evidence['status'] != 'deleted'
+                            or (evidence['role'] == 'video') != (index < len(files))
+                            or (item.get('name') and item['name'] != evidence['original_name'])):
+                        break
+                elif (evidence['log_status'] != 'success' or evidence['operation_type'] not in ('organize', 'reorganize')
+                        or evidence['status'] != 'success' or not evidence['target_parent_id']
+                        or evidence['current_parent_id'] != evidence['target_parent_id']
+                        or evidence['current_parent_id'] == evidence['original_parent_id']
+                        or evidence['current_name'] != evidence['target_name']):
                     break
                 if (not owners and str(evidence['source_dir_id']) != source_id
                         and list_staging_cleanup_requests(source_id=str(evidence['source_dir_id']), conn=connection)):
@@ -298,6 +337,8 @@ def reconcile_reorganized_confirmations(
                     if str(evidence['log_created_at']) < confirmation['created_at']:
                         break
                 else:
+                    if evidence['operation_type'] != 'reorganize':
+                        break
                     step = connection.execute(
                         "SELECT id,finished_at FROM organize_operation_steps WHERE log_id=? AND operation_token=? "
                         "AND file_id=? AND action='move_rename' AND status='success' "
@@ -305,7 +346,7 @@ def reconcile_reorganized_confirmations(
                         (evidence['log_id'], evidence['log_operation_token'], str(item['file_id']),
                          evidence['current_parent_id'], evidence['current_name']),
                     ).fetchone()
-                    if evidence['operation_type'] != 'reorganize' or step is None:
+                    if step is None:
                         break
                     finished_at = str(step['finished_at'] or '')
                     step_bound = payload.get('_organize_step_upper_bound')
@@ -314,22 +355,53 @@ def reconcile_reorganized_confirmations(
                         and (type(step_bound) is not int or step['id'] <= step_bound)
                     ):
                         break
-                log_ids.add(int(evidence['log_id']))
+                log_id = int(evidence['log_id'])
+                log_ids.add(log_id)
+                if is_recycled:
+                    recycle_logs.add(log_id)
+                    recycled += index < len(files)
             else:
                 # 同组字幕等伴随文件也必须落稳，不能只凭视频的成功记录释放目录。
-                placeholders = ','.join('?' for _ in log_ids)
-                unsafe = connection.execute(
+                move_logs = log_ids - recycle_logs
+                placeholders = ','.join('?' for _ in move_logs)
+                if move_logs and connection.execute(
                     "SELECT 1 FROM organize_log_items WHERE log_id IN (" + placeholders + ") "
                     "AND (status!='success' OR COALESCE(target_parent_id,'')='' "
                     "OR COALESCE(current_parent_id,'')!=target_parent_id "
                     "OR COALESCE(current_name,'')!=COALESCE(target_name,'')) LIMIT 1",
-                    tuple(log_ids),
-                ).fetchone()
-                if unsafe:
+                    tuple(move_logs),
+                ).fetchone():
                     continue
+                if recycle_logs:
+                    if any(type(item.get('size')) is not int or item['size'] <= 0
+                           or not isinstance(item.get('etag'), str) or not item['etag'].strip()
+                           for item in [*files, *companions]):
+                        continue
+                    recycled_members = connection.execute(
+                        "SELECT i.*,l.file_id AS primary_file_id,l.created_at AS log_created_at,"
+                        "l.original_parent_id AS log_parent_id,l.current_parent_id AS log_current_parent_id,"
+                        "EXISTS (SELECT 1 FROM organize_log newer "
+                        "WHERE newer.source='guangya' AND newer.file_id=i.file_id AND newer.id>l.id) AS newer_log "
+                        "FROM organize_log_items i JOIN organize_log l ON l.id=i.log_id "
+                        "WHERE i.log_id IN (SELECT value FROM json_each(?))",
+                        (json.dumps(sorted(recycle_logs)),),
+                    ).fetchall()
+                    original_members = member_ids | {row['file_id'] for row in recycled_members}
+                    if (has_unresolved_delete_audits(list(original_members), conn=connection)
+                            or any(row['status'] != 'deleted' or row['newer_log'] or not row['original_name']
+                                   or (row['role'] == 'video') != (row['file_id'] == row['primary_file_id'])
+                                   or row['primary_file_id'] not in member_ids
+                                   or not row['original_parent_id']
+                                   or not (row['current_parent_id'] == row['original_parent_id']
+                                           == row['log_parent_id'] == row['log_current_parent_id'])
+                                   or row['current_name'] != row['original_name']
+                                   or not _has_duplicate_recycle_receipt(connection, row, original_members)
+                                   for row in recycled_members)):
+                        continue
                 timestamp = db.now()
                 stats = {
-                    'moved': len(files), 'failed': 0, 'need_confirm': 0,
+                    'total': len(files), 'moved': len(files) - recycled, 'skipped': recycled,
+                    'duplicate_recycled': recycled, 'failed': 0, 'need_confirm': 0,
                     'resolution': 'reorganized', 'organize_log_ids': sorted(log_ids),
                     'previous_confirmation': {
                         'status': confirmation['status'], 'error': confirmation['error'],

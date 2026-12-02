@@ -82,6 +82,42 @@ class ReorganizedDownloadReconciliationTests(IsolatedDatabaseTestCase):
         }])
         return log_id
 
+    def recycled_evidence(self, file_id: str, *, parent_id: str = 'release') -> tuple[int, int]:
+        name = f'{file_id}.mkv'
+        log_id = db.add_organize_log(
+            'guangya', f'/stage/release/{name}', '', file_id, 'deleted',
+            operation_type='delete', source_dir_id='stage', original_parent_id=parent_id,
+            original_name=name, current_parent_id=parent_id, current_name=name,
+        )
+        db.add_organize_log_items(log_id, [{
+            'file_id': file_id, 'role': 'video', 'status': 'deleted', 'size': 100, 'etag': 'hash',
+            'original_parent_id': parent_id, 'original_name': name,
+            'current_parent_id': parent_id, 'current_name': name,
+        }])
+        audit_id = db.add_organize_delete_audit(
+            organize_log_id=log_id, trigger='duplicate_cleanup', status='success',
+            file_id=file_id, file_name=name, parent_id=parent_id, size=100, gcid='hash',
+            replacement_file_id=f'kept-{file_id}', replacement_name=f'kept-{name}',
+            replacement_size=200, replacement_gcid='kept-hash', reason='同版本回收',
+        )
+        return log_id, audit_id
+
+    def set_mixed_card(self, *, clean_empty: bool = True) -> list[str]:
+        file_ids = [f'recycled-{index}' for index in range(4)]
+        self.payload['files'].append({'file_id': 'second', 'parent_id': 'stage', 'size': 100, 'etag': 'hash'})
+        self.payload['files'].extend({
+            'file_id': file_id, 'parent_id': 'release', 'name': f'{file_id}.mkv',
+            'size': 100, 'etag': 'HASH',
+        } for file_id in file_ids)
+        self.payload['rules'] = {'clean_empty': clean_empty}
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE organize_confirmations SET status='cancelled',payload_json=? WHERE token='card'",
+                (json.dumps(self.payload),),
+            )
+        self.evidence('second')
+        return file_ids
+
     def drain(self, cloud):
         lock = CrossProcessLock('guangya-organize', directory=self.test_db_path.parent)
         self.assertTrue(lock.acquire(blocking=False))
@@ -459,6 +495,92 @@ class ReorganizedDownloadReconciliationTests(IsolatedDatabaseTestCase):
         db.update_organize_log(self.log_id, operation_type='organize')
         organize_confirmations_repo.update_organize_confirmation('card', status='expired')
         self.assertEqual(organize_history.reconcile_reorganized_confirmations(['stage']), ['card'])
+
+    def test_cancelled_mixed_group_finishes_once_after_every_file_is_proven(self):
+        key = self.show_card()
+        file_ids = self.set_mixed_card()
+        for file_id in file_ids[:-1]:
+            self.recycled_evidence(file_id)
+        self.assertEqual(queue.discover_legacy_confirmation_cleanup(), 0)
+        self.assertEqual(queue.list_due_cleanup_intents(), [])
+        self.assertIsNone(organize_confirmations_repo.get_organize_confirmation_delivery('card'))
+        self.recycled_evidence(file_ids[-1])
+        self.assertEqual(organize_history.reconcile_reorganized_confirmations(['stage']), ['card'])
+        [job] = queue.list_due_cleanup_intents()
+        stats = json.loads(job['result_json'])
+        self.assertEqual({key: stats[key] for key in ('moved', 'skipped', 'duplicate_recycled')},
+                         {'moved': 2, 'skipped': 4, 'duplicate_recycled': 4})
+        self.assertEqual(len(stats['organize_log_ids']), 6)
+        self.assertEqual(stats['previous_confirmation']['status'], 'cancelled')
+        delivery = assert_present(organize_confirmations_repo.get_organize_confirmation_delivery('card'))
+        event = notifications.deserialize_notification_event(delivery['event_json'])
+        self.assertIn(('执行结果', '入库 2 个 · 同版本已回收 4 个'), event.fields)
+        self.assertTrue(confirmations._dispatch_due_confirmation_delivery('card'))
+        self.assertTrue(notifications.drain_telegram_notifications(limit=1, event_key=key))
+        delivered = get_notification(key)
+        cloud = _CloudTree()
+        self.drain(cloud)
+        request = assert_present(download_requests_repo.get_download_request(self.request_id))
+        self.assertEqual((request['organize_status'], request['gy_staging_cleanup_status']), ('completed', 'completed'))
+        self.assertEqual(organize_history.reconcile_reorganized_confirmations(['stage']), [])
+        self.drain(cloud)
+        self.assertEqual(cloud.deleted, ['stage'])
+        self.assertFalse(confirmations._dispatch_due_confirmation_delivery('card'))
+        self.assertEqual(get_notification(key), delivered)
+        self.editor.assert_called_once()
+        self.sender.assert_not_called()
+
+    def test_reorganized_duplicate_history_cannot_override_original_cleanup_disabled_policy(self):
+        for file_id in self.set_mixed_card(clean_empty=False):
+            self.recycled_evidence(file_id)
+        self.assertEqual(organize_history.reconcile_reorganized_confirmations(['stage']), ['card'])
+        [job] = queue.list_due_cleanup_intents()
+        self.assertEqual(json.loads(job['result_json'])['duplicate_recycled'], 4)
+        cloud = _CloudTree()
+        with patch.object(cloud, 'list_dir', wraps=cloud.list_dir) as list_dir:
+            self.drain(cloud)
+        list_dir.assert_not_called()
+        row = assert_present(download_requests_repo.get_download_request(self.request_id))
+        self.assertEqual((row['organize_status'], row['gy_staging_cleanup_status']), ('completed', 'retained'))
+        self.assertEqual(row['gy_staging_cleanup_error'], '仍有待确认事项')
+        self.assertEqual(cloud.deleted, [])
+
+    def test_mixed_group_cannot_close_on_unrelated_or_uncertain_recycle_evidence(self):
+        file_ids = self.set_mixed_card()
+        log_id, audit_id = self.recycled_evidence(file_ids[0])
+        for file_id in file_ids[1:]:
+            self.recycled_evidence(file_id)
+        for table, row_id, column, value in (
+            ('organize_log', log_id, 'source_dir_id', 'other-source'),
+            ('organize_log', log_id, 'original_parent_id', 'other-parent'),
+            ('organize_log', log_id, 'legacy_incomplete', 1),
+            ('organize_delete_audit', audit_id, 'trigger', 'manual'),
+            ('organize_delete_audit', audit_id, 'status', 'interrupted'),
+            ('organize_delete_audit', audit_id, 'organize_log_id', self.log_id),
+            ('organize_delete_audit', audit_id, 'parent_id', 'other-parent'),
+            ('organize_delete_audit', audit_id, 'size', 101),
+            ('organize_delete_audit', audit_id, 'gcid', 'wrong-hash'),
+            ('organize_delete_audit', audit_id, 'replacement_file_id', file_ids[1]),
+            ('organize_delete_audit', audit_id, 'replacement_gcid', ''),
+        ):
+            with self.subTest(column=column):
+                with db.get_conn() as conn:
+                    old = conn.execute(f'SELECT {column} FROM {table} WHERE id=?', (row_id,)).fetchone()[0]
+                    conn.execute(f'UPDATE {table} SET {column}=? WHERE id=?', (value, row_id))
+                try:
+                    self.assertEqual(organize_history.reconcile_reorganized_confirmations(['stage']), [])
+                finally:
+                    with db.get_conn() as conn:
+                        conn.execute(f'UPDATE {table} SET {column}=? WHERE id=?', (old, row_id))
+        audit = db.add_organize_delete_audit(
+            trigger='manual', file_id=f'kept-{file_ids[0]}', status='pending', reason='后续回收未结算',
+        )
+        self.assertEqual(organize_history.reconcile_reorganized_confirmations(['stage']), [])
+        db.update_organize_delete_audit(audit, status='blocked')
+        db.add_organize_log('guangya', '/stage/release/recycled-0.mkv', '', file_ids[0], 'failed', source_dir_id='stage')
+        self.assertEqual(organize_history.reconcile_reorganized_confirmations(['stage']), [])
+        self.assertEqual(queue.list_due_cleanup_intents(), [])
+        self.assertIsNone(organize_confirmations_repo.get_organize_confirmation_delivery('card'))
 
     def test_newer_failed_log_prevents_reusing_old_success_evidence(self):
         newer = self.evidence('video')

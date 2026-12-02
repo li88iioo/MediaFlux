@@ -57,6 +57,9 @@ def reconcile_with_client(client=None, *, rules: OrganizeRules | None = None, li
                     ))
                     continue
                 stats = json.loads(job['result_json'])
+                if stats.get('resolution') == 'reorganized':
+                    # 历史回收计数是已发生的事实，不能补发当次回收才拥有的清空授权。
+                    stats.pop('duplicate_recycled', None)
                 recycled = stats.get('duplicate_recycled', 0)
                 duplicate_cleanup = type(recycled) is int and recycled > 0
                 if row['gy_staging_cleanup_status'] == 'completed' or (

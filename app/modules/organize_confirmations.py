@@ -2488,6 +2488,11 @@ def enqueue_reorganized_confirmation_delivery(
         message_id = int(previous['message_id'])
         expected_revision = int(previous['revision'])
     stats = json.loads(confirmation['result_json'])
+    moved = safe_int(stats.get('moved'), 0, minimum=0)
+    recycled = safe_int(stats.get('duplicate_recycled'), 0, minimum=0)
+    result_label = f"{moved} 个文件已整理完成"
+    if recycled:
+        result_label = f"入库 {moved} 个 · 同版本已回收 {recycled} 个"
     event = NotificationEvent(
         "✅ Web 重新整理完成",
         fields=(
@@ -2496,7 +2501,7 @@ def enqueue_reorganized_confirmation_delivery(
                 "directory": confirmation['directory_path'], **payload,
             })),
             NOTIFICATION_SECTION_BREAK,
-            ("执行结果", f"{safe_int(stats.get('moved'), 0, minimum=0)} 个文件已整理完成"),
+            ("执行结果", result_label),
         ),
         footer="本确认已通过 Web 重新整理完成，无需再次选择候选。",
         layout="relaxed",
