@@ -1663,12 +1663,13 @@ def _probable_unknown_release_prefix(content: str, remainder: str) -> bool:
 # title_end 只限定作品名投影，完整原文仍用于发布组与技术标签识别。
 def _non_destructive_release_title_candidates(
     value: str, *, title_end: int | None = None,
-) -> tuple[list[str], dict[str, list[str]]]:
+) -> tuple[list[str], dict[str, list[str]], bool]:
     """从发布名生成保守的额外标题候选，并保留原始清洗结果。
 
     未知发布组不会直接写进全局正则；只有当前文件结构足够明确时，才把
     去掉首段方括号后的标题加入候选列表。括号中的媒介/修订/语言标签则
     作为结构化发布元数据记录，供诊断和后续学习使用。
+    第三个返回值表示标题来自明确的双语分类字段，而非普通降噪候选。
     """
     source = (value or "").strip()
     candidates: list[str] = []
@@ -1707,7 +1708,7 @@ def _non_destructive_release_title_candidates(
                 components["candidate_release_groups"].append(parts[0])
             return _unique_text((primary, parts[3])), {
                 key: _unique_text(values) for key, values in components.items()
-            }
+            }, True
 
     structured_position = _STRUCTURED_EPISODE_POSITION.search(source)
     compact_position = _parse_release_x_position(source)
@@ -1837,7 +1838,7 @@ def _non_destructive_release_title_candidates(
 
     return _unique_text(candidates), {
         key: _unique_text(values) for key, values in components.items()
-    }
+    }, False
 
 
 def _known_recognition_value(value: str, knowledge_type: str) -> bool:
@@ -2163,7 +2164,10 @@ def _folder_context(
             ),
         )
         raw_source = _remove_text_span(raw_source, implicit_folder_span)
-        release_candidates, _ = _non_destructive_release_title_candidates(raw_source)
+        release_candidates, _, classified_titles = _non_destructive_release_title_candidates(raw_source)
+        if classified_titles:
+            # 分类包目录与文件共用已拆出的主标题，避免把标签和英文别名拼成作品锚点。
+            return release_candidates[0], str(info.get("year") or (match.group(1) if match else "")), media_type, season
         raw_candidate, _ = _clean_release_stem(raw_source)
         raw_candidate = _strip_season_tokens(raw_candidate)
         raw_candidate = re.sub(r"\b\d{1,3}\s*[-~]\s*\d{1,3}\b", " ", raw_candidate)
@@ -2271,7 +2275,7 @@ def _parse_release_surface(
             episode_title_prefix = _remove_text_span(episode_title_prefix, implicit_season_span)
     if fractional_position is not None:
         title_source = strip_special_media_markers(title_source)
-    release_title_candidates, semantic_components = (
+    release_title_candidates, semantic_components, _ = (
         _non_destructive_release_title_candidates(
             candidate_source if episode_title_prefix else title_source,
             title_end=len(episode_title_prefix) if episode_title_prefix else None,
@@ -5204,7 +5208,7 @@ class TMDBScraper:
         ):
             title_source = _remove_text_span(title_source, implicit_season_span)
         cleaned, _ = _clean_release_stem(title_source)
-        release_candidates, _ = _non_destructive_release_title_candidates(
+        release_candidates, _, _ = _non_destructive_release_title_candidates(
             title_source
         )
         if release_candidates:
@@ -5411,14 +5415,13 @@ class TMDBScraper:
                 eligible.append((breakdown, raw))
 
         selected_pair: tuple[CandidateScoreBreakdown, dict] | None = None
+        competing_score: float | None = None
         if len(eligible) == 1:
             selected_pair = eligible[0]
         elif len(eligible) > 1:
             # 模糊相似标题（例如作品名后追加 ``Abridged``）不应阻断一个
-            # 与 TMDB 主标题、原始标题或官方别名完全一致的候选。这里仍然
-            # 失败关闭：只能有一个精确官方标题锚点，且它在现有评分上至少
-            # 达到低分强证明地板并显著领先第二候选。若两个候选复用同一
-            # 官方别名，则继续交给歧义门禁/人工确认，不能借年份强行挑选。
+            # 与 TMDB 主标题、原始标题或官方别名完全一致的候选。只有唯一
+            # 精确候选才能补证，候选间距在目标季年份已核实后比较。
             exact = [
                 item for item in eligible
                 if max(
@@ -5428,18 +5431,8 @@ class TMDBScraper:
                 ) >= 0.999
             ]
             if len(exact) == 1:
-                selected_score = float(exact[0][0].final_score)
-                runner_score = max(
-                    float(item[0].final_score)
-                    for item in eligible
-                    if item is not exact[0]
-                )
-                if (
-                    selected_score >= _VERIFIED_AUTOMATIC_IDENTITY_MIN_CONFIDENCE
-                    and selected_score - runner_score
-                    >= _VERIFIED_AUTOMATIC_IDENTITY_MIN_CANDIDATE_GAP
-                ):
-                    selected_pair = exact[0]
+                selected_pair = exact[0]
+                competing_score = max(item[0].final_score for item in eligible if item is not selected_pair)
         # 目标季年份不能替多个精确同名候选做消歧。
         if selected_pair is None:
             return False
@@ -5489,6 +5482,15 @@ class TMDBScraper:
         )
         if evidence is None:
             return False
+        if competing_score is not None:
+            verified_score = score_candidate(
+                context, {**selected, "_verified_target_season_year": evidence},
+            ).final_score
+            if (
+                verified_score < _VERIFIED_AUTOMATIC_IDENTITY_MIN_CONFIDENCE
+                or verified_score - competing_score < _VERIFIED_AUTOMATIC_IDENTITY_MIN_CANDIDATE_GAP
+            ):
+                return False
         selected["_verified_target_season_year"] = evidence
         return True
 

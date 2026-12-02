@@ -13,7 +13,7 @@ import unittest
 from datetime import date, timedelta
 from unittest.mock import Mock, patch
 
-from tests.support import release_parse_fields, ReleaseParseFields
+from tests.support import isolated_test_database, release_parse_fields, ReleaseParseFields
 
 
 def _parse_fields(parser, filename: str, parent_path: str = "") -> ReleaseParseFields:
@@ -5053,6 +5053,67 @@ class DeterministicPipelineTests(RecognitionContractMixin, unittest.TestCase):
         assert isinstance(evidence, dict)
         self.assertEqual(evidence["expected_year"], "2024")
         self.assertEqual((evidence["target_season"], evidence["target_episode"]), (3, 2))
+
+    def test_classified_bilingual_season_pack_uses_verified_season_year(self):
+        scraper_module = self.recognition_module()
+        release = "[GM-Team][国漫][诛仙 第4季][Jade Dynasty Ⅳ][2026]"
+        package = f"{release}[12-17][HEVC][GB][4K]"
+        parent = f"MF-730-{package}/{package}"
+        exact = {
+            "id": 206484, "name": "诛仙", "original_name": "诛仙",
+            "first_air_date": "2022-08-02", "genre_ids": [16, 10759],
+        }
+        compilation = {
+            "id": 293875, "name": "诛仙合集篇", "original_name": "诛仙合集篇",
+            "first_air_date": "2025-07-01", "genre_ids": [16],
+        }
+        unrelated = {"id": 312225, "name": "金玉王朝", "original_name": "Jade Dynasty", "genre_ids": [18]}
+        bad_entry = {"id": 304762, "name": "诛仙狗屁第一季", "genre_ids": []}
+
+        class SeasonPackClient(_DeterministicClient):
+            def search(self, title, year, media_type):
+                self.search_calls.append((title, year, media_type))
+                if not year and media_type == "tv" and title == "诛仙":
+                    return [exact, compilation, bad_entry]
+                if not year and media_type == "tv" and title in ("Jade Dynasty", "Jade Dynasty Ⅳ"):
+                    return [unrelated, bad_entry]
+                return []
+
+        first_season = {"season_number": 1, "episode_count": 26, "air_date": "2022-08-02"}
+        fourth_season = {"season_number": 4, "episode_count": 26, "air_date": "2026-08-21"}
+        for season in (
+            fourth_season, None, {**fourth_season, "episode_count": 11},
+            {**fourth_season, "air_date": "2025-08-21"},
+        ):
+            with self.subTest(season=season), isolated_test_database():
+                client = SeasonPackClient([], {
+                    "206484": {
+                        **exact,
+                        "alternative_titles": {"results": [{"title": "Jade Dynasty"}]},
+                        "seasons": [first_season, season] if season else [first_season],
+                    },
+                    "293875": {**compilation, "seasons": [{"season_number": 1, "episode_count": 13}]},
+                })
+                tmdb = scraper_module.TMDBScraper(client=cast(TMDBClient, client))
+                self.addCleanup(tmdb.close)
+                tmdb.match_mode = "strict"
+                # 离线验证自动整理使用的正常入口，不让辅助模型替换失败结果。
+                with patch.object(tmdb, "_run_assisted_fallbacks", side_effect=lambda result, **_: result):
+                    for episode in range(12, 18) if season == fourth_season else (12,):
+                        result = tmdb.match(f"{release}[{episode}][HEVC][GB][4K].mp4", parent)
+                        if season == fourth_season:
+                            self.assertEqual((result.status, result.tmdb_id, result.year), ("matched", "206484", "2022"))
+                            self.assertEqual((result.effective_season, result.effective_episode), (4, episode))
+                            evidence = result.metadata["target_season_year_evidence"]
+                            self.assertEqual(evidence["season_air_date"], "2026-08-21")
+                            self.assertEqual((evidence["target_season"], evidence["target_episode"]), (4, episode))
+                        else:
+                            self.assertEqual(result.status, "low_confidence")
+                            self.assertTrue(result.need_confirm)
+                            self.assertNotIn("target_season_year_evidence", result.metadata)
+                            self.assertIsNone(scraper_module.verified_automatic_identity_proof(result))
+                self.assertIn(("诛仙", "2026", "tv"), client.search_calls)
+                self.assertIn(("诛仙", "", "tv"), client.search_calls)
 
     def test_merged_tmdb_season_uses_formal_segment_year_evidence(self):
         scraper_module = self.recognition_module()
