@@ -107,3 +107,29 @@ def test_http_timeout_uses_the_tighter_deadline():
         reader.get("/tv/100", deadline_at=time.monotonic() + 2)
     assert 0 < http.get.call_args.kwargs["timeout"] <= 2
     assert http.get.call_args.kwargs["allow_redirects"] is False
+
+
+def test_expired_reader_deadline_uses_local_budget_error_inside_and_outside_scope():
+    reader, http = client()
+    expired = time.monotonic() - 1
+    with pytest.raises(TMDBReadBudgetExceeded, match="deadline"):
+        reader.get("/tv/100", deadline_at=expired)
+    with bounded_tmdb_reads(deadline_at=time.monotonic() + 30, max_requests=5) as budget:
+        with pytest.raises(TMDBReadBudgetExceeded, match="deadline"):
+            reader.get("/tv/100", deadline_at=expired)
+        assert budget.requests == 0 and budget.exhausted == "deadline"
+    http.get.assert_not_called()
+
+
+@pytest.mark.parametrize("upstream_timeout", [False, True])
+def test_deadline_elapsed_in_flight_is_local_budget_exhaustion(monkeypatch, upstream_timeout):
+    reader, http = client()
+    clock = iter([1000.0, 1001.0])
+    monkeypatch.setattr("app.clients.tmdb.time.monotonic", lambda: next(clock))
+    if upstream_timeout:
+        http.get.side_effect = requests.Timeout("timed out at local deadline")
+    with bounded_tmdb_reads(deadline_at=1001.0, max_requests=5) as budget:
+        with pytest.raises(TMDBReadBudgetExceeded, match="deadline"):
+            reader.get("/tv/100")
+        assert budget.requests == 1 and budget.exhausted == "deadline"
+    http.get.assert_called_once()

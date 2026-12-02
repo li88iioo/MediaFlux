@@ -168,10 +168,11 @@ def review_long_case(payload: dict, *, checkpoint: dict | None = None, discovery
                                                discovered=discovered, scraper=discovery_scraper)
     except ValueError as exc:
         code = str(getattr(exc, "code", "") or str(exc))
-        if code in {"candidate_not_revalidated", "episode_boundary_unverified", "tmdb_unavailable", "research_timeout", "review_read_budget"}:
+        if code in {"tmdb_unavailable", "research_timeout"}:
             return RecognitionReviewDecision(status="abstained", reason_code=code,
                                              summary="整组证据刷新暂未完成，保留分块进度等待服务恢复",
-                                             continuation=previous_state, retryable=True, retry_after_seconds=60)
+                                             continuation=previous_state, retryable=True,
+                                             retry_after_seconds=max(60, getattr(exc, "retry_after_seconds", 0)))
         return reject(code)
     return replace(
         decision, confidence=state["confidence"], entry_mode="episode_research" if receipt else "case_chunked",
@@ -182,10 +183,38 @@ def review_long_case(payload: dict, *, checkpoint: dict | None = None, discovery
     )
 
 
+def _refresh_standard_chunk(scraper, payload: dict, candidate_index: int, *, refresh: bool,
+                            fresh_seasons: set[int], budget) -> list[dict]:
+    from app.modules.episode_research import EpisodeResearchError
+    from app.modules.recognition_review_evidence import revalidate_standard_chunk
+
+    checked_before = fresh_seasons.copy()
+    try:
+        rows = revalidate_standard_chunk(scraper, payload, candidate_index, refresh=refresh,
+                                         fresh_seasons=fresh_seasons)
+    except ValueError as exc:
+        if budget.exhausted:
+            raise EpisodeResearchError("research_timeout" if budget.exhausted == "deadline" else "tmdb_request_budget") from exc
+        tmdb_id = payload["candidates"][candidate_index]["tmdb_id"]
+        reason = str(exc)
+        retry_after = 0
+        if reason == "candidate_not_revalidated":
+            retry_after = scraper.metadata_retry_after_seconds(tmdb_id, "tv")
+        elif reason == "episode_boundary_unverified":
+            retry_after = max((scraper.metadata_retry_after_seconds(tmdb_id, "tv", season)
+                               for season in fresh_seasons - checked_before), default=0)
+        if retry_after:
+            raise EpisodeResearchError("tmdb_unavailable", retry_after_seconds=retry_after) from exc
+        raise EpisodeResearchError(reason) from exc
+    if budget.exhausted:
+        raise EpisodeResearchError("research_timeout" if budget.exhausted == "deadline" else "tmdb_request_budget")
+    return rows
+
+
 def _revalidate_complete_standard_case(payload: dict, rows: list[dict], *, candidate_index: int,
                                        discovered: list[dict], scraper=None) -> None:
     from app.clients.tmdb import bounded_tmdb_reads
-    from app.modules.recognition_review_evidence import revalidate_standard_chunk
+    from app.modules.episode_research import MAX_CATALOG_REQUESTS
     from app.modules.scraper import TMDBScraper
 
     current = {**payload, "candidates": discovered} if discovered else payload
@@ -196,15 +225,14 @@ def _revalidate_complete_standard_case(payload: dict, rows: list[dict], *, candi
     fresh_seasons: set[int] = set()
     actual = []
     try:
-        with bounded_tmdb_reads(deadline_at=time.monotonic() + 90, max_requests=64) as budget:
+        with bounded_tmdb_reads(deadline_at=time.monotonic() + 90, max_requests=MAX_CATALOG_REQUESTS) as budget:
             for start in range(0, len(current["files"]), MAX_REVIEW_FILES):
                 if not feature_gate.recognition_review_enabled():
                     raise CaseValidationError("disabled_before_confirmation")
                 window = {**current, "files": current["files"][start:start + MAX_REVIEW_FILES]}
-                actual.extend(mapping_rows(revalidate_standard_chunk(scraper, window, candidate_index,
-                                                                     refresh=start == 0, fresh_seasons=fresh_seasons), offset=start))
-            if budget.exhausted:
-                raise CaseValidationError("review_read_budget")
+                actual.extend(mapping_rows(_refresh_standard_chunk(
+                    scraper, window, candidate_index, refresh=start == 0, fresh_seasons=fresh_seasons, budget=budget,
+                ), offset=start))
     finally:
         if owned:
             scraper.close()
@@ -283,9 +311,8 @@ def revalidate_chunked_receipt(payload: dict, receipt: dict, *, expected_candida
                                explicit_approval=False, reader_factory=None, deadline_at: float) -> dict:
     """组合回执不授写权；每个子证明重验成功且整组无冲突后才返回全组映射。"""
     from app.clients.tmdb import bounded_tmdb_reads
-    from app.modules.episode_research import POLICY_VERSION, EpisodeEvidenceReader, EpisodeResearchError
+    from app.modules.episode_research import MAX_CATALOG_REQUESTS, POLICY_VERSION, EpisodeEvidenceReader, EpisodeResearchError
     from app.modules.episode_research_service import revalidate_episode_research_receipt
-    from app.modules.recognition_review_evidence import revalidate_standard_chunk
     from app.modules.scraper import TMDBScraper
 
     index, files, parts = _check_chunked_receipt(payload, receipt, expected_candidate_index)
@@ -303,7 +330,7 @@ def revalidate_chunked_receipt(payload: dict, receipt: dict, *, expected_candida
             raise
         return reader
     try:
-        with bounded_tmdb_reads(deadline_at=deadline_at, max_requests=64):
+        with bounded_tmdb_reads(deadline_at=deadline_at, max_requests=MAX_CATALOG_REQUESTS) as budget:
             for ordinal, part in enumerate(parts):
                 start, end = ordinal * MAX_REVIEW_FILES, min(len(files), (ordinal + 1) * MAX_REVIEW_FILES)
                 window = {**payload, "files": files[start:end]}
@@ -317,10 +344,9 @@ def revalidate_chunked_receipt(payload: dict, receipt: dict, *, expected_candida
                 else:
                     first = scraper is None
                     scraper = scraper or TMDBScraper()
-                    try:
-                        current = revalidate_standard_chunk(scraper, window, index, refresh=first, fresh_seasons=fresh_seasons)
-                    except ValueError as exc:
-                        raise EpisodeResearchError(str(exc)) from exc
+                    current = _refresh_standard_chunk(
+                        scraper, window, index, refresh=first, fresh_seasons=fresh_seasons, budget=budget,
+                    )
                 if part["mapping_digest"] != digest(mapping_rows(current)):
                     raise EpisodeResearchError("research_mapping_changed")
                 mappings.extend({**row, "file_index": row["file_index"] + start,

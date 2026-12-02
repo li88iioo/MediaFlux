@@ -51,7 +51,7 @@ def _reader_with_deadline(case: dict, factory, deadline_at: float):
     try:
         reader.limit_deadline(deadline_at)
         if isinstance(reader, _EVIDENCE_READER_TYPE):
-            reader.allow_catalog_expansion(64)
+            reader.allow_catalog_expansion()
     except Exception:
         reader.close()
         raise

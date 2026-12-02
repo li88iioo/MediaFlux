@@ -4,7 +4,10 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock, patch
+
+from requests import Response
 
 from app import database as db
 from app.agent.kernel.model import ModelEvent, ModelEventType
@@ -16,6 +19,7 @@ from app.discovery.models import (
     ProviderRateLimited,
     ProviderTimeout,
 )
+from app.discovery.providers.base import response_json
 from app.modules import agent_recognition_review as review
 from app.modules.recognition_review_evidence import (
     project_tmdb_season,
@@ -215,6 +219,68 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
         self.assertFalse(result.retryable)
         self.assertEqual(scraper.recognition_review_identity_cache, {})
 
+    def test_year_proof_is_not_reused_for_ambiguous_undated_sibling(self):
+        scraper, client = self._scraper()
+        first = _review_payload()
+        first.update(_confirmation_batch="same-name", directory="/动漫/测试动画 (2026)")
+        first["candidates"].append({**first["candidates"][0], "tmdb_id": "101", "year": "2010"})
+        second = deepcopy(first)
+        second["directory"] = "/动漫/测试动画"
+        second["files"][0]["file_id"] = "different-file"
+        recent = client.detail.return_value
+        former = {**recent, "id": 101, "first_air_date": "2010-01-03"}
+        client.detail.side_effect = client.detail_with_alternative_titles.side_effect = (
+            lambda tmdb_id, _media_type: recent if tmdb_id == "100" else former
+        )
+        first_model = _model()
+        first_model.rounds.insert(2, _tool_round("competitor", "recognition.inspect_candidate", {"candidate_index": 1}))
+        self.assertTrue(self._run(first, scraper, first_model).approved)
+        self.assertEqual(len(scraper.recognition_review_identity_cache), 1)
+
+        second_model = _model(decision="abstain")
+        result = self._run(second, scraper, second_model)
+        self.assertFalse(result.approved)
+        self.assertGreater(len(second_model.requests), 0)
+
+    def test_same_cache_key_rechecks_competitor_before_reusing_identity(self):
+        for changed in ("matching_title", "aliases_unavailable"):
+            with self.subTest(changed=changed):
+                scraper, client = self._scraper()
+                first = _review_payload()
+                first["_confirmation_batch"] = "same-key"
+                first["candidates"].append({**first["candidates"][0], "tmdb_id": "101"})
+                second = deepcopy(first)
+                second["files"][0]["file_id"] = "different-file"
+                recent = client.detail.return_value
+                other = {**recent, "id": 101, "name": "另一部动画", "original_name": "Another Show"}
+
+                def detail(tmdb_id, _media_type):
+                    return recent if tmdb_id == "100" else other
+
+                client.detail.side_effect = client.detail_with_alternative_titles.side_effect = detail
+                first_model = _model()
+                first_model.rounds.insert(2, _tool_round("competitor", "recognition.inspect_candidate", {"candidate_index": 1}))
+                self.assertTrue(self._run(first, scraper, first_model).approved)
+                key, _ = review._identity_reuse_key(second, cast(review.ProviderSettings, self.settings))
+                self.assertIn(key, scraper.recognition_review_identity_cache)
+
+                def alias_detail(tmdb_id, media_type):
+                    if tmdb_id == "101" and changed == "aliases_unavailable":
+                        raise ProviderRateLimited("temporary", retry_after=180)
+                    return detail(tmdb_id, media_type)
+
+                if changed == "matching_title":
+                    other.update(name=recent["name"], original_name=recent["original_name"])
+                self.assertEqual(scraper.get_detail("101", "tv", force_refresh=True)["id"], 101)
+                client.detail_with_alternative_titles.side_effect = alias_detail
+                next_model = _model(decision="abstain", reason_code="ambiguous_identity")
+                next_model.rounds.insert(2, _tool_round("competitor", "recognition.inspect_candidate", {"candidate_index": 1}))
+                result = self._run(second, scraper, next_model)
+                self.assertFalse(result.approved)
+                self.assertEqual(result.reason_code, "ambiguous_identity")
+                self.assertGreater(len(next_model.requests), 0)
+                self.assertNotIn(key, scraper.recognition_review_identity_cache)
+
     def test_verified_identity_crosses_box_and_bare_episode_names_but_positions_are_fresh(self):
         scraper, _ = self._scraper()
         payload = _review_payload()
@@ -255,6 +321,27 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
                 self.assertLessEqual(outcome.retry_after_seconds, retry_delay)
                 self.assertEqual(outcome.resolution["identity"], "verified")
                 self.assertEqual(outcome.resolution["position"], "unavailable" if retryable else "unresolved")
+
+    def test_real_http_404_allows_season_research_without_breaking_next_case(self):
+        scraper, client = self._scraper()
+        missing = Response()
+        missing.status_code = 404
+
+        def read_season(_tmdb_id, season):
+            return response_json(missing) if season in (1, 2, 3) else _season(season)
+
+        client.tv_season_detail.side_effect = read_season
+        payload = _review_payload()
+        payload["evidence_requirements"] = ["episode_position"]
+        result = self._run(payload, scraper)
+        self.assertEqual(result.reason_code, "episode_boundary_unverified")
+        self.assertFalse(result.retryable)
+        with patch("app.modules.episode_research_service.episode_research_enabled", return_value=True):
+            self.assertTrue(review._should_research_episodes(payload, result))
+        for season in (1, 2, 3):
+            self.assertEqual(scraper.get_tv_season_detail("100", season), {})
+            self.assertEqual(scraper.metadata_retry_after_seconds("100", "tv", season), 0)
+        self.assertEqual(scraper.get_tv_season_detail("100", 4)["season_number"], 4)
 
     def test_sensitive_source_ancestor_and_episode_title_never_reach_model(self):
         secret = "sk-abcdefghijklmnop123456"

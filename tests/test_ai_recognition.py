@@ -520,27 +520,31 @@ class TMDBPositionValidationTests(unittest.TestCase):
 
 
 class ScraperCacheBoundsTests(unittest.TestCase):
-    def test_recognition_detail_cache_is_bounded_lru(self):
+    def test_tmdb_detail_cache_is_bounded_lru(self):
         from app.modules.scraper import (
             TMDBScraper,
-            _RECOGNITION_DETAIL_CACHE_LIMIT,
+            _TMDB_DETAIL_CACHE_LIMIT,
         )
 
-        scraper = TMDBScraper(client=cast(TMDBClient, _TMDBClient()))
-        for index in range(_RECOGNITION_DETAIL_CACHE_LIMIT + 5):
+        class EchoDetailClient(_TMDBClient):
+            def detail(self, tmdb_id, media_type):
+                self.detail_calls.append((tmdb_id, media_type))
+                return {**self.detail_payload, "id": int(tmdb_id)}
+
+        client = EchoDetailClient()
+        scraper = TMDBScraper(client=cast(TMDBClient, client))
+        for index in range(1, _TMDB_DETAIL_CACHE_LIMIT + 1):
             scraper._enrich_candidate_for_scoring(
                 {"id": str(index), "media_type": "movie"}, "movie"
             )
-
-        self.assertEqual(
-            len(scraper._recognition_detail_cache),
-            _RECOGNITION_DETAIL_CACHE_LIMIT,
-        )
-        self.assertNotIn(("movie", "0"), scraper._recognition_detail_cache)
-        self.assertIn(
-            ("movie", str(_RECOGNITION_DETAIL_CACHE_LIMIT + 4)),
-            scraper._recognition_detail_cache,
-        )
+        # 普通详情应命中别名补全，且该读取参与同一个 LRU。
+        self.assertEqual(scraper.get_detail("1", "movie")["id"], 1)
+        self.assertEqual(len(client.detail_calls), _TMDB_DETAIL_CACHE_LIMIT)
+        scraper.get_detail(str(_TMDB_DETAIL_CACHE_LIMIT + 1), "movie")
+        scraper.get_detail("1", "movie")
+        self.assertEqual(len(client.detail_calls), _TMDB_DETAIL_CACHE_LIMIT + 1)
+        scraper.get_detail("2", "movie")
+        self.assertEqual(client.detail_calls[-2:], [(str(_TMDB_DETAIL_CACHE_LIMIT + 1), "movie"), ("2", "movie")])
 
     def test_ai_failure_caches_prune_expired_and_evict_oldest(self):
         import time

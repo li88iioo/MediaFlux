@@ -11,7 +11,7 @@ from collections import defaultdict
 from datetime import date
 from typing import Any
 
-from app.clients.tmdb import TMDBClient
+from app.clients.tmdb import TMDBClient, TMDBReadBudgetExceeded
 from app.discovery.models import (
     ProviderAuthenticationError,
     ProviderInvalidResponse,
@@ -20,6 +20,7 @@ from app.discovery.models import (
     ProviderTimeout,
     ProviderUnavailable,
 )
+from app.discovery.providers.base import provider_http_status
 from app.modules.recognition.extractors.guessit_adapter import _guessit_info
 from app.modules.scraper import extract_recognition_context, parse_release_position
 from app.sensitive_data import contains_sensitive_credential
@@ -29,6 +30,8 @@ MAX_FILES = 80
 MAX_CANDIDATES = 3
 MAX_GROUPS = 6
 MAX_GROUP_EPISODES = 1500
+MAX_CATALOG_REQUESTS = 64
+MAX_WEB_EVIDENCE = 4
 _GROUP_ID = re.compile(r"[a-fA-F0-9]{24}\Z")
 _NUMERIC_ID = re.compile(r"[0-9]{1,12}\Z")
 
@@ -333,10 +336,10 @@ class EpisodeEvidenceReader:
         self._deadline = min(self._deadline, float(deadline_at))
         self._check()
 
-    def allow_catalog_expansion(self, maximum: int = 64) -> None:
+    def allow_catalog_expansion(self, maximum: int = MAX_CATALOG_REQUESTS) -> None:
         """默认16次的宿主案例可按真实季目录扩展；显式小预算仍严格执行。"""
         if self._default_request_budget:
-            self._catalog_request_ceiling = _integer(maximum, minimum=16, maximum=64)
+            self._catalog_request_ceiling = _integer(maximum, minimum=16, maximum=MAX_CATALOG_REQUESTS)
         self._check()
 
     def use_response_snapshot(self, snapshot: dict[str, dict]) -> None:
@@ -362,6 +365,8 @@ class EpisodeEvidenceReader:
         self._requests += 1
         try:
             data = self.client.get(path, deadline_at=self._deadline, retries=0)
+        except TMDBReadBudgetExceeded as exc:
+            raise EpisodeResearchError("research_timeout" if str(exc) == "deadline" else "tmdb_request_budget") from exc
         except ProviderNotConfigured as exc:
             raise EpisodeResearchError("tmdb_not_configured", "TMDB 证据服务尚未配置") from exc
         except ProviderAuthenticationError as exc:
@@ -369,8 +374,9 @@ class EpisodeEvidenceReader:
         except ProviderInvalidResponse as exc:
             raise EpisodeResearchError("tmdb_invalid_response", "TMDB 证据响应无效") from exc
         except (ProviderTimeout, ProviderRateLimited, ProviderUnavailable) as exc:
-            upstream_status = getattr(getattr(exc.__cause__, "response", None), "status_code", None)
-            if type(upstream_status) is int and 400 <= upstream_status < 500 and upstream_status != 429:
+            upstream_status = provider_http_status(exc)
+            if (not isinstance(exc, ProviderRateLimited) and isinstance(exc, ProviderUnavailable)
+                    and upstream_status is not None and 400 <= upstream_status < 500 and upstream_status != 429):
                 raise EpisodeResearchError("tmdb_evidence_missing", "TMDB 暂无所需证据条目") from exc
             raise EpisodeResearchError("tmdb_unavailable", "TMDB 证据读取暂不可用",
                                        retry_after_seconds=getattr(exc, "retry_after", 0)) from exc
@@ -388,7 +394,7 @@ class EpisodeEvidenceReader:
             raise EpisodeResearchError("tmdb_invalid_response") from exc
         self._responses[path] = copy.deepcopy(data)
         if self._response_snapshot is not None:
-            if path not in self._response_snapshot and len(self._response_snapshot) >= 64:
+            if path not in self._response_snapshot and len(self._response_snapshot) >= MAX_CATALOG_REQUESTS:
                 raise EpisodeResearchError("tmdb_request_budget")
             self._response_snapshot[path] = copy.deepcopy(data)
         return data
@@ -624,7 +630,7 @@ class EpisodeEvidenceReader:
                 raise EpisodeResearchError("target_episode_identity_changed")
         evidence = [{"provider": "tmdb", "url": "https://api.themoviedb.org/3"+path, "sha256": _digest(value)}
                     for path, value in sorted(self._responses.items())]
-        for row in list(web_evidence)[:4]:
+        for row in list(web_evidence)[:MAX_WEB_EVIDENCE]:
             if (isinstance(row, dict) and isinstance(row.get("url"), str) and row["url"].startswith("https://")
                     and isinstance(row.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
                     and not contains_sensitive_credential(row["url"])):

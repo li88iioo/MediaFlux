@@ -16,6 +16,7 @@ from unittest.mock import patch
 from app.agent.kernel.model import ModelEvent, ModelEventType, ModelToolCall
 from app.modules.web_evidence import _result as make_result
 from app.modules import agent_episode_research as runner
+from app.modules.episode_research import MAX_CATALOG_REQUESTS, MAX_WEB_EVIDENCE
 
 
 class FakeError(ValueError):
@@ -132,6 +133,7 @@ class EpisodeResearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.reader = FakeReader()
         self.contract = SimpleNamespace(
             POLICY_VERSION=2,
+            MAX_CATALOG_REQUESTS=MAX_CATALOG_REQUESTS, MAX_WEB_EVIDENCE=MAX_WEB_EVIDENCE,
             normalize_case=lambda value: copy.deepcopy(value), EpisodeResearchError=FakeError,
             EpisodeEvidenceReader=unittest.mock.Mock(side_effect=AssertionError("real reader forbidden")),
         )
@@ -745,7 +747,14 @@ class EpisodeResearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         from tests.test_episode_research_validation import GROUP_ID
 
         value, client = named_fixture((11, 13))
+        for season in range(2, 18):
+            client.data["/tv/100"]["seasons"].append({"season_number": season, "episode_count": 1})
+            client.data[f"/tv/100/season/{season}"] = {
+                "season_number": season, "episodes": [{"id": 100000 + season, "season_number": season,
+                    "episode_number": 1, "name": f"Distinct season {season}", "air_date": "2018-01-01"}],
+            }
         reader = core.EpisodeEvidenceReader(core.normalize_case(value), client=client)
+        reader.allow_catalog_expansion()
         events = [
             call("inspect_case", {}), call("inspect_candidate", {"candidate_index": 0}),
             call("list_groups", {"candidate_index": 0}),
@@ -757,6 +766,7 @@ class EpisodeResearchRunnerTests(unittest.IsolatedAsyncioTestCase):
             result = await self.run_case(model, payload=value, reader=reader)
         self.assertEqual(result["status"], "verified", result)
         self.assertEqual(result["proposal"]["proof_kind"], "episode_titles")
+        self.assertEqual(len(result["proposal"]["evidence"]), 21)
         self.assertEqual([row["episode_id"] for row in result["proposal"]["mappings"]], [1011, 1013])
         messages = " ".join(m.content for r in model.requests for m in r.messages)
         self.assertIn("The Hidden Door", messages)

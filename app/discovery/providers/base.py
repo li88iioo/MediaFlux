@@ -1,7 +1,10 @@
 """媒体探索 Provider 公共契约与 HTTP 错误映射。"""
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import requests
@@ -20,6 +23,27 @@ TimeoutValue = float | tuple[float, float]
 DEFAULT_TIMEOUT: tuple[float, float] = (5.0, 15.0)
 
 
+def provider_http_status(error: Exception) -> int | None:
+    """读取由 response_json 保留的原上游状态。"""
+    cause = error.__cause__
+    if isinstance(cause, requests.HTTPError) and cause.response is not None:
+        return cause.response.status_code
+    return None
+
+
+def _retry_after_seconds(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(0, math.ceil((retry_at - datetime.now(timezone.utc)).total_seconds()))
+
+
 def response_json(response: Any, *, expected_type: type = dict) -> Any:
     """校验 HTTP 状态与 JSON 顶层类型，并转换为结构化错误。"""
     try:
@@ -28,14 +52,13 @@ def response_json(response: Any, *, expected_type: type = dict) -> Any:
         status = getattr(getattr(exc, "response", None), "status_code", 0) or 0
         if status in (401, 403):
             raise ProviderAuthenticationError("上游认证失败") from exc
-        if status == 429:
+        retry_after = 0
+        if status in (429, 503):
             headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
-            try:
-                retry_after = int(headers.get("Retry-After", 0) or 0)
-            except (TypeError, ValueError):
-                retry_after = 0
+            retry_after = _retry_after_seconds(str(headers.get("Retry-After") or "0"))
+        if status == 429:
             raise ProviderRateLimited("上游请求受限", retry_after=retry_after) from exc
-        raise ProviderUnavailable("上游服务不可用") from exc
+        raise ProviderUnavailable("上游服务不可用", retry_after=retry_after) from exc
     try:
         payload = response.json()
     except (TypeError, ValueError) as exc:

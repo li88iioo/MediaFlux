@@ -45,11 +45,11 @@ class TMDBReadBudget:
         self.cancellation = None
         self._lock = threading.Lock()
 
-    def reserve(self) -> None:
+    def reserve(self, *, now: float, deadline_at: float) -> None:
         if self.cancellation is not None:
             self.cancellation.raise_if_cancelled()
         with self._lock:
-            if time.monotonic() >= self.deadline_at:
+            if now >= deadline_at:
                 self.exhausted = "deadline"
             elif self.requests >= self.max_requests:
                 self.exhausted = "requests"
@@ -218,31 +218,40 @@ class TMDBClient:
         if budget is not None:
             deadline_at = min(deadline_at, budget.deadline_at) if deadline_at is not None else budget.deadline_at
             attempts = 1  # 重试由持久队列负责，读作用域不叠加客户端隐式重试。
+
+        def remaining_time(*, new_request: bool = False) -> float:
+            if deadline_at is None:
+                return float("inf")
+            now = time.monotonic()
+            remaining = deadline_at - now
+            if budget is not None and (new_request or remaining <= 0):
+                budget.reserve(now=now, deadline_at=deadline_at)
+            if remaining <= 0:
+                raise TMDBReadBudgetExceeded("deadline")
+            return remaining
+
         last_error: Exception | None = None
         for attempt in range(attempts):
-            if budget is not None:
-                budget.reserve()
             try:
                 request_timeout: TimeoutValue = self.timeout
                 if deadline_at is not None:
-                    remaining = float(deadline_at) - time.monotonic()
-                    if remaining <= 0:
-                        raise ProviderUnavailable("全库巡检截止时间已到")
                     configured = (
                         max(self.timeout)
                         if isinstance(self.timeout, tuple)
                         else float(self.timeout)
                     )
-                    request_timeout = min(configured, remaining)
+                    request_timeout = min(configured, remaining_time(new_request=True))
                 response = self.session.get(
                     f"{self.base_url}{clean_path}", params=query, timeout=request_timeout,
                     allow_redirects=False,
                 )
+                remaining_time()
                 status = int(getattr(response, "status_code", 0) or 0)
                 if 300 <= status < 400:
                     raise ProviderInvalidResponse("TMDB 重定向被拒绝")
                 return response_json(response, expected_type=dict)
             except (requests.Timeout, requests.ConnectionError) as exc:
+                remaining_time()
                 last_error = exc
                 if attempt + 1 < attempts:
                     continue

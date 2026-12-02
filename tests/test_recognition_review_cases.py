@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from app import database as db
+from app.clients.tmdb import TMDBReadBudgetExceeded, current_tmdb_read_budget
+from app.discovery.models import ProviderRateLimited
 from app.modules import agent_recognition_review as review
 from app.modules import episode_research_service as service
 from app.modules import organize_confirmation_batches as batches
@@ -76,6 +79,43 @@ class LongRecognitionCaseTests(IsolatedDatabaseTestCase):
             result = review_long_case(payload, checkpoint=first.continuation, discovery_scraper=self.scraper)
             self.assertFalse(result.approved)
             self.assertEqual(result.reason_code, reason)
+
+    def test_final_refresh_retries_only_temporary_failure_and_keeps_provider_delay(self):
+        payload = _long_payload()
+        first = review_long_case(payload, discovery_scraper=self.scraper)
+        original = self.scraper.get_tv_season_detail
+        for failure, expected in (
+            ("missing_episode", ("episode_boundary_unverified", False, 0)),
+            ("rate_limited", ("tmdb_unavailable", True, 180)),
+            ("deadline", ("research_timeout", True, 60)),
+            ("requests", ("tmdb_request_budget", False, 0)),
+        ):
+            with self.subTest(failure=failure):
+                def read(tmdb_id, season, *, force_refresh=False):
+                    budget = current_tmdb_read_budget()
+                    assert budget is not None
+                    if not force_refresh and budget.max_requests < 64:
+                        return original(tmdb_id, season)
+                    if failure == "missing_episode":
+                        return _season(season, range(1, 81))
+                    if failure == "rate_limited":
+                        error = ProviderRateLimited("temporary", retry_after=180)
+                        self.scraper._remember_tmdb_failure(
+                            self.scraper._season_detail_failure_cache, (tmdb_id, season), "temporary", error=error,
+                        )
+                    else:
+                        if failure == "requests":
+                            budget.requests = budget.max_requests
+                        now = budget.deadline_at if failure == "deadline" else time.monotonic()
+                        with self.assertRaises(TMDBReadBudgetExceeded):
+                            budget.reserve(now=now, deadline_at=budget.deadline_at)
+                    return {}
+
+                with patch.object(self.scraper, "get_tv_season_detail", side_effect=read):
+                    result = review_long_case(payload, checkpoint=first.continuation, discovery_scraper=self.scraper)
+                self.assertEqual((result.reason_code, result.retryable, result.retry_after_seconds), expected)
+                if result.retryable:
+                    self.assertEqual(result.continuation["next_index"], 80)
 
     def test_more_than_ten_windows_survive_daily_budget_wait_without_restarting(self):
         payload = _long_payload(801)

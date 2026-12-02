@@ -497,7 +497,8 @@ def _verified_proposal(proposal, case, selection):
     """只检查validate返回契约，不替代reader对唯一顺序/稳定ID的权威核验。"""
     index, group_id = selection
     candidate = next(row for row in case["candidates"] if row["index"] == index)
-    expected = {"status": "verified", "reason_code": "episode_group_proven", "version": _load_contract().POLICY_VERSION,
+    contract = _load_contract()
+    expected = {"status": "verified", "reason_code": "episode_group_proven", "version": contract.POLICY_VERSION,
                 "case_key": case["case_key"], "candidate_index": index,
                 "tmdb_id": candidate["tmdb_id"], "group_id": group_id}
     keys = set(expected) | {"group_fingerprint", "mappings", "evidence", "proof_kind"}
@@ -529,14 +530,18 @@ def _verified_proposal(proposal, case, selection):
         seen_targets.add(target)
         seen_ids.add(row["episode_id"])
     evidence = proposal["evidence"]
-    if not isinstance(evidence, list) or len(evidence) > 20:
+    if not isinstance(evidence, list) or len(evidence) > contract.MAX_CATALOG_REQUESTS + contract.MAX_WEB_EVIDENCE:
         raise _error("invalid_verified_proposal")
+    tmdb_count = 0
     for row in evidence:
         if (not isinstance(row, dict) or set(row) != {"provider", "url", "sha256"}
                 or row["provider"] not in {"tmdb", "web", "tavily"}
                 or not isinstance(row["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
                 or _public_url(row["url"]) != row["url"]):
             raise _error("invalid_verified_proposal")
+        tmdb_count += row["provider"] == "tmdb"
+    if tmdb_count > contract.MAX_CATALOG_REQUESTS or len(evidence) - tmdb_count > contract.MAX_WEB_EVIDENCE:
+        raise _error("invalid_verified_proposal")
     # 脱离注入reader的可变引用，防止返回后被修改。
     return json.loads(json.dumps(proposal, ensure_ascii=False, allow_nan=False))
 

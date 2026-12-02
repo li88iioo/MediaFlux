@@ -1,11 +1,12 @@
 """零候选人工只读复核的 TMDB 发现与来源证据。"""
 from __future__ import annotations
 
+import time
 import unittest
 from copy import deepcopy
 from unittest.mock import Mock, call, patch
 
-from app.clients.tmdb import TMDBClient
+from app.clients.tmdb import TMDBClient, bounded_tmdb_reads
 from app.discovery.models import ProviderRateLimited, ProviderUnavailable
 from app.modules import agent_recognition_review as review
 from app.modules.scraper import TMDBScraper
@@ -203,6 +204,45 @@ class RecognitionReviewDiscoveryTests(unittest.TestCase):
         self.assertEqual(self.scraper.search_retry_after_seconds(_ENGLISH_TITLE, "2026", "tv"), 0)
         self.assertEqual(self.scraper._performance_counters, before)
         self.client.search.assert_called_once()
+
+    def test_detail_rate_limit_is_shared_with_standard_lookup_and_retried_after_delay(self):
+        with patch("app.modules.scraper.time.monotonic", return_value=1000.25) as clock:
+            self.client.detail_with_alternative_titles.side_effect = [
+                ProviderRateLimited("detail limited", retry_after=180), _detail(),
+            ]
+            first = review.review_confirmation_payload(_payload(1), discovery_scraper=self.scraper)
+            self.assertTrue(first.retryable)
+            self.assertEqual(first.retry_after_seconds, 180)
+            clock.return_value = 1179.75
+            self.assertEqual(self.scraper.metadata_retry_after_seconds(_ID, "tv"), 1)
+            self.assertEqual(self.scraper.get_detail(_ID, "tv", force_refresh=True), {})
+            self.client.detail.assert_not_called()
+            clock.return_value = 1180.25
+            self.assertTrue(review.review_confirmation_payload(_payload(1), discovery_scraper=self.scraper).approved)
+            self.assertEqual(self.client.detail_with_alternative_titles.call_count, 2)
+            self.assertEqual(self.scraper.get_detail(_ID, "tv"), _detail())
+            self.client.detail.assert_not_called()
+
+    def test_exhausted_detail_budget_does_not_block_next_case(self):
+        for exhaustion, reason, retryable in (
+            ("deadline", "review_read_timeout", True),
+            ("requests", "review_read_budget", False),
+        ):
+            with self.subTest(exhaustion=exhaustion):
+                scraper = TMDBScraper(client=self.client)
+                client = TMDBClient(api_key="offline", session=Mock(), proxy_url="")
+                try:
+                    self.client.detail_with_alternative_titles.side_effect = client.detail_with_alternative_titles
+                    deadline = time.monotonic() + (-1 if exhaustion == "deadline" else 60)
+                    with bounded_tmdb_reads(deadline_at=deadline, max_requests=0):
+                        result = review.review_confirmation_payload(_payload(1), discovery_scraper=scraper)
+                    self.assertEqual((result.reason_code, result.retryable), (reason, retryable))
+                    self.assertEqual(scraper.metadata_retry_after_seconds(_ID, "tv"), 0)
+                    self.client.detail_with_alternative_titles.side_effect = None
+                    self.assertTrue(review.review_confirmation_payload(_payload(1), discovery_scraper=scraper).approved)
+                finally:
+                    scraper.close()
+                    client.close()
 
     def test_missing_search_configuration_is_not_retried(self):
         self.scraper.api_key = ""

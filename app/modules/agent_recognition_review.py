@@ -444,22 +444,27 @@ def _identity_reuse_key(payload: dict[str, Any], settings: ProviderSettings) -> 
     candidates = payload.get("candidates") or []
     if not candidates or any(_candidate_provider(item) != "tmdb" or item.get("media_type") != "tv" for item in candidates):
         return "", {}
-    identities: set[str] = set()
+    identities: set[tuple[str, str, str, str, str]] = set()
     snapshots: dict[str, str] = {}
+    directory = str(payload["directory"])
+    folder_marker, folder_conflict = _resolve_explicit_tmdb_marker(directory, nearest_first=True)
+    if folder_conflict:
+        return "", {}
     for item in payload.get("files") or []:
         name = str(item.get("name") or "")
-        context = extract_recognition_context(name, str(payload["directory"]))
+        context = extract_recognition_context(name, directory)
         identity = _normalized_title(context.normalized_title)
-        if not identity or _low_information_query(context.normalized_title) or not item.get("file_id"):
+        marker, conflict = _resolve_explicit_tmdb_marker(name, nearest_first=True)
+        if conflict or not identity or _low_information_query(context.normalized_title) or not item.get("file_id"):
             return "", {}
-        identities.add(identity)
+        identities.add((identity, context.filename_year, context.folder_year, marker, folder_marker))
         snapshots[_evidence_digest(item["file_id"])] = _evidence_digest({"file": item, "directory": payload["directory"]})
     if len(identities) != 1:
         return "", {}
     identity_candidates = [{key: item.get(key) for key in ("tmdb_id", "media_type", "title", "year")}
                            for item in candidates]
     key = {
-        "version": 2, "batch": batch, "kind": payload.get("kind"),
+        "version": 3, "batch": batch, "kind": payload.get("kind"),
         "source_dir_id": payload.get("source_dir_id"), "source_identity": sorted(identities), "rules": payload.get("rules"),
         "candidates": sorted(identity_candidates, key=lambda item: str(item["tmdb_id"])),
         "generation": feature_gate.current_agent_runtime_generation(),
@@ -497,18 +502,24 @@ class _ReviewModel:
             raise
 
 
+def _read_budget_decision(exhausted: str) -> RecognitionReviewDecision:
+    if exhausted == "deadline":
+        return RecognitionReviewDecision(
+            status="abstained", reason_code="review_read_timeout",
+            summary="本轮只读证据查询达到时间限制", retryable=True, retry_after_seconds=60,
+        )
+    return RecognitionReviewDecision(
+        status="abstained", reason_code="review_read_budget",
+        summary="本轮只读证据查询额度已用完，尚未形成完整证明",
+    )
+
+
 async def _review_async(
     payload: dict[str, Any], *, discovery_scraper: TMDBScraper | None = None,
 ) -> RecognitionReviewDecision:
     with bounded_tmdb_reads(deadline_at=time.monotonic() + 90, max_requests=16) as budget:
         result = await _review_window_async(payload, discovery_scraper=discovery_scraper)
-        if budget.exhausted:
-            return RecognitionReviewDecision(
-                status="abstained", reason_code="review_read_timeout" if budget.exhausted == "deadline" else "review_read_budget",
-                summary="本轮只读证据查询达到时间限制" if budget.exhausted == "deadline" else "本轮只读证据查询额度已用完，尚未形成完整证明",
-                retryable=budget.exhausted == "deadline", retry_after_seconds=60 if budget.exhausted == "deadline" else 0,
-            )
-        return result
+        return _read_budget_decision(budget.exhausted) if budget.exhausted else result
 
 
 async def _review_window_async(
@@ -567,6 +578,7 @@ async def _review_window_async(
     season_details: dict[tuple[int, int], dict[str, Any]] = {}
     source_evidence: dict[int, dict[str, Any]] = {}
     detail_digests: dict[int, str] = {}
+    alias_verified: set[int] = set()
     candidate_retry_delays: dict[int, int] = {}
     season_retry_delays: dict[tuple[int, int], int] = {}
     metatube_client: MetaTubeClient | None = None
@@ -760,6 +772,7 @@ async def _review_window_async(
         if str(detail.get("id") or "") == tmdb_id:
             enriched, valid = scraper._enrich_candidate_for_scoring({"id": tmdb_id}, media_type)
             if valid:
+                alias_verified.add(index)
                 detail = {**detail, **enriched}
             if media_type == "movie":
                 credited = scraper.get_detail_with_credits(tmdb_id, media_type)
@@ -923,6 +936,14 @@ async def _review_window_async(
             resolution["position"] = "unresolved"
         return reason, resolution
 
+    def unambiguous_identity(index: int) -> bool:
+        return all(
+            other == index or (
+                other in alias_verified and source_evidence.get(other, {}).get("identity") == "conflict"
+            )
+            for other in range(len(candidates))
+        )
+
     reuse_key, file_snapshots = _identity_reuse_key(payload, settings) if discovery_scraper is not None else ("", {})
     identity_cache = discovery_scraper.recognition_review_identity_cache if discovery_scraper is not None else {}
     identity_lock = discovery_scraper.recognition_review_identity_lock if discovery_scraper is not None else threading.RLock()
@@ -941,7 +962,12 @@ async def _review_window_async(
             inspect_case({}, None)
             inspect_candidate({"candidate_index": index}, None)
             guard_failure, resolution = validate_tmdb_selection(index)
-            if not guard_failure and detail_digests.get(index) == cached.get("metadata_digest"):
+            same_identity = not guard_failure and detail_digests.get(index) == cached.get("metadata_digest")
+            if same_identity:
+                for other in range(len(candidates)):
+                    if other != index:
+                        inspect_candidate({"candidate_index": other}, None)
+            if same_identity and unambiguous_identity(index):
                 with identity_lock:
                     current = identity_cache.get(reuse_key)
                     if current is not None and current.get("metadata_digest") == cached.get("metadata_digest"):
@@ -1185,9 +1211,7 @@ async def _review_window_async(
             retryable=retry_after > 0,
             retry_after_seconds=retry_after,
         )
-    unambiguous_identity = all(other == index or source_evidence.get(other, {}).get("identity") == "conflict"
-                              for other in range(len(candidates)))
-    if reuse_key and unambiguous_identity and resolution.get("identity") == "verified" and resolution.get("position") == "verified":
+    if reuse_key and unambiguous_identity(index) and resolution.get("identity") == "verified" and resolution.get("position") == "verified":
         with identity_lock:
             if len(identity_cache) >= 64:
                 identity_cache.pop(next(iter(identity_cache)))
@@ -1507,9 +1531,7 @@ def review_confirmation_payload(
                 and can_discover_candidates(payload)):
             with bounded_tmdb_reads(deadline_at=time.monotonic() + 90, max_requests=16) as budget:
                 decision = _discover_tmdb_candidate(payload, discovery_scraper)
-                if budget.exhausted:
-                    return _discovery_abstention("review_read_budget", "本轮只读证据查询预算已用完，尚未完成核验。")
-                return decision
+                return _read_budget_decision(budget.exhausted) if budget.exhausted else decision
         if _should_research_episodes(payload):
             return _research_episode_decision(payload, coverage_payload=coverage_payload, coverage_start=coverage_start)
         decision = asyncio.run(

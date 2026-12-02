@@ -49,6 +49,7 @@ from app.discovery.models import (
     ProviderTimeout,
     ProviderUnavailable,
 )
+from app.discovery.providers.base import provider_http_status
 from app.logger import get_logger, redact_sensitive_text
 from app.modules import media_identity
 from app.modules.ai_recognition_governance import provider_fingerprint
@@ -146,7 +147,7 @@ _TMDB_CIRCUIT_COOLDOWN_SECONDS = 60.0
 _AI_RESULT_CACHE_TTL_SECONDS = 300.0
 _AI_FAILURE_CACHE_TTL_SECONDS = 5.0
 _AI_FAILURE_CACHE_LIMIT = 128
-_RECOGNITION_DETAIL_CACHE_LIMIT = 128
+_TMDB_DETAIL_CACHE_LIMIT = 128
 _AI_FAILURE_GENERIC = "generic"
 _AI_FAILURE_PROVIDER = "provider"
 _AI_FAILURE_UNAVAILABLE = "unavailable"
@@ -4187,10 +4188,7 @@ class TMDBScraper:
         self._last_search_cache_hit = False
         self._last_search_empty_cache_hit = False
         self._search_outcome_local = threading.local()
-        self._recognition_detail_cache: OrderedDict[
-            tuple[str, str], tuple[float, dict, bool]
-        ] = OrderedDict()
-        self._detail_cache: dict[tuple[str, str], dict] = {}
+        self._detail_cache: OrderedDict[tuple[str, str], tuple[dict, bool]] = OrderedDict()
         self._credits_detail_cache: dict[tuple[str, str], dict] = {}
         self._season_detail_cache: dict[tuple[str, int], dict] = {}
         self._search_cache: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
@@ -4283,7 +4281,12 @@ class TMDBScraper:
 
     @staticmethod
     def _transient_tmdb_error(exc: Exception) -> bool:
-        return isinstance(exc, (ProviderUnavailable, ProviderTimeout, ProviderRateLimited))
+        if isinstance(exc, (ProviderTimeout, ProviderRateLimited, TimeoutError)):
+            return True
+        if isinstance(exc, ProviderUnavailable):
+            status = provider_http_status(exc)
+            return status is None or status == 429 or not 400 <= status < 500
+        return False
 
     def _record_tmdb_success(self) -> None:
         with self._tmdb_state_lock:
@@ -4368,32 +4371,6 @@ class TMDBScraper:
             (year or "").strip(),
         )
         return self._tmdb_retry_after_seconds(self._search_failure_cache, key)
-
-    def _remember_recognition_detail(
-        self, key: tuple[str, str], detail: dict, *, failed: bool,
-    ) -> None:
-        with self._tmdb_state_lock:
-            self._recognition_detail_cache.pop(key, None)
-            self._recognition_detail_cache[key] = (time.monotonic(), dict(detail), failed)
-            while (
-                len(self._recognition_detail_cache)
-                > _RECOGNITION_DETAIL_CACHE_LIMIT
-            ):
-                self._recognition_detail_cache.popitem(last=False)
-
-    def _cached_recognition_detail(
-        self, key: tuple[str, str],
-    ) -> tuple[bool, dict, bool]:
-        with self._tmdb_state_lock:
-            cached = self._recognition_detail_cache.get(key)
-            if cached is None:
-                return False, {}, False
-            saved_at, detail, failed = cached
-            if failed and time.monotonic() - saved_at > _TMDB_FAILURE_CACHE_TTL_SECONDS:
-                del self._recognition_detail_cache[key]
-                return False, {}, False
-            self._recognition_detail_cache.move_to_end(key)
-            return True, dict(detail), failed
 
     @staticmethod
     def _active_ai_failure(
@@ -4611,64 +4588,82 @@ class TMDBScraper:
     def get_detail(
         self, tmdb_id: str | int, media_type: str, *, force_refresh: bool = False
     ) -> dict:
-        """获取 TMDB 详情；成功结果在当前进程内做有界复用。
+        """获取 TMDB 详情；强制刷新跳过成功缓存。"""
+        return self._get_detail(tmdb_id, media_type, force_refresh=force_refresh)
 
-        ``force_refresh`` 仅供最终季集边界校验失败时做一次受控复核，
-        避免进程内陈旧的季集缓存长期把新上线剧集判为越界。
-        """
+    def _get_detail(
+        self, tmdb_id: str | int, media_type: str, *,
+        force_refresh: bool = False, with_aliases: bool = False,
+    ) -> dict:
         if not tmdb_id:
             return {}
         normalized = "tv" if media_type == "tv" else "movie"
         key = (normalized, str(tmdb_id).strip())
+
+        def cached_detail() -> dict:
+            with self._tmdb_state_lock:
+                detail, aliases_loaded = self._detail_cache.get(key, ({}, False))
+                if detail and (aliases_loaded or not with_aliases):
+                    self._detail_cache.move_to_end(key)
+                else:
+                    detail = {}
+                if not with_aliases:
+                    detail = self._credits_detail_cache.get(key) or detail
+                if detail:
+                    self._performance_counters["tmdb_detail_cache_hits"] += 1
+                return dict(detail)
+
         if force_refresh:
             with self._tmdb_state_lock:
                 self._detail_cache.pop(key, None)
                 self._credits_detail_cache.pop(key, None)
-                self._recognition_detail_cache.pop(key, None)
-                self._detail_failure_cache.pop(key, None)
-        with self._tmdb_state_lock:
-            cached = self._credits_detail_cache.get(key) or self._detail_cache.get(key)
-            if cached:
-                self._performance_counters["tmdb_detail_cache_hits"] += 1
-                return dict(cached)
+        if cached := cached_detail():
+            return cached
 
-        flight, leader = self._begin_tmdb_flight("detail", key)
+        request_kind = "alias_detail" if with_aliases else "detail"
+        flight, leader = self._begin_tmdb_flight(request_kind, key)
         if not leader:
             shared = self._wait_tmdb_flight(flight)
             return dict(shared) if isinstance(shared, dict) else {}
 
         result: dict = {}
         try:
-            with self._tmdb_state_lock:
-                cached = (
-                    self._credits_detail_cache.get(key)
-                    or self._detail_cache.get(key)
-                )
-                if cached:
-                    self._performance_counters["tmdb_detail_cache_hits"] += 1
-                    result = dict(cached)
-                    return dict(result)
-            if self._active_tmdb_failure(self._detail_failure_cache, key):
-                return {}
-            if self._tmdb_circuit_blocked():
+            if cached := cached_detail():
+                result = cached
+                return dict(result)
+            if self._active_tmdb_failure(self._detail_failure_cache, key) or self._tmdb_circuit_blocked():
                 return {}
             with self._tmdb_state_lock:
                 self._performance_counters["tmdb_detail_requests"] += 1
-            detail = self.client.detail(key[1], normalized)
+            load = getattr(self.client, "detail_with_alternative_titles", None) if with_aliases else None
+            detail = (load if callable(load) else self.client.detail)(key[1], normalized)
             self._record_tmdb_success()
-            self._remember_detail(self._detail_cache, key, detail)
-            result = dict(detail) if isinstance(detail, dict) else {}
+            if not isinstance(detail, dict) or not detail:
+                return {}
+            if with_aliases and (
+                str(detail.get("id") or "").strip() != key[1]
+                or str(detail.get("media_type") or normalized).strip().lower() != normalized
+            ):
+                return {}
+            result = dict(detail)
+            with self._tmdb_state_lock:
+                _, aliases_loaded = self._detail_cache.get(key, ({}, False))
+                if with_aliases or not aliases_loaded:
+                    self._detail_cache[key] = (result, with_aliases)
+                    self._detail_cache.move_to_end(key)
+                    if len(self._detail_cache) > _TMDB_DETAIL_CACHE_LIMIT:
+                        self._detail_cache.popitem(last=False)
             return dict(result)
-        except Exception as e:
-            if self._transient_tmdb_error(e):
+        except Exception as exc:
+            if self._transient_tmdb_error(exc):
                 self._remember_tmdb_failure(
-                    self._detail_failure_cache, key, redact_sensitive_text(e)[:500], error=e,
+                    self._detail_failure_cache, key, redact_sensitive_text(exc)[:500], error=exc,
                 )
-                self._record_tmdb_failure(e)
-            logger.error("TMDB 详情失败 tmdb=%s type=%s error=%s", tmdb_id, normalized, type(e).__name__)
+                self._record_tmdb_failure(exc)
+            logger.error("TMDB 详情失败 tmdb=%s type=%s error=%s", tmdb_id, normalized, type(exc).__name__)
             return {}
         finally:
-            self._finish_tmdb_flight("detail", key, flight, dict(result))
+            self._finish_tmdb_flight(request_kind, key, flight, dict(result))
 
     def _season_episodes(self, tmdb_id: str, season_number: int | None) -> list | None:
         """读取季逐集清单；接口失败按证据不足处理，不得据此淘汰候选。"""
@@ -4698,7 +4693,6 @@ class TMDBScraper:
         if force_refresh:
             with self._tmdb_state_lock:
                 self._season_detail_cache.pop(key, None)
-                self._season_detail_failure_cache.pop(key, None)
         with self._tmdb_state_lock:
             cached = self._season_detail_cache.get(key)
             if cached:
@@ -4798,7 +4792,6 @@ class TMDBScraper:
             )
             self._record_tmdb_success()
             self._remember_detail(self._credits_detail_cache, key, detail)
-            self._remember_detail(self._detail_cache, key, detail)
             result = dict(detail) if isinstance(detail, dict) else {}
             return dict(result)
         except Exception as e:
@@ -5362,38 +5355,8 @@ class TMDBScraper:
         media_type = "tv" if media_type == "tv" else "movie"
         if not tmdb_id:
             return candidate, False
-        key = (media_type, tmdb_id)
-        cached, detail, detail_failed = self._cached_recognition_detail(key)
-        if not cached:
-            try:
-                detail_method = getattr(
-                    self.client, "detail_with_alternative_titles", None
-                )
-                if callable(detail_method):
-                    raw_detail = detail_method(tmdb_id, media_type)
-                else:
-                    raw_detail = self.client.detail(tmdb_id, media_type)
-                if (
-                    not isinstance(raw_detail, dict)
-                    or str(raw_detail.get("id") or "").strip() != tmdb_id
-                    or str(raw_detail.get("media_type") or media_type).strip().lower() != media_type
-                ):
-                    raise ValueError("TMDB 候选详情身份不一致或缺失")
-                detail_failed = False
-                detail = dict(raw_detail)
-                self._remember_recognition_detail(
-                    key, detail, failed=detail_failed
-                )
-                self._remember_detail(self._detail_cache, key, detail)
-            except Exception as exc:
-                logger.warning(
-                    "TMDB 候选别名补全失败 tmdb=%s type=%s error=%s",
-                    tmdb_id, media_type, type(exc).__name__,
-                )
-                detail = {}
-                detail_failed = True
-                self._remember_recognition_detail(key, detail, failed=True)
-        if detail_failed:
+        detail = self._get_detail(tmdb_id, media_type, with_aliases=True)
+        if not detail:
             return candidate, False
         merged = dict(candidate)
         for field_name in (
@@ -5406,7 +5369,7 @@ class TMDBScraper:
         for alias_field in ("alternative_titles", "translations"):
             if detail.get(alias_field):
                 merged[alias_field] = detail[alias_field]
-        return merged, not detail_failed
+        return merged, True
 
     def _attach_unique_target_season_year_evidence(
         self,

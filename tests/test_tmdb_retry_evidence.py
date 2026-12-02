@@ -5,12 +5,15 @@ from collections.abc import Callable
 from typing import cast
 from unittest.mock import Mock, patch
 
+from requests import Response
+
 from app.clients.tmdb import TMDBClient
 from app.discovery.models import (
     ProviderAuthenticationError,
     ProviderInvalidResponse,
     ProviderRateLimited,
 )
+from app.discovery.providers.base import response_json
 from app.modules.scraper import TMDBScraper
 from tests.support import IsolatedDatabaseTestCase
 
@@ -111,6 +114,23 @@ class TMDBRetryEvidenceTests(IsolatedDatabaseTestCase):
         self.assertEqual(scraper.performance_snapshot(), counters)
         self.assertEqual(scraper.search("example show", "2026", "tv"), [])
         client.search.assert_called_once_with("  Example\tSHOW  ", " 2026 ", "tv")
+
+    def test_http_retry_after_survives_forced_season_refresh(self) -> None:
+        for status in (429, 503):
+            with self.subTest(status=status):
+                self.clock.return_value = 1000.0
+                scraper, client = self._scraper()
+                response = Response()
+                response.status_code = status
+                response.headers["Retry-After"] = "240"
+                client.tv_season_detail.side_effect = lambda *_args: response_json(response)
+
+                self.assertEqual(scraper.get_tv_season_detail("100", 1), {})
+                self.assertEqual(scraper.metadata_retry_after_seconds("100", "tv", 1), 240)
+                self.clock.return_value = 1239.25
+                self.assertEqual(scraper.get_tv_season_detail("100", 1, force_refresh=True), {})
+                self.assertEqual(scraper.metadata_retry_after_seconds("100", "tv", 1), 1)
+                self.assertEqual(client.tv_season_detail.call_count, 1)
 
     def test_permanent_errors_and_legitimate_empty_results_do_not_authorize_retry(self) -> None:
         for kind in ("detail", "credits", "season", "search"):
