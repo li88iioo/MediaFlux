@@ -45,6 +45,7 @@ sed -n '/^## 06 /,/^## 07 /p' /skills/cloud-files/references/examples.md
 | 回收站等操作的云盘原生 `task_id` | `cloud.task(task_id)` |
 | `cloud.organize` 的 `data.run_id` | `cloud.organize_status(run_id)` |
 | 整理确认记录的 `confirmation_id` / 批次 `batch_id` | `activity.organize_confirmations(confirmation_ids=[confirmation_id], status="all")` / 按 `batch_id` 查询；`execution` 是实际整理回执，`log_ids` 精确关联详细日志 |
+| 跳过光鸭整理待确认组 | `activity.skip_organize_confirmations` 按指定组或批次生成确认卡。回复 TG 批次卡「全部跳过」指该批跨页的全部待确认组；直接准备跳过预览。 |
 | `activity.organize_logs` 的条目 `id` | `activity.organize_detail(log_id)` / `activity.timeline("organize", log_id)` |
 | 下载/转存回执的 `request_id` | `activity.timeline("download", request_id)`；STRM 明细对每个不同的关联 `strm_run_id` 查一次 `strm.status(run_id)` |
 | `strm.run` 的 `data.run_id` | `strm.status(run_id)` 的 `data.task` |

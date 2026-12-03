@@ -1,6 +1,7 @@
 """整理候选确认、只读复核与 Telegram 确认投递的持久化。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Iterable
@@ -846,6 +847,21 @@ def claim_organize_confirmation(
     return claimed
 
 
+def organize_confirmation_skip_snapshot(row: sqlite3.Row) -> str:
+    """冻结跳过组的身份、所属批次及成员，不把原始候选载荷放进 Agent 票据。"""
+    scope = [row[key] for key in (
+        "id", "token", "fingerprint", "chat_id", "organize_task_id", "source_name",
+        "directory_path", "expires_at", "payload_json",
+    )]
+    encoded = json.dumps(scope, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def require_organize_confirmation_skip_snapshot(row: sqlite3.Row, expected: str) -> None:
+    if str(row["expires_at"] or "") <= db.now() or organize_confirmation_skip_snapshot(row) != expected:
+        raise ValueError("该确认组已过期或范围已变化，请重新核对")
+
+
 def cancel_organize_confirmation(
     token: str,
     *,
@@ -854,12 +870,15 @@ def cancel_organize_confirmation(
     message_id: int | None = None,
     enqueue_delivery: bool = True,
     resolution: str = "cancelled",
+    expected_skip_snapshot: str | None = None,
 ) -> sqlite3.Row:
     """原子取消待确认任务，并可在同一事务写入终态回执。"""
     timestamp = db.now()
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = _pending_confirmation_row(conn, token, chat_id)
+        if expected_skip_snapshot is not None:
+            require_organize_confirmation_skip_snapshot(row, expected_skip_snapshot)
         if str(row["expires_at"] or "") <= timestamp:
             conn.execute(
                 "UPDATE organize_confirmations SET status='expired',selected_index=NULL,"

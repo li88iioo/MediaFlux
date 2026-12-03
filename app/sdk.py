@@ -51,6 +51,7 @@ _SESSION_CALL: ContextVar[Callable[[str, dict], dict] | None] = ContextVar("medi
 _CALL_OWNER: ContextVar[str] = ContextVar("mediaflux_sdk_owner", default="")
 _CALL_SESSION: ContextVar[str] = ContextVar("mediaflux_sdk_session", default="")
 _CALL_DELIVERY_ROUTE: ContextVar[Mapping[str, Any] | None] = ContextVar("mediaflux_sdk_delivery_route", default=None)
+_CALL_USER_REPLY_CONTEXT: ContextVar[Mapping[str, Any] | None] = ContextVar("mediaflux_sdk_user_reply_context", default=None)
 _PUBLICATION_CHECK: ContextVar[Callable | None] = ContextVar("mediaflux_sdk_publication_check", default=None)
 _CALL_CANCELLED: ContextVar[Callable[[], bool] | None] = ContextVar("mediaflux_sdk_cancelled", default=None)
 _READ_CHECKPOINT: ContextVar[Callable[[dict], None] | None] = ContextVar("mediaflux_sdk_read_checkpoint", default=None)
@@ -61,12 +62,14 @@ _RESOURCE_CANDIDATES: ContextVar[Mapping[str, Any] | None] = ContextVar("mediafl
 def call_owner(owner: str, *, session_id: str = "", publication_check: Callable | None = None,
                cancelled: Callable[[], bool] | None = None, read_checkpoint: Callable[[dict], None] | None = None,
                delivery_route: Mapping[str, Any] | None = None, resource_candidates: Mapping[str, Any] | None = None,
-               session_call: Callable[[str, dict], dict] | None = None):
+               session_call: Callable[[str, dict], dict] | None = None,
+               user_reply_context: Mapping[str, Any] | None = None):
     """服务端绑定已鉴权身份；不导出为工作区可调用方法或模型参数。"""
     session_token = _SESSION_CALL.set(session_call)
     token = _CALL_OWNER.set(owner)
     session_id_token = _CALL_SESSION.set(session_id)
     route_token = _CALL_DELIVERY_ROUTE.set(dict(delivery_route or {}))
+    reply_token = _CALL_USER_REPLY_CONTEXT.set(user_reply_context)
     publication_token = _PUBLICATION_CHECK.set(publication_check)
     cancellation_token = _CALL_CANCELLED.set(cancelled)
     checkpoint_token = _READ_CHECKPOINT.set(read_checkpoint)
@@ -75,6 +78,7 @@ def call_owner(owner: str, *, session_id: str = "", publication_check: Callable 
         yield
     finally:
         _RESOURCE_CANDIDATES.reset(candidates_token)
+        _CALL_USER_REPLY_CONTEXT.reset(reply_token)
         _CALL_DELIVERY_ROUTE.reset(route_token)
         _READ_CHECKPOINT.reset(checkpoint_token)
         _PUBLICATION_CHECK.reset(publication_token)
@@ -2183,8 +2187,22 @@ class Activity:
         """
         from app.modules.organize_confirmation_batches import list_confirmations
 
+        reply = _CALL_USER_REPLY_CONTEXT.get() or {}
+        scope = {}
+        if "organize_batch" in reply:
+            from app.modules.activity_confirmation_skip import (
+                bound_organize_batch,
+                scoped_batch_id,
+                scoped_confirmation_ids,
+            )
+
+            binding = bound_organize_batch(reply, _CALL_DELIVERY_ROUTE.get() or {})
+            if binding is not None:
+                batch_id = scoped_batch_id(batch_id, binding)
+                confirmation_ids = scoped_confirmation_ids(confirmation_ids, binding)
+                scope["chat_id"] = binding["chat_id"]
         return list_confirmations(batch_id=batch_id, task_id=task_id, source=source, reason=reason, q=q,
-                                  status=status, confirmation_ids=confirmation_ids, page=page, page_size=page_size)
+                                  status=status, confirmation_ids=confirmation_ids, page=page, page_size=page_size, **scope)
 
     @staticmethod
     @sdk_method('control')
@@ -2208,6 +2226,20 @@ class Activity:
         回执 data.items/accepted/failed 是逐项受理结果，accepted 尚未完成；用 organize_confirmations(confirmation_ids=..., status="all") 跟踪。
         """
         raise ValueError("整理候选确认须通过工作区 EffectExecutor 确认执行")
+
+    @staticmethod
+    @sdk_method('write')
+    def skip_organize_confirmations(confirmation_ids: list[str] | None = None, *, batch_id: str = "") -> dict:
+        """预检并冻结要跳过的光鸭整理待确认组，由用户在宿主确认卡确认。
+
+        指定 confirmation_ids 只处理所选组；同时指定 batch_id 可限定归属。仅指定 batch_id
+        会冻结该批当前全部待确认组（覆盖所有分页，最多 1000 组）。回复已核验的 Telegram
+        批次摘要时可省略 batch_id；无可信引用须明确给出批次或组编号。空列表不会解释为全选。
+        确认后只结束仍满足原范围的组并更新整理日志，云盘文件保持原位。新加入批次的组不会纳入。
+        回执 data.items/skipped/failed 为逐项结果，resolution 为 skipped（跳过）或 deferred（暂不处理）。
+        大批次卡片可能只列出示例，按卡片总组数确认范围；用 result_handle 和 session.result 读取完整回执。
+        """
+        raise ValueError("跳过整理待确认须通过工作区 EffectExecutor 确认执行")
 
     @staticmethod
     @sdk_method('read')

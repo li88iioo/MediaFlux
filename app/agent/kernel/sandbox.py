@@ -624,7 +624,8 @@ class _SDKRequests:
                         observation["completed_at"] = datetime.now(timezone.utc).isoformat()
                 with call_owner(self.context.owner, session_id=self.context.session_id, publication_check=self.check_publication,
                                 cancelled=cancelled, read_checkpoint=remember, delivery_route=self.context.delivery_route,
-                                resource_candidates=snapshot, session_call=session_call):
+                                resource_candidates=snapshot, session_call=session_call,
+                                user_reply_context=self.context.user_reply_context):
                     result = await asyncio.to_thread(invoke)
                 self.context.cancellation.raise_if_cancelled()
                 await self.presentation.observed(method, bound.arguments, result, operation_id=operation_id, snapshot=snapshot)

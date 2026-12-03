@@ -1287,8 +1287,16 @@ def _run_confirmation_maintenance() -> bool:
     return expired >= 100
 
 
+def _dispatch_ended_confirmation(token: str) -> None:
+    try:
+        _dispatch_due_confirmation_delivery(token)
+    except Exception as exc:  # noqa: BLE001 - 终态与投递意图已落库，由现有队列补偿。
+        logger.warning("整理确认终态投递暂不可用 token=%s type=%s", token[:6], type(exc).__name__)
+
+
 def cancel_confirmation(
-    token: str, *, chat_id: str, message_id: int | str | None = None
+    token: str, *, chat_id: str, message_id: int | str | None = None,
+    expected_skip_snapshot: str | None = None,
 ) -> dict:
     current = organize_confirmations_repo.get_organize_confirmation(token)
     if current is None:
@@ -1296,7 +1304,10 @@ def cancel_confirmation(
     expected_chat = str(current["chat_id"] or "")
     if expected_chat and expected_chat != (chat_id or ""):
         raise ValueError("确认操作不存在或已失效")
-    _raise_if_confirmation_expired(current)
+    if expected_skip_snapshot is None:
+        _raise_if_confirmation_expired(current)
+    else:
+        organize_confirmations_repo.require_organize_confirmation_skip_snapshot(current, expected_skip_snapshot)
     payload = decode_row(current)
     directory = str(current["directory_path"] or "/")
     try:
@@ -1321,12 +1332,13 @@ def cancel_confirmation(
         message_id=resolved_message_id or None,
         enqueue_delivery=delivery_enabled,
         resolution="deferred",
+        expected_skip_snapshot=expected_skip_snapshot,
     )
-    if delivery_enabled:
-        _dispatch_due_confirmation_delivery(token)
     _finalize_guangya_manual_logs(
         payload, created_at=str(current["created_at"] or ""), status="skipped", error="用户选择暂不处理",
     )
+    if delivery_enabled:
+        _dispatch_ended_confirmation(token)
     try:
         _maybe_update_parent_organize_rollup(
             str(current["organize_task_id"] or ""), chat_id=(chat_id or ""),
@@ -1340,7 +1352,8 @@ def cancel_confirmation(
 
 
 def skip_confirmation(
-    token: str, *, chat_id: str, message_id: int | str | None = None
+    token: str, *, chat_id: str, message_id: int | str | None = None,
+    expected_skip_snapshot: str | None = None,
 ) -> dict:
     """显式跳过无可用元数据的光鸭待确认组，并同步结束日志状态。"""
     current = organize_confirmations_repo.get_organize_confirmation(token)
@@ -1349,7 +1362,10 @@ def skip_confirmation(
     expected_chat = str(current["chat_id"] or "")
     if expected_chat and expected_chat != (chat_id or ""):
         raise ValueError("确认操作不存在或已失效")
-    _raise_if_confirmation_expired(current)
+    if expected_skip_snapshot is None:
+        _raise_if_confirmation_expired(current)
+    else:
+        organize_confirmations_repo.require_organize_confirmation_skip_snapshot(current, expected_skip_snapshot)
     payload = decode_row(current)
     if confirmation_kind(payload) != "guangya" or not bool(
         payload.get("allow_skip_terminal")
@@ -1380,11 +1396,12 @@ def skip_confirmation(
         message_id=resolved_message_id or None,
         enqueue_delivery=delivery_enabled,
         resolution="skipped",
+        expected_skip_snapshot=expected_skip_snapshot,
     )
     reason = "用户选择跳过：暂无可用元数据"
     _finalize_guangya_manual_logs(payload, created_at=str(current["created_at"] or ""), status="skipped", error=reason)
     if delivery_enabled:
-        _dispatch_due_confirmation_delivery(token)
+        _dispatch_ended_confirmation(token)
     try:
         _maybe_update_parent_organize_rollup(
             str(current["organize_task_id"] or ""), chat_id=(chat_id or ""),

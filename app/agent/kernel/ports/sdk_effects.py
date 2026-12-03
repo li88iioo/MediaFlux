@@ -40,7 +40,7 @@ from app.modules import activity_undo
 from app.sdk import activity, cloud, downloads as sdk_downloads, preferences, resources
 
 from ..capabilities import KernelToolSpec, ToolEffect
-from ..tool_calls import PreparedEffect
+from ..tool_calls import PreparedEffect, ToolCallContext
 from ..projection import DefaultProjector
 from ..scoped_trust import watchlist_approval_scope
 from .mediaflux_policy import confirmation_runtime
@@ -770,6 +770,117 @@ def activity_confirm_organize_tool() -> KernelToolSpec:
                     "properties": {"confirmation_id": {"type": "string", "minLength": 1},
                         "candidate_index": {"type": "integer", "minimum": 0}}}}}},
         prepare=prepare, execute_confirmed=execute)
+
+
+def activity_skip_organize_confirmations_tool() -> KernelToolSpec:
+    """固定待确认组，再通过原批量服务结束其本地状态。"""
+    from app import sdk
+
+    name = "activity.skip_organize_confirmations"
+    metadata_key = "organize_skip_scope"
+
+    def chat_scope(context: ToolCallContext, binding: dict | None) -> str | None:
+        if binding is not None:
+            return str(binding["chat_id"])
+        if not context.owner.startswith("tg:v1:"):
+            return None
+        chat_id = str(context.delivery_route.get("chat_id") or "")
+        if not chat_id:
+            raise ValueError("宿主未提供当前 Telegram 会话")
+        return chat_id
+
+    def prepare(arguments, context):
+        from app.modules.activity_confirmation_skip import (
+            bound_organize_batch,
+            prepare_skip,
+        )
+
+        try:
+            with confirmation_runtime(context) as prefix:
+                values = sdk.prepare_sdk_method(name, arguments, owner=context.owner)
+                context.cancellation.raise_if_cancelled()
+                binding = bound_organize_batch(context.user_reply_context, context.delivery_route, for_write=True)
+                scope, resources = prepare_skip(values["confirmation_ids"], batch_id=values["batch_id"],
+                                               chat_id=chat_scope(context, binding), binding=binding)
+                if not resources:
+                    return DefaultProjector().project(ToolResult(True, "no_changes", "没有可跳过的待确认组", data={
+                        "batch_id": scope["batch_id"], "confirmation_ids": [], "items": scope["rejected"],
+                        "skipped": 0, "failed": len(scope["rejected"]),
+                    }))
+                short_id = sanitize_public_text(scope["batch_id"][:8], limit=8)
+                label = f"批次 {short_id} 的 " if short_id else ""
+                display = {"resources": resources, "rejected": scope["rejected"]}
+                if len(json.dumps(display, ensure_ascii=False).encode()) > 32 * 1024:
+                    display = {"sample_changes": resources[:20], "total": len(resources),
+                               "rejected": scope["rejected"][:20], "rejected_count": len(scope["rejected"])}
+                preview = ToolResult(True, "confirmation_required",
+                    f"确认跳过{label}{len(resources)} 组待确认媒体，文件保持原位",
+                    data={"batch_id": scope["batch_id"], "count": len(resources), **display,
+                          "effects": ["结束待确认并更新整理日志，文件保持原位"]})
+                contract = build_confirmation_contract(tool_name=name, risk=RiskLevel.DANGER, preview=preview)
+                contract.update(action="批量跳过整理待确认", object="本次预检冻结的待确认媒体组",
+                                impact="结束原确认组并更新整理日志，文件保持原位。",
+                                reversibility="需要时可重新执行整理以生成新的候选。")
+                return PreparedEffect(arguments=values, preview=preview.to_dict(),
+                    snapshot_fingerprint=prefix + _fingerprint(scope),
+                    metadata={"risk": "danger", metadata_key: scope, "confirmation": contract})
+        except (ValueError, TypeError, AgentRuntimeDisabled, RuntimeFenceError) as exc:
+            raise ToolPipelineError(str(exc), code=getattr(exc, "code", "precondition_failed")) from exc
+
+    def execute(arguments, expected_snapshot, context):
+        from app.modules.activity_confirmation_skip import bound_organize_batch
+        from app.modules.organize_confirmation_batches import skip_confirmations
+
+        started = False
+        try:
+            with confirmation_runtime(context) as prefix:
+                active = context.active_effect_plan
+                if (active is None or (active.owner, active.session_id) != (context.owner, context.session_id)
+                        or active.tool_name != name or dict(active.arguments) != arguments):
+                    raise ToolPipelineError("缺少原跳过确认范围", code="confirmation_invalid")
+                scope = active.metadata.get(metadata_key)
+                if not isinstance(scope, dict) or prefix + _fingerprint(scope) != expected_snapshot:
+                    raise ToolPipelineError("跳过预检范围已变化，请重新预检", code="confirmation_stale")
+                binding = scope["binding"]
+                reply = context.user_reply_context
+                if "organize_batch" not in reply and binding is not None:
+                    reply = {"organize_batch": binding}
+                live_binding = bound_organize_batch(reply, context.delivery_route, for_write=True)
+                if chat_scope(context, live_binding) != scope["chat_id"] or live_binding != binding:
+                    raise ToolPipelineError("原批次或会话已变化，请重新预检", code="confirmation_stale")
+                context.cancellation.raise_if_cancelled()
+                snapshots = scope["snapshots"]
+                started = True
+                outcome = skip_confirmations(list(snapshots), chat_id=scope["chat_id"], expected_skip_snapshots=snapshots)
+                by_id = {item["confirmation_id"]: {**item, "status": item.get("resolution") or "rejected"}
+                         for item in outcome["items"]}
+                by_id.update((item["confirmation_id"], item) for item in scope["rejected"])
+                skipped = outcome["skipped"]
+                failed = outcome["failed"] + len(scope["rejected"])
+                return ToolResult(bool(skipped), ("partial" if failed else "completed") if skipped else "failed",
+                    f"已结束 {skipped} 组待确认，{failed} 组未处理，文件保持原位",
+                    data={"batch_id": scope["batch_id"], "confirmation_ids": list(snapshots),
+                          "items": [by_id[token] for token in scope["selection"]], "skipped": skipped, "failed": failed})
+        except (ValueError, TypeError, AgentRuntimeDisabled, RuntimeFenceError, ToolPipelineError) as exc:
+            if started:
+                error = ToolPipelineError("跳过结果待核对，请读取原确认组状态", code="outcome_unknown")
+            else:
+                error = ToolPipelineError(str(exc), code=getattr(exc, "code", "confirmation_stale"))
+            error.mark_execution_started(started)
+            raise error from exc
+        except Exception as exc:
+            error = ToolPipelineError("跳过结果待核对，请读取原确认组状态" if started else "无法复核原待确认组",
+                                      code="outcome_unknown" if started else "precondition_failed")
+            error.mark_execution_started(started)
+            raise error from exc
+
+    return KernelToolSpec(name=name, domain="activity", effect=ToolEffect.DANGER,
+        description=activity.skip_organize_confirmations.__doc__ or "", metadata={"risk": "danger"},
+        input_schema={"type": "object", "additionalProperties": False, "properties": {
+            "confirmation_ids": {"type": ["array", "null"], "minItems": 1, "maxItems": 1000,
+                                 "items": {"type": "string", "minLength": 1, "maxLength": 100}},
+            "batch_id": {"type": "string", "maxLength": 500},
+        }}, prepare=prepare, execute_confirmed=execute)
 
 
 def activity_follow_tools() -> tuple[KernelToolSpec, KernelToolSpec]:

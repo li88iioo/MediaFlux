@@ -13,7 +13,7 @@ from .references import ReferenceError
 
 SOURCE_KEYS = ('kind', 'chat_id', 'message_id', 'thread_id', 'incoming_message_id', 'incoming_thread_id')
 # origin='web' 表示引用的是 Web 会话里已公开显示的回复，允许在会话记录中展示摘要。
-CONTEXT_KEYS = ('text', 'source', 'row_id', 'version', 'created_generation', 'reference_handle', 'origin')
+CONTEXT_KEYS = ('text', 'source', 'row_id', 'version', 'created_generation', 'reference_handle', 'origin', 'organize_batch')
 
 
 def context_copy(reply):
@@ -34,10 +34,11 @@ async def prepare(reply, lease, store):
                'version': version(text, source), 'created_generation': lease.generation}
     handle = await store.put(owner=lease.owner, session_id=lease.session_id,
                              kind='telegram_reference', value=pointer, ttl_seconds=900)
-    return {**pointer, 'text': text, 'reference_handle': handle.ref}
+    return {**pointer, 'text': text, 'reference_handle': handle.ref,
+            **({'organize_batch': reply['organize_batch']} if 'organize_batch' in reply else {})}
 
 
-def preview(reply, *, unavailable=False):
+def preview(reply, *, unavailable=False, include_batch=True):
     text = str(reply.get('text') or '')
     if not reply.get('source'):
         return html.escape(text[:2000], quote=False) + ('\n[truncated: 引用无可恢复来源]' if len(text) > 2000 else '')
@@ -47,6 +48,16 @@ def preview(reply, *, unavailable=False):
     elif reply.get('reference_handle'):
         data.update(source=reply['source'], reference_handle=reply['reference_handle'],
                     read_method='session.result', path='/text', total=len(text))
+        if include_batch and isinstance(batch := reply.get('organize_batch'), Mapping) and batch.get('batch_id'):
+            detail_token = batch.get('detail_token')
+            locator = {'batch_id': batch['batch_id'], 'page': batch.get('page')}
+            if detail_token is None:
+                locator['scope'] = '引用视图未核实'
+            elif detail_token:
+                locator.update(confirmation_id=detail_token, scope='单组详情')
+            else:
+                locator['scope'] = '批次摘要'
+            data['organize_batch'] = locator
     # Text cannot close the enclosing data tag or inject a forged sibling tag.
     return json.dumps(data, ensure_ascii=False).replace('<', '\\u003c').replace('>', '\\u003e')
 
@@ -86,6 +97,11 @@ async def project_history(messages, replies, *, current_handle, **scope):
                 page.pop('read_tool', None)
                 page['reference_unavailable'] = True
                 projected[i] = replace(projected[i], content=json.dumps(page, ensure_ascii=False, separators=(',', ':')))
+        else:
+            if 'organize_batch' in reply:
+                for i, value in users.items():
+                    projected[i] = replace(projected[i], content=projected[i].content.replace(
+                        value, preview(reply, include_batch=False)))
     return tuple(projected)
 
 

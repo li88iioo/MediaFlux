@@ -1,6 +1,7 @@
 """ID08: real ingress, provider wire, reader and reopened SQLite."""
 from typing import Any
 import asyncio
+import html
 import json
 import re
 import socket
@@ -25,6 +26,11 @@ from app.agent.transports import QueryEnvelope, TelegramKernelTransport
 from app.bot import agent_adapter as adapter
 from app.clients.http import FixedHostHttpClient
 from app.agent.kernel import sandbox
+from app.modules.telegram_notification_center import drain_telegram_notifications, publish_notification_thread
+from app.notifier import NotificationAction, NotificationEvent
+from app.repositories.telegram_notifications import (
+    claim_due_notifications, complete_notification, reject_notification_message,
+)
 from tests import test_agent_session_result as session_result_tests
 from tests.test_agent_kernel_telegram_adapter import TELEBOT, FakeBot, Message
 from tests.support import agent_llm_enabled as agent_llm_enabled  # noqa: PLC0414
@@ -173,6 +179,130 @@ def test_selected_body_and_source(agent_llm_enabled, store, field, quote, expect
         assert reply['source']['incoming_message_id'] == 100
     if quote:
         assert LONG not in str(saved.conversation)
+
+
+def publish_batch_card(chat_id, batch_id, *, page=1, pending=13, detail='', topic=None, preferred=0, deliver=True):
+    event = NotificationEvent(
+        title='整理确认 · 媒体详情' if detail else '⚠️ 光鸭整理待确认批次',
+        fields=(('媒体', '同名媒体'), ('状态', '待确认')) if detail else (
+            ('媒体组', '18'), ('进度', f'待确认 {pending}'), ('分页', f'{page}/3')),
+        layout='relaxed', state='confirmation_batch',
+        actions=(NotificationAction('跳过此组', f'orgc:{detail}:skip'),) if detail else (),
+        lifecycle={'confirmation_batch': {'batch_id': batch_id, 'page': page, 'detail_token': detail}},
+    )
+    return publish_notification_thread(
+        f'confirmation-batch:{batch_id}', event, topic='confirmation', chat_id=str(chat_id),
+        delivery_route={'chat_id': str(chat_id), 'message_thread_id': topic} if topic is not None else None,
+        preferred_message_id=preferred, deliver_now=deliver,
+    )
+
+
+def telegram_text(rendered):
+    return html.unescape(re.sub(r'<[^>]+>', '', rendered))
+
+
+def test_batch_reference_uses_old_summary_and_current_detail_without_reusing_history(agent_llm_enabled, store):
+    bot, wire = FakeBot(), Wire(offset=0)
+    source = Message('把这批剩下的全部跳过', chat_id=-876543, user_id=73, message_id=500)
+    owner, sid, _ = adapter._session_for_source(source.chat.id, 73, source)
+    batch_id, token = 'a' * 24, 'b' * 24
+
+    def query():
+        response = adapter._execute_query(bot, TELEBOT, source, chat_id=str(source.chat.id), user_id='73', text=source.text)
+        assert response.status == 'success'
+        saved = asyncio.run(store.load(owner=owner, session_id=sid))
+        return [row for row in saved.conversation if row.get('role') == 'user'][-1].get('reply_context', {})
+
+    with (offline_telegram_delivery(bot, chat_id=source.chat.id, user_id='73', secret='id08-offline-key'),
+          patch.object(adapter, 'get_agent_kernel_runtime', return_value=runtime(store, wire))):
+        assert publish_batch_card(source.chat.id, batch_id, page=2).delivered
+        old_body, card_id = telegram_text(bot.sent[-1][1]), bot._next - 1
+        assert publish_batch_card(source.chat.id, batch_id, page=3, pending=12).delivered
+        assert bot.edits[-1][2] == card_id
+        source.reply_to_message = NS(text=old_body, message_id=card_id, chat=source.chat)
+        source.quote = NS(text=old_body.splitlines()[0])
+        assert query()['organize_batch'] == {'batch_id': batch_id, 'detail_token': '', 'page': 2,
+                                             'chat_id': str(source.chat.id), 'message_id': card_id, 'thread_id': None}
+
+        assert publish_batch_card(source.chat.id, batch_id, page=3, detail=token).delivered
+        rendered, _, reused_id, kwargs = bot.edits[-1]
+        assert reused_id == card_id
+        source.text = '跳过这个'
+        source.message_id += 1
+        source.reply_to_message.text = telegram_text(rendered)
+        source.reply_to_message.reply_markup = kwargs['reply_markup']
+        source.quote = None
+        assert query()['organize_batch']['detail_token'] == token
+        request = wire.requests[-2]
+        user_messages = [message['content'] for message in request['messages'] if message['role'] == 'user']
+        assert '"organize_batch"' not in user_messages[0]
+        assert f'"confirmation_id": "{token}"' in user_messages[-1]
+        current_detail = source.reply_to_message.text
+        source.reply_to_message.text = old_body
+        assert adapter._reply_context(source, delivery_route={'chat_id': str(source.chat.id)})[
+            'organize_batch']['detail_token'] is None
+        source.reply_to_message.text = current_detail
+        with patch.object(source.reply_to_message, 'reply_markup', None):
+            assert adapter._reply_context(source, delivery_route={'chat_id': str(source.chat.id)})[
+                'organize_batch']['detail_token'] is None
+
+        # 同文详情换成下一组后，旧详情仍带原组的真实键盘；当前视图不能替它扩大或换组。
+        assert publish_batch_card(source.chat.id, batch_id, page=3, detail='c' * 24).delivered
+        assert telegram_text(bot.edits[-1][0]) == source.reply_to_message.text
+        source.message_id += 1
+        assert query()['organize_batch']['detail_token'] is None
+        assert publish_batch_card(source.chat.id, batch_id, page=3).delivered
+        assert adapter._reply_context(source, delivery_route={'chat_id': str(source.chat.id)})[
+            'organize_batch']['detail_token'] is None
+
+        source.message_id += 1
+        source.reply_to_message = None
+        assert not query()
+        assert all('"organize_batch"' not in message['content'] for message in wire.requests[-2]['messages']
+                   if message['role'] == 'user')
+
+
+def test_batch_reference_requires_sent_physical_message_and_matching_topic(store):
+    bot = FakeBot()
+    source = Message('把这批剩下的全部跳过', chat_id=-876543, user_id=73, message_id=500)
+    source.message_thread_id = 24
+    chat_id, batch_id, other_batch = str(source.chat.id), 'a' * 24, 'b' * 24
+    routed = {'chat_id': chat_id, 'message_thread_id': 24}
+    with offline_telegram_delivery(bot, chat_id=source.chat.id, user_id='73', secret='id08-offline-key'):
+        queued = publish_batch_card(chat_id, batch_id, topic=24, preferred=99, deliver=False)
+        source.reply_to_message = NS(text='⚠️ 光鸭整理待确认批次\n媒体组：18\n进度：待确认 13',
+                                     message_id=99, chat=source.chat, message_thread_id=24)
+        assert queued.queued and 'organize_batch' not in adapter._reply_context(source, delivery_route=routed)
+        assert drain_telegram_notifications(event_key=queued.event_key)
+        assert adapter._reply_context(source, delivery_route=routed)['organize_batch']['batch_id'] == batch_id
+
+        source.reply_to_message.chat = NS(id=-1)
+        assert 'organize_batch' not in adapter._reply_context(source, delivery_route=routed)
+        source.reply_to_message.chat = source.chat
+        source.reply_to_message.message_thread_id = 25
+        assert 'organize_batch' not in adapter._reply_context(source, delivery_route=routed)
+        assert 'organize_batch' not in adapter._reply_context(source, delivery_route={**routed, 'message_thread_id': 25})
+        source.reply_to_message.message_thread_id = 24
+        assert publish_batch_card(chat_id, other_batch, topic=24).delivered
+        source.reply_to_message.message_id = bot._next - 1
+        assert adapter._reply_context(source, delivery_route=routed)['organize_batch']['batch_id'] == other_batch
+
+        # 模拟 Bot API 拒绝原 message_id，真实 outbox 补发流程令旧 ID 失效。
+        assert publish_batch_card(chat_id, batch_id, topic=24, page=2, deliver=False).queued
+        source.reply_to_message.message_id = 99
+        assert adapter._reply_context(source, delivery_route=routed)['organize_batch']['detail_token'] == ''
+        item, = claim_due_notifications(limit=1, event_key=queued.event_key)
+        assert reject_notification_message(item['id'], lease_generation=item['lease_generation'], message_id=99)
+        assert complete_notification(item['id'], lease_generation=item['lease_generation'],
+                                     claimed_revision=item['revision'], message_id=125)
+        source.reply_to_message.message_id = 99
+        assert 'organize_batch' not in adapter._reply_context(source, delivery_route=routed)
+        source.reply_to_message.message_id = 125
+        assert adapter._reply_context(source, delivery_route=routed)['organize_batch']['batch_id'] == batch_id
+        with patch.object(source.reply_to_message, 'text', ''):
+            assert adapter._reply_context(source, delivery_route=routed)['organize_batch']['detail_token'] is None
+        with patch.object(source, 'external_reply', NS(), create=True):
+            assert 'organize_batch' not in adapter._reply_context(source, delivery_route=routed)
 
 
 @pytest.mark.parametrize('tail', [' api_key=fixture-private-key-123456789', ' api%5Fkey%3Dfixture-private-key-123456789'])

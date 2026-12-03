@@ -94,6 +94,16 @@ async def build_request(
         + "。相对日期以此为基准；旧记录的时间不代表现在。"
     )
     interaction = await turn.interaction_status(turn.state.pending_effect_plan_id or "")
+    batch = turn.agent_input.reply_context.get("organize_batch")
+    if (turn.agent_input.channel == "telegram" and isinstance(batch, Mapping)
+            and batch.get("detail_token") is not None and not turn.confirming and not turn.explaining):
+        # outbox 已核验当前引用。只投影宿主范围和入口，不把被引用的正文提升为指令。
+        interaction["organize_confirmation_card"] = {
+            "scope": "当前详情中的单组" if batch["detail_token"] else "当前批次跨页的全部待确认组",
+            "read": "mf.activity.organize_confirmations()",
+            "skip_preview": "mf.activity.skip_organize_confirmations()",
+            "usage": "回复摘要说「全部跳过」或回复详情说「跳过这个」时，直接调用 skip_preview 出一张确认卡。只跳过本页或指定组时须传已核对的 confirmation_ids。只问状态时使用 read。",
+        }
     if round_task:
         from .task_recovery import recovery_view
         recovery = recovery_view(turn.state, turn.session.state_store._clock(), turn.session.limits.budget())

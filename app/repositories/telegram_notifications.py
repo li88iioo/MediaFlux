@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -204,6 +205,70 @@ def get_notification(event_key: str) -> dict[str, Any] | None:
     if (notification["message_id"] or 0) < 0:
         notification["message_id"] = None
     return notification
+
+
+def get_delivered_confirmation_batch_view(
+    chat_id: str, message_id: int, *, thread_id: int | None, message_text: str | None = None,
+) -> dict[str, Any] | None:
+    """按物理消息定位批次；只有已证实送达的视图才提供页码和单组范围。"""
+    from app.agent.owner_routes import normalize_delivery_route
+
+    if not chat_id or type(message_id) is not int or message_id <= 0:
+        return None
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT thread_key,event_json,status,revision,delivered_revision FROM telegram_notification_outbox "
+            "WHERE chat_id=? AND message_id=? AND delivered_revision>0 AND sent_at IS NOT NULL "
+            "AND topic='confirmation' AND thread_key>='confirmation-batch:' AND thread_key<'confirmation-batch;' LIMIT 2",
+            (chat_id, message_id),
+        ).fetchall()
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    batch_id = row["thread_key"].removeprefix("confirmation-batch:")
+    if not re.fullmatch(r"[0-9a-f]{16,32}", batch_id):
+        return None
+    try:
+        event = json.loads(row["event_json"])
+        if not isinstance(event, dict) or event.get("state") != "confirmation_batch":
+            return None
+        route = normalize_delivery_route(event.get("_delivery_route", {"chat_id": chat_id}))
+        batch = event["lifecycle"]["confirmation_batch"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    # 无显式线程的投递在 General；Telegram 可用 1 表示同一个话题。
+    if (route.get("chat_id") != chat_id or (route.get("message_thread_id") or 1) != (thread_id or 1)
+            or not isinstance(batch, dict) or batch.get("batch_id") != batch_id):
+        return None
+
+    scope = {"batch_id": batch_id, "page": None, "detail_token": None}
+    page, detail_token = batch.get("page"), batch.get("detail_token")
+    if type(page) is not int or page < 1 or not isinstance(detail_token, str):
+        return scope
+    # 摘要仍指向同一批次；单组范围依赖已送达的详情版本。
+    if detail_token and (row["status"] != "sent" or row["delivered_revision"] != row["revision"]):
+        return scope
+    if message_text is not None:
+        lines = [line.strip() for line in message_text.splitlines() if line.strip()]
+        if detail_token:
+            from app.notifier import decorate_title
+
+            if not lines or lines[0] != decorate_title(event.get("title")):
+                return scope
+        else:
+            # 识别原回复的摘要结构，允许它来自同一物理消息送达过的旧页。
+            if len(lines) < 3 or "整理" not in lines[0] or "批次" not in lines[0]:
+                return scope
+            labels = [line.partition("：")[0].rsplit(" ", 1)[-1] for line in lines[1:4]]
+            if labels[:2] != ["媒体组", "进度"]:
+                return scope
+            page = 1
+            if labels[2:] == ["分页"]:
+                pagination = re.fullmatch(r"\s*([1-9][0-9]{0,3})\s*/\s*([1-9][0-9]{0,3})\s*", lines[3].partition("：")[2])
+                if pagination is None or int(pagination[1]) > int(pagination[2]):
+                    return scope
+                page = int(pagination[1])
+    return {"batch_id": batch_id, "page": page, "detail_token": detail_token}
 
 
 def enqueue_agent_delivery_parts(

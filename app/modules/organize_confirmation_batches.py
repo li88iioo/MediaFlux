@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 
 from app import database as db
 from app.agent import feature_gate
@@ -176,10 +177,13 @@ def request_reviews(confirmation_ids: list[str], *, chat_id: str | None = None) 
     return result
 
 
-def skip_confirmations(confirmation_ids: list[str], *, chat_id: str | None = None) -> dict:
+def skip_confirmations(
+    confirmation_ids: list[str], *, chat_id: str | None = None,
+    expected_skip_snapshots: Mapping[str, str] | None = None,
+) -> dict:
     """逐组结束待确认，文件保持原位，与 Telegram 每组的终止按钮一致。
 
-    无可用元数据的组按“跳过此组”，有候选的组按“暂不处理”；已失效或已处理的组单独报告，不影响其余各组。
+    按确认组记录沿用原“跳过此组”或“暂不处理”动作；失效的组单独报告，不影响其余各组。
     """
     results = []
     for token in _tokens(confirmation_ids):
@@ -187,15 +191,26 @@ def skip_confirmations(confirmation_ids: list[str], *, chat_id: str | None = Non
             row = _row(token, chat_id)
             if row["status"] != "pending":
                 raise ValueError("该组已不在待确认状态")
+            snapshot = None
+            if expected_skip_snapshots is not None:
+                snapshot = expected_skip_snapshots.get(token)
+                if snapshot is None:
+                    raise ValueError("该确认组不在原确认范围")
+                organize_confirmations_repo.require_organize_confirmation_skip_snapshot(row, snapshot)
             payload = confirmations.decode_row(row)
             if confirmations.confirmation_kind(payload) != "guangya":
                 raise ValueError("当前批量审阅仅支持光鸭整理，本地任务请使用原确认入口")
             owner = str(row["chat_id"] or "")
-            if payload.get("allow_skip_terminal"):
-                confirmations.skip_confirmation(token, chat_id=owner)
+            terminal_skip = bool(payload.get("allow_skip_terminal"))
+            skip = confirmations.skip_confirmation if terminal_skip else confirmations.cancel_confirmation
+            if snapshot is None:
+                skip(token, chat_id=owner)
             else:
-                confirmations.cancel_confirmation(token, chat_id=owner)
-            results.append({"confirmation_id": token, "skipped": True})
+                skip(token, chat_id=owner, expected_skip_snapshot=snapshot)
+            result = {"confirmation_id": token, "skipped": True}
+            if expected_skip_snapshots is not None:
+                result["resolution"] = "skipped" if terminal_skip else "deferred"
+            results.append(result)
         except ValueError as exc:
             results.append({"confirmation_id": token, "skipped": False, "error": redact_sensitive_text(str(exc))})
         except Exception as exc:

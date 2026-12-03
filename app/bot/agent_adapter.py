@@ -873,20 +873,19 @@ def _send_agent_continuation_part(
     return result
 
 
-def _reply_context(message: Any) -> dict[str, Any]:
+def _reply_context(message: Any, *, delivery_route: Mapping[str, Any] | None = None) -> dict[str, Any]:
     # Telegram 选择性引用可能来自消息末尾或外部消息；优先使用用户选中的片段。
     quote = getattr(message, "quote", None)
     replied = getattr(message, "reply_to_message", None)
+    external = getattr(message, "external_reply", None)
     text = str(
         getattr(quote, "text", "")
         or getattr(replied, "text", "")
         or getattr(replied, "caption", "")
         or ""
     )
-    if not text.strip():
-        return {}
     kind = "quote" if getattr(quote, "text", "") else "text" if getattr(replied, "text", "") else "caption"
-    return {"text": text, "source": {
+    context: dict[str, Any] = {"text": text, "source": {
         "kind": kind,
         "chat_id": str(getattr(getattr(replied, "chat", None) or getattr(message, "chat", None), "id", "")),
         "message_id": getattr(replied, "message_id", None),
@@ -894,6 +893,32 @@ def _reply_context(message: Any) -> dict[str, Any]:
         "incoming_message_id": getattr(message, "message_id", None),
         "incoming_thread_id": getattr(message, "message_thread_id", None),
     }}
+    if delivery_route and replied is not None and external is None:
+        chat_id = str(getattr(getattr(replied, "chat", None), "id", "") or "")
+        message_id = getattr(replied, "message_id", None)
+        thread_id = delivery_route.get("message_thread_id")
+        if (chat_id == delivery_route["chat_id"] and type(message_id) is int and message_id > 0
+                and (getattr(replied, "message_thread_id", None) or 1) == (thread_id or 1)):
+            from app.repositories.telegram_notifications import get_delivered_confirmation_batch_view
+
+            view = get_delivered_confirmation_batch_view(
+                chat_id, message_id, thread_id=thread_id,
+                message_text=str(getattr(replied, "text", "") or ""),
+            )
+            if view is not None:
+                if detail_token := view["detail_token"]:
+                    # 同一消息的两张详情可能同文，使用已回复消息上的单组按钮确认组身份。
+                    markup = getattr(replied, "reply_markup", None)
+                    if not any(getattr(button, "callback_data", None) == f"orgc:{detail_token}:skip"
+                               for row in (getattr(markup, "keyboard", None) or ()) for button in row):
+                        view.update(page=None, detail_token=None)
+                context["organize_batch"] = {**view, "chat_id": chat_id,
+                                             "message_id": message_id, "thread_id": thread_id}
+    if not text.strip():
+        if "organize_batch" not in context:
+            return {}
+        context["text"] = "引用消息没有可读取的正文。"
+    return context
 
 
 class _QueryAdmissionError(RuntimeError):
@@ -941,6 +966,8 @@ def _execute_query(
 
         runtime = get_agent_kernel_runtime()
         candidate_context = asyncio.run(reply_selection_ref(runtime, owner=owner, session_id=session_id, message=source))
+        delivery_route = _delivery_route(source, owner=owner)
+        reply_context = _reply_context(source, delivery_route=delivery_route)
     except (_QueryAdmissionError, SelectionInvalidError):
         raise
     except Exception as exc:
@@ -966,8 +993,8 @@ def _execute_query(
                     message=text,
                     request_id=_request_id(source, text),
                     channel="telegram",
-                    delivery_route=_delivery_route(source, owner=owner),
-                    reply_context=_reply_context(source),
+                    delivery_route=delivery_route,
+                    reply_context=reply_context,
                     metadata={"candidate_context": candidate_context} if candidate_context else {},
                 ),
                 observe=observer,
@@ -995,7 +1022,7 @@ def _execute_query(
                 extra_text = "候选按钮暂不可用，请重新搜索后选择。"
         published = publish_foreground_turn(
             runtime, view, owner=owner, session_id=session_id,
-            delivery_route=_delivery_route(source, owner=owner), progress=progress,
+            delivery_route=delivery_route, progress=progress,
             candidate=candidate, extra_text=extra_text,
         )
         if not published.accepted:

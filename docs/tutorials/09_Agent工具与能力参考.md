@@ -102,6 +102,7 @@
 | `activity.organize_confirmations(...)` | READ | 按批次、任务或真实 `confirmation_ids` 查询光鸭待确认组、各组候选和建议；`status="all"` 可续查已受理项的执行结果。 |
 | `activity.review_organize_confirmations(confirmation_ids)` | 控制 | 将选定组排队做只读复核，需启用复核并配置模型；仅保存建议，不确认候选或修改文件。 |
 | `activity.confirm_organize(entries)` | WRITE | 按每组真实 `confirmation_id` 和该组 `candidate_index` 准备确认卡；确认后复验并逐项入队，受理不等于归档完成。 |
+| `activity.skip_organize_confirmations(confirmation_ids=None, *, batch_id="")` | WRITE | 按指定组或整批准备跳过确认卡。回复 Telegram 批次卡「全部跳过」可一次处理该批跨页的待确认组。确认时仅处理预览中仍符合条件的组，保留云盘文件。 |
 | `activity.organize_detail(log_id)` / `activity.reorganize(...)` | READ / WRITE | 读取真实日志的身份、文件与可用动作；纠正身份或季集需确认，复用 Web 日志整理链路，不先改文件名，也不自动学习为人工纠正。 |
 
 ### 2.4 媒体库、缺集与批量核对
