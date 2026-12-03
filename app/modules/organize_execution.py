@@ -794,6 +794,9 @@ def execute_organize_plans(
                     "整理成功但审计写入失败 file=%s type=%s",
                     p.original_name, type(audit_exc).__name__,
                 )
+            else:
+                if isinstance(log_id, int) and log_id > 0:
+                    runtime.remember_archived_episode(source_dir_id, p, log_id, target_id, actual_name)
 
         except Exception as e:
             if target_id:

@@ -6,10 +6,29 @@
 from __future__ import annotations
 
 import copy
+import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Hashable
+from typing import TYPE_CHECKING, Any, Callable, Hashable
+
+if TYPE_CHECKING:
+    from app.modules.organize_models import OrganizePlan
+
+
+_GCID = re.compile(r"[0-9a-f]{40}")
+
+
+@dataclass(frozen=True, slots=True)
+class ArchivedEpisode:
+    file_id: str
+    target_id: str
+    target_path: str
+    name: str
+    tmdb_id: str
+    title: str
+    year: str
+    log_id: int
 
 
 @dataclass
@@ -37,6 +56,10 @@ class OrganizeTaskRuntime:
         self.directory_chain_cache: dict[tuple[str, str], str] = {}
         self.target_episode_inventory_cache: dict[tuple[str, int], list[int]] = {}
         self.identity_history_cache: dict[str, set[tuple[str, str]]] = {}
+        self.archived_episodes: dict[
+            str, dict[tuple[str, int, int, int], ArchivedEpisode | None]
+        ] = {}
+        self.archived_episode_details: dict[tuple[str, str], dict] = {}
         # 顺序预演保留前序来源的虚拟提交；正式写入仍回读真实库存，不消费这些副本。
         self.preview_inventories: dict[tuple[str, str], tuple[str | None, list[Any], dict[str, str]]] = {}
         self.preview_identity_indexes: dict[tuple[str, str], Any] = {}
@@ -53,6 +76,36 @@ class OrganizeTaskRuntime:
         """身份守卫已载入历史；归档成功后补入当前任务的新身份。"""
         with self.inventory_lock:
             self.identity_history_cache.setdefault(media_root_path.strip("/"), set()).add(identity)
+
+    @staticmethod
+    def archived_episode_key(
+        plan: OrganizePlan, season: int | None, episode: int | None,
+    ) -> tuple[str, int, int, int] | None:
+        gcid = (plan.etag or "").strip().lower()
+        if (plan.size > 0 and _GCID.fullmatch(gcid)
+                and season is not None and season > 0 and episode is not None and episode > 0):
+            return gcid, plan.size, season, episode
+        return None
+
+    def remember_archived_episode(
+        self, source_id: str, plan: OrganizePlan, log_id: int, target_id: str, name: str,
+    ) -> None:
+        match, detail = plan.match, plan.archive_episode_detail
+        if not source_id or detail is None or match is None:
+            return
+        key = self.archived_episode_key(plan, plan.season, plan.episode)
+        if key is None:
+            return
+        with self.inventory_lock:
+            evidence = self.archived_episodes.setdefault(source_id, {})
+            receipt = ArchivedEpisode(
+                plan.file_id, target_id, plan.target_path, name, match.tmdb_id, match.title, match.year, log_id,
+            )
+            prior = evidence.setdefault(key, receipt)
+            if prior is not None:
+                # 确认的归档身份有冲突，余下的副本恢复普通识别。
+                evidence[key] = receipt if prior.tmdb_id == match.tmdb_id else None
+                self.archived_episode_details[(source_id, match.tmdb_id)] = detail
 
     def remember_target_path(
         self, root_id: str, target_path: str, target_id: str | None,

@@ -80,6 +80,7 @@ class OrganizePlan:
     multipart_token: str = ""
     multipart_ambiguous: bool = False
     confirmation_constraint: str = ""
+    archive_episode_detail: dict | None = field(default=None, repr=False, compare=False)
 
     def require_confirmation(self, reason: str, *, constraint: str = "") -> None:
         """将身份/位置拒绝统一投影到识别结果和执行计划，不覆盖位置证据。"""

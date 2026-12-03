@@ -2340,6 +2340,11 @@ class Organizer:
     ) -> OrganizePlanningResult:
         """在单写边界内完成确认分组、冲突仲裁与最终识别统计。"""
         plans = planning_result.plans
+        if context.dry_run:
+            for plan in plans:
+                plan.archive_episode_detail = None
+        elif target_inventory_loader is not None:
+            self._reuse_archived_episodes(scan_result, plans, context, rules, stats, target_inventory_loader)
         self._apply_nsfw_multipart_policy(plans, rules)
         stats["confirmation_groups"] = self._build_confirmation_groups(
             plans,
@@ -2389,6 +2394,97 @@ class Organizer:
                     )
         logger.info("整理扫描完成 %s", _format_scan_summary(stats))
         return planning_result
+
+    def _reuse_archived_episodes(
+        self, scan: OrganizeScanResult, plans: list[OrganizePlan], context: OrganizeContext,
+        rules: OrganizeRules, stats: dict,
+        load_inventory: Callable[[OrganizePlan], tuple[str | None, list[GuangYaFile], dict[str, str]]],
+    ) -> None:
+        """用同来源本轮已归档的同内容正片，重建副本计划后交给原冲突预检。"""
+        runtime = context.task_runtime
+        scraper = self._scraper
+        if (runtime is None or context.dry_run or rules.nsfw_enabled or rules.nsfw_exclusive
+                or context.media_type_hint not in ("", "tv")
+                or context.source_snapshots is not None or not isinstance(scraper, TMDBScraper)):
+            return
+        with runtime.inventory_lock:
+            archived = runtime.archived_episodes.get(context.source_dir_id, {})
+        if not archived:
+            return
+        videos = {item.file.file_id: item for item in scan.scanned_videos}
+        retained_by_path: dict[str, tuple[str | None, dict[str, GuangYaFile]]] = {}
+        for index, plan in enumerate(plans):
+            old_match = plan.match
+            if (plan.action != "skip" or old_match is None or not old_match.need_confirm
+                    or self._match_provider(old_match) not in ("", "tmdb")
+                    or old_match.locked or old_match.regex_rule_id or old_match.preprocess_rules
+                    or old_match.matched_by in {"sensitive_source", "release_format_conflict"}
+                    or old_match.has_position_override):
+                continue
+            item = videos.get(plan.file_id)
+            if item is None or item.special or has_fractional_episode_position(item.file.name):
+                continue
+            parent = "/".join(filter(None, (scan.source_root_name, item.recognition_parent_path)))
+            if _has_explicit_tmdb_marker(f"{item.file.name} {parent}"):
+                continue
+            source = extract_recognition_context(item.file.name, parent)
+            if source.cleaned_components.get("release_format_conflicts"):
+                continue
+            season, episode = source.season, source.episode
+            # 裸 EPxx 沿普通首季约定；没有集号、第 0 集和特别篇均不能命中。
+            season = 1 if season is None else season
+            key = runtime.archived_episode_key(plan, season, episode)
+            with runtime.inventory_lock:
+                donor = archived.get(key) if key is not None else None
+                donor_detail = runtime.archived_episode_details.get(
+                    (context.source_dir_id, donor.tmdb_id)
+                ) if donor is not None else None
+            if donor is None or donor_detail is None:
+                continue
+            if (donor.file_id == plan.file_id
+                    or parse_release_position(item.file.name).get("episode_end") is not None
+                    or self._has_user_tv_identity_rule(item.file.name, parent)):
+                continue
+            if donor.target_path not in retained_by_path:
+                try:
+                    directory_id, files, _ = load_inventory(replace(plan, target_path=donor.target_path))
+                except Exception as exc:
+                    logger.debug("归档副本锚点读取失败 type=%s", type(exc).__name__)
+                    directory_id, files = None, []
+                retained_by_path[donor.target_path] = (directory_id, {file.file_id: file for file in files})
+            directory_id, retained = retained_by_path[donor.target_path]
+            actual = retained.get(donor.file_id)
+            if (directory_id != donor.target_id or actual is None or actual.is_dir
+                    or actual.parent_id != donor.target_id or actual.name != donor.name
+                    or actual.size != plan.size
+                    or (actual.etag or "").strip().lower() != (plan.etag or "").strip().lower()):
+                continue
+            match = MatchResult(
+                tmdb_id=donor.tmdb_id, title=donor.title, year=donor.year,
+                media_type="tv", provider="tmdb", external_id=donor.tmdb_id,
+                confidence=1.0, matched_by="archived_content",
+                effective_season=season, effective_episode=episode,
+            )
+            detail = self._detail_cache.setdefault((match.tmdb_id, "tv"), donor_detail)
+            if (str(detail.get("id") or "") != match.tmdb_id
+                    or scraper.validate_position(detail, "tv", season, episode).get("reason") != "episode_verified"):
+                continue
+            replanned = self._plan_one(
+                item.file, item.relative_dir, rules, recognition_parent_path=parent,
+                recognition_media_type_hint=context.media_type_hint, match_override=match,
+                parsed_override=(season, episode), source_position_override=(season, episode),
+                media_probe_cache_only=True, automatic=context.automatic,
+            )
+            rebound = replanned.match
+            if (replanned.action != "move" or rebound is None or rebound.preprocess_rules
+                    or rebound.matched_by != "archived_content" or rebound.tmdb_id != match.tmdb_id
+                    or (replanned.season, replanned.episode) != (season, episode)):
+                continue
+            rebound.metadata["release_parse"]["archived_content_log_id"] = donor.log_id
+            replanned.source_group_id = plan.source_group_id
+            replanned.source_group_path = plan.source_group_path
+            plans[index] = replanned
+            stats["archived_content_reuse_hits"] = stats.get("archived_content_reuse_hits", 0) + 1
 
     def plan_scan_result(
         self,
@@ -2548,16 +2644,20 @@ class Organizer:
         if on_stage is not None:
             on_stage(GROUP_STAGE_EXECUTE)
         execute_started = time.monotonic()
-        execute_organize_plans(
-            self,
-            plans, rules, stats, companion_files, subtitle_plans_by_video,
-            cancel_event, source_dir_id=source_dir_id,
-            on_progress=on_progress,
-            operation_token=context.operation_token,
-            notification_context=context.notification_context,
-            task_runtime=context.task_runtime,
-            source_snapshots=context.source_snapshots,
-        )
+        try:
+            execute_organize_plans(
+                self,
+                plans, rules, stats, companion_files, subtitle_plans_by_video,
+                cancel_event, source_dir_id=source_dir_id,
+                on_progress=on_progress,
+                operation_token=context.operation_token,
+                notification_context=context.notification_context,
+                task_runtime=context.task_runtime,
+                source_snapshots=context.source_snapshots,
+            )
+        finally:
+            for plan in plans:
+                plan.archive_episode_detail = None
         stats["execute_elapsed_seconds"] = round(
             time.monotonic() - execute_started, 3
         )
@@ -5002,19 +5102,7 @@ class Organizer:
             or len(title) < 3
         ):
             return None
-        # 显式人工锁和强制规则可能按单个文件生效，不能被目录缓存越过。
-        lock_getter = getattr(self.scraper, "_get_lock", None)
-        if callable(lock_getter):
-            try:
-                if lock_getter(filename, parent_path, media_type_hint="tv"):
-                    return None
-            except Exception:
-                return None
-        try:
-            from app.modules.tmdb_regex_rules import find_tmdb_regex_match
-            if find_tmdb_regex_match(filename, parent_path, "tv"):
-                return None
-        except Exception:
+        if self._has_user_tv_identity_rule(filename, parent_path):
             return None
         return (
             parent_path.casefold(),
@@ -5022,6 +5110,19 @@ class Organizer:
             (context.filename_year or context.folder_year or ""),
             "tv",
         )
+
+    def _has_user_tv_identity_rule(self, filename: str, parent_path: str) -> bool:
+        """显式人工锁和强制规则可能按单个文件生效，复用身份前按原名检查。"""
+        lock_getter = getattr(self.scraper, "_get_lock", None)
+        try:
+            from app.modules.tmdb_regex_rules import find_tmdb_regex_match
+
+            return bool(
+                (callable(lock_getter) and lock_getter(filename, parent_path, media_type_hint="tv"))
+                or find_tmdb_regex_match(filename, parent_path, "tv")
+            )
+        except Exception:
+            return True
 
     def _recognition_work_cache_key(
         self,
@@ -6567,6 +6668,14 @@ class Organizer:
             media_probe_cached_payload=media_probe_cached_payload,
             media_probe_cache_prefetched=media_probe_cache_prefetched,
         )
+        if (
+            self._match_provider(match) == "tmdb" and match.tmdb_id
+            and str(position.detail.get("id") or "") == match.tmdb_id
+            and position.validation and position.validation.get("passed")
+            and position.validation.get("reason") == "episode_verified"
+            and (plan.source_season, plan.source_episode) == (plan.season, plan.episode)
+        ):
+            plan.archive_episode_detail = position.detail
         plan.action = "move"
         return plan
 

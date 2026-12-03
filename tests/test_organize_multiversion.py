@@ -6,6 +6,7 @@ from app.clients.guangya import GuangYaClient
 from app.modules.scraper import TMDBScraper
 
 import re
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -642,6 +643,139 @@ class _VersionedTvVariantTreeClient(_TvVariantTreeClient):
 
 
 class OrganizeMultiVersionExecutionTests(IsolatedDatabaseTestCase):
+    def test_numbered_copy_uses_committed_same_source_episode_identity(self):
+        release = "中華一番.Cooking.Master.Boy.EP01-52.DVDRip.X264.3Audio.AAC"
+        donor = GuangYaFile("donor", release, True, parent_id="source")
+        copy = GuangYaFile("copy", f"{release}(2)", True, parent_id="source")
+        client = _VariantTreeClient(donor, copy)
+        client.tree = {
+            "0": [GuangYaFile("source", "动漫", True), GuangYaFile("target", "归档", True)],
+            "source": [donor, copy], "target": [],
+        }
+        for folder in (donor, copy):
+            folder.parent_id = "source"
+            client.tree[folder.file_id] = [
+                GuangYaFile(f"{folder.file_id}-{episode}",
+                            f"中華一番.Cooking.Master.Boy.EP{episode:02d}.DVDRip.X264.3Audio.AAC.mkv",
+                            False, 1000 + episode, f"{episode:040x}", folder.file_id)
+                for episode in range(1, 53)
+            ]
+        scraper = TMDBScraper(client=Mock())
+        organizer = Organizer(client=cast(GuangYaClient, client), scraper=scraper)
+        self.addCleanup(organizer.close)
+
+        def match(_filename, parent_path="", **kwargs):
+            if parent_path.endswith("(2)"):
+                return MatchResult(tmdb_id="96196", title="厨神小当家", year="2019", media_type="tv",
+                                   confidence=0.88, need_confirm=True, error="文件集号超出 TMDB 记录范围")
+            return MatchResult(tmdb_id="25080", title="中华小当家", year="1997", media_type="tv", confidence=1.0)
+
+        detail = {"id": 25080, "genres": [{"id": 16}], "origin_country": ["JP"],
+                  "seasons": [{"season_number": 1, "episode_count": 52}]}
+        runtime = OrganizeTaskRuntime()
+        copy_planned = threading.Event()
+        prepare, move = organizer._prepare_group_plan, client.move
+
+        def prepare_group(planner, task, context, rules, **kwargs):
+            result = prepare(planner, task, context, rules, **kwargs)
+            if task.group_id == "copy":
+                copy_planned.set()
+            return result
+
+        def move_after_copy_planned(file_ids, parent_id):
+            self.assertTrue(copy_planned.wait(10))
+            return move(file_ids, parent_id)
+
+        with (patch.object(scraper, "match", side_effect=match),
+              patch.object(scraper, "get_detail", return_value=detail),
+              patch.object(organizer, "_prepare_group_plan", side_effect=prepare_group),
+              patch.object(client, "move", side_effect=move_after_copy_planned)):
+            plans, stats = organizer.organize(
+                "source", self._rules(conflict_strategy=1, recycle_duplicates_enabled=True),
+                automatic=True, dry_run=False, post_actions=False, planning_workers=2, task_runtime=runtime,
+            )
+
+        original = [plan for plan in plans if plan.file_id.startswith("donor-")]
+        recovered = [plan for plan in plans if plan.file_id.startswith("copy-")]
+        self.assertEqual((stats["moved"], stats["duplicate_recycled"], stats["need_confirm"]), (52, 52, 0))
+        self.assertEqual({(plan.action, plan.match.tmdb_id, plan.season) for plan in recovered if plan.match},
+                         {("recycled", "25080", 1)})
+        self.assertEqual([plan.episode for plan in recovered], [plan.episode for plan in original])
+        self.assertEqual(set(client.deleted), {f"copy-{ep}" for ep in range(1, 53)})
+        self.assertEqual(set(runtime.archived_episode_details), {("source", "25080")})
+        self.assertTrue(all(plan.archive_episode_detail is None for plan in plans))
+
+    def test_archive_reuse_requires_live_audit_and_matching_source_file(self):
+        for case in ("reuse_without_recycle", "different_source", "different_size", "different_gcid",
+                     "other_season", "episode_zero", "episode_range", "explicit_marker",
+                     "user_rule", "audit_failed", "stale_target", "preview"):
+            with self.subTest(case=case), isolated_test_database():
+                original_name = "中華一番.S01E01.DVDRip.mkv"
+                copy_name = {
+                    "other_season": "中華一番.S02E01.DVDRip.mkv",
+                    "episode_zero": "中華一番.S01E00.DVDRip.mkv",
+                    "episode_range": "中華一番.S01E01-E02.DVDRip.mkv",
+                    "explicit_marker": "中華一番.S01E01.{tmdb-96196}.mkv",
+                }.get(case, original_name)
+                parent = "other" if case == "different_source" else "source"
+                root = GuangYaFile("source", "动漫", True)
+                other = GuangYaFile("other", "动漫副源", True)
+                first = GuangYaFile("first", original_name, False, 1000, "a" * 40, "donor")
+                second = GuangYaFile("second", copy_name, False, 1001 if case == "different_size" else 1000,
+                                     "b" * 40 if case == "different_gcid" else "A" * 40, "copy")
+                client = _VariantTreeClient(first, second)
+                first.parent_id, second.parent_id = "donor", "copy"
+                client.tree = {
+                    "0": [root, other, GuangYaFile("target", "归档", True)],
+                    "source": [GuangYaFile("donor", "A", True, parent_id="source")],
+                    "other": [], "target": [], "donor": [first], "copy": [second],
+                }
+                scraper = TMDBScraper(client=Mock())
+                organizer = Organizer(client=cast(GuangYaClient, client), scraper=scraper)
+                self.addCleanup(organizer.close)
+                runtime = OrganizeTaskRuntime()
+                rules = self._rules(conflict_strategy=1, recycle_duplicates_enabled=case != "reuse_without_recycle")
+
+                def match(_filename, parent_path="", **kwargs):
+                    if parent_path.endswith("B"):
+                        return MatchResult(
+                            tmdb_id="96196", media_type="tv", need_confirm=True,
+                            preprocess_rules=[{"action": "season_offset"}] if case == "user_rule" else [],
+                        )
+                    return MatchResult(tmdb_id="25080", title="中华小当家", year="1997", media_type="tv", confidence=1.0)
+
+                detail = {"id": 25080, "genres": [{"id": 16}], "seasons": [{"season_number": 1, "episode_count": 52}]}
+                original_audit = organizer._write_organize_audit
+
+                def write_audit(args, fields, items):
+                    if case == "audit_failed" and args[3:5] == ("first", "success"):
+                        raise RuntimeError("整理明细未持久化")
+                    return original_audit(args, fields, items)
+
+                with (patch.object(scraper, "match", side_effect=match),
+                      patch.object(scraper, "get_detail", return_value=detail),
+                      patch.object(organizer, "_write_organize_audit", side_effect=write_audit)):
+                    _, initial = organizer.organize("source", rules, task_runtime=runtime, dry_run=False, post_actions=False)
+                    self.assertEqual(initial["moved"], 1)
+                    self.assertEqual(initial.get("audit_failures", 0), int(case == "audit_failed"))
+                    if case == "stale_target":
+                        retained = client.file_info("first")
+                        assert retained is not None
+                        retained.etag = "c" * 40
+                    client.tree[parent].append(GuangYaFile("copy", "B", True, parent_id=parent))
+                    [plan], stats = organizer.organize(
+                        parent, rules, task_runtime=runtime, dry_run=case == "preview", post_actions=False,
+                    )
+
+                self.assertEqual(client.deleted, [])
+                self.assertEqual(stats["moved"], 0)
+                self.assertEqual(plan.action, "skip")
+                assert plan.match is not None
+                reuses = case == "reuse_without_recycle"
+                self.assertEqual(plan.match.tmdb_id, "25080" if reuses else "96196")
+                self.assertEqual(plan.match.need_confirm, not reuses)
+                self.assertEqual(stats.get("archived_content_reuse_hits", 0), int(reuses))
+
     def test_multi_source_nsfw_identity_tracks_only_successful_archives(self):
         from app.modules import organize_service
         from app.modules.nsfw import MetaTubeMetadata
