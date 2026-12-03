@@ -4452,6 +4452,97 @@ class DeterministicPipelineTests(RecognitionContractMixin, unittest.TestCase):
         self.assertEqual(resolution["selected_tmdb_id"], "226045")
         self.assertEqual(resolution["excluded"][0]["tmdb_id"], "102008")
 
+    def test_same_title_ranking_uses_later_season_evidence_before_identity_decision(self):
+        import time
+
+        from app.clients.tmdb import bounded_tmdb_reads, current_tmdb_read_budget
+
+        scraper_module = self.recognition_module()
+        release = "[GM-Team][国漫][一念永恒 第3季][A Will Eternal][2024]"
+        source = f"{release}[59][HEVC][GB][4K].mkv"
+        parent = f"{release}[01-59 Fin][HEVC][GB][4K] (4)"
+        rows = [{"id": mid, "name": "一念永恒", "first_air_date": year, "genre_ids": [16]} for mid, year in (
+            (261597, ""), (312823, ""), (107371, "2020-08-12"),
+        )]
+        season_one = {"season_number": 1, "episode_count": 1}
+        season_three = {"season_number": 3, "episode_count": 59, "air_date": "2024-07-03"}
+        merged = []
+        for start, length in ((date(2020, 8, 12), 52), (date(2022, 7, 20), 54), (date(2024, 7, 3), 59)):
+            for offset in range(length):
+                merged.append({"episode_number": len(merged) + 1,
+                               "air_date": (start + timedelta(weeks=offset)).isoformat()})
+
+        class SameTitleClient(_DeterministicClient):
+            def detail_with_alternative_titles(self, tmdb_id, media_type):
+                if tmdb_id == "261597" and scenario == "alias_incomplete":
+                    return {}
+                return super().detail_with_alternative_titles(tmdb_id, media_type)
+
+            def tv_season_detail(self, tmdb_id, season):
+                if budget := current_tmdb_read_budget():
+                    budget.reserve(now=time.monotonic(), deadline_at=budget.deadline_at)
+                if tmdb_id == "107371":
+                    return {"season_number": season, "episodes": merged}
+                if scenario == "other_year_conflict":
+                    return {"season_number": season, "episodes": [{"episode_number": 59, "air_date": "2025-12-10"}]}
+                return {}
+
+        for scenario in ("unique", "other_count_short", "other_year_conflict", "other_year_unknown",
+                         "other_count_unknown", "other_season_unknown", "both_direct", "both_with_merge",
+                         "alias_incomplete", "budget"):
+            with self.subTest(scenario=scenario), isolated_test_database():
+                other = {
+                    "other_count_short": {**season_three, "episode_count": 58},
+                    "other_year_conflict": {**season_three, "air_date": "2025-07-03"},
+                    "other_year_unknown": {**season_three, "air_date": ""},
+                    "other_count_unknown": {**season_three, "episode_count": None},
+                    "both_direct": season_three,
+                }.get(scenario, season_one)
+                includes_merged = scenario in {"both_with_merge", "budget"}
+                client = SameTitleClient(rows if includes_merged else rows[:2], {
+                    "261597": {"seasons": [other, {}] if scenario == "other_season_unknown" else [other]},
+                    "312823": {"seasons": [season_three]},
+                    "107371": {"seasons": [{"season_number": 1, "episode_count": len(merged)}]},
+                })
+                tmdb = scraper_module.TMDBScraper(client=cast(TMDBClient, client))
+                self.addCleanup(tmdb.close)
+                tmdb.match_mode = "strict"
+                with (patch.object(tmdb, "_run_assisted_fallbacks", side_effect=lambda result, **_: result),
+                      bounded_tmdb_reads(deadline_at=time.monotonic() + 15,
+                                         max_requests=0 if scenario == "budget" else 10) as budget):
+                    result = tmdb.match(source, parent)
+
+                assert isinstance(result, RecognitionResult)
+                self.assertEqual(result.confidence, 1.0)
+                if scenario == "both_direct":
+                    self.assertEqual({item.tmdb_id for item in result.candidates if item.score == 1.0},
+                                     {"261597", "312823"})
+                else:
+                    self.assertEqual(result.candidates[0].tmdb_id, "312823")
+                hard_conflicts = {
+                    "unique": "season_not_found",
+                    "other_count_short": "episode_out_of_range",
+                    "other_year_conflict": "year_mismatch",
+                }
+                if scenario in hard_conflicts:
+                    self.assertEqual((result.status, result.need_confirm), ("matched", False))
+                    self.assertEqual((result.effective_season, result.effective_episode), (3, 59))
+                    self.assertEqual(result.metadata["alias_position_resolution"]["excluded"][0]["reason"],
+                                     hard_conflicts[scenario])
+                else:
+                    self.assertEqual((result.status, result.need_confirm), ("low_confidence", True))
+                    self.assertIn("ambiguous_exact_title", result.rejected_constraints)
+                    self.assertNotIn("alias_position_resolution", result.metadata)
+                    self.assertIsNone(scraper_module.verified_automatic_identity_proof(result))
+                if scenario == "both_with_merge":
+                    self.assertEqual(result.candidates[1].tmdb_id, "107371")
+                    self.assertEqual(result.candidates[1].score, 1.0)
+                if scenario == "budget":
+                    self.assertEqual([item.tmdb_id for item in result.candidates], ["312823", "107371", "261597"])
+                    self.assertEqual(budget.exhausted, "requests")
+                    self.assertEqual(budget.requests, 0)
+                    self.assertEqual(tmdb.metadata_retry_after_seconds("107371", "tv", season=1), 0)
+
     def test_exact_alias_position_resolution_stays_fail_closed_when_multiple_candidates_fit(self):
         scraper_module = self.recognition_module()
         shared_alias = "Shared Position Title"

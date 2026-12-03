@@ -40,7 +40,7 @@ from app.clients.openai_compatible import (
     normalize_provider_location,
     resolve_protocol,
 )
-from app.clients.tmdb import TMDBClient, close_tmdb_client
+from app.clients.tmdb import TMDBClient, close_tmdb_client, current_tmdb_read_budget
 from app.agent.feature_gate import is_agent_llm_enabled
 from app.config import get, get_bool, get_int_setting
 from app.defaults import AI_RECOGNITION_CONFIDENCE_BOUNDS
@@ -111,6 +111,7 @@ from app.modules.recognition.resolver import (
     _strict_non_negative_int,
     _strip_explicit_tmdb_markers,
     _strip_explicit_tmdb_markers_from_path,
+    _target_episode_air_year,
     _tmdb_position_error,
     _validate_tmdb_position,
 )
@@ -3129,8 +3130,8 @@ def _ambiguous_exact_identity_queries(
 
     TMDB 搜索响应本身就可能返回多个同名中文作品。此前位置消歧只覆盖
     Romaji 详情别名，导致“大主宰.S02E33”一类输入在错误的同名短剧上
-    提前失败。这里仅收集精确同名且达到阈值的候选，后续仍必须通过
-    TMDB 季集范围逐一硬排除，任何证据缺失都会失败关闭。
+    提前失败。续季有来源年份时先收集精确同名候选，季集及季年份核验后
+    再判断分数。其余场景仍按现有标题阈值收集。
     """
     eligible = {
         _comparison_key(query): query
@@ -4669,7 +4670,9 @@ class TMDBScraper:
         finally:
             self._finish_tmdb_flight(request_kind, key, flight, dict(result))
 
-    def _season_episodes(self, tmdb_id: str, season_number: int | None) -> list | None:
+    def _season_episodes(
+        self, tmdb_id: str, season_number: int | None, *, verify_season: bool = False,
+    ) -> list | None:
         """读取季逐集清单；接口失败按证据不足处理，不得据此淘汰候选。"""
         if season_number is None:
             return None
@@ -4677,9 +4680,11 @@ class TMDBScraper:
             season_detail = self.get_tv_season_detail(tmdb_id, season_number)
         except Exception:
             return None
-        episodes = (
-            season_detail.get("episodes") if isinstance(season_detail, dict) else None
-        )
+        if not isinstance(season_detail, dict) or (
+            verify_season and _strict_non_negative_int(season_detail.get("season_number")) != season_number
+        ):
+            return None
+        episodes = season_detail.get("episodes")
         return episodes if isinstance(episodes, list) else None
 
     def get_tv_season_detail(
@@ -5501,6 +5506,7 @@ class TMDBScraper:
         scored: list[tuple[CandidateScoreBreakdown, dict]],
         ambiguous_aliases: list[str],
         threshold: float,
+        use_target_season_year: bool,
     ) -> tuple[str, EpisodeMappingPlan, dict[str, Any]] | None:
         """用 TMDB 季集位置对精确同名候选做一次严格、失败关闭的消歧。
 
@@ -5575,16 +5581,30 @@ class TMDBScraper:
             detail = self.get_detail(candidate_id, "tv")
             if not detail:
                 # 网络失败、空详情或缓存中只有失败结果均不能作为排除证据。
-                return None
+                continue
             detail_id = str(detail.get("id") or "").strip()
-            if detail_id and detail_id != candidate_id:
+            if (detail_id or use_target_season_year) and detail_id != candidate_id:
                 # 详情身份不一致绝不能被当作候选淘汰证据。
-                return None
+                continue
             # 搜索响应通常带作品首播年，详情响应在测试替身或部分兼容 API
             # 中可能只返回 seasons/alternative_titles。合并后再做硬校验，既不
             # 丢失来源年份证据，也不把缺字段误判为年份冲突。
             verified_detail = dict(candidate)
             verified_detail.update(detail)
+            regular_seasons: set[int] = set()
+            if use_target_season_year:
+                seasons = detail.get("seasons")
+                if not isinstance(seasons, list) or not seasons:
+                    continue
+                numbers = [
+                    _strict_non_negative_int(row.get("season_number")) if isinstance(row, dict) else None
+                    for row in seasons
+                ]
+                if None in numbers or len(set(numbers)) != len(numbers):
+                    continue
+                regular_seasons = {number for number in numbers if number}
+                if not regular_seasons:
+                    continue
 
             mapping = infer_episode_mapping(
                 source_season=mapping_source_season,
@@ -5596,6 +5616,7 @@ class TMDBScraper:
             validation = _validate_tmdb_position(
                 verified_detail, "tv", mapping.target_season, mapping.target_episode,
             )
+            season_detail = None
 
             if not validation.get("passed") and allow_absolute_probe:
                 absolute_mapping = infer_episode_mapping(
@@ -5628,25 +5649,29 @@ class TMDBScraper:
                 # 发布方把分割放送写成 S02，而 TMDB 可能仍保留为唯一的
                 # Season 01。只有逐集播出日期完整、断档边界唯一可证明时才
                 # 映射；网络失败或详情缺失属于证据不足，不能借此淘汰候选。
-                if len(counts) == 1 and mapping_source_season not in counts:
-                    target_season, declared_count = next(iter(counts.items()))
-                    season_detail = self.get_tv_season_detail(
-                        candidate_id, target_season,
+                if (
+                    len(counts) == 1 and mapping_source_season not in counts
+                    and (
+                        not use_target_season_year
+                        or (len(regular_seasons) == 1 and next(iter(counts.values())) >= context.episode)
                     )
+                ):
+                    target_season, declared_count = next(iter(counts.items()))
+                    season_detail = self.get_tv_season_detail(candidate_id, target_season)
                     episodes = (
                         season_detail.get("episodes")
                         if isinstance(season_detail, dict)
                         else None
                     )
                     if not isinstance(episodes, list) or len(episodes) != declared_count:
-                        return None
+                        continue
                     if any(
                         not isinstance(item, dict)
                         or not str(item.get("air_date") or "").strip()
                         or item.get("episode_number") is None
                         for item in episodes
                     ):
-                        return None
+                        continue
                     cour_mapping = infer_merged_season_cour_mapping(
                         source_season=mapping_source_season,
                         source_episode=context.episode,
@@ -5663,10 +5688,27 @@ class TMDBScraper:
                     if cour_mapping.confidence >= 1.0 and cour_validation.get("passed"):
                         mapping = cour_mapping
                         validation = cour_validation
+                    elif use_target_season_year:
+                        # 长编可容纳该集，但目前没有足够证据确定它属于哪一段。
+                        continue
 
             if validation.get("passed"):
+                year_detail = verified_detail
+                if use_target_season_year:
+                    if validation.get("reason") != "episode_verified":
+                        continue
+                    evidence = _build_target_season_year_evidence(
+                        detail=verified_detail, tmdb_id=candidate_id, context=context,
+                        expected_year=source_year, mapping=mapping, season_detail=season_detail,
+                    )
+                    if evidence is not None:
+                        candidate["_verified_target_season_year"] = evidence
+                        passed.append((candidate_id, preserve_source_position(mapping)))
+                        continue
+                    # 明确续季使用目标季或具体集的日期，系列首播年只用于展示。
+                    year_detail = {**verified_detail, "first_air_date": "", "release_date": ""}
                 year_matches, year_reason = _source_year_matches_tmdb(
-                    verified_detail,
+                    year_detail,
                     "tv",
                     source_year,
                     target_season=mapping.target_season,
@@ -5674,22 +5716,28 @@ class TMDBScraper:
                 if not year_matches and year_reason == "target_season_year_mismatch":
                     # 跨年季与 split-cour 中季首播年可能早于具体集播出年。
                     # 只在季年份已经不匹配时才补取季详情，不增加常规请求量。
+                    episodes = self._season_episodes(
+                        candidate_id, mapping.target_season, verify_season=use_target_season_year,
+                    )
                     year_matches, year_reason = _source_year_matches_tmdb(
-                        verified_detail,
+                        year_detail,
                         "tv",
                         source_year,
                         target_season=mapping.target_season,
                         target_episode=mapping.target_episode,
-                        season_episodes=self._season_episodes(
-                            candidate_id, mapping.target_season,
-                        ),
+                        season_episodes=episodes,
                     )
+                    if (
+                        use_target_season_year and not year_matches
+                        and not _target_episode_air_year(episodes, mapping.target_episode)
+                    ):
+                        continue
                 if year_matches:
                     passed.append((candidate_id, preserve_source_position(mapping)))
                     continue
                 if year_reason not in hard_year_fail_reasons:
                     # 缺少季年份等同于证据不足，不得借此淘汰候选。
-                    return None
+                    continue
                 excluded.append({
                     "tmdb_id": candidate_id,
                     "reason": "year_mismatch",
@@ -5703,7 +5751,12 @@ class TMDBScraper:
             reason = str(validation.get("reason") or "position_unverified")
             if reason not in hard_fail_reasons:
                 # seasons_missing / episode_count_missing 等均属于证据不足。
-                return None
+                continue
+            if (
+                use_target_season_year and reason == "season_not_found" and len(regular_seasons) == 1
+                and not season_episode_counts(verified_detail)
+            ):
+                continue
             excluded.append({
                 "tmdb_id": candidate_id,
                 "reason": reason,
@@ -5711,6 +5764,11 @@ class TMDBScraper:
                 "episode": validation.get("episode"),
             })
 
+        if use_target_season_year:
+            excluded_ids = {item["tmdb_id"] for item in excluded}
+            for _, candidate in exact_candidates:
+                if str(candidate.get("id") or "").strip() in excluded_ids:
+                    candidate["_verified_target_position_conflict"] = True
         if len(passed) != 1 or len(excluded) != len(exact_candidates) - 1:
             return None
 
@@ -5962,13 +6020,17 @@ class TMDBScraper:
             for reason in breakdown.rejected_constraints:
                 if reason not in rejected_constraints:
                     rejected_constraints.append(reason)
-        scored.sort(
-            key=lambda item: (
-                -item[0].final_score,
-                str(item[1].get("name") or item[1].get("title") or "").lower(),
-                str(item[1].get("id") or ""),
+        def rank_key(item: tuple[CandidateScoreBreakdown, dict]) -> tuple[bool, float, bool, str, str]:
+            breakdown, raw = item
+            year_evidence = raw.get("_verified_target_season_year") or {}
+            # 分数相同时，直列的季比按播出段推算的合并季更适合优先展示。
+            return (
+                bool(raw.get("_verified_target_position_conflict")), -breakdown.final_score,
+                year_evidence.get("date_scope") != "season",
+                str(raw.get("name") or raw.get("title") or "").lower(), str(raw.get("id") or ""),
             )
-        )
+
+        scored.sort(key=rank_key)
 
         search_only_variant_used = bool(scored[0][1].get("_search_only_variant"))
         if (
@@ -5983,17 +6045,17 @@ class TMDBScraper:
                 (score_candidate(context, raw), raw)
                 for _, raw in scored
             ]
-            scored.sort(
-                key=lambda item: (
-                    -item[0].final_score,
-                    str(item[1].get("name") or item[1].get("title") or "").lower(),
-                    str(item[1].get("id") or ""),
-                )
-            )
+            scored.sort(key=rank_key)
 
         ambiguous_aliases = _ambiguous_exact_alias_queries(queries, scored, threshold)
+        use_target_season_year = bool(
+            target_season_year_context and context.season != 1
+            and re.fullmatch(r"(?:19|20)\d{2}", expected_year)
+        )
+        # 年份分还未用目标季核验，先让低于普通阈值的精确同名候选参与判别。
+        identity_threshold = 0.0 if use_target_season_year else threshold
         ambiguous_identities = (
-            _ambiguous_exact_identity_queries(queries, scored, threshold)
+            _ambiguous_exact_identity_queries(queries, scored, identity_threshold)
             if context.media_type == "tv" and context.episode is not None
             else []
         )
@@ -6003,14 +6065,26 @@ class TMDBScraper:
         alias_position_resolution: dict[str, Any] | None = None
         resolved_mapping: EpisodeMappingPlan | None = None
         resolved_tmdb_id = ""
-        if position_ambiguities and not alias_validation_incomplete:
+        if position_ambiguities and (use_target_season_year or not alias_validation_incomplete):
             resolution = self._resolve_ambiguous_alias_by_position(
                 context=context,
                 scored=scored,
                 ambiguous_aliases=position_ambiguities,
-                threshold=threshold,
+                threshold=identity_threshold,
+                use_target_season_year=use_target_season_year,
             )
-            if resolution is not None:
+            if use_target_season_year:
+                scored = [
+                    (score_candidate(context, raw) if raw.get("_verified_target_season_year") else breakdown, raw)
+                    for breakdown, raw in scored
+                ]
+                scored.sort(key=rank_key)
+            read_budget = current_tmdb_read_budget()
+            incomplete_season_search = use_target_season_year and (
+                bool(read_budget and read_budget.exhausted)
+                or any(item["status"] in {"config_error", "request_error"} for item in search_attempts)
+            )
+            if resolution is not None and not alias_validation_incomplete and not incomplete_season_search:
                 resolved_tmdb_id, resolved_mapping, alias_position_resolution = resolution
                 # 候选展示和后续阈值判定必须消费同一个唯一消歧结果。
                 scored = [
@@ -6047,8 +6121,9 @@ class TMDBScraper:
 
         best = candidates[0]
         search_only_variant_used = bool(scored[0][1].get("_search_only_variant"))
-        selected_season_year_evidence = _validated_target_season_year_evidence(
-            scored[0][1], context, expected_year,
+        selected_season_year_evidence = (
+            _validated_target_season_year_evidence(scored[0][1], context, expected_year)
+            if not position_ambiguities or alias_position_resolution is not None else None
         )
         decision_constraints = list(
             best.score_breakdown.rejected_constraints if best.score_breakdown else []
