@@ -255,17 +255,17 @@ class GuangyaDriveBrowserTests(unittest.TestCase):
         for return_to_inbox in ("clear", "up"):
             with self.subTest(return_to_inbox=return_to_inbox):
                 self.search_drive()
-                expect(pager).to_contain_text("第 1 页")
+                expect(pager).to_contain_text("第 1 页 · 仅排序本页")
                 expect(previous).to_be_disabled()
                 following.click()
-                expect(pager).to_contain_text("第 2 页")
+                expect(pager).to_contain_text("第 2 页 · 仅排序本页")
                 expect(names).to_have_text([MATCHED_TRAILER["name"]])
                 expect(following).to_be_disabled()
                 if return_to_inbox == "clear":
                     self.search_input.fill("")
                 else:
                     previous.click()
-                    expect(pager).to_contain_text("第 1 页")
+                    expect(pager).to_contain_text("第 1 页 · 仅排序本页")
                     expect(names).to_have_text([MATCHED_FOLDER["name"], MATCHED_FILE["name"]])
                     self.page.locator("#gyUpBtn").click()
                 expect(names).to_have_text(["Z.txt", "A.txt"])

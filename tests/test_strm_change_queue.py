@@ -556,11 +556,28 @@ class StrmChangeReplayTests(unittest.TestCase):
 
     def test_replay_keeps_latest_file_and_fences_old_lease(self):
         original = {**_change(), "etag": "old", "size": 1, "parent_id": "parent"}
+        folders = {
+            folder.file_id: folder for folder in (
+                GuangYaFile("library", "剧集", True, parent_id="source"),
+                GuangYaFile("series", "作品 A", True, parent_id="library"),
+                GuangYaFile("parent", "Season 01", True, parent_id="series"),
+            )
+        }
+        original_file = GuangYaFile("f1", str(original["name"]), False, 1, "old", "parent")
+        original_target = self.root / STRM_SUBDIR / str(original["rel_dir"]) / Path(original_file.name).with_suffix(".strm")
         for outcome in ("failure", "stop", "recovery", "claim"):
             for change_type in ("version", "rename", "remove"):
                 with self.subTest(outcome=outcome, change_type=change_type):
                     with db.get_conn() as conn:
                         conn.execute("DELETE FROM strm_change_queue")
+                    seeded = sync_strm_incremental(
+                        "source", [original], "http://play.invalid", str(self.root),
+                        client=cast(GuangYaClient, _IncrementalClient(
+                            {"f1": original_file}, allow_list=True, listed_files={**folders, "f1": original_file},
+                        )),
+                    )
+                    self.assertEqual(seeded["failed"], 0)
+                    self.assertTrue(original_target.is_file())
                     latest = {**original, "etag": "new", "size": 2}
                     if change_type == "rename":
                         latest["name"] = "A - S01E01 - Final.mkv"
@@ -598,7 +615,13 @@ class StrmChangeReplayTests(unittest.TestCase):
                     self.assertEqual(strm_repo.release_strm_change_targets([first]), 0)
                     self.assertEqual(dict(strm_repo.list_strm_change_queue()[0]), before)
                     remote = GuangYaFile("f1", str(latest["name"]), False, 2, "new", "parent")
-                    cloud = _IncrementalClient({} if change_type == "remove" else {"f1": remote})
+                    if change_type == "remove":
+                        cloud = _IncrementalClient({}, allow_list=True, listed_files=folders)
+                    else:
+                        cloud = _IncrementalClient(
+                            {"f1": remote}, allow_list=change_type == "rename",
+                            listed_files={**folders, "f1": remote},
+                        )
                     stats = sync_strm_incremental(
                         "source", changes, "http://play.invalid", str(self.root),
                         client=cast(GuangYaClient, cloud),
@@ -606,8 +629,11 @@ class StrmChangeReplayTests(unittest.TestCase):
                     self.assertFalse(stats["fallback_required"], stats)
                     self.assertEqual(stats["failed"], 0)
                     if change_type == "remove":
+                        self.assertEqual(cloud.list_calls, len(folders) + 1)
+                        self.assertFalse(original_target.exists())
                         self.assertEqual(strm_repo.list_strm_index("guangya:source"), [])
                     else:
+                        self.assertEqual(cloud.list_calls, len(folders) + 1 if change_type == "rename" else 0)
                         target = self.root / STRM_SUBDIR / str(latest["rel_dir"]) / Path(remote.name).with_suffix(".strm")
                         self.assertEqual(target.read_text(), build_play_url(
                             "http://play.invalid", "f1", "new", 2, remote.name,

@@ -1140,7 +1140,7 @@ const gyNavigator = createGuangYaDirectoryNavigator({
         const query = new URLSearchParams(state.id.slice(GY_SEARCH_PREFIX.length));
         const page = Number(query.get('page') || 1);
         gySearchPages.hidden = !searching || (page === 1 && !gySearchHasMore);
-        document.getElementById('gySearchPageLabel').textContent = '第 '+page+' 页';
+        document.getElementById('gySearchPageLabel').textContent = '第 '+page+' 页 · 仅排序本页';
         gyPrevSearchPage.disabled = page <= 1;
         gyNextSearchPage.disabled = !gySearchHasMore;
         gySearchPages.inert=false;

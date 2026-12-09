@@ -694,11 +694,10 @@ _BRACKET_STREAMING_PLATFORM_NOISE = re.compile(
     r"netflix|nf|amazon|amzn|disney|dsnp|hbo|hulu|atvp|apple|itunes|"
     r"catchplay|bilibili|baha|abema|tvb|viutv|ani[ ._-]?one)$"
 )
-# 域名后缀本身不是技术证据；只允许它作为已经具备分辨率/来源/编码证据的
-# 复合括号中的附属噪声，例如 ``[1080p BILIBILI COM WEB-DL]``。这样不会
-# 把 ``[BILIBILI COM]`` 或包含真实标题词的括号整体删除。
-_BRACKET_DOMAIN_SUFFIX_NOISE = re.compile(
-    r"(?i)^(?:com|net|org|tv|me|io|cc|co|cn)$"
+# 裸 WEB 和域名后缀需要同一括号中的独立技术证据，例如
+# ``(WEB 1920x1080 AVC AAC)`` 或 ``[1080p BILIBILI COM WEB-DL]``。
+_BRACKET_RELEASE_QUALIFIER_NOISE = re.compile(
+    r"(?i)^(?:web|com|net|org|tv|me|io|cc|co|cn)$"
 )
 _RELEASE_GROUP_SUFFIX = re.compile(r"^[A-Za-z][A-Za-z0-9@._]{1,39}$")
 _RELEASE_GROUP_SUFFIX_RESERVED = {
@@ -1597,7 +1596,7 @@ def _is_bracket_noise(content: str) -> bool:
         or _BRACKET_RELEASE_META_NOISE.fullmatch(item)
         or _BRACKET_DIMENSION_NOISE.fullmatch(item)
         or _BRACKET_STREAMING_PLATFORM_NOISE.fullmatch(item)
-        or _BRACKET_DOMAIN_SUFFIX_NOISE.fullmatch(item)
+        or _BRACKET_RELEASE_QUALIFIER_NOISE.fullmatch(item)
         # 年份本身不构成发布噪声；只有同一括号已出现来源、编码、
         # 分辨率等技术证据时，才允许它作为附属 token 随整体移除。
         or _YEAR_TOKEN.fullmatch(item)
@@ -2756,21 +2755,14 @@ def _season_name_is_significant(value: str) -> bool:
     )
 
 
-def _named_tmdb_season(
-    context: RecognitionContext, detail: dict, episode: int,
-) -> int | None:
-    """用发布名中的篇章名保守映射唯一 TMDB 季。
-
-    这里只消费 TMDB 已返回的季名称，并要求名称在文件/最近媒体目录中完整
-    出现；繁简体通过受限拼音键辅助。它不会把“第二季”或任意副标题直接换算
-    成季号，也不会在多个季名同时命中时猜测。
-    """
+def _named_tmdb_seasons(context: RecognitionContext, detail: dict) -> set[int]:
+    """收集发布名中的完整篇章证据，同一处优先使用覆盖范围更完整的官方季名。"""
     named_seasons = [
         item for item in detail.get("seasons") or []
         if isinstance(item, dict) and _season_name_is_significant(str(item.get("name") or ""))
     ]
     if not named_seasons:
-        return None
+        return set()
 
     parent_path = context.parent_path
     nearest_parent = next((
@@ -2789,36 +2781,37 @@ def _named_tmdb_season(
         raw = _han_pinyin_key(value) if pinyin else _comparison_key(value)
         return re.sub(r"[^a-z0-9\u3040-\u30ff\u3400-\u9fff]+", "", raw.casefold())
 
-    source_keys = [
-        compact_evidence_key(value)
-        for value in source_values if value
-    ]
-    source_pinyin = [
-        compact_evidence_key(value, pinyin=True)
-        for value in source_values if value
-    ]
-
-    matched: list[int] = []
+    title_keys = {compact_evidence_key(str(detail.get(key) or "")) for key in ("name", "original_name")}
+    title_markers: list[tuple[int, str]] = []
+    pinyin_markers: list[tuple[int, str]] = []
     for item in named_seasons:
         season = _strict_non_negative_int(item.get("season_number"))
-        count = _strict_non_negative_int(item.get("episode_count"))
         name = str(item.get("name") or "").strip()
-        if season is None or season <= 1 or (count is not None and count > 0 and episode > count):
-            continue
         name_key = compact_evidence_key(name)
+        if not season or name_key in title_keys:
+            continue
+        if len(name_key) >= 4:
+            title_markers.append((season, name_key))
         name_pinyin = compact_evidence_key(name, pinyin=True)
-        direct_match = bool(
-            name_key and len(name_key) >= 4
-            and any(name_key in source for source in source_keys)
-        )
-        pinyin_match = bool(
-            name_pinyin and len(name_pinyin) >= 8
-            and any(name_pinyin in source for source in source_pinyin)
-        )
-        if direct_match or pinyin_match:
-            matched.append(season)
-    unique = sorted(set(matched))
-    return unique[0] if len(unique) == 1 else None
+        if len(name_pinyin) >= 8:
+            pinyin_markers.append((season, name_pinyin))
+
+    matched: set[int] = set()
+    for markers, pinyin in ((title_markers, False), (pinyin_markers, True)):
+        for value in source_values:
+            source = compact_evidence_key(value, pinyin=pinyin)
+            spans = [
+                (occurrence.start(), occurrence.end(), season)
+                for season, marker in markers
+                for occurrence in re.finditer(re.escape(marker), source)
+            ]
+            # 只有完全落在同一处更长篇章内的短名才失去独立证据资格。
+            matched.update(
+                season for start, end, season in spans
+                if not any(left <= start and end <= right and (left, right) != (start, end)
+                           for left, right, _ in spans)
+            )
+    return matched
 
 
 def _matching_manual_positions(
@@ -2926,15 +2919,19 @@ def resolve_chapter_position(
     include_directory_remainders: bool = True,
 ) -> tuple[EpisodeMappingPlan | None, str]:
     """为缺季号的发布位置核对官方季名与人工篇章记录，返回映射或待确认原因。"""
-    season = _named_tmdb_season(context, detail, episode)
-    if season is not None:
+    named_seasons = _named_tmdb_seasons(context, detail)
+    if len(named_seasons) > 1:
+        return None, "发布名称命中多个 TMDB 官方季名，无法安全确定季号，需人工确认"
+    if named_seasons:
+        season = next(iter(named_seasons))
         if not tmdb_identity:
             return None, "检测到季标题线索，但当前候选不是 TMDB 身份，无法安全换算季号，需人工确认"
-        if _validate_tmdb_position(detail, match.media_type, season, episode)["passed"]:
-            return EpisodeMappingPlan(
-                source_season, source_episode or episode, season, episode,
-                mode="season_title", reason="tmdb_season_title_evidence", confidence=0.98,
-            ), ""
+        if not _validate_tmdb_position(detail, match.media_type, season, episode)["passed"]:
+            return None, f"TMDB 第 {season} 季的篇章名已匹配，但第 {episode} 集无法核实，需人工确认"
+        return EpisodeMappingPlan(
+            source_season, source_episode or episode, season, episode,
+            mode="season_title", reason="tmdb_season_title_evidence", confidence=0.98,
+        ), ""
     if has_unresolved_season_hint(context.filename, context.parent_path):
         return None, "检测到续作/分部标记但无法安全确定 TMDB 季号，需人工确认"
     if has_unresolved_candidate_title_remainder(
@@ -4029,7 +4026,7 @@ def _verified_automatic_identity_precheck(
         return False
     if decision_constraints or not scored:
         return False
-    selected = scored[0][0]
+    selected, selected_raw = scored[0]
     if selected.rejected_constraints:
         return False
     strong_title_score = max(
@@ -4037,7 +4034,10 @@ def _verified_automatic_identity_precheck(
     )
     if strong_title_score < _VERIFIED_AUTOMATIC_IDENTITY_MIN_CONFIDENCE:
         return False
-    selected_raw = scored[0][1]
+    # 候选标题额外包含显著语义时，季集存在不能证明命中的是同一作品。
+    # 文件自身多出的篇章信息仍可由后续季名或已确认的编号证据核对。
+    if _has_distinctive_title_remainder([selected.matched_title], selected.matched_query):
+        return False
     season_year_evidence = _validated_target_season_year_evidence(
         selected_raw, context, expected_year,
     )

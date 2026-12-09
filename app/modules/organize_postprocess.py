@@ -12,6 +12,10 @@ from app.modules.media_identity import normalize_media_number as normalize_media
 
 
 SUBTITLE_EXTS = frozenset({"srt", "ass", "ssa", "sup", "vtt", "sub", "idx"})
+MEDIA_ARTWORK_SUFFIXES = frozenset({
+    "poster", "fanart", "backdrop", "banner", "thumb", "thumbnail",
+    "landscape", "logo", "clearlogo", "clearart", "disc", "discart", "folder",
+})
 
 
 def duplicate_cleanup_preview_notes(plan, rules) -> dict[str, str]:

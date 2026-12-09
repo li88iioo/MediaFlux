@@ -2115,20 +2115,45 @@ def execute_browser_file_change(
     if operation == "move" and source is not None:
         assert_guangya_download_delete_allowed(client, source, action="移动")
 
+    directory_copy = operation == "copy" and bool(source_dir_id)
+    if directory_copy:
+        try:
+            item["copy_snapshot"] = _copy_tree_snapshot(client, source_dir_id)
+        except GuangYaFSChangeError as exc:
+            raise DirectoryScrapeConflictError(str(exc)) from exc
+        except Exception as exc:
+            raise DirectoryScrapeConflictError("无法完整读取源目录，未提交复制") from exc
+
+    copy_task_id = ""
     unknown = "光鸭写入结果暂未确认，请核对目标目录后再试"
+    if directory_copy:
+        unknown = "光鸭目录复制结果暂未确认，请核对目标目录及子项，勿重复提交"
+
+    def review_copy_outcome(message: str) -> OrganizeWriteOutcomeUnknown:
+        if directory_copy and copy_task_id and re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", copy_task_id):
+            message += f"（光鸭任务号 {copy_task_id}）"
+        return OrganizeWriteOutcomeUnknown(message)
+
     try:
         if operation == "copy":
             copy_task_id = client.copy([file_id], target_dir_id)
+            copied: GuangYaFile | None = None
 
             def verify_copy() -> bool:
+                nonlocal copied
                 if copy_task_id and not _copy_task_completed(client, copy_task_id):
                     return False
-                return _copy_target_entry(client, target_dir_id, item["source"], name) is not None
+                copied = _copy_target_entry(client, target_dir_id, item["source"], name)
+                return copied is not None
 
-            # 目录复制的终态由 Provider 证明，浏览器只回读目标目录项。
-            verified = (bool(copy_task_id) or not source_dir_id) and _wait_for_fs_verification(
+            verified = (bool(copy_task_id) or not directory_copy) and _wait_for_fs_verification(
                 verify_copy, copy_task_id=copy_task_id,
             )
+            if directory_copy and verified:
+                # 轻量轮询确认根目录可见，再核对一次完整子树，避免重复扫描大目录。
+                verified = copied is not None and _copy_output(
+                    client, item, {}, None, name=name, copied_id=copied.file_id,
+                ) is not None
         else:
             created_id = ""
             if operation == "mkdir":
@@ -2141,12 +2166,12 @@ def execute_browser_file_change(
             raise DirectoryScrapeStateError("光鸭复制任务失败，请核对目标目录后再试") from exc
         raise DirectoryScrapeStateError("光鸭拒绝了写入，请刷新目录并检查目标权限或同名占用") from exc
     except GuangYaFSCopyPending as exc:
-        raise OrganizeWriteOutcomeUnknown("光鸭已受理复制，云端仍在处理中，请稍后核对目标目录") from exc
+        raise review_copy_outcome("光鸭已受理复制，云端仍在处理中，请稍后核对目标目录") from exc
     except Exception as exc:  # noqa: BLE001 - SDK异常无法区分写入前后。
         logger.warning("光鸭浏览器写入未能核验 operation=%s type=%s", operation, type(exc).__name__)
-        raise OrganizeWriteOutcomeUnknown(unknown) from exc
+        raise review_copy_outcome(unknown) from exc
     if not verified:
-        raise OrganizeWriteOutcomeUnknown(unknown)
+        raise review_copy_outcome(unknown)
     return {**receipt, "stats": {_operation_stat_key(item["op"]): 1}}
 
 

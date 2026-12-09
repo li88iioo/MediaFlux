@@ -345,7 +345,9 @@ class OrganizeHintPurposeTests(unittest.TestCase):
     def test_discovery_switches_never_gate_automatic_or_manual_hints(self):
         from app.modules.directory_scrape import DirectoryScrapeService
         from app.modules.recognition_hints import clear_recognition_hint_cache, search_recognition_hints
+        from tests.support import isolated_test_database
 
+        self.enterContext(isolated_test_database())
         for discovery, discovery_douban in product("01", repeat=2):
             with self.subTest(discovery=discovery, discovery_douban=discovery_douban), patch.dict(os.environ, {
                 "DISCOVERY_ENABLED": discovery,

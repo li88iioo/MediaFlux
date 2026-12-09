@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 import threading
 import uuid
@@ -32,6 +33,7 @@ from app.modules.episode_mapping import (
     normalize_numbering_mode,
     season_episode_counts,
 )
+from app.modules.media_probe import media_profile_from_cache
 from app.modules.organize import (
     OrganizePlan,
     Organizer,
@@ -40,11 +42,16 @@ from app.modules.organize import (
     organize_rules_snapshot,
     organize_rules_snapshot_changes,
 )
+from app.modules.organize_groups import OrganizeGroupTask, enumerate_group_tasks
+from app.modules.organize_models import FrozenProbePayloads
 from app.modules.organize_postprocess import companion_target_name, media_role
 from app.modules.scraper import Candidate, MatchResult, ReleaseParseResult, TMDBScraper
 from app.modules.special_media import is_special_media_name, is_special_path
 from app.modules.subtitle_identity import plan_subtitle_companions
-from app.repositories.organize_operation_jobs import OrganizeOperationCancelled
+from app.repositories.organize_operation_jobs import (
+    FROZEN_DIRECTORY_SCRAPE_VERSION,
+    OrganizeOperationCancelled,
+)
 from app.modules.web_secret import signed_context_fingerprint
 
 if TYPE_CHECKING:
@@ -110,6 +117,7 @@ class PreviewRecord:
     created_at: float
     # 创建时绑定；执行模式和展示 payload 不能改变人工学习资格。
     selection_source: Literal["manual", "automatic"]
+    frozen_probe_payloads: FrozenProbePayloads
     claimed: bool = False
 
 
@@ -117,13 +125,18 @@ def scrape_execution_fingerprint(snapshot: dict, record: PreviewRecord) -> str:
     """同一冻结快照用于确认与冷恢复；保持已受理任务的签名协议。"""
     if record.claimed:
         raise DirectoryScrapeConflictError("刮削预览正在执行或已被领取")
-    rules = asdict(record.rules) if record.rules is not None else {}
+    rules_for_signature = record.rules
+    if "probe_snapshot" in snapshot:
+        rules_for_signature = dataclasses.replace(
+            rules_for_signature, notify_enabled=False, library_notify=False, strm_detail_notify=False,
+        )
+    rules = asdict(rules_for_signature)
     # 此开关引入前始终启用。默认值省略以保持已受理任务的签名，关闭仍参与校验。
     if rules.get("recycle_duplicates_enabled") is True:
         rules.pop("recycle_duplicates_enabled")
     return signed_context_fingerprint({
         "scope": [snapshot["scope_type"], snapshot["scope_id"]],
-        "inspection_fingerprint": record.inspection.fingerprint_for_rules(record.rules),
+        "inspection_fingerprint": record.inspection.fingerprint_for_rules(rules_for_signature),
         "signature": repr(record.signature),
         "target_snapshot": repr(getattr(record, "target_snapshot", ())),
         "rules": rules,
@@ -131,6 +144,7 @@ def scrape_execution_fingerprint(snapshot: dict, record: PreviewRecord) -> str:
         "preview_arguments": snapshot["preview_arguments"],
         "preview_safe": snapshot["preview_guard"],
         **({"selection_source": snapshot["selection_source"]} if "selection_source" in snapshot else {}),
+        **({"probe_snapshot": snapshot["probe_snapshot"]} if "probe_snapshot" in snapshot else {}),
     }, domain="guangya-directory-scrape-run")
 
 
@@ -172,7 +186,8 @@ def _scrape_execution_context(payload: dict[str, Any]) -> tuple[str, str, dict[s
         "version", "execution_owner", "expected_context", "flow",
     }:
         raise ValueError("持久化刮削任务参数无效")
-    if payload.get("version") not in {1, 2, 3} or type(payload.get("version")) is not int:
+    version = payload.get("version")
+    if type(version) is not int or version not in {1, 2, 3, FROZEN_DIRECTORY_SCRAPE_VERSION}:
         raise ValueError("持久化刮削任务版本无效")
     owner = str(payload.get("execution_owner") or "").strip().casefold()
     expected = str(payload.get("expected_context") or "").strip().casefold()
@@ -181,10 +196,12 @@ def _scrape_execution_context(payload: dict[str, Any]) -> tuple[str, str, dict[s
     snapshot = payload.get("flow")
     if not isinstance(snapshot, dict):
         raise ValueError("持久化刮削任务上下文无效")
-    if payload["version"] == 2 and snapshot.get("selection_source") != "automatic":
+    if version == 2 and snapshot.get("selection_source") != "automatic":
         raise ValueError("原生刮削任务选择来源无效")
-    if payload["version"] == 3 and snapshot.get("selection_source") not in {"manual", "automatic"}:
+    if version >= 3 and snapshot.get("selection_source") not in {"manual", "automatic"}:
         raise ValueError("网页刮削任务选择来源无效")
+    if ("probe_snapshot" in snapshot) != (version == FROZEN_DIRECTORY_SCRAPE_VERSION):
+        raise ValueError("持久化刮削任务缺少媒体探测快照")
     kind, identifier = snapshot.get("scope_type"), snapshot.get("scope_id")
     candidate, arguments, guard = (snapshot.get(key) for key in (
         "selected_candidate", "preview_arguments", "preview_guard",
@@ -211,6 +228,24 @@ def _scrape_execution_context(payload: dict[str, Any]) -> tuple[str, str, dict[s
     return owner, expected, snapshot
 
 
+def _restore_probe_payloads(raw: object, inspection: DirectoryInspection) -> FrozenProbePayloads:
+    if not isinstance(raw, dict) or not isinstance(raw.get("profiles"), list):
+        raise ValueError("持久化刮削媒体探测快照无效")
+    if raw.get("source") != inspection.fingerprint:
+        raise DirectoryScrapeConflictError("目录内容已变化，请重新检查并生成预览")
+    source_versions = {(item.file_id, item.etag or "", item.size or 0) for item in inspection.videos}
+    profiles: dict[tuple[str, str, int], str] = {}
+    for row in raw["profiles"]:
+        if (not isinstance(row, list) or len(row) != 4 or not isinstance(row[0], str)
+                or not isinstance(row[1], str) or type(row[2]) is not int or not isinstance(row[3], str)):
+            raise ValueError("持久化刮削媒体探测快照无效")
+        version = (row[0], row[1], row[2])
+        if version not in source_versions or version in profiles or media_profile_from_cache(row[3]) is None:
+            raise ValueError("持久化刮削媒体探测快照无效")
+        profiles[version] = row[3]
+    return profiles
+
+
 def _restore_directory_scrape_preview(
     service: DirectoryScrapeService | None, payload: dict[str, Any], *,
     cancel_check: Callable[[], None] | None = None,
@@ -231,6 +266,9 @@ def _restore_directory_scrape_preview(
     options = {key: arguments.get(key) for key in ("season", "episode", "numbering_mode")}
     if payload["version"] >= 2:
         options["selection_source"] = snapshot["selection_source"]
+    if "probe_snapshot" in snapshot:
+        current = service.store.get_inspection(owner, inspection_id).inspection
+        options["frozen_probe_payloads"] = _restore_probe_payloads(snapshot["probe_snapshot"], current)
     tmdb_id = candidate.get("tmdb_id") or candidate["external_id"]
     if candidate["provider"] == "metatube":
         options.update(provider="metatube", external_id=candidate["external_id"])
@@ -245,17 +283,20 @@ def _restore_directory_scrape_preview(
     )}
     preview_id = str(preview.get("preview_id") or "").strip()
     record = service.store.get_preview(owner, preview_id)
-    # 历史 v1/v2 任务只保存含规则的签名，没有通知快照。通知是规则比较已忽略的
-    # 三个布尔偏好；仅重建这些位核验原签名，业务规则、文件、目标与候选仍全部绑定。
-    if rebuilt != guard or not any(
-        scrape_execution_fingerprint(snapshot, dataclasses.replace(
-            record, rules=dataclasses.replace(
-                record.rules, notify_enabled=notify_enabled, library_notify=library_notify,
-                strm_detail_notify=strm_detail_notify,
-            ),
-        )) == expected
-        for notify_enabled, library_notify, strm_detail_notify in product((False, True), repeat=3)
-    ):
+    matches = False
+    if rebuilt == guard:
+        if "probe_snapshot" in snapshot:
+            matches = scrape_execution_fingerprint(snapshot, record) == expected
+        else:
+            # 历史签名包含通知位。仅这三项可按现有偏好重新投影，保留原有业务身份校验。
+            matches = any(
+                scrape_execution_fingerprint(snapshot, dataclasses.replace(record, rules=dataclasses.replace(
+                    record.rules, notify_enabled=notify_enabled, library_notify=library_notify,
+                    strm_detail_notify=strm_detail_notify,
+                ))) == expected
+                for notify_enabled, library_notify, strm_detail_notify in product((False, True), repeat=3)
+            )
+    if not matches:
         service.store.consume_preview(owner, preview_id)
         raise DirectoryScrapeConflictError("刮削预览已变化，请重新预检")
     return service, owner, preview_id
@@ -264,7 +305,7 @@ def _restore_directory_scrape_preview(
 def execute_durable_directory_scrape_job(
     payload: dict[str, Any], *, cancel_check: Callable[[], None] | None = None
 ) -> dict[str, Any]:
-    """从原持久任务重建已确认预览；v1保留原人工来源，v2不学习AI选择。"""
+    """从原任务重建已确认预览，并按同一来源快照进入写入。"""
     service, owner, preview_id = _restore_directory_scrape_preview(None, payload, cancel_check=cancel_check)
     if cancel_check is not None:
         cancel_check()
@@ -388,6 +429,13 @@ class DirectoryScrapeStore:
                 position_overrides=dict(position_overrides or {}),
                 created_at=self._clock(),
                 selection_source=selection_source,
+                frozen_probe_payloads={
+                    (plan.file_id, plan.etag or "", plan.size or 0): json.dumps(
+                        {key: value for key, value in asdict(plan.media_probe_profile).items() if value not in ("", None)},
+                        ensure_ascii=False, separators=(",", ":"),
+                    )
+                    for plan in plans if plan.media_probe_profile is not None
+                },
             )
             self._prune()
             return preview_id
@@ -1019,7 +1067,7 @@ class DirectoryScrapeService:
         summary = summarize_scrape_preview(
             record.payload, {**candidate, "title": record.match.title, "year": record.match.year},
         )
-        snapshot = {
+        snapshot: dict[str, Any] = {
             "scope_type": record.scope_type, "scope_id": record.scope_id,
             "selected_candidate": candidate,
             "preview_arguments": {
@@ -1032,6 +1080,11 @@ class DirectoryScrapeService:
             )},
             "selection_source": record.selection_source,
         }
+        if version == FROZEN_DIRECTORY_SCRAPE_VERSION:
+            snapshot["probe_snapshot"] = {
+                "source": record.inspection.fingerprint,
+                "profiles": [[*key, profile] for key, profile in sorted(record.frozen_probe_payloads.items())],
+            }
         return {
             "version": version, "execution_owner": execution_owner,
             "expected_context": scrape_execution_fingerprint(snapshot, record), "flow": snapshot,
@@ -1072,7 +1125,7 @@ class DirectoryScrapeService:
         }
         execution_owner = signed_context_fingerprint({"owner": owner}, domain="guangya-directory-scrape-job-owner")
         payload = self._execution_payload(
-            record, candidate, execution_owner, version=3,
+            record, candidate, execution_owner, version=FROZEN_DIRECTORY_SCRAPE_VERSION,
             season=record.season_override, episode=record.episode_override,
         )
         _scrape_execution_context(payload)
@@ -1428,6 +1481,7 @@ class DirectoryScrapeService:
         episode: int | None = None,
         numbering_mode: str = "auto",
         selection_source: Literal["manual", "automatic"] = "manual",
+        frozen_probe_payloads: FrozenProbePayloads | None = None,
     ) -> dict:
         record = self.store.get_inspection(owner, inspection_id)
         if media_type not in {"movie", "tv"}:
@@ -1508,9 +1562,9 @@ class DirectoryScrapeService:
             record.rules,
             dry_run=True,
             post_actions=False,
-            # 预览负责在线探测并写入探测缓存：既让用户看到真实的动态范围、
-            # 位深、帧率与音频规格，也让随后只读缓存的执行阶段得到同一结果。
-            media_probe_cache_only=False,
+            # 只有首次预览生成探测证据，恢复严格重用已确认规格。
+            media_probe_cache_only=frozen_probe_payloads is not None,
+            frozen_probe_payloads=frozen_probe_payloads,
         )
         for plan in plans:
             mapping = episode_mappings.get(str(plan.file_id))
@@ -1707,26 +1761,26 @@ class DirectoryScrapeService:
                     position_overrides=record.position_overrides,
                 ),
             )
-            if self._target_snapshot(record.plans, current_rules, organizer) != record.target_snapshot:
-                raise DirectoryScrapeConflictError("归档目标内容已变化，请重新检查并确认")
-            signature_organizer = Organizer(
-                client=PreviewSnapshotGuangYaClient(organizer.client, current),
-                scraper=organizer.scraper,
-            )
-            check_cancel()
-            current_plans, _current_stats = signature_organizer.organize(
-                record.inspection.directory_id,
-                current_rules,
-                dry_run=True,
-                post_actions=False,
-                source_member_ids=source_member_ids,
-                source_snapshots=source_snapshots,
-            )
-            current_companions = self._companion_plans(
-                current, current_plans, signature_organizer,
-            )
-            if self._plan_signature(current_plans, current_companions) != record.signature:
-                raise DirectoryScrapeConflictError("归档计划已变化，请重新检查并确认")
+
+            def validate_plan(plans: list[OrganizePlan]) -> list[OrganizeGroupTask]:
+                if self._target_snapshot(record.plans, current_rules, organizer) != record.target_snapshot:
+                    raise DirectoryScrapeConflictError("归档目标内容已变化，请重新检查并确认")
+                companions = self._companion_plans(current, plans, organizer)
+                if self._plan_signature(plans, companions) != record.signature:
+                    raise DirectoryScrapeConflictError("归档计划已变化，请重新检查并确认")
+                preview_order = {plan.file_id: index for index, plan in enumerate(record.plans)}
+                plans.sort(key=lambda plan: preview_order[plan.file_id])
+                check_cancel()
+                if record.scope_type != "directory" or current.pending_videos:
+                    return []
+                return enumerate_group_tasks(
+                    PreviewSnapshotGuangYaClient(organizer.client, current),
+                    source_dir_id=current.directory_id, source_name=current.directory_name,
+                    video_exts=organizer.video_exts(current_rules),
+                    protected_source_ids=staging_ids,
+                    nsfw_enabled=current_rules.nsfw_enabled, source_member_ids=source_member_ids,
+                ).tasks
+
             check_cancel()
             from app.modules.download_staging_cleanup import source_inside_protected_staging
             from app.modules.organize_tasks import _cleanup_manual_source_root
@@ -1746,13 +1800,12 @@ class DirectoryScrapeService:
                 post_actions=False,
                 source_member_ids=source_member_ids,
                 source_snapshots=source_snapshots,
-                group_pipeline=record.scope_type == "directory" and not current.pending_videos,
+                validate_plan=validate_plan,
                 source_name=record.inspection.directory_name,
                 protected_source_ids=staging_ids,
                 require_complete_scan=True,
-                # 执行阶段只读探测缓存，保证最终文件名与用户确认过的预览
-                # 完全一致；缓存由预览阶段的在线探测负责预热。
                 media_probe_cache_only=True,
+                frozen_probe_payloads=record.frozen_probe_payloads,
                 cancel_event=cancel_event,  # type: ignore[arg-type]
                 operation_token=operation_token,
                 notification_context=notification_context,

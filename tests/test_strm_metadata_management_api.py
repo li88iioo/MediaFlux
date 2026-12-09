@@ -2,20 +2,120 @@
 
 from __future__ import annotations
 
+import hashlib
 import tempfile
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from app import config
 from app import database as db
+from app.clients.guangya import GuangYaClient, GuangYaFile
 from app.main import create_app
+from app.modules.strm import STRM_SUBDIR, sync_strm
+from app.modules.strm_metadata_worker import STRMMetadataWorker
 from app.repositories import strm as strm_repo
-from tests.support import IsolatedDatabaseTestCase
+from app.repositories.media_refresh_queue import claim_due_media_refreshes
+from tests.support import IsolatedDatabaseTestCase, initialized_web_runtime
 from tests.test_config_empty_values_api import login
 from tests.test_strm_index_diagnostics import _api_client
-from tests.test_strm_metadata_queue import _job
+from tests.test_strm_metadata_queue import _Response, _TreeClient, _job
+
+
+def test_cancelling_backlog_keeps_installed_metadata_refresh(tmp_path):
+    with initialized_web_runtime():
+        root = str(tmp_path)
+        config.set_and_save({
+            "GY_STRM_SOURCE_DIRS": '[{"id":"source","name":"电影"}]',
+            "STRM_ROOT": root, "STRM_METADATA_ENABLED": "true", "STRM_METADATA_EXTS": "nfo",
+            "JELLYFIN_ENABLED": "true", "JELLYFIN_URL": "http://jellyfin.invalid",
+            "JELLYFIN_API_KEY": "synthetic", "EMBY_ENABLED": "false",
+        })
+        cloud = cast(GuangYaClient, _TreeClient({"source": [
+            GuangYaFile("movie", "Movie.nfo", False, 8, "movie-etag", "source"),
+            GuangYaFile("queued", "Queued.nfo", False, 8, "queued-etag", "source"),
+        ]}))
+        with TestClient(create_app(start_background=False)) as client:
+            headers = login(client)
+            endpoint = "/api/strm/metadata/cancel-pending"
+
+            def preview():
+                response = client.post(endpoint + "/preview", json={}, headers=headers)
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            def confirm(token):
+                return client.post(endpoint, json={"confirmation_token": token, "confirm": True}, headers=headers)
+
+            # 相同文件版本仍在旧目标，其新路径下载待办也应可以取消。
+            previous = tmp_path / STRM_SUBDIR / "Previous" / "Queued.nfo"
+            previous.parent.mkdir(parents=True)
+            previous.write_bytes(b"metadata")
+            strm_repo.upsert_strm_index(
+                "guangya-meta:source", "queued", "queued-etag", 8, "Queued.nfo", str(previous),
+                "sha256:" + hashlib.sha256(b"metadata").hexdigest(),
+            )
+            scan = sync_strm("source", "http://play.invalid", root, client=cloud, metadata_exts={"nfo"})
+            assert scan["metadata_queued"] == 2
+            before_install = preview()
+            assert before_install["preview"]["count"] == 2
+            with db.get_conn() as conn:
+                conn.execute(
+                    "CREATE TRIGGER audit_refresh_failure BEFORE INSERT ON strm_refresh_outbox "
+                    "BEGIN SELECT RAISE(ABORT,'isolated-refresh-store'); END"
+                )
+            worker = STRMMetadataWorker()
+            worker._client = cloud
+            with patch("app.modules.strm.requests.get", return_value=_Response()) as download:
+                assert worker._process_one()
+            download.assert_called_once()
+            installed = tmp_path / STRM_SUBDIR / "Movie.nfo"
+            assert installed.read_bytes() == b"metadata"
+            assert strm_repo.count_strm_metadata_jobs()["retry_wait"] == 1
+            assert strm_repo.list_strm_refresh_entries() == []
+
+            assert confirm(before_install["confirmation_token"]).status_code == 409
+            after_install = preview()
+            assert after_install["preview"]["count"] == 1
+            assert after_install["preview"]["retry_wait"] == 0
+            response = confirm(after_install["confirmation_token"])
+            assert response.status_code == 200, response.text
+            assert response.json()["cancelled"] == 1
+            assert {row["file_id"]: row["status"] for row in strm_repo.list_strm_metadata_queue()} == {
+                "movie": "retry_wait", "queued": "cancelled",
+            }
+            status = client.get("/api/strm/metadata/status").json()
+            assert (status["retry_wait"], status["cancellable"]) == (1, 0)
+
+            with db.get_conn() as conn:
+                conn.execute("DROP TRIGGER audit_refresh_failure")
+                conn.execute("UPDATE strm_metadata_queue SET next_attempt_at=? WHERE file_id='movie'", (db.now(),))
+            resumed = STRMMetadataWorker()
+            resumed._client = cloud
+            with patch("app.modules.strm.requests.get", side_effect=AssertionError("must reuse installation")) as download:
+                assert resumed._process_one()
+            download.assert_not_called()
+            assert {row["file_id"]: row["status"] for row in strm_repo.list_strm_metadata_queue()} == {
+                "movie": "completed", "queued": "cancelled",
+            }
+            assert installed.read_bytes() == b"metadata"
+            resumed._flush_media_refresh(force=True)
+            claimed = claim_due_media_refreshes(owner="isolated-refresh", limit=8)
+            assert [(group["provider"], group["paths"]) for group in claimed] == [("jellyfin", [str(installed)])]
+            assert not (installed.parent / "Queued.nfo").exists()
+            assert previous.read_bytes() == b"metadata"
+
+            installed.unlink()
+            scan = sync_strm("source", "http://play.invalid", root, client=cloud, metadata_exts={"nfo"})
+            assert scan["metadata_queued"] == 2
+            assert any(row["file_id"] == "movie" for row in strm_repo.list_strm_index("guangya-meta:source"))
+            redownload = preview()
+            assert redownload["preview"]["count"] == 2
+            requeued = confirm(redownload["confirmation_token"])
+            assert requeued.status_code == 200, requeued.text
+            assert requeued.json()["cancelled"] == 2
 
 
 class MetadataManagementApiTests(IsolatedDatabaseTestCase):

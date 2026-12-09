@@ -2497,6 +2497,67 @@ class ReleaseChapterSeasonHistoryTests(InitializedWebTestCase):
                 with self.subTest(automatic=automatic, episode=episode):
                     self._assert_archive_season_two(episode, automatic=automatic)
 
+    def test_overlapping_official_chapter_names_keep_the_most_specific_season(self):
+        self.detail["seasons"][0]["name"] = "黎明王朝篇前传"
+        self.detail["seasons"][1]["name"] = "黎明王朝篇"
+        for automatic in (True, False):
+            for chapter, season in (("黎明王朝篇前传", 1), ("黎明王朝篇", 2)):
+                with self.subTest(automatic=automatic, season=season):
+                    plan, stats = self._plan(self._filename(3, chapter=chapter), automatic=automatic)
+                    self.assertEqual((plan.action, plan.season, plan.episode), ("move", season, 3), plan.note)
+                    self.assertIn(f"S{season:02}E03", plan.new_name)
+                    self.assertTrue(plan.target_path.endswith(f"/Season {season}"))
+                    self.assertEqual(stats["need_confirm"], 0)
+
+    def test_conflicting_official_chapters_do_not_fall_back_to_a_season(self):
+        self.detail["seasons"][0]["name"] = "黎明王朝篇前传"
+        self.detail["seasons"][1]["name"] = "黎明王朝篇"
+        self._assert_season_unresolved(self._filename(3, chapter="黎明王朝篇前传 黎明王朝篇"))
+
+    def test_first_season_work_name_is_not_independent_chapter_evidence(self):
+        self.detail["seasons"][0]["name"] = self.title
+        self.detail["seasons"][1]["name"] = "黎明王朝篇"
+        for automatic in (True, False):
+            with self.subTest(automatic=automatic):
+                plan, stats = self._plan(self._filename(3, chapter="黎明王朝篇"), automatic=automatic)
+                self.assertEqual((plan.action, plan.season, plan.episode), ("move", 2, 3), plan.note)
+                self.assertEqual(stats["need_confirm"], 0)
+
+    def test_out_of_range_full_chapter_name_cannot_select_the_shorter_season(self):
+        self.detail["seasons"][0].update(name="黎明王朝篇前传", episode_count=2)
+        self.detail["seasons"][1]["name"] = "黎明王朝篇"
+        self._assert_season_unresolved(self._filename(3, chapter="黎明王朝篇前传"))
+
+    def test_automatic_sort_archives_and_records_the_full_first_season_chapter(self):
+        from dataclasses import replace
+
+        from tests.test_reorganize_source_cleanup import _Cloud
+
+        self.detail["seasons"][0]["name"] = "黎明王朝篇前传"
+        self.detail["seasons"][1]["name"] = "黎明王朝篇"
+        for explicit_season_dir in (False, True):
+            with self.subTest(explicit_season_dir=explicit_season_dir), isolated_test_database():
+                cloud = _Cloud()
+                cloud.add("0", "", "Root", is_dir=True)
+                cloud.nodes["source"].name = self.source_name
+                cloud.nodes["video"] = replace(
+                    cloud.nodes["video"], name=self._filename(3, chapter="黎明王朝篇前传"),
+                    parent_id="leaf" if explicit_season_dir else "source",
+                )
+                rules = replace(self.rules, target_dir_id="target", clean_empty=False, link_strm=False)
+                organizer = Organizer(client=cast(GuangYaClient, cloud), scraper=self._scraper())
+                self.addCleanup(organizer.close)
+
+                _, stats = organizer.organize(
+                    "source", rules, dry_run=False, automatic=True, post_actions=False, require_complete_scan=True,
+                )
+                self.assertEqual((stats["moved"], stats["need_confirm"]), (1, 0))
+                item = cloud.nodes["video"]
+                self.assertEqual(cloud.nodes[item.parent_id].name, "Season 1")
+                self.assertIn("S01E03", item.name)
+                log = next(row for row in db.list_organize_logs() if row["file_id"] == item.file_id)
+                self.assertEqual((log["status"], log["season"], log["episode"]), ("success", 1, 3))
+
     def test_automatic_history_recovers_episode_outside_season_one(self):
         self._history()
         self.detail["seasons"][0]["episode_count"] = 8

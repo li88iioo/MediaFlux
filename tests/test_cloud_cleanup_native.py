@@ -291,6 +291,166 @@ def test_cleanup_keeps_unselected_media_and_all_review_facts(cloud_env):
     assert client.directories == before and not client.calls
 
 
+def _nested_cleanup_scope(client):
+    client.directories["source"] = [
+        GuangYaFile("show", "节目", True, parent_id="source", etag="show")
+    ]
+    client.directories["show"] = [
+        GuangYaFile("season", "Season 01", True, parent_id="show", etag="season")
+    ]
+    client.directories["season"] = []
+
+
+def test_cleanup_nested_directories_rechecks_each_level_and_preserves_source(cloud_env):
+    client = cloud_env
+    _nested_cleanup_scope(client)
+
+    for file_id, deferred in [("season", 1), ("show", 0)]:
+        preview = sdk.cloud.preview_cleanup(source_ids=["source"])
+        assert preview["status"] == "ready"
+        assert [op["file_id"] for op in preview["operations"]] == [file_id]
+        assert preview["operations"][0]["require_empty"] is True
+        if file_id == "show":
+            assert preview["operations"][0]["expected"]["etag"] == "after-season"
+        assert preview["stats"]["planned_empty_count"] == 1
+        assert preview["stats"]["remaining_empty_count"] == deferred
+        assert preview["stats"]["deferred_empty_count"] == deferred
+        unchanged = sdk.cloud.preview_cleanup(source_ids=["source"], include_empty=False)
+        assert unchanged["operations"] == []
+        assert unchanged["stats"]["remaining_empty_count"] == 0
+        assert unchanged["stats"]["deferred_empty_count"] == 0
+        plan = fs.build_fs_change_plan(client, owner="owner", operations=preview["operations"], trigger_strm=False)
+        run_plan(client, plan)
+        if file_id == "season":
+            client.directories["source"][0].etag = "after-season"
+
+    final = sdk.cloud.preview_cleanup(source_ids=["source"])
+    assert final["status"] == "no_changes" and final["operations"] == []
+    assert final["stats"]["remaining_empty_count"] == 0
+    assert client.calls == [("recycle_empty", "season"), ("recycle_empty", "show")]
+    assert client.file_info("source").is_dir
+
+
+@pytest.mark.parametrize("write_stage", ["before_rescan", "after_preview", "after_freeze"])
+def test_cleanup_rescan_preserves_new_content_in_a_just_emptied_parent(cloud_env, write_stage):
+    client = cloud_env
+    _nested_cleanup_scope(client)
+    first = sdk.cloud.preview_cleanup(source_ids=["source"])
+    assert first["stats"]["remaining_empty_count"] == 1
+    plan = fs.build_fs_change_plan(client, owner="owner", operations=first["operations"], trigger_strm=False)
+    run_plan(client, plan)
+
+    next_operations: list[dict] = []
+    if write_stage != "before_rescan":
+        second = sdk.cloud.preview_cleanup(source_ids=["source"])
+        next_operations = second["operations"]
+        assert [op["file_id"] for op in next_operations] == ["show"]
+        if write_stage == "after_freeze":
+            plan = fs.build_fs_change_plan(client, owner="owner", operations=next_operations, trigger_strm=False)
+    client.directories["show"].append(GuangYaFile("arrived", "新片.mkv", False, parent_id="show"))
+    if write_stage == "after_preview":
+        with pytest.raises(fs.GuangYaFSChangeStale):
+            fs.build_fs_change_plan(client, owner="owner", operations=next_operations, trigger_strm=False)
+    elif write_stage == "after_freeze":
+        with pytest.raises(fs.GuangYaFSChangeStale):
+            run_plan(client, plan)
+
+    final = sdk.cloud.preview_cleanup(source_ids=["source"])
+    assert final["status"] == "no_changes" and final["operations"] == []
+    assert final["stats"]["remaining_empty_count"] == 0
+    assert client.calls == [("recycle_empty", "season")]
+    assert client.file_info("arrived").parent_id == "show"
+    assert client.file_info("show").parent_id == "source"
+
+
+@pytest.mark.parametrize("missing_guard", ["version", "capability", "delete_method"])
+def test_cleanup_remaining_excludes_parents_with_no_executable_child(cloud_env, monkeypatch, missing_guard):
+    client = cloud_env
+    _nested_cleanup_scope(client)
+    if missing_guard == "version":
+        client.directories["show"][0].etag = ""
+    elif missing_guard == "capability":
+        monkeypatch.setattr(client, "supports_guarded_empty_directory_delete", False)
+    else:
+        monkeypatch.setattr(client, "delete_empty_directory", None)
+
+    preview = sdk.cloud.preview_cleanup(source_ids=["source"])
+    assert preview["status"] == "no_changes" and preview["operations"] == []
+    assert preview["stats"]["remaining_empty_count"] == 0
+    assert preview["stats"]["deferred_empty_count"] == 0
+    assert preview["stats"]["preserved_dir_count"] == 1
+    assert not client.calls
+
+
+def test_cleanup_batches_empty_directories_after_explicit_quarantine(cloud_env):
+    client = cloud_env
+    client.directories["source"].append(
+        GuangYaFile("nest", "嵌套", True, parent_id="source", etag="nest")
+    )
+    client.directories["nest"] = []
+    for index in range(200):
+        key = f"empty-{index:03}"
+        client.directories["nest"].append(
+            GuangYaFile(key, key, True, parent_id="nest", etag=key)
+        )
+        client.directories[key] = []
+
+    first = sdk.cloud.preview_cleanup(quarantine_ids=["residual"], limit=1)
+    assert first["stats"]["empty_dir_count"] == 201
+    assert first["stats"]["planned_empty_count"] == 199
+    assert first["stats"]["remaining_empty_count"] == 3
+    assert first["stats"]["deferred_empty_count"] == 1
+    plan = fs.build_fs_change_plan(client, owner="owner", operations=first["operations"], trigger_strm=False)
+    run_plan(client, plan)
+    assert client.file_info("residual").parent_id != "source"
+
+    second = sdk.cloud.preview_cleanup()
+    assert second["stats"]["planned_empty_count"] == 2
+    assert second["stats"]["remaining_empty_count"] == 1
+    plan = fs.build_fs_change_plan(client, owner="owner", operations=second["operations"], trigger_strm=False)
+    run_plan(client, plan)
+    third = sdk.cloud.preview_cleanup()
+    assert [op["file_id"] for op in third["operations"]] == ["nest"]
+    assert third["stats"]["remaining_empty_count"] == 0
+    plan = fs.build_fs_change_plan(client, owner="owner", operations=third["operations"], trigger_strm=False)
+    run_plan(client, plan)
+    recycled = [call[1] for call in client.calls if call[0] == "recycle_empty"]
+    assert len(recycled) == len(set(recycled)) == 202
+    assert sdk.cloud.preview_cleanup()["status"] == "no_changes"
+
+
+def test_cleanup_counts_only_parents_released_by_explicit_quarantine(cloud_env):
+    client = cloud_env
+    _nested_cleanup_scope(client)
+    client.directories["show"] = [
+        GuangYaFile(part, part, True, parent_id="show", etag=part)
+        for part in ("left", "right")
+    ]
+    for part, count in [("left", 8), ("right", 1)]:
+        client.directories[part] = [
+            GuangYaFile(f"{part}-{index}", f"广告{index}.url", False, parent_id=part, size=1)
+            for index in range(count)
+        ]
+    partial = sdk.cloud.preview_cleanup(source_ids=["source"], quarantine_ids=["left"])
+    assert partial["stats"]["remaining_empty_count"] == 0
+
+    first = sdk.cloud.preview_cleanup(source_ids=["source"], quarantine_ids=["left", "right"])
+    assert first["stats"]["planned_empty_count"] == 0
+    assert first["stats"]["remaining_empty_count"] == 1
+    assert first["stats"]["deferred_empty_count"] == 1
+    assert not any(op["op"] == "trash" for op in first["operations"])
+    plan = fs.build_fs_change_plan(client, owner="owner", operations=first["operations"], trigger_strm=False)
+    run_plan(client, plan)
+
+    second = sdk.cloud.preview_cleanup(source_ids=["source"])
+    assert [op["file_id"] for op in second["operations"]] == ["show"]
+    assert second["stats"]["remaining_empty_count"] == 0
+    plan = fs.build_fs_change_plan(client, owner="owner", operations=second["operations"], trigger_strm=False)
+    run_plan(client, plan)
+    assert client.file_info("source").is_dir
+    assert all(client.file_info(part).parent_id != "show" for part in ("left", "right"))
+
+
 def test_cleanup_pagination_no_old_500_candidate_cap_and_no_hidden_names(cloud_env):
     client = cloud_env
     for index in range(505):
@@ -309,6 +469,8 @@ def test_cleanup_pagination_no_old_500_candidate_cap_and_no_hidden_names(cloud_e
         quarantine_ids=["candidate-504"], include_empty=False
     )
     assert selected["selected_candidates"][0]["file_names"] == ["广告504.url"]
+    with pytest.raises(cleanup.GuangYaCleanupError, match="最多可选 197"):
+        sdk.cloud.preview_cleanup(quarantine_ids=[f"candidate-{i}" for i in range(200)])
     assert not client.calls
 
 
@@ -320,8 +482,10 @@ def test_cleanup_protects_nested_configured_roots_and_their_ancestors(
         GuangYaFile("ancestor", "ancestor", True, parent_id="source", etag="a")
     )
     client.directories["ancestor"] = [
-        GuangYaFile("protected", "下载目录", True, parent_id="ancestor", etag="p")
+        GuangYaFile("protected", "下载目录", True, parent_id="ancestor", etag="p"),
+        GuangYaFile("leaf", "空子目录", True, parent_id="ancestor", etag="leaf"),
     ]
+    client.directories["leaf"] = []
     client.directories["protected"] = [
         GuangYaFile("ad", "广告.url", False, parent_id="protected")
     ]
@@ -337,6 +501,12 @@ def test_cleanup_protects_nested_configured_roots_and_their_ancestors(
     assert not {"ancestor", "protected"} & {
         row["file_id"] for row in preview["candidates"]
     }
+    assert preview["stats"]["deferred_empty_count"] == 0
+    assert preview["stats"]["remaining_empty_count"] == 0
+    plan = fs.build_fs_change_plan(client, owner="owner", operations=preview["operations"], trigger_strm=False)
+    run_plan(client, plan)
+    assert client.file_info("leaf") is None
+    assert all(client.file_info(file_id) for file_id in ("source", "ancestor", "protected", "ad"))
     with pytest.raises((cleanup.GuangYaCleanupError, workspace.GuangYaWorkspaceError)):
         sdk.cloud.preview_cleanup(source_ids=["0"])
 

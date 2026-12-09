@@ -2235,29 +2235,31 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
         )
         from app.modules.organize_tasks import OrganizeTaskManager
         from app.repositories.organize_operation_jobs import (
+            FROZEN_DIRECTORY_SCRAPE_VERSION,
             claim_organize_operation_job,
             enqueue_organize_operation_job,
+            finish_organize_operation_job,
         )
 
         # 来自修复前协议的固定签名；不通过待验证的新函数重算历史证据。
         historical_contexts = {
             1: "ef9815d8c33ec5762363b702fe84767509549c8531a0b3fcc88b9a925c1fdaf6",
             2: "de0826a6a69bbd1bd0aa07e36da231ca7eec7d87019b9147890c941eddb49179",
+            3: "b1418cb6748dfee33a2c59cf4ffb04ff24b03b1b7b390fbd23825757758a58dd",
         }
-        # v1 人工任务与 v2 原生任务都必须继续通过同一个持久执行入口。
-        for version in (1, 2):
+        for version in (*historical_contexts, FROZEN_DIRECTORY_SCRAPE_VERSION):
             with self.subTest(version=version), patch(
                 "app.modules.web_secret.get_web_secret", return_value="org03-historical-signature-test-secret",
             ):
                 self.setUp()
                 self.addCleanup(self.service.close)
-                payload = (self._durable_payload() if version == 1 else self.service.build_execution(
-                    "owner", "movie-dir", "movie", tmdb_id="1726",
-                )["execution_payload"])
-                self.assertEqual(payload["expected_context"], historical_contexts[version])
-                payload["expected_context"] = historical_contexts[version]
+                payload = self._durable_payload(version=version)
+                if version in historical_contexts:
+                    self.assertEqual(payload["expected_context"], historical_contexts[version])
+                    payload["expected_context"] = historical_contexts[version]
                 job, _ = enqueue_organize_operation_job(
-                    job_kind="agent_directory_scrape", owner="owner", operation="目录刮削",
+                    job_kind="directory_scrape" if version >= 3 else "agent_directory_scrape",
+                    owner="owner", operation="目录刮削",
                     reference="已确认目录", payload=payload, dedupe_key=f"notify-cold-{version}",
                 )
                 row = claim_organize_operation_job(job["job_id"])
@@ -2273,6 +2275,10 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
                     result = OrganizeTaskManager._execute_durable_operation(dict(row))
                 assert isinstance(result, dict)
                 self.assertEqual(result["stats"]["moved"], 1)
+                self.assertTrue(finish_organize_operation_job(
+                    job["job_id"], expected_lease_generation=row["lease_generation"],
+                    status="completed", result=result,
+                ))
                 self.assertTrue(result["stats"]["notification_context"]["notify_enabled"])
                 self.assertFalse(result["stats"]["notification_context"]["topic_enabled"])
                 applied = notify.call_args.args[1]
@@ -2285,18 +2291,20 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
             _restore_directory_scrape_preview,
         )
         from app.modules.directory_scrape_errors import DirectoryScrapeConflictError
+        from app.repositories.organize_operation_jobs import FROZEN_DIRECTORY_SCRAPE_VERSION
 
-        for version in (1, 2):
-            for drift in ("file", "target", "rules", "candidate"):
+        for version in (1, 2, 3, FROZEN_DIRECTORY_SCRAPE_VERSION):
+            for drift in ("rename", "etag", "target", "rules", "candidate"):
                 with self.subTest(version=version, drift=drift):
                     self.setUp()
                     self.addCleanup(self.service.close)
-                    payload = (self._durable_payload() if version == 1 else self.service.build_execution(
-                        "owner", "movie-dir", "movie", tmdb_id="1726",
-                    )["execution_payload"])
+                    payload = self._durable_payload(version=version)
                     self.rules = replace(self.rules, library_notify=False, strm_detail_notify=False)
-                    if drift == "file":
+                    if drift == "rename":
                         self.client.rename("v1", "Iron.Man.2008.720p.mkv")
+                    elif drift == "etag":
+                        changed = replace(self.client.infos["v1"], etag="new-object-version")
+                        self.client.infos["v1"] = self.client.tree["movie-dir"][0] = changed
                     elif drift == "target":
                         movie_root = self.client.create_dir("电影", "archive")
                         self.client.create_dir("钢铁侠 (2008) {tmdb-1726}", movie_root)
@@ -2442,12 +2450,16 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
             manager.return_value.start_durable_operation.assert_not_called()
         self.assertEqual(self.client.infos["v1"].parent_id, before["v1"].parent_id)
 
-    def _durable_payload(self) -> dict[str, Any]:
+    def _durable_payload(self, *, version: int = 1) -> dict[str, Any]:
         from app.modules.directory_scrape import scrape_execution_fingerprint, summarize_scrape_preview
 
+        if version == 2:
+            return self.service.build_execution("owner", "movie-dir", "movie", tmdb_id="1726")["execution_payload"]
         record = self.store.get_preview("owner", self.preview_id)
         candidate = {"candidate_number": 1, "provider": "tmdb", "external_id": "1726",
                      "tmdb_id": "1726", "media_type": "movie"}
+        if version >= 3:
+            return self.service._execution_payload(record, candidate, "a" * 64, version=version, season=None, episode=None)
         summary = summarize_scrape_preview(record.payload, {**candidate, "title": "钢铁侠", "year": "2008"})
         snapshot = {"scope_type": "directory", "scope_id": "movie-dir",
                     "selected_candidate": candidate,
@@ -2481,6 +2493,26 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
             with self.assertRaises(DirectoryScrapePublicError):
                 OrganizeTaskManager._execute_durable_operation(dict(row))
             self.assertEqual(self.client.infos, after)
+
+    def test_web_scrape_snapshot_can_persist_a_full_directory_of_probe_profiles(self):
+        from app.repositories.organize_operation_jobs import (
+            FROZEN_DIRECTORY_SCRAPE_VERSION,
+            enqueue_organize_operation_job,
+            verify_organize_operation_payload,
+        )
+
+        self.enterContext(isolated_test_database("large-web-probe-payload.sqlite3"))
+        payload = self._durable_payload(version=FROZEN_DIRECTORY_SCRAPE_VERSION)
+        profile = '{"resolution":"2160p","dynamic_range":"HDR10","video_codec":"H.265","fps":"23.976fps"}'
+        payload["flow"]["probe_snapshot"]["profiles"] = [
+            [f"video-{index:010x}", f"{index:064x}", 1024 ** 3, profile] for index in range(20_000)
+        ]
+        kwargs = {"owner": self.id(), "operation": "目录刮削", "reference": "已确认目录", "dedupe_key": self.id()}
+        row, _ = enqueue_organize_operation_job(job_kind="directory_scrape", payload=payload, **kwargs)
+        self.assertTrue(verify_organize_operation_payload(row))
+        self.assertEqual(json.loads(row["payload_json"]), payload)
+        with self.assertRaisesRegex(ValueError, "参数过大"):
+            enqueue_organize_operation_job(job_kind="directory_scrape", payload={**payload, "version": 3}, **kwargs)
 
     def test_old_durable_payload_keeps_default_and_rejects_disabled_recycling(self):
         from dataclasses import asdict
@@ -2532,6 +2564,132 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
             with self.assertRaises(DirectoryScrapeConflictError):
                 execute_durable_directory_scrape_job(payload)
             self.assertEqual(self.client.infos, before)
+
+    def test_confirmation_after_archive_recovers_original_receipt(self):
+        from contextlib import nullcontext
+        from app.modules import organize, organize_confirmations, organize_tasks
+        from app.repositories import organize_confirmations as confirmation_repo
+
+        for failure, via_restart in (
+            ("terminal", False), ("terminal", True), ("checkpoint", True),
+            ("member_changed", True), ("handoff_race", False),
+        ):
+            with self.subTest(failure=failure, via_restart=via_restart), isolated_test_database():
+                self.setUp()
+                self.addCleanup(self.service.close)
+                rules = replace(self.rules, link_strm=True)
+                source = self.client.infos["v1"]
+                group = {
+                    "source_dir_id": "movie-dir", "source_parent_id": "movie-dir",
+                    "source_name": "下载", "directory": "钢铁侠",
+                    "identity": "钢铁侠", "reason": "待确认候选",
+                    "files": [{
+                        "file_id": source.file_id, "name": source.name, "parent_id": source.parent_id,
+                        "size": source.size, "etag": source.etag,
+                    }],
+                    "candidates": [{
+                        "tmdb_id": "1726", "title": "钢铁侠", "year": "2008",
+                        "media_type": "movie", "score": 0.9,
+                    }],
+                }
+                self.scraper.confirm = Mock()
+                manager = organize_tasks.OrganizeTaskManager()
+                self.addCleanup(manager.shutdown)
+                scheduler = Mock()
+                scheduler.trigger.return_value = {"ok": True, "queued": True}
+                organize_get = organize.get
+                if failure != "handoff_race":
+                    transition = (
+                        "OLD.status='running' AND NEW.status='completed'" if failure == "terminal" else
+                        "NEW.status='running' AND CASE WHEN json_valid(NEW.result_json) "
+                        "THEN json_extract(NEW.result_json,'$._archive_settlement_pending') END=1"
+                    )
+                    with db.get_conn() as conn:
+                        conn.execute(
+                            "CREATE TRIGGER fail_confirmation_receipt BEFORE UPDATE ON organize_confirmations "
+                            f"WHEN {transition} BEGIN SELECT RAISE(ABORT,'confirmation receipt unavailable'); END"
+                        )
+                with (
+                    patch.object(OrganizeRules, "from_config", return_value=rules),
+                    patch.object(organize_confirmations, "GuangYaClient", return_value=self.client),
+                    patch.object(organize_confirmations, "TMDBScraper", return_value=self.scraper),
+                    patch.object(organize_tasks, "get_organize_manager", return_value=manager),
+                    patch.object(manager, "_wake_download_tracker"),
+                    patch.object(organize_confirmations, "_dispatch_due_confirmation_delivery", return_value=False),
+                    patch.object(organize, "get", side_effect=lambda key, default="": {
+                        "GY_STRM_BASE_URL": "https://play.invalid", "STRM_ROOT": "/isolated-strm",
+                    }.get(key, organize_get(key, default))),
+                    patch("app.modules.scheduler.get_scheduler", return_value=scheduler),
+                ):
+                    (selection, *_actions) = organize_confirmations.create_confirmation_actions(
+                        group, rules, chat_id="42",
+                    )
+                    token = selection.callback_data.split(":")[1]
+                    confirmation_repo.bind_organize_confirmation_message(token, chat_id="42", message_id=77)
+                    organize_confirmations.start_confirmation(token, 0, chat_id="42", dispatch=False)
+                    interruption = (
+                        patch.object(organize_confirmations, "_handoff_cloud_archive", side_effect=OSError("handoff interrupted"))
+                        if failure == "handoff_race" else nullcontext()
+                    )
+                    with interruption:
+                        self.assertTrue(organize_confirmations._dispatch_confirmation_token(token)["ok"])
+                        worker = manager._worker
+                        if worker is not None:
+                            worker.join(5)
+                            self.assertFalse(worker.is_alive())
+                    persisted = db.list_organize_logs_by_operation_token(f"recognition-confirm:{token}")
+                    self.assertEqual([(row["file_id"], row["status"]) for row in persisted], [("v1", "success")])
+                    archived = self.client.infos["v1"]
+                    self.assertNotEqual(archived.parent_id, source.parent_id)
+                    scheduler.trigger.assert_not_called()
+                    if failure != "handoff_race":
+                        with db.get_conn() as conn:
+                            conn.execute("DROP TRIGGER fail_confirmation_receipt")
+                            if failure == "member_changed":
+                                conn.execute("UPDATE organize_log_items SET etag='changed' WHERE log_id=?",
+                                             (persisted[0]["id"],))
+                    if via_restart:
+                        db.init_db()
+                        manager = organize_tasks.OrganizeTaskManager()
+                        self.addCleanup(manager.shutdown)
+                        with patch.object(organize_tasks, "get_organize_manager", return_value=manager):
+                            manager._retry_task_settlement()
+                    elif failure == "handoff_race":
+                        next_settlement = confirmation_repo.next_cloud_archive_settlement
+                        selected = []
+
+                        def dispatch_before_click_locks(*args, **kwargs):
+                            observed = next_settlement(*args, **kwargs)
+                            if kwargs.get("token") and not selected:
+                                assert observed is not None
+                                self.assertEqual(observed["status"], "completed")
+                                selected.append(observed["id"])
+                                manager._retry_task_settlement()
+                            return observed
+
+                        with patch.object(confirmation_repo, "next_cloud_archive_settlement",
+                                          side_effect=dispatch_before_click_locks):
+                            organize_confirmations.start_confirmation(token, 0, chat_id="42", dispatch=False)
+                        self.assertEqual(len(selected), 1)
+                    else:
+                        organize_confirmations.start_confirmation(token, 0, chat_id="42", dispatch=False)
+                    final = confirmation_repo.get_organize_confirmation(token)
+                    assert final is not None
+                    self.assertEqual(self.client.infos["v1"], archived)
+                    self.assertEqual(db.list_organize_logs_by_operation_token(f"recognition-confirm:{token}"), persisted)
+                    if failure == "member_changed":
+                        self.assertEqual(final["status"], "failed")
+                        scheduler.trigger.assert_not_called()
+                        continue
+                    self.assertEqual(final["status"], "completed")
+                    delivery = confirmation_repo.get_organize_confirmation_delivery(token)
+                    assert delivery is not None
+                    self.assertEqual(delivery["message_id"], 77)
+                    scheduler.trigger.assert_called_once()
+                    self.assertEqual(scheduler.trigger.call_args.kwargs["organize_changes"][0]["file_id"], "v1")
+                    replay = organize_confirmations.start_confirmation(token, 0, chat_id="42", dispatch=False)
+                    self.assertTrue(replay["replayed"])
+                    scheduler.trigger.assert_called_once()
 
     def test_strm_handoff_survives_execution_persistence_and_agent_query(self):
         import threading
@@ -2734,6 +2892,65 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.client.deleted, [])
         for log_id in result["log_ids"]:
             self.assertEqual(db.list_organize_delete_audits(log_id), [])
+
+    def test_directory_confirmation_keeps_cross_group_loser_in_its_original_directory(self):
+        for smaller_first in (True, False):
+            with self.subTest(smaller_first=smaller_first):
+                self.rules = replace(
+                    self.rules, conflict_strategy=2, keep_multi_versions=False,
+                    recycle_replaced_enabled=True, recycle_duplicates_enabled=False,
+                )
+                small_group = _dir("small", "A" if smaller_first else "B", "movie-dir")
+                large_group = _dir("large", "B" if smaller_first else "A", "movie-dir")
+                small = _file("v1", "Iron.Man.2008.1080p.x265-SMALL.mkv", "small", size=1_000_000_000)
+                large = _file("v2", "Iron.Man.2008.1080p.x265-LARGE.mkv", "large", size=2_000_000_000)
+                self.client.tree.update({
+                    "movie-dir": sorted([small_group, large_group], key=lambda item: item.name),
+                    "small": [small], "large": [large], "archive": [],
+                })
+                self.client.infos.update({item.file_id: item for item in (small_group, large_group, small, large)})
+                inspection = self.service.inspect("owner", "movie-dir")
+                preview = self.service.preview("owner", inspection["inspection_id"], "1726", "movie")
+                self.assertEqual({row["file_id"]: row["action"] for row in preview["plans"]}, {
+                    "v1": "skip", "v2": "move",
+                })
+                with patch.object(self.client, "move", wraps=self.client.move) as move:
+                    result = self.service.execute_preview("owner", preview["preview_id"])
+                self.assertEqual([call.args[0] for call in move.call_args_list], [["v2"]])
+                self.assertEqual((result["stats"]["moved"], result["stats"]["skipped"], result["stats"]["failed"]), (1, 1, 0))
+                self.assertEqual(self.client.infos["v1"], small)
+                self.assertEqual(self.client.deleted, [])
+
+    def test_directory_confirmation_cannot_upgrade_a_new_write_to_replacement(self):
+        from app.modules.organize import Organizer
+
+        self.rules = replace(self.rules, conflict_strategy=2, recycle_replaced_enabled=True)
+        self.client.tree["movie-dir"] = [replace(self.client.infos["v1"], size=2_000_000_000)]
+        self.client.infos["v1"] = self.client.tree["movie-dir"][0]
+        plan = self.store.get_preview("owner", self.preview_id).plans[0]
+        organizer = Organizer(client=cast(GuangYaClient, self.client), scraper=cast(TMDBScraper, self.scraper))
+        target = organizer._ensure_dir_chain("archive", plan.target_path)
+        inspection = self.service.inspect("owner", "movie-dir")
+        preview = self.service.preview("owner", inspection["inspection_id"], "1726", "movie")
+        self.assertEqual(preview["plans"][0]["conflict_decision"], "new")
+        late = _file("late", preview["plans"][0]["new_name"], target, size=700_000_000)
+        plan_signature = self.service._plan_signature
+
+        def add_after_validation(*args):
+            signature = plan_signature(*args)
+            self.client.infos[late.file_id] = late
+            self.client.tree[target].append(late)
+            return signature
+
+        with patch.object(self.service, "_plan_signature", side_effect=add_after_validation), patch.object(
+            self.client, "move", wraps=self.client.move,
+        ) as move:
+            result = self.service.execute_preview("owner", preview["preview_id"])
+        move.assert_not_called()
+        self.assertEqual((result["stats"]["moved"], result["stats"]["failed"]), (0, 1))
+        self.assertEqual(self.client.infos["v1"].parent_id, "movie-dir")
+        self.assertEqual(self.client.tree[target], [late])
+        self.assertEqual(self.client.deleted, [])
 
     def test_manual_learning_failure_does_not_rollback_successful_move(self):
         self.scraper.confirm = Mock(side_effect=RuntimeError("learning unavailable"))
@@ -4539,6 +4756,121 @@ class DirectoryScrapeApiTests(InitializedWebTestCase):
         self.assertEqual(response.status_code, 302)
         page = self.client.get("/guangya")
         return {"X-CSRF-Token": self._csrf(page.text)}
+
+    def test_queued_scrape_keeps_approved_names_when_probe_cache_changes(self):
+        from subprocess import CompletedProcess
+
+        from app.modules import directory_scrape, media_probe, organize_tasks
+        from app.repositories import media_probe as probe_cache
+        from app.repositories.organize_operation_jobs import (
+            FROZEN_DIRECTORY_SCRAPE_VERSION,
+            claim_organize_operation_job,
+            get_organize_operation_job,
+        )
+        from app.routes import guangya_scrape_api
+
+        headers = self._login()
+        endpoint = "/api/guangya/directory-scrape"
+        for index, phase in enumerate(("stable", "before_restore", "before_write", "profile_replaced")):
+            with self.subTest(phase=phase):
+                source, archive, other = (_dir(f"{name}-{index}", title) for name, title in (
+                    ("source", "钢铁侠"), ("archive", "媒体库"), ("other", "其他来源"),
+                ))
+                video = _file(f"video-{index}", "Iron.Man.2008.mkv", source.file_id, etag=f"content-{index}")
+                copy = _file(f"copy-{index}", video.name, other.file_id, etag=video.etag)
+                cloud = _MutableTreeClient(
+                    {"0": [source, archive, other], source.file_id: [video], archive.file_id: [], other.file_id: [copy]},
+                    {item.file_id: item for item in (source, archive, other, video, copy)},
+                )
+                download_url = Mock(side_effect=lambda file_id, **_: "https://fixture.invalid/video" if file_id == copy.file_id else "")
+                rules = OrganizeRules(target_dir_id=archive.file_id, small_file_mb=0, clean_empty=True,
+                                      link_strm=False, notify_enabled=False, emby_refresh=False)
+
+                def new_service():
+                    return directory_scrape.DirectoryScrapeService(
+                        client=cast(GuangYaClient, cloud), scraper=cast(TMDBScraper, _DirectoryScrapeTMDB()),
+                        store=directory_scrape.DirectoryScrapeStore(), rules_loader=lambda: rules,
+                    )
+
+                def warm_probe_cache():
+                    ffprobe = CompletedProcess(["ffprobe"], 0, stdout=json.dumps({"streams": [{
+                        "codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160,
+                    }]}))
+                    with patch.object(media_probe, "_run_ffprobe", return_value=ffprobe):
+                        profile = media_probe.probe_media_profile(copy, cloud, enabled=True)
+                    assert profile is not None
+                    self.assertEqual(profile.resolution, "2160p")
+
+                admission = organize_tasks.OrganizeTaskManager()
+                service = new_service()
+                self.addCleanup(service.close)
+                with patch.object(cloud, "get_download_url", download_url, create=True), \
+                        patch.object(organize_tasks, "get_organize_manager", return_value=admission), \
+                        patch.object(guangya_scrape_api, "get_directory_scrape_service", return_value=service), \
+                        patch.object(admission, "_ensure_operation_dispatcher"):
+                    if phase == "profile_replaced":
+                        warm_probe_cache()
+                    inspected = self.client.post(endpoint + "/inspect", headers=headers,
+                                                 json={"directory_id": source.file_id})
+                    self.assertEqual(inspected.status_code, 200, inspected.text)
+                    response = self.client.post(endpoint + "/preview", headers=headers, json={
+                        "inspection_id": inspected.json()["inspection_id"], "tmdb_id": "1726", "media_type": "movie",
+                    })
+                    self.assertEqual(response.status_code, 200, response.text)
+                    preview = response.json()
+                    self.assertNotIn("probe_snapshot", preview)
+                    plan, = preview["plans"]
+                    approved_name = "钢铁侠.2008.2160p.H.265.mkv" if phase == "profile_replaced" else "钢铁侠.2008.mkv"
+                    self.assertEqual(plan["new_name"], approved_name)
+                    self.assertTrue(admission._lock.acquire(blocking=False))
+                    try:
+                        accepted = self.client.post(endpoint + "/run", headers=headers,
+                                                    json={"mode": "manual", "preview_id": preview["preview_id"]})
+                    finally:
+                        admission._lock.release()
+                    self.assertEqual(accepted.status_code, 202, accepted.text)
+                    self.assertTrue(accepted.json()["queued"])
+                    job_id = accepted.json()["task_id"]
+                    job = assert_present(get_organize_operation_job(job_id))
+                    self.assertEqual(job["status"], "pending")
+                    stored = json.loads(job["payload_json"])
+                    self.assertEqual(stored["version"], FROZEN_DIRECTORY_SCRAPE_VERSION)
+                    self.assertEqual(len(stored["flow"]["probe_snapshot"]["profiles"]), int(phase == "profile_replaced"))
+                    service.close()
+                    if phase == "before_restore":
+                        warm_probe_cache()
+                    elif phase == "profile_replaced":
+                        probe_cache.upsert_media_probe_cache(copy.file_id, copy.etag, copy.size,
+                                                            '{"resolution":"720p","video_codec":"H.264"}')
+
+                    cold = new_service()
+                    self.addCleanup(cold.close)
+                    worker = organize_tasks.OrganizeTaskManager()
+                    execute_preview = cold.execute_preview
+
+                    def execute_with_late_probe(*args, **kwargs):
+                        warm_probe_cache()
+                        return execute_preview(*args, **kwargs)
+
+                    with patch.object(directory_scrape, "get_directory_scrape_service", return_value=cold), \
+                            patch.object(organize_tasks, "get_organize_manager", return_value=worker), \
+                            patch.object(worker, "_wake_download_tracker"), \
+                            (patch.object(cold, "execute_preview", side_effect=execute_with_late_probe)
+                             if phase == "before_write" else nullcontext()):
+                        claimed = assert_present(claim_organize_operation_job(job_id))
+                        self.assertTrue(worker._lock.acquire(blocking=False))
+                        worker._run_durable_operation(dict(claimed))
+                        receipt = self.client.get("/api/guangya/organize/status", params={"task_id": job_id})
+                        self.assertEqual(receipt.status_code, 200, receipt.text)
+                        status = receipt.json()
+
+                    self.assertEqual(status["status"], "completed", status)
+                    self.assertEqual(cloud.infos[video.file_id].name, approved_name)
+                    self.assertEqual(cloud.deleted, [source.file_id])
+                    self.assertEqual(cloud.infos[copy.file_id], copy)
+                    source_lookups = [] if phase == "profile_replaced" else [video.file_id]
+                    duplicate_lookups = [] if phase == "stable" else [copy.file_id]
+                    self.assertEqual([call.args[0] for call in download_url.call_args_list], source_lookups + duplicate_lookups)
 
     def test_inspect_requires_login(self):
         response = self.client.post(

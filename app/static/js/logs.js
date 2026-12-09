@@ -4,6 +4,7 @@ let organizePage = 1; // 最近请求的页，供刷新重试。
 let displayedOrganizePage = 1;
 const ORGANIZE_LOG_PAGE_SIZE = 20;
 let runtimeSource = null, runtimePaused = false, runtimeLines = [], runtimeOffset = 0, runtimeStreamId = '', runtimeCheckpoint = '', runtimeGeneration = 0;
+let runtimeHistoryNotice = '';
 let runtimeRequestSerial = 0, runtimeReconnectTimer = null, runtimeClearPending = false;
 let organizeDetail = null, selectedOrganizeCandidate = null;
 let organizePreview = null;
@@ -1159,7 +1160,7 @@ function renderRuntimeLogs(){
     let visible=runtimeLines;
     if(level) visible=visible.filter(line=>line.includes(' | ' + level.padEnd(7, ' ') + ' |'));
     if(filter) visible=visible.filter(line=>line.toLowerCase().includes(filter));
-    const view=document.getElementById('runtimeLogView');view.textContent=visible.join('\n');
+    const view=document.getElementById('runtimeLogView');view.textContent=(runtimeHistoryNotice?[runtimeHistoryNotice,...visible]:visible).join('\n');
     if(document.getElementById('runtimeAutoScroll').checked)view.scrollTop=view.scrollHeight;
 }
 function appendRuntimeLine(line){
@@ -1178,7 +1179,7 @@ function connectRuntimeStream(requestSerial=runtimeRequestSerial){
     source.addEventListener('open',()=>{if(!isCurrent())return;state.textContent='实时连接正常';state.className='runtime-log-state is-online';});
     source.addEventListener('log',event=>{if(!isCurrent())return;const payload=JSON.parse(event.data);applyCursor(payload);appendRuntimeLine(payload.line);});
     source.addEventListener('cursor',event=>{if(!isCurrent())return;applyCursor(JSON.parse(event.data||'{}'));});
-    source.addEventListener('reset',event=>{if(!isCurrent())return;const payload=JSON.parse(event.data||'{}');applyCursor(payload);if(payload.reason==='cleared'){runtimeLines=[];renderRuntimeLogs();return;}appendRuntimeLine(payload.notice||(payload.reason==='tail_rebase'?'--- 日志更新较快，已跳至最新片段 ---':'--- 日志文件已轮转，继续读取新文件 ---'));});
+    source.addEventListener('reset',event=>{if(!isCurrent())return;const payload=JSON.parse(event.data||'{}');applyCursor(payload);if(payload.reason==='cleared'){runtimeLines=[];runtimeHistoryNotice='';renderRuntimeLogs();return;}appendRuntimeLine(payload.notice||(payload.reason==='tail_rebase'?'--- 日志更新较快，已跳至最新片段 ---':'--- 日志文件已轮转，继续读取新文件 ---'));});
     source.onerror=()=>{
         if(!isCurrent()){source.close();return;}
         state.textContent='连接中断，正在从最新位置重连';state.className='runtime-log-state is-error';
@@ -1197,7 +1198,8 @@ async function startRuntimeLogs(){
         const data=await response.json().catch(()=>({}));
         if(!response.ok)throw new Error(data.error||'日志加载失败');
         if(requestSerial!==runtimeRequestSerial||activeTab!=='runtime')return;
-        runtimeLines=data.lines||[];runtimeOffset=data.offset||0;runtimeStreamId=data.stream_id||'';runtimeCheckpoint=data.checkpoint||'';runtimeGeneration=data.generation||0;renderRuntimeLogs();connectRuntimeStream(requestSerial);
+        runtimeLines=data.lines||[];runtimeHistoryNotice=data.notice||'';
+        runtimeOffset=data.offset||0;runtimeStreamId=data.stream_id||'';runtimeCheckpoint=data.checkpoint||'';runtimeGeneration=data.generation||0;renderRuntimeLogs();connectRuntimeStream(requestSerial);
     }catch(error){
         if(requestSerial!==runtimeRequestSerial||activeTab!=='runtime')return;
         state.textContent=`${error.message}，正在重试`;state.className='runtime-log-state is-error';
@@ -1228,7 +1230,7 @@ async function clearRuntimeLogs(){
         const response=await api('/api/logs/runtime',{method:'DELETE'});const data=await response.json().catch(()=>({}));
         if(!response.ok)throw new Error(data.error||'清空日志失败');
         if(requestSerial!==runtimeRequestSerial||activeTab!=='runtime')return;
-        runtimeLines=[];runtimeOffset=data.offset||0;runtimeStreamId=data.stream_id||'';runtimeCheckpoint=data.checkpoint||'';runtimeGeneration=data.generation||0;renderRuntimeLogs();
+        runtimeLines=[];runtimeHistoryNotice='';runtimeOffset=data.offset||0;runtimeStreamId=data.stream_id||'';runtimeCheckpoint=data.checkpoint||'';runtimeGeneration=data.generation||0;renderRuntimeLogs();
         state.textContent='日志已清空，实时连接正常';state.className='runtime-log-state is-online';connectRuntimeStream(requestSerial);
     }catch(error){
         if(requestSerial!==runtimeRequestSerial||activeTab!=='runtime')return;

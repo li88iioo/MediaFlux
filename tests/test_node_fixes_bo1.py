@@ -207,6 +207,8 @@ class SiblingBatchTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.subtitles(four), set())
 
     def test_preview_keeps_final_identity_and_membership_recheck(self):
+        archive = self.enterContext(tempfile.TemporaryDirectory())
+        local_media_repo.upsert_local_library_target(self.source_id, "default", archive)
         for mutation in (
             "subtitle-content",
             "subtitle-replace",

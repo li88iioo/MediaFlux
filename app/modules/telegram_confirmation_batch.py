@@ -121,6 +121,11 @@ def _organize_issue(item: dict) -> str:
 def _group_status(item: dict) -> _GroupStatus:
     downstream = item.get("downstream") or {}
     organize_issue = _organize_issue(item)
+    if (item.get("status") == "completed" and (item.get("execution") or {}).get("resolution") == "reorganized"
+            and not downstream and not item.get("downstream_run_id")):
+        # 历史日志纠正只保存归档明细，批次没有可继续跟踪的下游任务。
+        missing = _Receipt("untracked", "未关联回执")
+        return _GroupStatus("partial" if organize_issue else "untracked", organize_issue, missing, (missing,))
     strm = _receipt(downstream.get("strm"))
     refresh = tuple(_receipt(part, media_refresh=True) for part in str(downstream.get("media_refresh") or "").split("/"))
     states = {strm.state, *(receipt.state for receipt in refresh)}
@@ -371,7 +376,7 @@ def _batch_event(
             "⚠️ 光鸭整理待确认批次" if counts["pending"] else
             "⚠️ 整理批次部分完成" if downstream_counts["partial"] else
             "⏳ 整理批次处理中" if active else
-            "✅ 整理批次已完成" if counts["completed"] else "整理批次已结束"
+            "✅ 整理批次已完成" if counts["completed"] and not downstream_counts.get("untracked") else "整理批次已结束"
         )
         # 分母是整批进入过复核的组；已确认或已处理的组算完成，不能移出分母让进度倒退。
         reviewing = [item for item in items if _reviewable(item) and item.get("review_status")]
@@ -435,6 +440,8 @@ def _batch_event(
             footer += "\n「请求 Agent 只读复核」可为符合条件的组查找候选，仍需人工确认。"
         if downstream_counts["submitted"]:
             footer += "\n收到后台刷新回执后，会更新这条消息。"
+        if untracked := downstream_counts.get("untracked"):
+            footer += f"\n{untracked} 组已通过整理日志纠正，原确认单未关联 STRM 和媒体库刷新回执。"
         preview = None
         if not truncated:
             try:

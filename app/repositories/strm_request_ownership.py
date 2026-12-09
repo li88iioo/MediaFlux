@@ -14,6 +14,7 @@ from app import database as db
 
 INTERRUPTED_ERROR = "上次进程在 STRM 同步或排队期间中断"
 REFRESH_PENDING_ERROR = "STRM 已完成，媒体库刷新等待后台重试"
+SOURCE_RETIRED_ERROR = "STRM 来源已从配置中移除"
 
 # lease 从 1 开始；0 仅由 init_db 的活跃归属恢复事务发放，-1 表示无凭据。
 # 通用 download_request 更新已有的 >=0 撤销逻辑同时覆盖启动凭据，无需 schema 变更。
@@ -82,7 +83,8 @@ def _attach_request_work(
     conn: sqlite3.Connection, owners: Iterable[dict[str, Any]] | None, kind: str, work_key: str
 ) -> None:
     for owner in owners or ():
-        if _current_owner_row(conn, owner) is None:
+        row = _current_owner_row(conn, owner)
+        if row is None or (row["strm_status"] == "skipped" and row["strm_error"] == SOURCE_RETIRED_ERROR):
             continue
         conn.execute(
             "INSERT OR IGNORE INTO strm_request_work(request_id,generation,organize_task_id,kind,work_key) "
@@ -250,6 +252,8 @@ def _update_strm_owner_state(
     if row is None:
         return False
     old_error = str(row["strm_error"] or "")
+    if row["strm_status"] == "skipped" and old_error == SOURCE_RETIRED_ERROR:
+        return False  # 同一归属的迟到回执不能覆盖退役终态。
     interrupted = (
         interruption_proof
         or conn.execute(
@@ -357,6 +361,8 @@ def _update_strm_owner_state(
                 "AND NOT EXISTS(SELECT 1 FROM media_download_admissions newer "
                 "WHERE newer.media_key=media_download_admissions.media_key "
                 "AND newer.id<>media_download_admissions.id "
+                "AND (newer.target_scope IN ('','both') "
+                "OR media_download_admissions.target_scope IN ('','both',newer.target_scope)) "
                 "AND newer.status IN ('claimed','dispatching','submitted','downloading','processing'))",
                 (
                     stamp,
@@ -412,3 +418,37 @@ def _complete_request_work(
             # 最后一条关联即将消失；凭据必须与 ACK 删除处于同一事务。
             interruption_proof=owner["failed_lease_generation"] == _INTERRUPTION_PROOF,
         )
+
+
+def retire_strm_change_request_work(
+    conn: sqlite3.Connection, target_ids: Iterable[int], stamp: str,
+) -> None:
+    owners: dict[tuple[int, int, str], dict[str, Any]] = {}
+    for row in conn.execute(
+        "DELETE FROM strm_request_work WHERE kind='change' "
+        "AND work_key IN (SELECT value FROM json_each(?)) "
+        "RETURNING request_id,generation,organize_task_id,failed_lease_generation",
+        (json.dumps([str(target_id) for target_id in target_ids]),),
+    ):
+        scope = (row["request_id"], row["generation"], row["organize_task_id"])
+        if scope not in owners or row["failed_lease_generation"] > owners[scope]["failed_lease_generation"]:
+            owners[scope] = dict(row)
+    for scope, owner in owners.items():
+        row = _current_owner_row(conn, owner)
+        if row is None or row["strm_status"] not in {"pending", "queued", "running", "stopped", "failed"}:
+            continue
+        proof = owner["failed_lease_generation"]
+        remaining = conn.execute(
+            "SELECT MAX(failed_lease_generation) FROM strm_request_work "
+            "WHERE request_id=? AND generation=? AND organize_task_id=?",
+            scope,
+        ).fetchone()[0]
+        if remaining is None:
+            _update_strm_owner_state(conn, owner, {
+                "strm_status": "skipped", "strm_error": SOURCE_RETIRED_ERROR, "strm_finished_at": stamp,
+            }, stamp, resume_failure=proof >= _INTERRUPTION_PROOF)
+        elif row["strm_status"] == "failed" and proof >= _INTERRUPTION_PROOF > remaining:
+            # 失败证据只属于退役目标；同一下载的其它工作仍由各自消费者结算。
+            _update_strm_owner_state(conn, owner, {
+                "strm_status": "queued", "strm_error": "", "strm_finished_at": None,
+            }, stamp, resume_failure=True)

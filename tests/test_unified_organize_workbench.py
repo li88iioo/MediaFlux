@@ -10,10 +10,10 @@ from fastapi.testclient import TestClient
 from app import database as db
 from app.repositories import local_media as local_media_repo
 from app.main import create_app
-from tests.support import IsolatedDatabaseTestCase, preserve_web_auth_config
+from tests.support import InitializedWebTestCase, preserve_web_auth_config
 
 
-class UnifiedOrganizeWorkbenchTests(IsolatedDatabaseTestCase):
+class UnifiedOrganizeWorkbenchTests(InitializedWebTestCase):
     def setUp(self) -> None:
         with db.get_conn() as conn:
             conn.execute("DELETE FROM local_media_task_items")
@@ -81,6 +81,7 @@ class UnifiedOrganizeWorkbenchTests(IsolatedDatabaseTestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertTrue(response.json()["success"], response.text)
                 config.reload_after_restore()
+                self.assertEqual(config.read_env_snapshot(config.ENV_FILE)[1][key], value)
                 self.assertEqual(self.client.get("/api/config").json()[key], value)
                 self.assertEqual(OrganizeRules.from_config().recycle_duplicates_enabled, value == "1")
 

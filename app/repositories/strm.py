@@ -1,13 +1,14 @@
 """STRM 索引与变化目标队列的数据访问。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
 import uuid
 from collections.abc import Iterable
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, overload
 from app import database as db
@@ -93,6 +94,101 @@ _UPSERT_STRM_INDEX = (
     "strm_path=excluded.strm_path,content_fingerprint=excluded.content_fingerprint,"
     "created_at=excluded.created_at"
 )
+_INSTALLATION_ROWS = (
+    "SELECT * FROM strm_index WHERE source=? AND file_id=? "
+    "UNION SELECT * FROM strm_index WHERE strm_path=? AND source=? "
+    "UNION SELECT * FROM strm_index WHERE strm_path=? AND source=?"
+)
+
+
+def _takeover_prefix(source: str) -> str:
+    return f"strm.video_takeover:{hashlib.sha256(source.encode()).hexdigest()}:"
+
+
+@dataclass(frozen=True)
+class StrmVideoTakeover:
+    """跨进程保留已批准的旧目标替换，避免用新字节猜测旧索引的所有权。"""
+
+    source: str
+    paths: tuple[str, str]
+    file_id: str
+    etag: str
+    size: int
+    filename: str
+    before: str
+    after: str
+    conflicting_file_ids: tuple[str, ...]
+    refresh_policy: StrmRefreshPolicy | None
+    owners: list[dict[str, Any]] = field(default_factory=list)
+    failure_id: int | None = None
+    committed: bool = False
+
+    @property
+    def key(self) -> str:
+        return _takeover_prefix(self.source) + hashlib.sha256(self.paths[0].encode()).hexdigest()
+
+    def _installation_rows(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        return [dict(row) for row in conn.execute(_INSTALLATION_ROWS, (
+            self.source, self.file_id, self.paths[0], self.source, self.paths[1], self.source,
+        ))]
+
+    def _serialized(self) -> str:
+        value = asdict(self)
+        if self.failure_id is None:
+            del value["failure_id"], value["committed"]
+        return json.dumps(value, sort_keys=True)
+
+    def persist(self) -> StrmVideoTakeover:
+        with db.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            takeover = replace(self, owners=self._installation_rows(conn))
+            key = takeover.key
+            if conn.execute("SELECT 1 FROM settings_kv WHERE key=?", (key,)).fetchone():
+                raise RuntimeError("STRM 接管凭据尚未结算，请重新同步")
+            db.kv_set_conn(conn, key, takeover._serialized())
+        return takeover
+
+    def _settle(self, conn: sqlite3.Connection) -> None:
+        if self.owners != self._installation_rows(conn):
+            raise RuntimeError("STRM 接管凭据的原索引已变化，请核对本地文件")
+        if not self._delete(conn):
+            raise RuntimeError("STRM 接管凭据已变化，请重新同步")
+        if self.failure_id is not None:
+            # 人工重试已安装，刷新仍由原失败项的 ACK 持有。
+            db.kv_set_conn(conn, self.key, replace(self, committed=True)._serialized())
+
+    def _delete(self, conn: sqlite3.Connection) -> int:
+        return conn.execute("DELETE FROM settings_kv WHERE key=? AND value=?", (
+            self.key, self._serialized(),
+        )).rowcount
+
+    def discard(self) -> None:
+        with db.get_conn() as conn:
+            self._delete(conn)
+
+    def commit(self) -> str:
+        return upsert_strm_index(
+            self.source, self.file_id, self.etag, self.size, self.filename, self.paths[0], self.after,
+            conflicting_file_ids=self.conflicting_file_ids,
+            refresh_policy=self.refresh_policy if self.failure_id is None else None, takeover=self,
+        )
+
+
+def list_strm_video_takeovers(source: str) -> list[StrmVideoTakeover]:
+    prefix = _takeover_prefix(source)
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT value FROM settings_kv WHERE key>=? AND key<? ORDER BY key", (prefix, prefix + "g"),
+        ).fetchall()
+    takeovers = []
+    for row in rows:
+        value = json.loads(row["value"])
+        policy = value["refresh_policy"]
+        value["paths"] = tuple(value["paths"])
+        value["conflicting_file_ids"] = tuple(value["conflicting_file_ids"])
+        value["refresh_policy"] = StrmRefreshPolicy(**policy) if policy is not None else None
+        takeovers.append(StrmVideoTakeover(**value))
+    return takeovers
 
 
 def _delete_conflicting_indexes(
@@ -122,6 +218,8 @@ def upsert_strm_index(
     *,
     conflicting_file_ids: list[str] | tuple[str, ...] = (),
     refresh_policy: StrmRefreshPolicy | None = None,
+    metadata_claim: dict[str, Any] | None = None,
+    takeover: StrmVideoTakeover | None = None,
 ) -> str:
     """提交索引、冲突清理及本轮刷新意图；纯索引维护不传刷新策略。"""
     conflicts = [
@@ -132,6 +230,13 @@ def upsert_strm_index(
         if item != file_id
     ]
     with db.get_conn() as conn:
+        if takeover is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            takeover._settle(conn)
+        if metadata_claim is not None:
+            set_strm_metadata_refresh_handoff(
+                metadata_claim, (strm_path, content_fingerprint), connection=conn,
+            )
         previous = conn.execute(
             "SELECT strm_path FROM strm_index WHERE source=? AND file_id=?",
             (source, file_id),
@@ -239,9 +344,7 @@ def list_strm_installation_rows(
     """
     with db.get_conn() as conn:
         return conn.execute(
-            "SELECT * FROM strm_index WHERE source=? AND file_id=? "
-            "UNION SELECT * FROM strm_index WHERE strm_path=? AND source=? "
-            "UNION SELECT * FROM strm_index WHERE strm_path=? AND source=?",
+            _INSTALLATION_ROWS,
             (source, file_id, strm_paths[0], source, strm_paths[1], source),
         ).fetchall()
 
@@ -436,7 +539,42 @@ def retire_deleted_strm_files(files: Iterable[dict[str, Any]]) -> dict[str, int]
 DEFAULT_STRM_METADATA_LEASE_SECONDS = 900
 DEFAULT_STRM_METADATA_MAX_ATTEMPTS = 6
 # 跨租约恢复时，只有已换版本的任务丢弃前一版的重试计数。
-_METADATA_RECLAIM_ATTEMPTS = "attempts=CASE WHEN dirty THEN 0 ELSE attempts END,dirty=0,"
+_METADATA_RECLAIM_ATTEMPTS = (
+    "attempts=CASE WHEN dirty THEN 0 ELSE attempts END,"
+    "refresh_handoff_json=CASE WHEN dirty THEN '' ELSE refresh_handoff_json END,dirty=0,"
+)
+
+# 只有显式凭据参与取消判断。核对它仍指向当前索引，以排除安装后回滚。
+_CANCELLABLE_METADATA_JOB = """
+    job.status IN ('queued','retry_wait') AND CASE
+      WHEN job.refresh_handoff_json<>'' THEN NOT EXISTS (
+        SELECT 1 FROM strm_index AS installed
+        WHERE installed.source='guangya-meta:' || job.source_id
+          AND installed.file_id=job.file_id
+          AND installed.strm_path=json_extract(job.refresh_handoff_json,'$.path')
+          AND installed.content_fingerprint=json_extract(job.refresh_handoff_json,'$.fingerprint')
+      )
+      ELSE 1
+    END
+"""
+
+
+def set_strm_metadata_refresh_handoff(
+    claim: dict[str, Any],
+    installed: tuple[str, str] | None = None,
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> None:
+    """按当前租约记录安装证据，或在重新下载前清除已失效的证据。"""
+    handoff = json.dumps({"path": installed[0], "fingerprint": installed[1]}) if installed is not None else ""
+    with (nullcontext(connection) if connection is not None else db.get_conn()) as conn:
+        updated = conn.execute(
+            "UPDATE strm_metadata_queue SET refresh_handoff_json=? "
+            "WHERE id=? AND status='running' AND dirty=0 AND revision=? AND lease_owner=? AND lease_generation=?",
+            (handoff, claim["id"], claim["revision"], claim["lease_owner"], claim["lease_generation"]),
+        ).rowcount
+        if updated != 1:
+            raise RuntimeError("STRM 元数据任务的快照或租约已变化")
 
 
 def _metadata_snapshot(item: dict[str, Any], *, enqueue: bool = False) -> tuple[str, ...]:
@@ -468,6 +606,7 @@ def enqueue_strm_metadata_jobs(
     *,
     provider: str = "guangya",
     max_attempts: int = DEFAULT_STRM_METADATA_MAX_ATTEMPTS,
+    replace_competitors: bool = False,
 ) -> dict[str, int]:
     """按远端 file_id 幂等登记最新元数据快照，不持久化短效下载直链。"""
     normalized = [dict(item) for item in (items or []) if isinstance(item, dict)]
@@ -484,6 +623,10 @@ def enqueue_strm_metadata_jobs(
             if not source_id or not file_id or not filename:
                 continue
             snapshot = _metadata_snapshot(item, enqueue=True)
+            if replace_competitors and snapshot[6]:
+                result["cancelled"] = result.get("cancelled", 0) + _cancel_competing_strm_metadata_jobs(
+                    conn, source_id, snapshot[6], file_id, provider or "guangya", stamp,
+                )
             row = conn.execute(
                 "SELECT * FROM strm_metadata_queue WHERE provider=? AND source_id=? AND file_id=?",
                 ((provider or "guangya"), source_id, file_id),
@@ -509,18 +652,20 @@ def enqueue_strm_metadata_jobs(
             new_policy = json.loads(snapshot[7])
             previous_policy.pop("refresh_targets", None)
             new_policy.pop("refresh_targets", None)
-            changed = previous[:7] != snapshot[:7] or previous_policy != new_policy
             status = str(row["status"] or "queued")
             force = bool(item.get("force"))
+            # 已核验需要重新安装的扫描废弃上一版交接凭据。
+            changed = previous[:7] != snapshot[:7] or previous_policy != new_policy or (force and bool(row["refresh_handoff_json"]))
             if not changed and not (force and status == "completed"):
                 # 路径映射变化不触发重新下载，也不改写已登记的原刷新目标。
-                values = (*values[:7], previous[7], safe_max_attempts)
+                values = (*values[:7], row["refresh_policy_json"], safe_max_attempts)
             if status == "running":
                 conn.execute(
                     "UPDATE strm_metadata_queue SET source_name=?,parent_id=?,filename=?,etag=?,"
                     "size=?,rel_dir=?,target_rel_path=?,refresh_policy_json=?,max_attempts=?,dirty=?,"
+                    "refresh_handoff_json=CASE WHEN ? THEN '' ELSE refresh_handoff_json END,"
                     "revision=revision+?,updated_at=? WHERE id=?",
-                    (*values, 1 if changed else int(row["dirty"] or 0), 1 if changed else 0,
+                    (*values, 1 if changed else int(row["dirty"] or 0), int(changed), int(changed),
                      stamp, int(row["id"])),
                 )
                 result["dirty" if changed else "deduped"] += 1
@@ -542,7 +687,7 @@ def enqueue_strm_metadata_jobs(
             conn.execute(
                 "UPDATE strm_metadata_queue SET source_name=?,parent_id=?,filename=?,etag=?,"
                 "size=?,rel_dir=?,target_rel_path=?,refresh_policy_json=?,status='queued',dirty=0,revision=revision+1,"
-                "attempts=0,max_attempts=?,next_attempt_at=?,last_attempt_at=NULL,completed_at=NULL,"
+                "refresh_handoff_json='',attempts=0,max_attempts=?,next_attempt_at=?,last_attempt_at=NULL,completed_at=NULL,"
                 "lease_owner='',lease_until=0,last_error_type='',last_error='',updated_at=? WHERE id=?",
                 (*values, stamp, stamp, int(row["id"])),
             )
@@ -623,7 +768,7 @@ def settle_strm_metadata_job(
         # 之间写入 dirty/revision 后又被迟到的 completed 覆盖。
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT status,dirty,revision,lease_owner,lease_generation,source_id,file_id,refresh_policy_json "
+            "SELECT status,dirty,revision,lease_owner,lease_generation,source_id,file_id,refresh_policy_json,refresh_handoff_json "
             "FROM strm_metadata_queue WHERE id=?",
             (job_id,),
         ).fetchone()
@@ -639,7 +784,7 @@ def settle_strm_metadata_job(
         cur = conn.execute(
             "UPDATE strm_metadata_queue SET status=?,dirty=0,attempts=0,next_attempt_at=?,"
             "completed_at=?,lease_owner='',lease_until=0,last_error_type=?,last_error=?,"
-            "updated_at=? WHERE id=? AND status='running' AND lease_generation=?",
+            "refresh_handoff_json='',updated_at=? WHERE id=? AND status='running' AND lease_generation=?",
             (
                 status, stamp, stamp if status == "completed" else None,
                 "Cancelled" if cancelled else "", _sanitize_metadata_error(cancel_reason) if cancelled else "",
@@ -650,7 +795,9 @@ def settle_strm_metadata_job(
         if cur.rowcount != 1:
             return "stale"
         if status == "completed":
-            StrmRefreshPolicy(**json.loads(row["refresh_policy_json"])).record(conn, refresh_paths)
+            handoff = row["refresh_handoff_json"]
+            paths = [json.loads(handoff)["path"]] if handoff else refresh_paths
+            StrmRefreshPolicy(**json.loads(row["refresh_policy_json"] or "{}")).record(conn, paths)
             db._resolve_strm_failure_for_item_conn(
                 conn, str(row["source_id"]), str(row["file_id"]), "metadata", timestamp=stamp,
             )
@@ -716,6 +863,7 @@ def resolve_strm_failure_with_refresh(
     failure_id: int, paths: Iterable[object] | None, *, allow_emby: bool = True,
     expected_status: str = "retrying", metadata_job: dict[str, Any] | None = None,
     refresh_targets: dict[str, MediaRefreshIntent] | None = None,
+    takeover_source: str = "",
 ) -> bool:
     """失败恢复、同快照后台队列 ACK 与刷新意图同事务；不重新排队已安装文件。"""
     if refresh_targets is None:
@@ -728,7 +876,12 @@ def resolve_strm_failure_with_refresh(
             (stamp, stamp, failure_id, expected_status),
         )
         if cur.rowcount != 1:
-            return False
+            # 冷接管可能遇到用户已明确清除的旧台账；仍需结清已安装路径的刷新。
+            if not takeover_source or expected_status != "open":
+                return False
+            retained = conn.execute("SELECT status FROM strm_failures WHERE id=?", (failure_id,)).fetchone()
+            if retained is not None and retained["status"] != "resolved":
+                return False
         if metadata_job is not None:
             job = conn.execute(
                 "SELECT * FROM strm_metadata_queue WHERE provider='guangya' "
@@ -745,12 +898,20 @@ def resolve_strm_failure_with_refresh(
                     conn.execute(
                         "UPDATE strm_metadata_queue SET status='completed',dirty=0,attempts=0,"
                         "next_attempt_at=?,completed_at=?,lease_owner='',lease_until=0,"
-                        "last_error_type='',last_error='',updated_at=? WHERE id=? AND status='failed'",
+                        "last_error_type='',last_error='',refresh_handoff_json='',"
+                        "updated_at=? WHERE id=? AND status='failed'",
                         (stamp, stamp, stamp, job["id"]),
                     )
                     # 原后台任务的刷新范围及下载归属继续履约，不借人工重试扩大其权限。
                     policy.record(conn, [metadata_job["installed_path"]])
         _enqueue_strm_refresh_paths(conn, paths, stamp=stamp, allow_emby=allow_emby, refresh_targets=refresh_targets)
+        if takeover_source:
+            prefix = _takeover_prefix(takeover_source)
+            conn.execute(
+                "DELETE FROM settings_kv WHERE key>=? AND key<? "
+                "AND json_extract(value,'$.failure_id')=? AND json_extract(value,'$.committed')=1",
+                (prefix, prefix + "g", failure_id),
+            )
         return True
 
 
@@ -865,7 +1026,7 @@ def fail_or_retry_strm_metadata_job(
         if bool(row["dirty"]) or int(row["revision"] or 0) != expected_revision:
             conn.execute(
                 "UPDATE strm_metadata_queue SET status='queued',dirty=0,attempts=0,"
-                "next_attempt_at=?,lease_owner='',lease_until=0,last_error_type='',last_error='',"
+                "next_attempt_at=?,lease_owner='',lease_until=0,last_error_type='',last_error='',refresh_handoff_json='',"
                 "updated_at=? WHERE id=? AND status='running' AND lease_generation=?",
                 (stamp, stamp, job_id, expected_lease_generation),
             )
@@ -944,6 +1105,34 @@ def cancel_strm_metadata_job(
         return cur.rowcount == 1
 
 
+def _cancel_competing_strm_metadata_jobs(
+    conn: sqlite3.Connection, source_id: str, target_rel_path: str, winner_id: str, provider: str, stamp: str,
+) -> int:
+    """使同路径的旧队列和在途租约失效，保留已完成记录。"""
+    return conn.execute(
+        _CANCEL_SOURCE_METADATA_JOBS + " AND target_rel_path=? AND file_id<>? AND status<>'completed'",
+        ("同一元数据路径已选定其它文件", stamp, provider, source_id, target_rel_path, winner_id),
+    ).rowcount
+
+
+def cancel_competing_strm_metadata_jobs(source_id: str, target_rel_path: str, winner_id: str) -> int:
+    with db.get_conn() as conn:
+        return _cancel_competing_strm_metadata_jobs(conn, source_id, target_rel_path, winner_id, "guangya", db.now())
+
+
+def has_unsettled_strm_metadata_replacement(
+    source_id: str, target_rel_path: str, removed_ids: set[str],
+) -> bool:
+    """下载或重试中的替换必须继承旧文件所有权，失败时保留最后一次可用内容。"""
+    with db.get_conn() as conn:
+        return conn.execute(
+            "SELECT 1 FROM strm_metadata_queue WHERE provider='guangya' AND source_id=? "
+            "AND target_rel_path=? AND status IN ('queued','running','retry_wait','failed') "
+            "AND file_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1",
+            (source_id, target_rel_path, json.dumps(sorted(removed_ids))),
+        ).fetchone() is not None
+
+
 def cancel_stale_strm_metadata_jobs(
     source_id: str, valid_file_ids: Iterable[object] | None, *, provider: str = "guangya",
     reason: str = "完整扫描确认远端元数据已失效",
@@ -993,13 +1182,16 @@ def cancel_retired_strm_metadata_jobs(
 def count_strm_metadata_jobs(*, provider: str = "guangya") -> dict[str, int]:
     summary = {
         "queued": 0, "running": 0, "retry_wait": 0,
-        "completed": 0, "failed": 0, "cancelled": 0,
+        "completed": 0, "failed": 0, "cancelled": 0, "cancellable": 0,
     }
+    provider = provider or "guangya"
     with db.get_conn() as conn:
         rows = conn.execute(
             "SELECT status,COUNT(*) AS total FROM strm_metadata_queue "
-            "WHERE provider=? GROUP BY status",
-            ((provider or "guangya"),),
+            "WHERE provider=? GROUP BY status "
+            "UNION ALL SELECT 'cancellable',COUNT(*) FROM strm_metadata_queue AS job "
+            "WHERE job.provider=? AND " + _CANCELLABLE_METADATA_JOB,
+            (provider, provider),
         ).fetchall()
     for row in rows:
         status = str(row["status"] or "")
@@ -1039,6 +1231,40 @@ _ACTIVE_STATES = ("queued", "running", "dirty")
 _MAX_QUEUED_CHANGES = 5000
 _FORCE_FULL_KIND = "force_full"
 _FORCE_FULL_FILE_ID = "__mediaflux_full_sync__"
+
+
+def retire_inactive_strm_change_targets(
+    conn: sqlite3.Connection, active_source_ids: Iterable[str], stamp: str,
+) -> None:
+    from app.repositories.organize_confirmations import (
+        CORRECTION_STRM_KEY, correction_strm_receipt_scopes, mark_reorganized_strm_retirements,
+    )
+    from app.repositories.strm_request_ownership import SOURCE_RETIRED_ERROR, retire_strm_change_request_work
+
+    inactive = (
+        "WHERE provider=? AND state IN ('queued','running','dirty','failed') "
+        "AND source_id NOT IN (SELECT value FROM json_each(?))"
+    )
+    params = (DEFAULT_STRM_PROVIDER, json.dumps(list(active_source_ids)))
+    snapshots = conn.execute(
+        "SELECT pending_changes_json,inflight_changes_json FROM strm_change_queue " + inactive
+        + " AND (instr(pending_changes_json,?) OR instr(inflight_changes_json,?))",
+        (*params, CORRECTION_STRM_KEY, CORRECTION_STRM_KEY),
+    ).fetchall()
+    if snapshots:
+        scopes = correction_strm_receipt_scopes(
+            change for row in snapshots for value in row for change in _load_changes(value)
+        )
+        pending = {row["source_id"] for row in conn.execute("SELECT source_id FROM strm_retired_sources")}
+        mark_reorganized_strm_retirements(conn, scopes, pending)
+    targets = conn.execute(
+        "UPDATE strm_change_queue SET state='stopped',dirty=0,version=version+1,"
+        "lease_generation=lease_generation+1,lease_owner='',lease_until=0,"
+        "pending_changes_json='[]',inflight_changes_json='[]',last_error=?,updated_at=? " + inactive + " RETURNING id",
+        (SOURCE_RETIRED_ERROR, stamp, *params),
+    ).fetchall()
+    if targets:
+        retire_strm_change_request_work(conn, (row["id"] for row in targets), stamp)
 
 
 def _future_stamp(delay_seconds: float) -> str:
@@ -1265,6 +1491,11 @@ def enqueue_strm_change_targets(
                     )
             _attach_request_work(conn, owners, "change", str(target_id))
             written += 1
+        if grouped and provider == DEFAULT_STRM_PROVIDER:
+            # 归档可能使用发布前的来源快照。迟到的入队与来源发布共用写事务边界。
+            snapshot = db._read_strm_source_snapshot(conn)
+            if snapshot is not None and any(source not in snapshot.sources for source, _ in grouped):
+                retire_inactive_strm_change_targets(conn, snapshot.sources, stamp)
     return (written, owners) if with_owners else written
 
 
@@ -1598,8 +1829,8 @@ def _metadata_backlog_snapshot(conn: sqlite3.Connection, cutoff_id: int) -> dict
     counts = {"queued": 0, "retry_wait": 0}
     cursor = conn.execute(
         "SELECT id,revision,status,lease_generation,attempts,next_attempt_at "
-        "FROM strm_metadata_queue WHERE provider='guangya' AND id<=? "
-        "AND status IN ('queued','retry_wait') ORDER BY id",
+        "FROM strm_metadata_queue AS job WHERE job.provider='guangya' AND job.id<=? AND "
+        + _CANCELLABLE_METADATA_JOB + " ORDER BY job.id",
         (cutoff_id,),
     )
     for row in cursor:
@@ -1617,7 +1848,7 @@ def _metadata_backlog_snapshot(conn: sqlite3.Connection, cutoff_id: int) -> dict
 
 
 def capture_strm_metadata_backlog() -> dict[str, Any]:
-    """只冻结当前待办；running、已完成和失败历史不属于清除范围。"""
+    """冻结尚未安装的下载待办，保留已安装任务的刷新交接。"""
     with db.get_conn() as conn:
         conn.execute("BEGIN")
         cutoff = int(conn.execute(
@@ -1644,10 +1875,10 @@ def cancel_strm_metadata_backlog(expected: dict[str, Any]) -> int:
             raise ValueError("元数据队列已变化，请重新预览；未取消任何任务")
         stamp = db.now()
         changed = conn.execute(
-            "UPDATE strm_metadata_queue SET status='cancelled',dirty=0,revision=revision+1,"
-            "lease_owner='',lease_until=0,completed_at=?,updated_at=?,"
+            "UPDATE strm_metadata_queue AS job SET status='cancelled',dirty=0,revision=revision+1,"
+            "lease_owner='',lease_until=0,completed_at=?,updated_at=?,refresh_handoff_json='',"
             "last_error_type='user_cancelled',last_error='用户确认取消历史伴随元数据待办' "
-            "WHERE provider='guangya' AND id<=? AND status IN ('queued','retry_wait')",
+            "WHERE job.provider='guangya' AND job.id<=? AND " + _CANCELLABLE_METADATA_JOB,
             (stamp, stamp, current["cutoff_id"]),
         ).rowcount
         if changed != current["count"]:

@@ -370,9 +370,9 @@
         const metadataRunning=Math.max(0,Number(metadataQueue.running||0));
         const metadataActive=!s.running&&metadataRunning>0;
         const metadataWaiting=!s.running&&metadataPending>0&&!metadataPaused&&!metadataActive;
-        metadataCancellable=Math.max(0,Number(metadataQueue.queued||0))+Math.max(0,Number(metadataQueue.retry_wait||0));
+        metadataCancellable=Math.max(0,Number(metadataQueue.cancellable||0));
         const queueSummary=document.getElementById('strmMetadataQueueSummary');
-        if(queueSummary)queueSummary.textContent=`伴随待办 ${metadataCancellable.toLocaleString()} 项 · 处理中 ${metadataRunning.toLocaleString()} 项`;
+        if(queueSummary)queueSummary.textContent=`伴随待办 ${Math.max(0,metadataPending-metadataRunning).toLocaleString()} 项 · 处理中 ${metadataRunning.toLocaleString()} 项`;
         if(cancelMetadataBtn)cancelMetadataBtn.disabled=metadataCancelBusy||metadataCancellable===0;
         setTag(s.running?'同步中':metadataActive?'元数据处理中':metadataWaiting?'元数据等待处理':metadataPaused?'元数据已暂停':metadataFailed>0?'元数据有失败':s.config_error?'配置不完整':s.enabled?'定时已启用':'定时已停用',s.running||metadataActive?'var(--info)':metadataPaused||metadataFailed>0||s.config_error?'var(--warning)':s.enabled?'var(--success)':'var(--text-muted)');
         document.getElementById('strmNextRun').textContent=s.next_run||(s.config_error||'无定时计划');
@@ -415,7 +415,7 @@
             const prepared=await previewResponse.json();
             if(!previewResponse.ok||prepared.ok===false)throw new Error(prepared.error||'队列预览失败');
             const count=Number(prepared.preview?.count||0);
-            const confirmed=await appConfirm({trigger:event.currentTarget,title:'取消伴随元数据待办',message:`将取消本次预览中的 ${count.toLocaleString()} 项排队／等待重试任务，保留取消记录。不启动同步、不改变同步开关、不删除任何已落盘文件。正在处理和之后新增的任务不受影响。`,confirmText:'确认清除待办',danger:true});
+            const confirmed=await appConfirm({trigger:event.currentTarget,title:'取消伴随元数据待办',message:`将取消本次预览中的 ${count.toLocaleString()} 项未安装下载任务，保留取消记录和已落盘任务的刷新交接。不启动同步、不改变同步开关、不删除任何已落盘文件。正在处理和之后新增的任务不受影响。`,confirmText:'确认清除待办',danger:true});
             if(!confirmed)return;
             const response=await fetch('/api/strm/metadata/cancel-pending',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirmation_token:prepared.confirmation_token,confirm:true})});
             const data=await response.json();

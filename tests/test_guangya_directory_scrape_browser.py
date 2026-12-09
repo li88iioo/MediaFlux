@@ -461,6 +461,43 @@ class GuangYaDirectoryScrapeBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator('#gyScrapeStatus').inner_text(), '预览完成 · 0 项')
         self._assert_preview_idle()
 
+    def test_replacing_inflight_search_restores_current_mode_label(self):
+        self.page.route("**/*", lambda route: route.fulfill(body="", content_type="text/html"))
+        for nsfw_only, label in ((False, '搜索'), (True, '识别番号')):
+            with self.subTest(nsfw_only=nsfw_only):
+                self.page.goto("http://mediaflux.test/scrape")
+                self._load_harness()
+                self.page.evaluate("nsfwOnly => { window.__inspection = {nsfw_only: nsfwOnly}; }", nsfw_only)
+                self._open_manual_directory()
+                self._hold_scrape_replies('/search')
+                query = self.page.locator('#gyScrapeQuery')
+                button = self.page.locator('#gyScrapeSearchBtn')
+                self.assertEqual(button.inner_text().strip(), label)
+
+                query.fill('旧查询')
+                query.press('Enter')
+                self.page.wait_for_function("window.__heldReplies['/search'].length === 1")
+                query.fill('新查询')
+                query.press('Enter')
+                self.page.wait_for_function("window.__heldReplies['/search'].length === 2")
+                self.assertTrue(self.page.evaluate("window.__heldReplies['/search'][0].signal.aborted"))
+                self.assertTrue(button.is_disabled())
+                self.assertEqual(button.inner_text().strip(), '搜索中')
+
+                self._reply_scrape('/search', 1, candidates=[{
+                    'tmdb_id': '2', 'media_type': 'movie', 'title': '新查询候选',
+                }])
+                self.page.wait_for_function("!document.getElementById('gyScrapeSearchBtn').disabled")
+                self._reply_scrape('/search', 0, candidates=[{
+                    'tmdb_id': '1', 'media_type': 'movie', 'title': '旧查询候选',
+                }])
+                candidates = self.page.locator('.gy-scrape-candidate')
+                self.assertEqual(candidates.count(), 1)
+                self.assertIn('新查询候选', candidates.inner_text())
+                self.assertEqual(self.page.locator('#gyScrapeStatus').inner_text(), '请选择候选')
+                self.assertEqual(button.inner_text().strip(), label)
+                self.assertEqual(self.page_errors, [])
+
     def test_close_stops_preview_and_late_reply_cannot_change_reopened_dialog(self):
         self._hold_scrape_replies('/preview')
         self._open_manual_directory()
@@ -1247,6 +1284,68 @@ class GuangYaDirectoryScrapeBrowserTests(unittest.TestCase):
         ])
         self.assertFalse(self.page.evaluate("!!sessionStorage.getItem('mediaflux.directory-scrape.active-tasks')"))
         self.assertFalse(self.page_errors)
+
+    def test_reload_resumes_accepted_delete_without_resubmitting(self):
+        self.page.route("**/*", lambda route: route.fulfill(body="", content_type="text/html"))
+        self.page.clock.install()
+        task_responses = """
+            task => {
+                window.__alerts = [];
+                window.__reloads = 0;
+                window.appConfirm = async () => true;
+                window.appAlert = async alert => { window.__alerts.push(alert); };
+                window.gyNavigator = {
+                    state: () => ({id: 'parent-a'}),
+                    reload: async () => { window.__reloads += 1; },
+                };
+                const fetch = window.fetch;
+                window.fetch = async (path, options = {}) => {
+                    if (path === '/api/guangya/delete-item') {
+                        const accepted = await fetch(path, options);
+                        return {...accepted, json: async () => ({task_id: task.id})};
+                    }
+                    if (path.startsWith('/api/guangya/organize/status?')) {
+                        const response = await fetch(path, options);
+                        return {...response, json: async () => ({tasks: [task]})};
+                    }
+                    return fetch(path, options);
+                };
+            }
+        """
+        for is_directory, task, alert_type, title, message in (
+            (True, {"id": "delete-directory", "status": "failed", "error": "云端未完成删除"},
+             'error', '目录删除失败', '云端未完成删除'),
+            (False, {"id": "delete-file", "status": "completed"},
+             'success', '文件已删除', 'item-0 已移入光鸭回收站。'),
+        ):
+            with self.subTest(status=task["status"]):
+                self.page.goto("http://mediaflux.test/scrape")
+                self._load_harness()
+                self.page.evaluate(task_responses, task)
+                row = self._bind(is_directory=is_directory, left=180, top=80)
+                self._open_button(row)
+                self.page.locator('[data-browser-action="delete-item"]').click()
+                self.assertEqual(self.page.evaluate("window.__requests.map(({path}) => path)"), [
+                    "/api/guangya/delete-item",
+                ])
+
+                self.page.reload()
+                self._load_harness()
+                self.page.evaluate(task_responses, task)
+                restored = self._bind(is_directory=is_directory, left=180, top=80)
+                self._open_button(restored)
+                menu_closed_while_pending = self.page.locator('#gyDirectoryContextMenu').is_hidden()
+                self.page.clock.run_for(3300)
+                self.assertEqual(self.page.evaluate("window.__requests"), [
+                    {"path": f"/api/guangya/organize/status?task_ids={task['id']}", "body": None},
+                ])
+                self.assertTrue(menu_closed_while_pending)
+                self.assertEqual(self.page.evaluate("window.__alerts"), [
+                    {"type": alert_type, "title": title, "message": message},
+                ])
+                self.assertEqual(self.page.evaluate("window.__reloads"), int(task["status"] == "completed"))
+                self.assertFalse(self.page.evaluate("!!sessionStorage.getItem('mediaflux.directory-scrape.active-tasks')"))
+                self.assertFalse(self.page_errors)
 
     def test_poll_timeout_keeps_both_tasks_until_their_backend_receipts(self):
         self.page.set_viewport_size({"width": 390, "height": 844})

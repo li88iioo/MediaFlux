@@ -82,8 +82,15 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
 
     def _copy(self, file_ids, parent_id):
         file_id, = file_ids
-        copied_id = f"copy-{file_id}"
-        self.files[copied_id] = replace(self.files[file_id], file_id=copied_id, parent_id=parent_id)
+
+        def copy_item(item, target_parent_id):
+            copied_id = f"copy-{item.file_id}"
+            self.files[copied_id] = replace(item, file_id=copied_id, parent_id=target_parent_id)
+            if item.is_dir:
+                for child in self._list_dir(item.file_id):
+                    copy_item(child, copied_id)
+
+        copy_item(self.files[file_id], parent_id)
         return "provider-copy-task"
 
     def _payload(self, operation, file_id="movie", target_dir_id="target", **fields):
@@ -238,20 +245,67 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
         self.assertIn("源项目已不存在", task["error"])
         self._assert_no_writes()
 
-    def test_directory_copy_verifies_target_entry_and_terminal_task_without_subtree_reads(self):
+    def test_directory_copy_verifies_complete_subtree_and_terminal_task(self):
         payload = self._payload("copy", "folder")
         self.provider.task_status.side_effect = [{"data": {"status": n}} for n in (1, 2)]
         task = self._run(payload)
         self.assertEqual(task["status"], "completed", task)
         self.assertEqual(task["result"]["stats"], {"copied": 1})
         self.assertEqual(self.files["copy-folder"].parent_id, "target")
+        self.assertEqual(self.files["copy-episode"].parent_id, "copy-nested")
         self.assertEqual(self.provider.task_status.call_args_list, [call("provider-copy-task")] * 2)
-        self.assertEqual(self.provider.list_dir.call_args_list, [call("target"), call("target")])
+        for directory in ("folder", "nested", "copy-folder", "copy-nested"):
+            self.assertIn(call(directory), self.provider.list_dir.call_args_list)
 
         repeated = self._run(payload)
         self.assertEqual(repeated["status"], "failed", repeated)
         self.assertIn("同名", repeated["error"])
         self.provider.copy.assert_called_once_with(["folder"], "target")
+
+    def test_directory_copy_with_missing_or_unreadable_children_preserves_review_receipt(self):
+        for problem in ("missing", "different_content", "unreadable", "over_budget"):
+            with self.subTest(problem=problem):
+                for file_id in ("copy-folder", "copy-nested", "copy-episode", "unexpected"):
+                    self.files.pop(file_id, None)
+                self.provider.copy.reset_mock()
+
+                def copy(file_ids, parent_id):
+                    task_id = self._copy(file_ids, parent_id)
+                    if problem == "missing":
+                        self.files.pop("copy-episode")
+                    elif problem == "different_content":
+                        original = self.files["copy-episode"]
+                        self.files["copy-episode"] = replace(original, etag="different-content")
+                    elif problem == "over_budget":
+                        self.files["unexpected"] = GuangYaFile("unexpected", "E02.mkv", False, parent_id="copy-nested")
+                    return task_id
+
+                def list_dir(parent_id):
+                    if problem == "unreadable" and parent_id == "copy-nested":
+                        raise TimeoutError("synthetic read error")
+                    return self._list_dir(parent_id)
+
+                self.provider.copy.side_effect = copy
+                self.provider.list_dir.side_effect = list_dir
+                with patch("app.modules.guangya_fs_change._MAX_COPY_ITEMS", 2):
+                    task = self._run(self._payload("copy", "folder"))
+                self.assertEqual(task["status"], "manual_review", task)
+                self.assertIn("provider-copy-task", task["error"])
+                self.assertNotIn("copied", (task["result"] or {}).get("stats", {}))
+                self.assertIn("episode", self.files)
+                self.assertIn("copy-folder", self.files)
+                if problem == "missing":
+                    refused = self._run(self._payload("copy", "folder"))
+                    self.assertEqual(refused["status"], "failed", refused)
+                    self.assertIn("同名", refused["error"])
+                self.provider.copy.assert_called_once_with(["folder"], "target")
+
+    def test_directory_copy_refuses_to_write_when_source_exceeds_snapshot_budget(self):
+        with patch("app.modules.guangya_fs_change._MAX_COPY_ITEMS", 1):
+            task = self._run(self._payload("copy", "folder"))
+        self.assertEqual(task["status"], "failed", task)
+        self.assertIn("核验预算", task["error"])
+        self._assert_no_writes()
 
     def test_running_copy_replays_same_receipt_and_holds_writer(self):
         started, release = Event(), Event()
@@ -288,6 +342,7 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
         self.assertEqual(task["status"], "manual_review", task)
         self.assertIn("已受理复制", task["error"])
         self.assertIn("仍在处理中", task["error"])
+        self.assertIn("provider-copy-task", task["error"])
         self.provider.copy.assert_called_once_with(["folder"], "target")
 
     def test_copy_with_terminal_task_requires_matching_target_entry(self):

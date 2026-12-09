@@ -224,6 +224,9 @@ class StrmFailureLedgerTests(IsolatedDatabaseTestCase):
             def measured_conn():
                 nonlocal vm_steps
                 with original_conn() as conn:
+                    # SQLite 延迟载入 schema；只测与本次重试和索引规模有关的指令。
+                    conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+
                     def step():
                         nonlocal vm_steps
                         vm_steps += 1000

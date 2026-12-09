@@ -22,6 +22,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from concurrent.futures import (
     CancelledError,
     Executor,
@@ -95,6 +96,7 @@ from app.modules.organize_groups import (
     OrganizeGroupTask,
     build_group_result,
     enumerate_group_tasks,
+    group_key,
     is_terminal_group_status,
     merge_group_stats,
 )
@@ -113,6 +115,7 @@ from app.modules.organize_identity import (  # noqa: F401
 
 # 各阶段只保留一份实现；此处直接导出，维持现行 Python 调用入口。
 from app.modules.organize_models import (  # noqa: F401
+    FrozenProbePayloads,
     OrganizeContext,
     OrganizePlan,
     OrganizePlanningResult,
@@ -121,6 +124,7 @@ from app.modules.organize_models import (  # noqa: F401
     _PreparedOrganizeGroup,
 )
 from app.modules.organize_postprocess import (
+    MEDIA_ARTWORK_SUFFIXES,
     media_role,
     normalize_media_number,
     normalized_stem,
@@ -1519,12 +1523,13 @@ class Organizer:
         source_files_by_id = {
             item.file.file_id: item.file for item in scanned_videos
         }
-        source_probe_cache: dict[tuple[str, str, int], str] = {}
-        source_probe_cache_loaded = False
+        source_probe_cache = dict(context.frozen_probe_payloads or {})
+        source_probe_cache_loaded = context.frozen_probe_payloads is not None
         stats["media_probe_cache_batches"] = 0
         stats["media_probe_cache_hits"] = 0
         if (
-            rules.media_info_enabled
+            not source_probe_cache_loaded
+            and rules.media_info_enabled
             and rules.media_probe_enabled
             and scanned_videos
         ):
@@ -2633,6 +2638,21 @@ class Organizer:
             return
         self._validate_scan_for_execution(context, stats)
         plans = planning_result.plans
+        confirmed_groups: list[OrganizeGroupTask] = []
+        if context.validate_plan is not None and not context.cancelled():
+            confirmed_groups = context.validate_plan(plans)
+            if confirmed_groups:
+                root_members = {file_id: task for task in confirmed_groups if task.is_root for file_id in task.file_ids}
+                for plan in plans:
+                    if task := root_members.get(plan.file_id):
+                        plan.source_group_id, plan.source_group_path = task.group_id, task.group_path
+                group_totals = Counter(group_key(plan.source_group_id, plan.source_group_path) for plan in plans)
+                stats["source_groups"] = [{
+                    "id": task.group_id, "path": task.group_path, "name": task.group_name,
+                    "index": task.index, "total": group_totals[task.key],
+                    "status": "planned",
+                } for task in confirmed_groups]
+                stats["source_groups_total"] = len(confirmed_groups)
         subtitle_plans_by_video = planning_result.subtitle_plans_by_video
         companion_files = scan_result.companion_files
         scanned_dirs = scan_result.scanned_dirs
@@ -2654,6 +2674,7 @@ class Organizer:
                 notification_context=context.notification_context,
                 task_runtime=context.task_runtime,
                 source_snapshots=context.source_snapshots,
+                confirmed_plan=context.validate_plan is not None,
             )
         finally:
             for plan in plans:
@@ -2661,6 +2682,16 @@ class Organizer:
         stats["execute_elapsed_seconds"] = round(
             time.monotonic() - execute_started, 3
         )
+        if confirmed_groups:
+            results = [
+                build_group_result(task, row, status=row["status"] if row["status"] in {"pending", "stopped"} else "")
+                for task, row in zip(confirmed_groups, stats["source_groups"], strict=True)
+            ]
+            stats["group_results"] = [result.to_dict() for result in results]
+            stats["source_groups"] = [result.progress_row() for result in results]
+            self._publish_group_progress(context, stats, GroupProgress(
+                total=len(results), completed=stats["source_groups_completed"], current_stage=GROUP_STAGE_DONE,
+            ))
         cleanup_safe = not (
             context.cancelled()
             or stats.get("stopped")
@@ -2694,6 +2725,7 @@ class Organizer:
                     cleanup_dirs,
                     protected_source_ids=cleanup_protected,
                     cancel_check=context.cancelled,
+                    source_dir_id=source_dir_id,
                     release_source_id=(
                         source_dir_id if rules.clean_empty and context.source_member_ids is None
                         and context.source_snapshots is None else ""
@@ -2767,7 +2799,9 @@ class Organizer:
                  execution_lock: object | None = None,
                  task_runtime: OrganizeTaskRuntime | None = None,
                  source_member_ids: frozenset[str] | None = None,
-                 source_snapshots: Mapping[str, GuangYaFile] | None = None) -> tuple[list, dict]:
+                 source_snapshots: Mapping[str, GuangYaFile] | None = None,
+                 frozen_probe_payloads: FrozenProbePayloads | None = None,
+                 validate_plan: Callable[[list[OrganizePlan]], list[OrganizeGroupTask]] | None = None) -> tuple[list, dict]:
         """兼容入口；内部阶段统一通过 :class:`OrganizeContext` 传参。"""
         from app.modules.organize_probe_notifications import (
             apply_notification_context,
@@ -2808,6 +2842,7 @@ class Organizer:
             automatic=automatic,
             group_progress=group_progress,
             group_pipeline=group_pipeline,
+            validate_plan=validate_plan,
             operation_token=(operation_token or "").strip(),
             notification_context=frozen_notification,
             planning_workers=planning_workers,
@@ -2819,18 +2854,19 @@ class Organizer:
                 None if source_member_ids is None else frozenset(source_member_ids)
             ),
             source_snapshots=frozen_sources,
+            frozen_probe_payloads=frozen_probe_payloads,
         )
         plans, stats = self._organize(context, rules)
         apply_notification_context(stats, frozen_notification)
         return plans, stats
 
     def _group_pipeline_enabled(self, context: OrganizeContext) -> bool:
-        """预览仍走整源路径：跨组统一冲突仲裁对只读预演更有价值。
+        """人工预览和执行共享整源冲突仲裁。
 
         ``max_files`` 是整源级预览截断语义（负数立即停止、正数拒绝写入），
         与逐组枚举不兼容；冻结成员由枚举和扫描共同约束，不关闭组级流水线。
         """
-        return not (context.dry_run or not context.group_pipeline or context.max_files)
+        return not (context.dry_run or context.validate_plan is not None or not context.group_pipeline or context.max_files)
 
     def _reset_task_caches(self) -> None:
         """任务级缓存必须逐任务重置，禁止跨任务继承过期快照。"""
@@ -5623,6 +5659,7 @@ class Organizer:
                 cache_prefetched=media_probe_cache_prefetched,
                 budget=self._probe_budget,
             )
+        plan.media_probe_profile = media_profile
         plan.media_probe_complete = media_profile is not None
         self._apply_media_profile_to_move_plan(
             plan, file, rules, match, parsed, media_profile,
@@ -5855,6 +5892,7 @@ class Organizer:
             if plan is None or file is None or plan.match is None:
                 continue
             parsed = {"season": plan.season, "episode": plan.episode, "part": plan.multipart_index}
+            plan.media_probe_profile = profile
             plan.media_probe_complete = True
             self._apply_media_profile_to_move_plan(
                 plan, file, rules, plan.match, parsed, profile,
@@ -6684,11 +6722,6 @@ class Organizer:
         """仅选择与当前视频 basename 明确相关的字幕和元数据。"""
         video_stem = normalized_stem(plan.original_name)
         matched = []
-        semantic_image_suffixes = {
-            "poster", "fanart", "backdrop", "banner", "thumb", "thumbnail",
-            "landscape", "logo", "clearlogo", "clearart", "disc", "discart",
-            "folder",
-        }
         for item in candidates:
             metadata_stem = normalized_stem(item.name)
             exact_match = metadata_stem == video_stem
@@ -6699,7 +6732,7 @@ class Organizer:
             )
             semantic_image_match = (
                 media_role(item.name) == "image"
-                and suffix in semantic_image_suffixes
+                and suffix in MEDIA_ARTWORK_SUFFIXES
             )
             if exact_match or semantic_image_match:
                 matched.append(item)
@@ -7568,6 +7601,7 @@ class Organizer:
         report = self._clean_empty_dirs_report(
             scanned_dirs,
             protected_source_ids=protected,
+            source_dir_id=source_dir_id,
         )
         if with_report and with_diagnostics:
             report["scanned"] = traversal.directories
@@ -7592,8 +7626,9 @@ class Organizer:
             }
         return report["cleaned"]
 
-    def _verify_release_cleanup(
-        self, directory_id: str, source_id: str, protected: set[str], promo: GuangYaFile | None = None,
+    def _verify_cleanup_scope(
+        self, directory_id: str, source_id: str, protected: set[str], *,
+        release_cleanup: bool = False, promo: GuangYaFile | None = None,
     ) -> None:
         """在回收请求发出前复核云盘位置、配置边界和待回收文件的版本。"""
         from app.modules.download_staging_cleanup import source_inside_protected_staging
@@ -7603,10 +7638,10 @@ class Organizer:
         try:
             configured, error = normalize_organize_sources(get("GY_ORGANIZE_SOURCE_DIRS", ""))
             active = set(download_requests_repo.list_protected_guangya_staging_ids())
-            archive = get("GY_ORGANIZE_TARGET_DIR", "0")
-            if archive and archive != "0":
+            archive = get("GY_ORGANIZE_TARGET_DIR", "0").strip()
+            if release_cleanup and archive and archive != "0":
                 active.add(archive)
-            forbidden = protected | {entry["id"] for entry in configured} | active
+            forbidden = protected | {entry["id"] for entry in configured} | active | {archive}
             chain = self._source_ancestor_dirs([directory_id], source_id)
             if (error or directory_id in forbidden or any(row[0] in forbidden for row in chain)
                     or source_inside_protected_staging(self.client, source_id, active)):
@@ -7628,6 +7663,7 @@ class Organizer:
         cancel_check: Callable[[], bool] | None = None,
         expected_locations: dict[str, tuple[str, str]] | None = None,
         trigger: str = "empty_dir_cleanup",
+        source_dir_id: str = "",
         release_source_id: str = "",
     ) -> dict:
         """安全清理空目录，并返回不泄露目录标识的结构化保留原因。"""
@@ -7640,6 +7676,7 @@ class Organizer:
         unavailable: int = 0
         stopped = False
         protected = {item for item in (protected_source_ids or set()) if item}
+        cleanup_source_id = source_dir_id or release_source_id
         delete_empty = getattr(self.client, "delete_empty_directory", None)
         explicit_capability = getattr(
             self.client, "supports_guarded_empty_directory_delete", None
@@ -7725,7 +7762,9 @@ class Organizer:
                             raise OrganizeOperationCancelled("任务已停止，已保留剩余推广文件")
 
                         def recycle_promo(promo: GuangYaFile = promo):
-                            self._verify_release_cleanup(dir_id, release_source_id, protected, promo)
+                            self._verify_cleanup_scope(
+                                dir_id, release_source_id, protected, release_cleanup=True, promo=promo,
+                            )
                             if cancel_check is not None and cancel_check():
                                 raise OrganizeOperationCancelled("任务已停止，已保留剩余推广文件")
                             return self.client.delete([promo.file_id])
@@ -7755,8 +7794,12 @@ class Organizer:
                     raise RuntimeError("目录版本信息缺失，已保留")
 
                 def delete_operation():
-                    if files:
-                        self._verify_release_cleanup(dir_id, release_source_id, protected)
+                    if cancel_check is not None and cancel_check():
+                        raise OrganizeOperationCancelled("任务已停止，已保留剩余空目录")
+                    if cleanup_source_id:
+                        self._verify_cleanup_scope(
+                            dir_id, cleanup_source_id, protected, release_cleanup=bool(files),
+                        )
                     # 审计落盘期间也可能收到停止；真正发请求前仍须检查。
                     if cancel_check is not None and cancel_check():
                         raise OrganizeOperationCancelled("任务已停止，已保留剩余空目录")

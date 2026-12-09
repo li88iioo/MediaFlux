@@ -476,25 +476,65 @@ class JellyfinDeleteTests(IsolatedDatabaseTestCase):
         for failure in ("read", "write"):
             with self.subTest(failure=failure):
                 self.reset_case()
+                self.provider.credential_generation = 1
+                self.provider.list_recycle = Mock(return_value=[])
                 path = self.seed()
+                original = path.read_bytes()
                 payload = self.payload(path)
                 expected = deletion.prepare_delete(payload)
                 getattr(self.provider, "file_info" if failure == "read" else "delete").side_effect = TimeoutError("secret-token-should-not-leak")
                 result = deletion.execute_delete(payload, expected)
                 self.assertFalse(result["ok"])
                 self.assertEqual(result["completed"], 0)
+                self.assertEqual(result["items"], [])
                 self.assertNotIn("secret-token", json.dumps(result))
+                self.assertEqual(path.read_bytes(), original)
                 if failure == "read":
                     self.assertIn("未执行云端删除", result["error"])
                     self.assert_no_write()
+                    self.provider.list_recycle.assert_not_called()
                     self.assertEqual(self.audits(), [])
                 else:
-                    self.assertIn("审计", result["error"])
-                    self.assertIn("重试", result["error"])
                     self.provider.delete.assert_called_once_with(["file-a"])
-                    self.assertEqual(self.audits()[0]["status"], "failed")
+                    self.provider.list_recycle.assert_called_once_with()
+                    audits = self.audits()
+                    self.assertEqual([(row["file_id"], row["trigger"], row["status"]) for row in audits],
+                                     [("file-a", "jellyfin_delete", "failed")])
+                    self.assertIn("结果待人工核对", audits[0]["provider_result"])
+                    self.assertNotIn("secret-token", json.dumps(audits))
                     self.assert_retired()
                     self.assertEqual(len(list_strm_path_owners(str(path))), 1)
+                    self.assertIn("回收请求超时", result["error"])
+                    self.assertIn("结果待人工核对", result["error"])
+                    self.assertIn("原文件及回收站", result["error"])
+                    self.assertIn("勿重复提交", result["error"])
+                    self.assertIn("删除审计", result["error"])
+
+    def test_write_timeout_with_recycle_evidence_is_confirmed_without_a_second_write(self):
+        path = self.seed()
+        payload = self.payload(path)
+        self.provider.credential_generation = 1
+        self.provider.list_recycle = Mock(return_value=[])
+
+        def accept_then_timeout(_ids):
+            item = self.nodes.pop("file-a")
+            self.listings[item.parent_id].remove(item)
+            self.provider.list_recycle.return_value = [item]
+            raise TimeoutError("secret-token-should-not-leak")
+
+        self.provider.delete.side_effect = accept_then_timeout
+        result = deletion.execute_delete(payload, deletion.prepare_delete(payload))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["completed"], 1)
+        self.provider.delete.assert_called_once_with(["file-a"])
+        self.provider.list_recycle.assert_called_once_with()
+        audit, = self.audits()
+        self.assertEqual(audit["status"], "success")
+        self.assertIn("已按原文件 ID 核实", audit["provider_result"])
+        self.assertNotIn("secret-token", json.dumps(audit))
+        self.assertEqual(result["items"], [{"file_id": "file-a", "audit_id": audit["id"]}])
+        self.assertEqual(list_strm_path_owners(str(path)), [])
+        self.assertTrue(path.is_file())
 
     def test_partial_failure_retires_only_confirmed_deletes(self):
         paths = [self.seed(f"file-{key}", f"source-{key}") for key in "abc"]

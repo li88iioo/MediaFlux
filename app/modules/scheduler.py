@@ -23,6 +23,9 @@ from typing import Any, Callable, Iterable, Optional, TypedDict
 
 from app import config, database as db
 from app.repositories import download_requests as download_requests_repo
+from app.repositories.organize_confirmations import (
+    complete_reorganized_strm_retirements, correction_strm_receipt_scopes,
+)
 from app.repositories import strm as strm_repo
 from app.repositories import organize_probe as organize_probe_repo
 from app.repositories import strm_request_ownership as strm_request_ownership_repo
@@ -265,7 +268,25 @@ def _publish_linked_notification_threads(
     refresh_handoff: dict[str, Any] | None = None,
     raise_errors: bool = False,
     strm_run_id: int | None = None,
+    refresh_projection: bool = False,
 ) -> bool:
+    from app.modules.organize_confirmations import update_reorganized_confirmation_downstream
+
+    corrections = options.get("correction_receipts")
+    if corrections is None:
+        # 创建 worker 失败或排队时关停，尚未领取工作，但本次接纳范围仍在。
+        corrections = correction_strm_receipt_scopes(options.get("organize_changes") or [])
+    for correction in corrections:
+        try:
+            update_reorganized_confirmation_downstream(
+                correction, strm_status=strm_status, media_refresh=media_refresh, partial=partial,
+                error="STRM 或媒体库刷新存在异常，请查看相应运行记录。" if error else "",
+                strm_run_id=strm_run_id or 0, refresh_projection=refresh_projection,
+            )
+        except Exception:
+            if raise_errors:
+                raise
+            logger.exception("STRM 更新纠正回执失败")
     accepted = False
     scopes = notification_scopes(options)
     for scope in scopes:
@@ -410,6 +431,7 @@ def reconcile_strm_media_refresh_results() -> None:
                     options, strm_status=completion["strm_status"], media_refresh=_refresh_notification_label(summary["providers"]),
                     partial=bool(completion.get("partial") or failed), error=error, raise_errors=True,
                     strm_run_id=origin["run_id"],
+                    refresh_projection=True,
                 )
                 if not origin["outbox_pending"]:
                     if not summary["pending"]:
@@ -762,6 +784,7 @@ class STRMScheduler:
                     media_refresh="未触发",
                     partial=True,
                     error="STRM 同步任务启动失败",
+                    strm_run_id=run_id or None,
                 )
             except Exception:
                 logger.exception("更新 STRM 启动失败关联状态异常 run_id=%s", run_id)
@@ -1503,11 +1526,16 @@ class STRMScheduler:
         metadata_exts: set[str],
         threshold: int,
         refresh_policy: strm_repo.StrmRefreshPolicy,
+        calibrate_retirements: bool,
     ) -> tuple[dict, list[dict], bool, str]:
         """运行可信整理清单；返回 aggregate/source_results/stopped/fallback_reason。"""
-        prepared_changes: list[dict[str, Any]] = []
+        source_ids = {source["id"] for source in sources}
+        grouped: dict[str, list[dict]] = {}
         for item in changes:
             if not isinstance(item, dict):
+                continue
+            source_id = str(item.get("source_id") or "")
+            if source_id not in source_ids:
                 continue
             if str(item.get("kind") or "video").lower() == "metadata":
                 if not metadata_exts:
@@ -1517,24 +1545,16 @@ class STRMScheduler:
                     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
                     if ext not in metadata_exts:
                         continue
-            prepared_changes.append(item)
-        changes = prepared_changes
-        source_ids = {source["id"] for source in sources}
-        change_source_ids = {
-            str(item.get("source_id") or "") for item in changes if isinstance(item, dict)
-        }
-        if not change_source_ids or not change_source_ids <= source_ids:
+            grouped.setdefault(source_id, []).append(item)
+        if not grouped:
             stats = self._empty_stats()
             stats["fatal_incremental_error"] = True
             with self._state_lock:
                 for row in self._source_runtime:
                     row["status"] = "failed"
             return stats, [], False, "整理目标未唯一匹配已配置 STRM 来源"
-        if db.list_strm_retired_sources():
+        if calibrate_retirements and db.list_strm_retired_sources():
             return self._empty_stats(), [], False, "存在待清理的已移除 STRM 来源"
-        grouped: dict[str, list[dict]] = {}
-        for item in changes:
-            grouped.setdefault(str(item.get("source_id") or ""), []).append(dict(item))
         aggregate = self._empty_stats()
         source_results: list[dict] = []
         stopped = False
@@ -1864,6 +1884,8 @@ class STRMScheduler:
 
     def _execute_locked(self, trigger_type: str, run_id: int) -> dict:
         options = dict(self._run_options)
+        initial_corrections = correction_strm_receipt_scopes(options.get("organize_changes") or [])
+        options["correction_receipts"] = initial_corrections
         request_ids = _request_ids(options)
         claimed_targets: list[dict] = []
         lease_heartbeat: _ChangeTargetLeaseHeartbeat | None = None
@@ -1880,12 +1902,13 @@ class STRMScheduler:
                 options, strm_run_id=run_id, strm_status="running",
                 strm_error="", strm_finished_at=None,
             )
-            # 扫描期间伴随 worker 也可能先交接刷新，原运行必须先于文件写入登记。
+            # 保留早期失败的运行登记。实际领取后再用权威变化替换纠正关联。
             from app.repositories.media_refresh_queue import register_media_refresh_handoff
 
             register_media_refresh_handoff([], run_id=run_id, options={
                 "notification_scopes": notification_scopes(options),
                 "download_request_owners": options.get("download_request_owners") or [],
+                "correction_receipts": initial_corrections,
             })
             error = self.validate_config()
             if error:
@@ -1894,16 +1917,23 @@ class STRMScheduler:
             selected_source_ids = set(_normalize_selected_source_ids(
                 options.get("selected_source_ids")
             ))
+            scoped_sources = bool(selected_source_ids)
+            organize_changes = _merge_organize_changes(options.get("organize_changes"))
+            retired_ids = (
+                db.get_retired_strm_source_ids() - {source["id"] for source in configured_sources}
+                if organize_changes else set()
+            )
+            if trigger_type == "organize":
+                selected_source_ids -= retired_ids
             sources = (
                 [
                     source for source in configured_sources
                     if (source.get("id") or "") in selected_source_ids
                 ]
-                if selected_source_ids else configured_sources
+                if scoped_sources else configured_sources
             )
             if selected_source_ids and len(sources) != len(selected_source_ids):
                 raise ValueError("选定的 STRM 来源已变化，请重新预检")
-            scoped_sources = bool(selected_source_ids)
             base_url = get("GY_STRM_BASE_URL").strip()
             strm_root = get("STRM_ROOT").strip()
             exts = self._video_exts()
@@ -1934,10 +1964,13 @@ class STRMScheduler:
                 requested_mode = "full"
             if bool(options.get("force_full")):
                 requested_mode = "full"
-            organize_changes = _merge_organize_changes(options.get("organize_changes"))
+            source_ids = {source["id"] for source in sources}
+            remaining_changes = [item for item in organize_changes if item.get("source_id") not in retired_ids]
+            retired_only = bool(organize_changes) and not remaining_changes
+            organize_changes = remaining_changes
             # 持久队列是唯一权威来源：内存清单只是本轮的快捷路径，
             # 领取结果会补齐上一次进程中断或失败重试遗留的变化目标。
-            claimed_targets = self._claim_change_targets(trigger_type, requested_mode, source_ids=selected_source_ids or None)
+            claimed_targets = self._claim_change_targets(trigger_type, requested_mode, source_ids=source_ids)
             options["strm_claimed_targets"] = claimed_targets
             recovered_owners = strm_request_ownership_repo.request_owners_for_work(
                 "change", [item["id"] for item in claimed_targets if item.get("id")],
@@ -1974,13 +2007,26 @@ class STRMScheduler:
                 organize_changes = _merge_organize_changes(
                     organize_changes, claimed_changes,
                 )
+            # 持久变化替换内存中的旧快照。延迟刷新继续使用实际运行的相同关联。
+            options["correction_receipts"] = correction_strm_receipt_scopes(
+                organize_changes, source_ids=source_ids,
+            )
+            if options["correction_receipts"] != initial_corrections:
+                register_media_refresh_handoff([], run_id=run_id, options={
+                    "notification_scopes": notification_scopes(options),
+                    "download_request_owners": options.get("download_request_owners") or [],
+                    "correction_receipts": options["correction_receipts"],
+                })
             refresh_policy = self._refresh_overflow_sink(strm_root)
             use_incremental = bool(
                 (trigger_type == "organize" or requested_mode == "fast")
                 and organize_changes
                 and requested_mode != "full"
             )
-            if requested_mode == "fast" and not organize_changes:
+            skip_empty = requested_mode == "fast" or (
+                retired_only and trigger_type == "organize" and requested_mode == "auto"
+            )
+            if not organize_changes and skip_empty:
                 mode = "fast_noop"
                 stopped = False
                 with self._state_lock:
@@ -1998,6 +2044,7 @@ class STRMScheduler:
                         metadata_exts=metadata_exts,
                         threshold=threshold,
                         refresh_policy=refresh_policy,
+                        calibrate_retirements=requested_mode != "fast" and not scoped_sources,
                     )
                 )
                 mode = "fast" if requested_mode == "fast" else "incremental"
@@ -2095,6 +2142,23 @@ class STRMScheduler:
                     refresh_policy=refresh_policy,
                 )
 
+            settled_corrections = correction_strm_receipt_scopes(
+                organize_changes, source_ids={source["id"] for source in source_results},
+            ) if options["correction_receipts"] else []
+            if settled_corrections != options["correction_receipts"]:
+                # 快速同步可在某一来源遇到错误提前退出。未执行来源不接收本轮回执。
+                options["correction_receipts"] = settled_corrections
+                register_media_refresh_handoff([], run_id=run_id, options={
+                    "notification_scopes": notification_scopes(options),
+                    "download_request_owners": options.get("download_request_owners") or [],
+                    "correction_receipts": settled_corrections,
+                })
+            if (mode in {"full", "full_fallback"} and source_results and not stopped
+                    and not self._stop_event.is_set() and not _strm_generation_partial(aggregate)):
+                # 来源在退役校准前重新启用时，由成功的活跃全量校准核验旧指针。
+                with db.get_conn() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    complete_reorganized_strm_retirements(conn, (source["id"] for source in source_results), reactivated=True)
             has_changes = bool(
                 aggregate.get("changed_strm_paths") or aggregate.get("changed_dirs")
             )
@@ -2385,6 +2449,7 @@ class STRMScheduler:
         register_media_refresh_handoff(entries, run_id=run_id, options={
             "notification_scopes": notification_scopes(options),
             "download_request_owners": options.get("download_request_owners") or [],
+            "correction_receipts": options.get("correction_receipts") or [],
         })
         if handoff_entries is not None:
             handoff_entries.extend(entries)

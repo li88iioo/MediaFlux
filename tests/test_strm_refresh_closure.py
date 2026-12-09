@@ -22,6 +22,7 @@ from app import config
 from app import database as db
 from app.clients.guangya import GuangYaFile
 from app.modules import media_refresh_coordinator as refresh
+from app.modules import organize_correction
 from app.modules import scheduler as scheduler_module
 from app.modules import strm, telegram_notification_center as notification_center
 from app.modules.media_refresh import plan_refresh_targets
@@ -127,6 +128,96 @@ def _consume(*, providers, expected_paths):
             coordinator._process_group(group)
     assert repository.count_strm_refresh_paths() == 0
     assert media_refresh_queue_status()["paths"] == 0
+
+
+@pytest.mark.parametrize("mode", ["fast", "full", "remove", "ambiguous", "rename_no_alternate", "same_batch"])
+def test_strm_relocation_keeps_old_path_playable_or_requests_calibration(tmp_path, mode):
+    primary = GuangYaFile("primary", "Movie Cut.mkv", False, 64 * 1024**2, "primary", "old")
+    alternate = GuangYaFile("alternate", "Movie  Cut.mkv", False, 32 * 1024**2, "alternate", "old")
+    rename = mode == "rename_no_alternate"
+    tree = {
+        "0": [GuangYaFile("s", "Library", True, parent_id="0"),
+              GuangYaFile("outside", "Outside", True, parent_id="0")],
+        "s": [GuangYaFile("old", "Season 1", True, parent_id="s"),
+              GuangYaFile("new", "Season 2", True, parent_id="s")],
+        "old": [primary] if rename else [primary, alternate], "new": [], "outside": [],
+    }
+    old = tmp_path / strm.STRM_SUBDIR / "Season 1/Movie Cut.strm"
+    new = tmp_path / strm.STRM_SUBDIR / (
+        "Season 1/Another Cut.strm" if rename else "Season 2/Movie Cut.strm"
+    )
+    with isolated_test_database(), _providers("jellyfin"):
+        first = _run(tmp_path, tree=tree)
+        assert first["ok"] and first["stats"]["generated"] == 1
+        assert "/playgy/primary/" in old.read_text() and not new.exists()
+        _consume(providers=("jellyfin",), expected_paths={str(old)})
+
+        destination = {"remove": "outside", "rename_no_alternate": "old"}.get(mode, "new")
+        moved = replace(primary, name="Another Cut.mkv" if rename else primary.name, parent_id=destination)
+        tree["old"] = [] if rename else [alternate]
+        tree[destination].append(moved)
+        if mode == "ambiguous":
+            tree["s"].append(GuangYaFile("other", "Season  1", True, parent_id="s"))
+            tree["other"] = []
+        if mode == "full":
+            result = _run(tmp_path, tree=tree)
+        else:
+            transitions = []
+            for before, after in [(primary, moved)] + (
+                [(alternate, replace(alternate, name="Movie   Cut.mkv"))] if mode == "same_batch" else []
+            ):
+                if before.file_id == alternate.file_id:
+                    tree["old"] = [after]
+                item = organize_correction.CorrectionItem(
+                    len(transitions) + 1, before.file_id, "video", "old", before.name,
+                    after.parent_id, after.name, before.size, before.etag,
+                )
+                transitions.append(organize_correction.AppliedTransition(
+                    item, "old", before.name, after.parent_id, after.name, item.id,
+                ))
+            sources = strm.plan_strm_sources([{"id": "s", "name": "Library"}], prefixes={"s": ""})
+            service = organize_correction.OrganizeCorrectionService(
+                client=cast(GuangYaClient, _TreeClient(tree)), scraper=Mock(),
+            )
+            try:
+                with patch.object(organize_correction, "configured_strm_source_plans", return_value=(sources, "")):
+                    changes = service._strm_changes(transitions)
+            finally:
+                service.close()
+            assert changes[0]["action"] == ("remove" if mode == "remove" else "upsert")
+            assert repository.enqueue_strm_change_targets(changes, not_before_seconds=0) == len(changes)
+            result = _run(tmp_path, mode="fast", tree=tree, queue_only=True)
+
+        indexed = {(row["file_id"], row["strm_path"]) for row in repository.list_strm_index("guangya:s")}
+        if mode == "ambiguous":
+            assert result["mode"] == "fast_partial", result
+            assert "/playgy/primary/" in old.read_text() and not new.exists()
+            assert indexed == {("primary", str(old))}
+            assert repository.count_pending_strm_change_targets() == 1
+            assert repository.count_strm_refresh_paths() == 0
+            return
+
+        assert result["ok"] and result["mode"] == ("full" if mode == "full" else "fast"), result
+        run = db.get_last_task_run("strm_sync")
+        assert run is not None and run["status"] == "success"
+        expected = set()
+        if rename:
+            assert not old.exists()
+        else:
+            assert old.is_file() and "/playgy/alternate/" in old.read_text()
+            expected.add(("alternate", str(old)))
+        if mode == "remove":
+            assert not new.exists()
+        else:
+            assert "/playgy/primary/" in new.read_text()
+            expected.add(("primary", str(new)))
+        assert indexed == expected
+        assert repository.count_pending_strm_change_targets() == 0
+        refresh_paths = {str(old), *(path for _, path in expected)}
+        if rename:
+            # 同目录改名的旧文件清理同时交接父目录，便于媒体库删除旧条目。
+            refresh_paths.add(str(old.parent))
+        _consume(providers=("jellyfin",), expected_paths=refresh_paths)
 
 
 @pytest.mark.parametrize("level", ["essential", "standard"])
@@ -614,6 +705,257 @@ def test_commit_crash_replays_refresh_without_rewriting_current_strm(tmp_path, m
             with _providers("jellyfin", "emby"):
                 STRMMetadataWorker()._flush_media_refresh(force=True)
             assert media_refresh_queue_status()["paths"] == 0
+
+
+def _takeover_tree(*, moved=False):
+    primary = GuangYaFile("primary", "Movie Cut.mkv", False, 64 * 1024**2, "main-v1", "old")
+    alternate = GuangYaFile("alternate", "Movie  Cut.mkv", False, 32 * 1024**2, "alt-v1", "old")
+    return {
+        "s": [GuangYaFile("old", "Old", True, parent_id="s"), GuangYaFile("new", "New", True, parent_id="s")],
+        "old": [alternate] if moved else [primary, alternate],
+        "new": [replace(primary, parent_id="new")] if moved else [],
+    }
+
+
+_TAKEOVER_CHILD = _CHILD.split("original = repository.upsert_strm_index", 1)[0] + r'''
+from app.modules import strm
+from tests.test_strm_refresh_closure import _takeover_tree
+
+def crash_before_index(source, file_id, etag, size, filename, path, fingerprint, **kwargs):
+    assert (source, file_id) == ('guangya:s', 'alternate')
+    assert tuple(kwargs['conflicting_file_ids']) == ('primary',)
+    assert Path(path).read_text() == strm.build_play_url('http://play.invalid', file_id, etag, size, filename)
+    os._exit(73)
+
+with _providers('jellyfin'), patch.object(repository, 'upsert_strm_index', side_effect=crash_before_index):
+    _run(Path(sys.argv[2]), mode='fast', tree=_takeover_tree(moved=True), queue_only=True)
+os._exit(74)
+'''
+
+
+@pytest.mark.parametrize("mode", ["fast", "full", "refresh_disabled", "externally_edited"])
+def test_interrupted_alternate_takeover_replays_ownership_and_refresh(tmp_path, mode):
+    root = tmp_path / strm.STRM_SUBDIR
+    old, new = (root / folder / "Movie Cut.strm" for folder in ("Old", "New"))
+    moved_tree = _takeover_tree(moved=True)
+    desired = moved_tree["new"][0]
+    with isolated_test_database() as db_path, _providers("jellyfin"):
+        first = _run(tmp_path, tree=_takeover_tree())
+        assert first["ok"] and first["stats"]["generated"] == 1
+        _consume(providers=("jellyfin",), expected_paths=[str(old)])
+        assert repository.enqueue_strm_change_targets([{
+            "source_id": "s", "kind": "video", "action": "upsert", "file_id": desired.file_id,
+            "rel_dir": "New", "name": desired.name, "parent_id": desired.parent_id,
+            "etag": desired.etag, "size": desired.size,
+        }], not_before_seconds=0) == 1
+        child = subprocess.run([sys.executable, "-c", _TAKEOVER_CHILD, str(db_path), str(tmp_path)],
+                               capture_output=True, text=True, timeout=30, check=False)
+        assert child.returncode == 73, (child.stdout, child.stderr)
+        assert "/playgy/alternate/" in old.read_text() and not new.exists()
+        assert {row["file_id"]: row["strm_path"] for row in repository.list_strm_index("guangya:s")} == {
+            "primary": str(old),
+        }
+        assert repository.count_strm_refresh_paths() == 0
+        with db.get_conn() as conn:
+            lease, = conn.execute("SELECT lease_until FROM strm_change_queue WHERE state='running'").fetchone()
+        with patch.object(repository.time, "time", return_value=float(lease) + 1):
+            assert repository.recover_stale_strm_change_targets() == 1
+
+        if mode == "externally_edited":
+            old.write_text("http://manual.invalid/untouched", encoding="utf-8")
+            result = _run(tmp_path, mode="fast", tree=moved_tree, queue_only=True)
+            assert result["partial"] and result["stats"]["failed"] == 1
+            assert old.read_text() == "http://manual.invalid/untouched" and not new.exists()
+            assert repository.count_strm_refresh_paths() == 0
+            assert repository.list_strm_index("guangya:s")[0]["file_id"] == "primary"
+            return
+
+        sync_mode = "full" if mode == "full" else "fast"
+        refresh_enabled = mode != "refresh_disabled"
+        result = _run(tmp_path, mode=sync_mode, tree=moved_tree, queue_only=True, enabled=refresh_enabled)
+        assert result["ok"] and not result.get("partial") and result["stats"]["failed"] == 0, result
+        assert result["stats"]["generated"] == 1
+        assert "/playgy/alternate/" in old.read_text() and "/playgy/primary/" in new.read_text()
+        assert {row["file_id"]: row["strm_path"] for row in repository.list_strm_index("guangya:s")} == {
+            "alternate": str(old), "primary": str(new),
+        }
+        assert repository.list_strm_path_cleanup("guangya:s") == []
+        assert not repository.list_strm_video_takeovers("guangya:s")
+        if sync_mode == "fast":
+            assert repository.count_pending_strm_change_targets() == 0
+        _consume(providers=("jellyfin",), expected_paths=[str(old), str(new)] if refresh_enabled else [str(old)])
+
+
+@pytest.mark.parametrize("recovery", ["installed", "externally_edited", "refresh_unavailable"])
+def test_retirement_recovers_verified_takeover_before_cleaning(tmp_path, recovery):
+    old = tmp_path / strm.STRM_SUBDIR / "Old/Movie Cut.strm"
+    untracked = old.with_name("Untracked.strm")
+    desired = _takeover_tree(moved=True)["new"][0]
+    sources = strm.plan_strm_sources([{"id": "s", "name": "S"}], prefixes={"s": ""})
+    with isolated_test_database() as db_path, _providers("jellyfin"):
+        assert db.reconcile_configured_strm_sources(sources, str(tmp_path)) == []
+        assert _run(tmp_path, tree=_takeover_tree())["stats"]["generated"] == 1
+        _consume(providers=("jellyfin",), expected_paths=[str(old)])
+        untracked.write_bytes(old.read_bytes())
+        kept_bytes = untracked.read_bytes()
+        assert repository.enqueue_strm_change_targets([{
+            "source_id": "s", "kind": "video", "action": "upsert", "file_id": desired.file_id,
+            "rel_dir": "New", "name": desired.name, "parent_id": desired.parent_id,
+            "etag": desired.etag, "size": desired.size,
+        }], not_before_seconds=0) == 1
+        child = subprocess.run([sys.executable, "-c", _TAKEOVER_CHILD, str(db_path), str(tmp_path)],
+                               capture_output=True, text=True, timeout=30, check=False)
+        assert child.returncode == 73, (child.returncode, child.stdout, child.stderr)
+        db.init_db()
+        [pending] = repository.list_strm_video_takeovers("guangya:s")
+        assert pending.file_id == "alternate" and not pending.committed
+        assert repository.list_strm_index("guangya:s")[0]["file_id"] == "primary"
+        installed_bytes = old.read_bytes()
+        assert b"/playgy/alternate/" in installed_bytes
+        assert db.reconcile_configured_strm_sources([], str(tmp_path)) == ["s"]
+
+        if recovery == "externally_edited":
+            old.write_bytes(b"http://external.invalid/keep-this-pointer")
+        elif recovery == "refresh_unavailable":
+            with db.get_conn() as conn:
+                conn.execute("CREATE TRIGGER test_retire_refresh BEFORE INSERT ON strm_refresh_outbox "
+                             "BEGIN SELECT RAISE(ABORT, 'fixture refresh outbox unavailable'); END")
+
+        if recovery != "installed":
+            before = old.read_bytes()
+            blocked = _run(tmp_path, retire=True, allow_emby=False)
+            assert blocked["ok"] and blocked["strm_partial"] and blocked["stats"]["retired_blocked"] == 1, blocked
+            assert blocked["stats"]["cleaned"] == 0
+            assert (old.read_bytes(), untracked.read_bytes()) == (before, kept_bytes)
+            assert repository.list_strm_video_takeovers("guangya:s") == [pending]
+            assert repository.list_strm_index("guangya:s")[0]["file_id"] == "primary"
+            assert db.list_strm_retired_sources()[0]["attempts"] == 1
+            assert not repository.list_strm_refresh_entries()
+            assert media_refresh_queue_status()["paths"] == 0
+            if recovery == "externally_edited":
+                old.write_bytes(installed_bytes)
+            else:
+                with db.get_conn() as conn:
+                    conn.execute("DROP TRIGGER test_retire_refresh")
+
+        finished = _run(tmp_path, retire=True, allow_emby=False)
+        assert finished["ok"] and not finished["strm_partial"], finished
+        assert finished["stats"]["cleaned"] == 1 and finished["stats"]["retired_blocked"] == 0
+        assert not old.exists() and untracked.read_bytes() == kept_bytes
+        assert repository.list_strm_index("guangya:s") == []
+        assert repository.list_strm_path_cleanup("guangya:s") == []
+        assert repository.list_strm_video_takeovers("guangya:s") == []
+        assert db.list_strm_retired_sources() == []
+        assert {row["path"] for row in repository.list_strm_refresh_entries()} == {str(old)}
+        replay = _run(tmp_path, retire=True, allow_emby=False)
+        assert replay["stats"]["retired_sources"] == replay["stats"]["cleaned"] == 0
+        _consume(providers=("jellyfin",), expected_paths=[str(old)])
+
+
+_MANUAL_TAKEOVER_CHILD = _CHILD.split("original = repository.upsert_strm_index", 1)[0] + r'''
+from dataclasses import replace
+from app.modules import strm
+from tests.test_strm_refresh_closure import _takeover_tree, _TreeClient
+
+root, failure_id, action = Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+tree = _takeover_tree(moved=True)
+primary, alternate = tree['new'][0], tree['old'][0]
+tree.update(old=[replace(primary, parent_id='old')], new=[replace(alternate, parent_id='new')])
+db.init_db()
+
+with _providers('jellyfin'):
+    if action == 'crash':
+        def abort(*args, **kwargs):
+            assert args[:2] == ('guangya:s', 'primary')
+            assert tuple(kwargs['conflicting_file_ids']) == ('alternate',)
+            assert '/playgy/primary/' in Path(args[5]).read_text()
+            assert db.list_strm_failures(status='retrying')[0]['id'] == failure_id
+            os._exit(73)
+
+        runtime = {'sources': strm.plan_strm_sources([{'id': 's', 'name': 'S'}], prefixes={'s': ''}),
+                   'strm_root': str(root), 'base_url': 'http://play.invalid', 'skip_threshold_mb': 0,
+                   'media_server_refresh': 'no-refresh' not in sys.argv[5:]}
+        with patch.object(repository, 'upsert_strm_index', side_effect=abort):
+            strm.retry_strm_failures([failure_id], 'manual', client=_TreeClient(tree), runtime_config=runtime)
+        os._exit(74)
+
+    with db.get_conn() as conn:
+        conn.execute("CREATE TRIGGER audit_manual_takeover_refresh BEFORE INSERT ON strm_refresh_outbox "
+                     "WHEN NEW.path LIKE '%/Old/Movie Cut.strm' "
+                     "BEGIN SELECT RAISE(ABORT, 'audit takeover outbox unavailable'); END")
+    blocked = _run(root, mode='full', tree=tree)
+    assert blocked['partial'], blocked
+    [pending] = db.list_strm_failures(status='open')
+    [handoff] = repository.list_strm_video_takeovers('guangya:s')
+    assert pending['id'] == handoff.failure_id == failure_id and handoff.committed
+    assert all('/Old/' not in entry['path'] for entry in repository.list_strm_refresh_entries())
+    with db.get_conn() as conn:
+        conn.execute('DROP TRIGGER audit_manual_takeover_refresh')
+    replay = _run(root, mode='full', tree=tree)
+    assert replay['ok'] and not replay.get('partial'), replay
+    assert [row['id'] for row in db.list_strm_failures(status='resolved')] == [failure_id]
+    assert not repository.list_strm_video_takeovers('guangya:s')
+'''
+
+
+def test_full_scan_replays_manual_takeover_under_original_failure_id(tmp_path):
+    root = tmp_path / strm.STRM_SUBDIR
+    old, new = (root / folder / "Movie Cut.strm" for folder in ("Old", "New"))
+    with isolated_test_database() as db_path, _providers("jellyfin"):
+        assert _run(tmp_path, tree=_takeover_tree(moved=True))["stats"]["generated"] == 2
+        _consume(providers=("jellyfin",), expected_paths=[str(old), str(new)])
+        failure_id = db.record_strm_failure(
+            source_id="s", source_name="S", file_id="primary", parent_id="old",
+            filename="Movie Cut.mkv", rel_dir="Old", target_rel_path="Old/Movie Cut.strm",
+            action="generate", error="audit manual retry",
+        )
+        for action, expected in (("crash", 73), ("recover", 0)):
+            child = subprocess.run(
+                [sys.executable, "-c", _MANUAL_TAKEOVER_CHILD, str(db_path), str(tmp_path), str(failure_id), action],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            assert child.returncode == expected, (child.stdout, child.stderr)
+        assert "/playgy/primary/" in old.read_text() and "/playgy/alternate/" in new.read_text()
+        assert repository.list_strm_path_cleanup("guangya:s") == []
+        _consume(providers=("jellyfin",), expected_paths=[str(old), str(new)])
+
+
+def test_retirement_replays_manual_takeover_and_refreshes_both_removed_paths(tmp_path):
+    root = tmp_path / strm.STRM_SUBDIR
+    old, new = (root / folder / "Movie Cut.strm" for folder in ("Old", "New"))
+    sources = strm.plan_strm_sources([{"id": "s", "name": "S"}], prefixes={"s": ""})
+    with isolated_test_database() as db_path, _providers("jellyfin"):
+        assert db.reconcile_configured_strm_sources(sources, str(tmp_path)) == []
+        assert _run(tmp_path, tree=_takeover_tree(moved=True))["stats"]["generated"] == 2
+        _consume(providers=("jellyfin",), expected_paths=[str(old), str(new)])
+        failure_id = db.record_strm_failure(
+            source_id="s", source_name="S", file_id="primary", parent_id="old",
+            filename="Movie Cut.mkv", rel_dir="Old", target_rel_path="Old/Movie Cut.strm",
+            action="generate", error="audit manual retry",
+        )
+        child = subprocess.run(
+            [sys.executable, "-c", _MANUAL_TAKEOVER_CHILD, str(db_path), str(tmp_path),
+             str(failure_id), "crash", "no-refresh"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert child.returncode == 73, (child.stdout, child.stderr)
+        db.init_db()
+        [pending] = repository.list_strm_video_takeovers("guangya:s")
+        assert pending.failure_id == failure_id and not pending.committed
+        assert pending.refresh_policy is not None and not pending.refresh_policy.enabled
+        assert "/playgy/primary/" in old.read_text() and "/playgy/primary/" in new.read_text()
+        assert db.reconcile_configured_strm_sources([], str(tmp_path)) == ["s"]
+
+        finished = _run(tmp_path, retire=True, allow_emby=False)
+        assert finished["ok"] and not finished["strm_partial"], finished
+        assert not old.exists() and not new.exists()
+        assert [row["id"] for row in db.list_strm_failures(status="resolved")] == [failure_id]
+        assert repository.list_strm_video_takeovers("guangya:s") == []
+        assert repository.list_strm_path_cleanup("guangya:s") == []
+        assert db.list_strm_retired_sources() == []
+        _consume(providers=("jellyfin",), expected_paths=[str(old), str(new)])
+        assert finished["stats"]["cleaned"] == 2
+        assert sorted(finished["stats"]["changed_strm_paths"]) == sorted([str(old), str(new)])
 
 
 @pytest.mark.parametrize("origin", ["outbox", "foreground", "task"])

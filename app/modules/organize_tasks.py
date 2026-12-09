@@ -48,6 +48,7 @@ from app.repositories.download_staging import (
 from app.repositories.organize_history import next_unsettled_organize_task_run, recover_return_receipts, settle_organize_task_run
 from app.repositories.organize_operation_jobs import (
     CLOUD_COPY_PENDING_CODE,
+    FROZEN_DIRECTORY_SCRAPE_VERSION,
     OrganizeOperationAdmissionError,
     OrganizeOperationCancelled,
     OrganizeOperationExpired,
@@ -430,6 +431,8 @@ class OrganizeTaskManager:
         self._operation_dispatcher: threading.Thread | None = None
         self._settlement_retry_at = 0.0
         self._settlement_cursor = 0
+        self._recycle_recovery_cursor: int | None = None
+        self._archive_settlement_cursor = 0
         self._shutting_down = False
 
     def _has_unpersisted_settlement_locked(self) -> bool:
@@ -693,6 +696,8 @@ class OrganizeTaskManager:
         with self._admission_lock:
             with self._state_lock:
                 self._shutting_down = False
+                self._recycle_recovery_cursor = 0
+                self._archive_settlement_cursor = 0
         try:
             # 每个 Worker 都保留一个轻量 dispatcher。这样其它 Worker 在
             # 持锁进程异常退出后，也能根据跨进程锁收束孤儿 running 任务。
@@ -1257,13 +1262,13 @@ class OrganizeTaskManager:
 
         cancel_check()
         kind = str(row.get("job_kind") or "")
-        if kind == "directory_scrape" and payload.get("version") != 3:
-            raise ValueError("旧目录刮削任务缺少可恢复的预览")
         if kind in {"agent_directory_scrape", "directory_scrape"}:
             from app.modules.directory_scrape import (
                 execute_durable_directory_scrape_job,
             )
 
+            if kind == "directory_scrape" and payload.get("version") not in (3, FROZEN_DIRECTORY_SCRAPE_VERSION):
+                raise ValueError("旧目录刮削任务缺少可恢复的预览")
             return execute_durable_directory_scrape_job(
                 payload, cancel_check=cancel_check
             )
@@ -1627,6 +1632,13 @@ class OrganizeTaskManager:
             if self._lock.acquire(blocking=False):
                 try:
                     recover_return_receipts()
+                    from app.modules.organize_confirmations import recover_cloud_archive_settlement
+
+                    self._archive_settlement_cursor = recover_cloud_archive_settlement(self._archive_settlement_cursor)
+                    if self._recycle_recovery_cursor is not None:
+                        from app.modules.organize_correction import recover_organize_recycle_verification
+
+                        self._recycle_recovery_cursor = recover_organize_recycle_verification(self._recycle_recovery_cursor)
                 finally:
                     self._lock.release()
         except Exception as exc:

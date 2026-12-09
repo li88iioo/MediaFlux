@@ -1194,6 +1194,20 @@ class RecognitionStageTests(RecognitionContractMixin, unittest.TestCase):
         self.assertEqual(context.normalized_title, "APPLES")
         self.assertNotIn("WETV", context.title_variants)
 
+    def test_bare_web_does_not_erase_title_words_without_a_complete_technical_bracket(self):
+        scraper = self.recognition_module()
+        for bracket, expected_words in (
+            ("WEB", "WEB"),
+            ("WEB ViuTV", "WEB ViuTV"),
+            ("WEB 1920x1080 AVC Secret Chapter", "Secret Chapter"),
+        ):
+            with self.subTest(bracket=bracket):
+                context = scraper.extract_recognition_context(
+                    f"Harbor Watch ({bracket}) S01E11.mkv",
+                )
+                self.assertIn(expected_words, context.normalized_title)
+                self.assertEqual((context.season, context.episode), (1, 11))
+
     def test_streaming_platform_technical_bracket_can_include_release_year(self):
         scraper = self.recognition_module()
 
@@ -3094,6 +3108,59 @@ def _merged_four_season_timeline() -> dict:
 
 
 class DeterministicPipelineTests(RecognitionContractMixin, unittest.TestCase):
+    def test_bare_web_bundle_matches_main_series_over_spinoff_with_the_same_episode(self):
+        self.enterContext(isolated_test_database("bare-web-recognition.db"))
+        scraper = self.recognition_module()
+        filename = "[jibaketa]Kamen Rider My-Th - 11 (WEB 1920x1080 AVC AACx2 SRT+PGS ViuTV CHT).mkv"
+        main = {
+            "id": 318445, "name": "假面骑士麦斯", "original_name": "仮面ライダーマイス",
+            "first_air_date": "2026-09-06", "media_type": "tv",
+        }
+        spinoff = {
+            "id": 331324, "name": "假面骑士麦斯 十二支十色", "original_name": "仮面ライダーマイス 十二支十色",
+            "first_air_date": "2026-09-12", "media_type": "tv",
+        }
+        details = {
+            str(candidate["id"]): {
+                **candidate, "number_of_seasons": 1,
+                "seasons": [{"season_number": 1, "episode_count": count}],
+                "alternative_titles": {"results": [{"iso_3166_1": "US", "title": alias}]},
+            }
+            for candidate, count, alias in (
+                (main, 13, "Kamen Rider My-th"),
+                (spinoff, 12, "Kamen Rider My-Th: Twelve Zodiacs, Ten Colors"),
+            )
+        }
+        for available, should_match in (([spinoff, main], True), ([spinoff], False)):
+            with self.subTest(candidate_ids=[item["id"] for item in available]):
+                client = _QueryDeterministicClient(
+                    {"Kamen Rider My Th": available, "Kamen Rider My-Th": available},
+                    details,
+                )
+                parser = scraper.TMDBScraper(cast(TMDBClient, client))
+                self.addCleanup(parser.close)
+                parser.match_mode = "strict"
+
+                result = parser.match(filename, "/")
+                parsed = parser.parse_media(filename, "/")
+
+                self.assertEqual(result.status, "matched" if should_match else "low_confidence")
+                self.assertEqual((parsed.source_season, parsed.source_episode), (None, 11))
+                self.assertEqual(parsed.context.normalized_title, "Kamen Rider My Th")
+                self.assertEqual(parsed.context.cleaned_components["candidate_release_groups"], ["jibaketa"])
+                self.assertEqual(client.search_calls[0], ("Kamen Rider My Th", "", "tv"))
+                self.assertEqual(result.threshold, 0.9)
+                if should_match:
+                    self.assertFalse(result.need_confirm)
+                    self.assertEqual(result.tmdb_id, "318445")
+                    self.assertEqual([item.tmdb_id for item in result.candidates], ["318445", "331324"])
+                    self.assertGreaterEqual(result.confidence, result.threshold)
+                    self.assertEqual(result.metadata["recognition_evidence"]["matched_title"], "Kamen Rider My-th")
+                else:
+                    self.assertTrue(result.need_confirm)
+                    self.assertEqual([item.tmdb_id for item in result.candidates], ["331324"])
+                    self.assertIsNone(scraper.verified_automatic_identity_proof(result))
+
     def test_streaming_source_and_explicit_alias_release_names_match_verified_movies(self):
         scraper = self.recognition_module()
         cases = (

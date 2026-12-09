@@ -2139,6 +2139,17 @@ def get_strm_source_prefixes(configured_sources: Iterable[object]) -> dict[str, 
     )
 
 
+def get_retired_strm_source_ids() -> set[str]:
+    """已撤去配置的来源，含文件清理已完成且仍保留路径分配的来源。"""
+    with get_conn() as conn:
+        conn.execute("BEGIN")
+        snapshot = _read_strm_source_snapshot(conn)
+        retired = {str(row["source_id"]) for row in conn.execute("SELECT source_id FROM strm_retired_sources")}
+    if snapshot is not None:
+        retired.update(snapshot.prefixes.keys() - snapshot.sources.keys())
+    return retired
+
+
 def _adoption_prefix(
     snapshot: _StrmSourceSnapshot | None, source_id: str, strm_root: str, assigned_prefix: str,
 ) -> str:
@@ -2215,6 +2226,7 @@ def _apply_strm_source_reconciliation(
     retired_sources: dict[str, tuple[str, str]],
 ) -> None:
     # 发布活跃集合时同步撤销待办；在途 worker 的旧 revision/租约也随之失效。
+    timestamp = now()
     strm_repo.cancel_retired_strm_metadata_jobs(conn, active_ids)
     if active_ids:
         placeholders = ",".join("?" for _ in active_ids)
@@ -2222,9 +2234,9 @@ def _apply_strm_source_reconciliation(
             f"DELETE FROM strm_retired_sources WHERE source_id IN ({placeholders})",
             active_ids,
         )
-    timestamp = now()
     for source_id, (source_name, strm_root) in retired_sources.items():
         _queue_strm_retired_source(conn, source_id, source_name, strm_root, timestamp)
+    strm_repo.retire_inactive_strm_change_targets(conn, active_ids, timestamp)
 
 
 @contextmanager
@@ -2237,7 +2249,7 @@ def reconcile_strm_retired_sources_transaction(
     previous_sources: Iterable[object] | None = None,
     previous_strm_root: str = "",
 ):
-    """在配置发布事务内同步 STRM 退役队列、元数据待办和来源快照。
+    """在配置发布事务内同步 STRM 退役、待办和来源快照。
 
     调用方必须在 ``with`` 块内完成配置文件发布。若发布或 SQLite 提交失败，
     数据库状态会一起回滚；进程异常退出后，启动恢复可由旧快照与新配置
@@ -2259,6 +2271,7 @@ def reconcile_strm_retired_sources_transaction(
         )
 
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         if configured_sources is not None:
             _write_strm_source_snapshot(
                 conn,
@@ -2280,6 +2293,7 @@ def reconcile_configured_strm_sources(
     current = _normalize_strm_source_snapshot(configured_sources)
     active_ids = tuple(current)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         previous = _read_strm_source_snapshot(conn)
         retired: dict[str, tuple[str, str]] = {}
         if previous is not None:
@@ -2341,11 +2355,15 @@ def update_strm_retired_source_error(source_id: str, error: str) -> None:
         )
 
 
-def delete_strm_retired_source(source_id: str) -> int:
+def delete_strm_retired_source(source_id: str, *, cleanup_complete: bool = False) -> int:
     with get_conn() as conn:
         cur = conn.execute(
             "DELETE FROM strm_retired_sources WHERE source_id=?", (source_id,)
         )
+        if cur.rowcount and cleanup_complete:
+            from app.repositories.organize_confirmations import complete_reorganized_strm_retirements
+
+            complete_reorganized_strm_retirements(conn, [source_id])
         return cur.rowcount
 
 

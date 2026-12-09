@@ -18,19 +18,19 @@ class MetadataQueueUiTests(unittest.TestCase):
             textwrap.dedent(r"""
           const api=globalThis.__MEDIAFLUX_STRM_TEST_API__;
           const base={running:false,enabled:false,progress:{},last_run:{},source_runtime:[]};
-          api.renderStatus({...base,metadata_queue:{enabled:false,queued:13581,retry_wait:0,running:0,pending:13581}});
+          api.renderStatus({...base,metadata_queue:{enabled:false,queued:13581,retry_wait:0,running:0,pending:13581,cancellable:13581}});
           const button=node('cancelStrmMetadataBacklogBtn');
           if(button.disabled)throw new Error('disabled sync hid queue cancellation');
           if(!node('strmMetadataQueueSummary').textContent.includes('13,581'))throw new Error('missing bounded count');
           node('strmMetadataEnabled').checked=false;
           const calls=[];
           let resolveConfirm;
-          globalThis.appConfirm=options=>new Promise(resolve=>{resolveConfirm=resolve; if(!options.message.includes('不删除任何已落盘文件'))throw new Error('missing file safety copy');});
+          globalThis.appConfirm=options=>new Promise(resolve=>{resolveConfirm=resolve; if(!options.message.includes('已落盘任务的刷新交接'))throw new Error('missing handoff scope');});
           globalThis.fetch=async(url,options)=>{
             calls.push({url:String(url),body:options?.body});
             if(String(url).endsWith('/preview'))return {ok:true,json:async()=>({preview:{count:13581},confirmation_token:'frozen'})};
             if(String(url).endsWith('/cancel-pending'))return {ok:true,json:async()=>({cancelled:13581,enabled:false})};
-            return {ok:true,json:async()=>({...base,metadata_queue:{enabled:false,queued:0,retry_wait:0,running:0,pending:0}})};
+            return {ok:true,json:async()=>({...base,metadata_queue:{enabled:false,queued:0,retry_wait:1,running:0,pending:1,cancellable:0}})};
           };
           (async()=>{
             const action=button.fire('click');
@@ -42,7 +42,8 @@ class MetadataQueueUiTests(unittest.TestCase):
             if(calls.length!==3)throw new Error('expected preview + cancel + background status');
             if(JSON.parse(calls[1].body).confirmation_token!=='frozen')throw new Error('preview was not frozen');
             if(node('strmMetadataEnabled').checked)throw new Error('sync was enabled');
-            if(!button.disabled||button.getAttribute('aria-busy')!=='false')throw new Error('empty queue control not settled');
+            if(!button.disabled||button.getAttribute('aria-busy')!=='false')throw new Error('handoff should not be cancellable');
+            if(!node('strmMetadataQueueSummary').textContent.includes('伴随待办 1 项'))throw new Error('pending handoff hidden');
           })().catch(error=>{console.error(error);process.exitCode=1;});
         """)
         )
@@ -65,7 +66,7 @@ class MetadataQueueUiTests(unittest.TestCase):
         self._run_node(
             textwrap.dedent(r"""
           const api=globalThis.__MEDIAFLUX_STRM_TEST_API__;
-          const base={running:false,enabled:false,progress:{},last_run:{},source_runtime:[],metadata_queue:{enabled:false,queued:1,pending:1}};
+          const base={running:false,enabled:false,progress:{},last_run:{},source_runtime:[],metadata_queue:{enabled:false,queued:1,pending:1,cancellable:1}};
           api.renderStatus(base);
           const calls=[];
           globalThis.appConfirm=async()=>false;

@@ -147,6 +147,48 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
                 payload["files"][0]["name"] = name
                 self.assertTrue(self._run(payload, scraper).approved)
 
+    def test_bare_web_release_review_requires_a_verified_single_season_for_bare_episode(self):
+        payload = _review_payload()
+        payload["directory"] = "/"
+        payload["files"][0].update(
+            name="[Echoframe] Lantern Coast - 11 (WEB 1920x1080 AVC AACx2 PGS ViuTV CHT).mkv",
+            season=None, episode=11,
+        )
+        detail = {
+            "id": 100, "name": "灯塔海岸", "original_name": "Lantern Coast",
+            "first_air_date": "2026-01-03", "media_type": "tv",
+        }
+        candidate = payload["candidates"][0]
+        candidate.update(title=detail["name"], year="2026")
+        scraper, _ = self._scraper(detail)
+        for case, counts, declared_count, target_season in (
+            ("one_regular_season_with_specials", ((0, 2), (1, 13)), 1, 1),
+            ("two_regular_seasons", ((1, 13), (2, 0)), 2, None),
+            ("incomplete_season_list", ((1, 13),), 2, None),
+            ("missing_season_details", (), 1, None),
+            ("unpublished_episode_count", ((1, None),), 1, None),
+            ("episode_out_of_range", ((1, 10),), 1, None),
+        ):
+            with self.subTest(case=case):
+                evidence = source_candidate_evidence(scraper, payload, candidate, {
+                    **detail, "number_of_seasons": declared_count,
+                    "seasons": [
+                        {"season_number": season, "episode_count": count}
+                        for season, count in counts
+                    ],
+                })
+                self.assertEqual(evidence["identity"], "verified")
+                row = evidence["files"][0]
+                self.assertEqual(row["source_position"], {"season": None, "episode": 11})
+                self.assertEqual(row["effective_position"], {"season": target_season, "episode": 11})
+                self.assertFalse(row["manual_position"])
+                if target_season is not None:
+                    self.assertEqual(row["position_evidence"], "single_declared_season")
+                    self.assertEqual(evidence["position_reasons"], [])
+                else:
+                    self.assertEqual(evidence["position"], "unresolved")
+                    self.assertEqual(evidence["position_reasons"], ["episode_position_incomplete"])
+
     def test_exact_marker_year_and_frozen_position_conflicts_are_not_auto_retried(self):
         for name, expected in (
             ("测试动画.S01E01.{tmdb-999}.mkv", "source_tmdb_marker_conflict"),

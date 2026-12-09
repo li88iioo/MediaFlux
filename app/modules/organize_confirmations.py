@@ -28,7 +28,7 @@ from app.config import get, get_bool
 from app.logger import get_logger
 from app.sensitive_data import redact_sensitive_text
 from app.modules.directory_scrape import FixedMatchScraper
-from app.modules.directory_scrape_errors import DirectoryScrapeConflictError
+from app.modules.directory_scrape_errors import DirectoryScrapeConflictError, OrganizeWriteOutcomeUnknown
 from app.modules.nsfw import (
     MetaTubeError,
     NsfwRecognizer,
@@ -689,6 +689,20 @@ def update_confirmation_lifecycle_downstream(
     if not organize_confirmations_repo.set_confirmation_downstream(token, downstream, strm_run_id=strm_run_id):
         return False
     return notify_enabled and _publish_confirmation_downstream(token, chat_id=chat_id, strm_run_id=strm_run_id)
+
+
+def update_reorganized_confirmation_downstream(
+    correction: dict, *, strm_status: str, media_refresh: str, partial: bool, error: str,
+    strm_run_id: int = 0, refresh_projection: bool = False,
+) -> None:
+    """纠正回执按单次日志操作存储，确认收口后沿原消息的可靠队列更新。"""
+    organize_confirmations_repo.update_reorganized_downstream(
+        correction["confirmation_id"], correction["log_id"], correction["operation_token"],
+        {"strm": strm_status, "media_refresh": media_refresh, "partial": partial,
+         "error": redact_sensitive_text(error)[:500]},
+        run_id=strm_run_id, refresh_projection=refresh_projection,
+        strm_targets=correction.get("strm_targets"), expected_change_count=correction.get("expected_change_count"),
+    )
 
 
 def _publish_confirmation_downstream(token: str, *, chat_id: str, strm_run_id: int | None = None) -> bool:
@@ -2107,6 +2121,22 @@ def start_confirmation(
         raise ValueError("该重试确认已绑定其他候选")
     candidate = dict(candidates[selected_index])
     status = str(preview["status"] or "pending")
+    if (
+        status in {"running", "completed", "failed"}
+        and int(preview["selected_index"] if preview["selected_index"] is not None else -1) == selected_index
+        and (normalized_actor == "human" or preview["confirmation_actor"] == "agent")
+        and organize_confirmations_repo.next_cloud_archive_settlement(token=token) is not None
+    ):
+        from app.modules.organize_tasks import get_organize_manager
+
+        writer = get_organize_manager()._lock
+        if writer.acquire(blocking=False):
+            try:
+                recover_cloud_archive_settlement(token=token)
+                preview = organize_confirmations_repo.get_organize_confirmation(token) or preview
+                status = str(preview["status"] or "pending")
+            finally:
+                writer.release()
     if (normalized_actor == "agent" and not explicit_approval and status == "pending"
             and payload.get("_batch_auto_confirm")):
         _validate_agent_batch_authorization(payload)
@@ -2510,8 +2540,9 @@ def enqueue_reorganized_confirmation_delivery(
     result_label = f"{moved} 个文件已整理完成"
     if recycled:
         result_label = f"入库 {moved} 个 · 同版本已回收 {recycled} 个"
+    downstream = stats.get('_downstream') or {}
     event = NotificationEvent(
-        "✅ Web 重新整理完成",
+        "⚠️ Web 重新整理完成，后续处理需核对" if downstream.get("partial") else "✅ Web 重新整理完成",
         fields=(
             ("源文件目录", _confirmation_source_display({
                 "source_name": confirmation['source_name'],
@@ -2519,8 +2550,11 @@ def enqueue_reorganized_confirmation_delivery(
             })),
             NOTIFICATION_SECTION_BREAK,
             ("执行结果", result_label),
+            *((("STRM 状态", _terminal_status_label(downstream.get("strm"))),
+               ("媒体库刷新", _terminal_status_label(downstream.get("media_refresh"), media_library=True)))
+              if downstream else ()),
         ),
-        footer="本确认已通过 Web 重新整理完成，无需再次选择候选。",
+        footer=downstream.get("error") or "本确认已通过 Web 重新整理完成，无需再次选择候选。",
         layout="relaxed",
     )
     log_ids = list(dict.fromkeys(
@@ -2969,6 +3003,123 @@ def _cleanup_confirmed_source(payload: dict, organizer: Organizer, rules: Organi
         )
 
 
+def _complete_cloud_archive_receipt(
+    token: str, payload: dict, candidate: dict, stats: dict, *, chat_id: str, actor: str,
+    recover_failed: bool = False,
+) -> None:
+    event = _confirmation_result_event(payload, candidate, stats, actor=actor)
+    organize_confirmations_repo.complete_organize_confirmation_with_delivery(
+        token,
+        result_json=json.dumps(
+            {**stats, organize_confirmations_repo.ARCHIVE_SETTLEMENT_KEY: True}, ensure_ascii=False, default=str,
+        ),
+        event_json=serialize_notification_event(event),
+        chat_id=chat_id,
+        message_id=_confirmation_message_id(payload),
+        enqueue_delivery=_confirmation_delivery_enabled(payload),
+        recover_failed=recover_failed,
+    )
+
+
+def _handoff_cloud_archive(
+    token: str, payload: dict, stats: dict, rules: OrganizeRules, *, chat_id: str,
+    actor: str, download_request_ids: list[int],
+) -> None:
+    delivery_enabled = _confirmation_delivery_enabled(payload)
+    # 确认终态先于 STRM 入队；后续只补相同确认的投递与刷新回执。
+    terminal_published = delivery_enabled and _dispatch_due_confirmation_delivery(token)
+    warning = ""
+    try:
+        Organizer.trigger_post_actions(
+            stats,
+            rules,
+            source_name=str(
+                payload.get("directory") or payload.get("source_name")
+                or ("Agent 确认" if actor == "agent" else "TG 人工确认")
+            ),
+            chat_id=chat_id,
+            notify_result=False,
+            strm_debounce_seconds=_confirmation_strm_debounce_seconds(payload),
+            **({"download_request_ids": download_request_ids} if download_request_ids else {}),
+            notification_threads=(
+                _confirmation_notification_threads(token, payload, chat_id=chat_id) if delivery_enabled else []
+            ),
+        )
+    except Exception as exc:
+        warning = f"STRM 后处理启动失败：{redact_sensitive_text(exc)}"
+        stats.setdefault("warnings", []).append(warning)
+        stats["strm"] = {"ok": False, "error": warning}
+        logger.warning("人工确认整理后处理启动失败 token=%s type=%s", token[:6], type(exc).__name__)
+    handoff = stats.get("strm")
+    organize_confirmations_repo.set_confirmation_strm_handoff(
+        token, handoff if isinstance(handoff, dict) else {},
+        _confirmation_handoff_downstream(stats), warnings=stats.get("warnings"),
+    )
+    if terminal_published and rules.notify_enabled:
+        try:
+            _publish_confirmation_downstream(token, chat_id=chat_id)
+        except Exception as exc:  # 后处理回执投递故障不改变已完成的整理。
+            logger.warning("人工确认联动回执发布失败 token=%s type=%s", token[:6], type(exc).__name__)
+    if warning and (organize_task_id := str(payload.get("organize_task_id") or "").strip()):
+        from app.modules.telegram_organize_lifecycle import update_organize_lifecycle_downstream
+
+        update_organize_lifecycle_downstream(
+            organize_task_id, chat_id=chat_id, strm_status="启动失败",
+            media_refresh="未触发", partial=True, error=warning,
+        )
+    if download_request_ids:
+        try:
+            from app.modules.telegram_download_lifecycle import publish_download_lifecycle
+
+            for request_id in download_request_ids:
+                publish_download_lifecycle(request_id, stats=stats)
+        except Exception as exc:
+            logger.warning("人工确认后下载事务通知刷新失败 type=%s", type(exc).__name__)
+
+
+def recover_cloud_archive_settlement(after_id: int = 0, *, token: str = "") -> int:
+    """持有整理写锁时，仅提交已有归档结果及下游交接。"""
+    row = organize_confirmations_repo.next_cloud_archive_settlement(after_id, token=token)
+    if row is None:
+        return after_id
+    token = row["token"]
+    try:
+        stats = organize_confirmations_repo.cloud_archive_settlement_result(row)
+        if stats is None:
+            return int(row["id"])
+        payload, candidate, _ = _selected_candidate(row)
+        chat_id = str(row["chat_id"] or "")
+        actor = str(row["confirmation_actor"] or "human")
+        current_rules = OrganizeRules.from_config()
+        rules = restore_organize_rules_snapshot(payload.get("rules"), trusted_rules=current_rules)
+        rules = replace(rules, link_strm=rules.link_strm and current_rules.link_strm,
+                        emby_refresh=rules.emby_refresh and current_rules.emby_refresh)
+        if row["status"] != "completed":
+            _complete_cloud_archive_receipt(
+                token, payload, candidate, stats, chat_id=chat_id, actor=actor,
+                recover_failed=row["status"] == "failed",
+            )
+        downstream = stats.get("_downstream")
+        if stats.get("_downstream_run_id") and isinstance(downstream, dict):
+            # STRM 已经从原确认获得事实并发布，不再次触发同一归档。
+            organize_confirmations_repo.set_confirmation_strm_handoff(
+                token, {"ok": True, "run_id": stats["_downstream_run_id"]}, downstream,
+            )
+        else:
+            from app.repositories.download_staging import requests_for_download_confirmation, same_staging_identity
+
+            identity = stats.get("download_staging_identity")
+            request_ids = [
+                int(owner["id"]) for owner in requests_for_download_confirmation(payload, strict=True)
+                if same_staging_identity(owner, identity)
+            ] if isinstance(identity, dict) and identity else []
+            _handoff_cloud_archive(token, payload, stats, rules, chat_id=chat_id, actor=actor,
+                                   download_request_ids=request_ids)
+    except Exception as exc:
+        logger.warning("归档确认回执待恢复 token=%s type=%s", token[:6], type(exc).__name__)
+    return int(row["id"])
+
+
 def _execute_guangya_confirmation(
     token: str, payload: dict, candidate: dict, *,
     selected_index: int, chat_id: str, actor: str = "human"
@@ -2979,6 +3130,7 @@ def _execute_guangya_confirmation(
     scraper = None
     organizer = None
     write_started = False
+    archive_settling = False
     operation_token = f"recognition-confirm:{token}"
     delivery_enabled = _confirmation_delivery_enabled(payload)
     clean_boundary = (
@@ -3156,6 +3308,7 @@ def _execute_guangya_confirmation(
             operation_token=operation_token,
             notification_context=notification_context,
         )
+        archive_settling = bool(stats.get("moved") or stats.get("duplicate_recycled"))
         db.mark_organize_logs_confirmation_actor(operation_token, actor)
         if write_boundary is not None and not write_boundary.media_write_attempted:
             raise DirectoryScrapeConflictError("执行前检查未通过，未移动媒体，保留人工确认")
@@ -3165,12 +3318,6 @@ def _execute_guangya_confirmation(
             )
             if learning_warnings:
                 stats.setdefault("warnings", []).extend(learning_warnings)
-        scope_name = str(
-            payload.get("directory")
-            or payload.get("source_name")
-            or ("Agent 确认" if actor == "agent" else "TG 人工确认")
-        )
-        confirm_debounce = _confirmation_strm_debounce_seconds(payload)
         if download_owners:
             from app.repositories.download_staging import staging_identity_snapshot
             # 记录执行前身份，禁止终态提交期间的同源重绑定获得新的清理授权。
@@ -3181,78 +3328,20 @@ def _execute_guangya_confirmation(
             )
         if not download_owners:
             _cleanup_confirmed_source(payload, organizer, execution_rules, stats)
-        terminal_event = _confirmation_result_event(
-            payload, candidate, stats, actor=actor
-        )
-        organize_confirmations_repo.complete_organize_confirmation_with_delivery(
-            token,
-            result_json=json.dumps(stats, ensure_ascii=False, default=str),
-            event_json=serialize_notification_event(terminal_event),
-            chat_id=chat_id,
-            message_id=_confirmation_message_id(payload),
-            enqueue_delivery=delivery_enabled,
-        )
+        archive_settling = True
+        organize_confirmations_repo.stage_cloud_archive_settlement(token, stats)
+        _complete_cloud_archive_receipt(token, payload, candidate, stats, chat_id=chat_id, actor=actor)
         download_request_ids = _finalize_confirmed_downloads(
             payload, client, stats, execution_rules, confirmation_token=token,
         )
         if download_request_ids:
-            organize_confirmations_repo.update_organize_confirmation(token, result_json=json.dumps(stats, ensure_ascii=False, default=str))
-        # 先把候选卡收敛为整理终态，再排队 STRM；即使 debounce=0，
-        # 后续刷新也只会在同一条终态消息上补字段，不会被较旧内容覆盖。
-        terminal_published = delivery_enabled and _dispatch_due_confirmation_delivery(token)
-        warning = ""
-        try:
-            Organizer.trigger_post_actions(
-                stats,
-                current_rules,
-                source_name=scope_name,
-                chat_id=chat_id,
-                notify_result=False,
-                strm_debounce_seconds=confirm_debounce,
-                **({"download_request_ids": download_request_ids} if download_request_ids else {}),
-                notification_threads=(
-                    _confirmation_notification_threads(
-                        token, payload, chat_id=chat_id,
-                    )
-                    if delivery_enabled
-                    else []
+            organize_confirmations_repo.update_organize_confirmation(
+                token, result_json=json.dumps(
+                    {**stats, organize_confirmations_repo.ARCHIVE_SETTLEMENT_KEY: True}, ensure_ascii=False, default=str,
                 ),
             )
-        except Exception as post_exc:
-            warning = f"STRM 后处理启动失败：{redact_sensitive_text(post_exc)}"
-            stats.setdefault("warnings", []).append(warning)
-            stats["strm"] = {"ok": False, "error": warning}
-            logger.warning(
-                "人工确认整理已完成但后处理启动失败 token=%s type=%s",
-                token[:6],
-                type(post_exc).__name__,
-            )
-        handoff = stats.get("strm")
-        organize_confirmations_repo.set_confirmation_strm_handoff(
-            token, handoff if isinstance(handoff, dict) else {},
-            _confirmation_handoff_downstream(stats), warnings=stats.get("warnings"),
-        )
-        if terminal_published and current_rules.notify_enabled:
-            try:
-                _publish_confirmation_downstream(token, chat_id=chat_id)
-            except Exception as exc:  # 后处理回执投递故障不改变已完成的整理。
-                logger.warning("人工确认联动回执发布失败 token=%s type=%s", token[:6], type(exc).__name__)
-        if warning and (organize_task_id := str(payload.get("organize_task_id") or "").strip()):
-            from app.modules.telegram_organize_lifecycle import update_organize_lifecycle_downstream
-
-            update_organize_lifecycle_downstream(
-                organize_task_id, chat_id=chat_id, strm_status="启动失败",
-                media_refresh="未触发", partial=True, error=warning,
-            )
-        if download_request_ids:
-            try:
-                from app.modules.telegram_download_lifecycle import (
-                    publish_download_lifecycle,
-                )
-                for request_id in download_request_ids:
-                    publish_download_lifecycle(request_id, stats=stats)
-            except Exception as exc:
-                logger.warning("人工确认后下载事务通知刷新失败 type=%s", type(exc).__name__)
+        _handoff_cloud_archive(token, payload, stats, current_rules, chat_id=chat_id, actor=actor,
+                               download_request_ids=download_request_ids)
         return {"candidate": candidate, "stats": stats}
     except _ChapterSeasonCorrectionRequired as exc:
         event = NotificationEvent(
@@ -3280,6 +3369,8 @@ def _execute_guangya_confirmation(
             _dispatch_due_confirmation_delivery(token)
         raise
     except Exception as exc:
+        if archive_settling:
+            raise OrganizeWriteOutcomeUnknown("原确认的归档执行已结束，回执待核验与补齐，请勿重新整理") from exc
         current = organize_confirmations_repo.get_organize_confirmation(token)
         if current is not None and str(current["status"] or "") in (
             _TERMINAL_CONFIRMATION_STATUSES

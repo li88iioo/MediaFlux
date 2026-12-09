@@ -25,7 +25,11 @@ from app.clients.guangya import (
 )
 from app.logger import get_logger
 from app.modules.guangya_compensation import restore_guangya_file
-from app.modules.directory_scrape_errors import DirectoryScrapeConflictError, DirectoryScrapeStateError
+from app.modules.directory_scrape_errors import (
+    DirectoryScrapeConflictError,
+    DirectoryScrapeStateError,
+    OrganizeWriteOutcomeUnknown,
+)
 from app.modules.media_identity import confirmed_manual_position
 from app.repositories.organize_history import begin_return_compensation
 from app.modules.nsfw import (
@@ -44,6 +48,7 @@ from app.modules.organize import (
 from app.modules.organize_delete_audit import (
     DeleteCandidate,
     execute_recycle_bin_delete,
+    read_recycle_outcome,
     record_blocked_delete,
 )
 from app.modules.organize_identity import _usable_filename_identity_hint
@@ -61,6 +66,7 @@ from app.modules.scraper import (
     resolve_chapter_position,
 )
 from app.modules.strm import cleanup_deleted_cloud_files, configured_strm_source_plans, safe_path_component
+from app.sensitive_data import redact_sensitive_text
 
 if TYPE_CHECKING:
     from app.modules.directory_scrape import FixedMatchScraper, PreviewSnapshotGuangYaClient
@@ -79,6 +85,7 @@ REORGANIZE_STATUSES = {"success", "failed", "skipped", "manual", "reverted", "in
 RETURN_STATUSES = {"success", "failed", "reverted", "interrupted"}
 REVERT_STATUSES = {"success"}
 DELETE_STATUSES = {"success", "failed", "skipped", "reverted", "interrupted"}
+MANUAL_DELETE_STATUSES = DELETE_STATUSES | {"partial_failed"}
 _DUPLICATE_DELETE_REASON = "同版本保留已归档版本，自动回收来源新文件"
 
 
@@ -191,6 +198,14 @@ class OrganizeCorrectionService:
         steps = [self._row_dict(step) for step in organize_history_repo.list_organize_operation_steps(log_id)]
         complete, safety_notice = self._snapshot_complete(data, items)
         status = str(data.get("status") or "")
+        pending_recycles = (
+            organize_history_repo.pending_organize_recycle_verifications(log_id=log_id, limit=1)
+            if status in {"deleting", "partial_failed", "interrupted", "deleted"} else []
+        )
+        delete_pending = bool(pending_recycles)
+        partial_delete = status == "partial_failed" and data.get("operation_type") == "delete" and any(
+            item["status"] == "deleted" for item in items
+        )
         if confirmation_id:
             self._reorganize_confirmation_id(log_id, status, expected=confirmation_id)
         busy = status in BUSY_STATUSES
@@ -201,6 +216,7 @@ class OrganizeCorrectionService:
             self._row_dict(audit)
             for audit in db.list_organize_delete_audits(log_id, limit=300)
         ]
+        data["delete_verification_pending"] = delete_pending
         has_reversible_step = any(
             step.get("status") == "success" and step.get("action") == "move_rename"
             for step in steps
@@ -208,10 +224,10 @@ class OrganizeCorrectionService:
         data["allowed_actions"] = {
             "search": complete,
             "preview": complete and not busy,
-            "reorganize": complete and status in REORGANIZE_STATUSES,
-            "return_to_source": complete and status in RETURN_STATUSES,
+            "reorganize": complete and not delete_pending and status in REORGANIZE_STATUSES,
+            "return_to_source": complete and not delete_pending and status in RETURN_STATUSES,
             "revert": complete and has_reversible_step and status in REVERT_STATUSES,
-            "delete": complete and status in DELETE_STATUSES,
+            "delete": complete and (delete_pending or status in DELETE_STATUSES or partial_delete),
             # 待确认日志可按所属确认组跳过（与 Telegram 每组的终止按钮一致），文件保持原位。
             "skip": status == "manual" and bool(
                 confirmation_id or organize_confirmations_repo.pending_confirmation_tokens_by_log([log_id])
@@ -219,6 +235,14 @@ class OrganizeCorrectionService:
         }
         if not complete:
             data["safety_notice"] = safety_notice
+        elif delete_pending:
+            data["safety_notice"] = (
+                "云端已确认回收，STRM 或媒体库刷新待收尾。再次打开本条回收操作只会补本地收尾。"
+                if pending_recycles[0]["step_status"] == "success"
+                else "回收结果待核验。再次打开本条回收操作只会核对原文件和回收站。"
+            )
+        elif partial_delete:
+            data["safety_notice"] = "媒体组已部分回收。再次输入 DELETE 后只会核验并处理剩余成员。"
         elif status == "interrupted":
             data["safety_notice"] = "检测到上次进程中断；执行前会重新核验全部云端快照，不会自动续写。"
         elif status in {"partial_failed", "revert_failed"}:
@@ -289,6 +313,8 @@ class OrganizeCorrectionService:
         if not action_key:
             raise ValueError("不支持的批量操作")
         details = [self.detail(log_id) for log_id in unique_ids]
+        if action == "delete" and any(item["delete_verification_pending"] for item in details):
+            raise ValueError("选中日志有原回收待核验或待收尾，请打开对应日志单独处理")
         movies = [str(item["id"]) for item in details if item.get("media_type") != "tv"]
         if movies and action == "revert":
             raise ValueError(
@@ -434,7 +460,9 @@ class OrganizeCorrectionService:
             for entry in entries:
                 log_id = int(entry["log_id"])
                 try:
-                    prepared_deletes[log_id] = self._prepare_delete_group(log_id, confirm_text)
+                    prepared_deletes[log_id] = self._prepare_delete_group(
+                        log_id, str(entry["operation_token"]), confirm_text,
+                    )
                 except Exception as exc:
                     logger.error("批量删除预检失败 log=%s type=%s", log_id, type(exc).__name__)
                     return {
@@ -447,7 +475,7 @@ class OrganizeCorrectionService:
                 OrganizeRules.from_config(),
             )
             if not db.claim_organize_log_operations_batch(
-                entries, "deleting", tuple(DELETE_STATUSES)
+                entries, "deleting", tuple(MANUAL_DELETE_STATUSES)
             ):
                 return {
                     "success": False, "action": action, "requested": len(entries),
@@ -785,6 +813,8 @@ class OrganizeCorrectionService:
         current = self.detail(log_id, confirmation_id=owner) if owner else self.detail(log_id)
         if current["version"] != version or not current["allowed_actions"]["reorganize"]:
             raise ValueError("日志状态或版本已变化，请重新预览")
+        if organize_history_repo.has_organize_recycle_operation(log_id, operation_token):
+            raise DirectoryScrapeConflictError("原回收令牌已使用，请重新预览并确认新操作")
         if not owner:
             self._reorganize_confirmation_id(log_id, current["status"], expected="")
         if not self.client.logged_in:
@@ -828,6 +858,10 @@ class OrganizeCorrectionService:
 
 
     def _preflight_delete_items(self, items: list[CorrectionItem]) -> None:
+        if organize_history_repo.pending_organize_recycle_verifications(
+            file_ids=[item.file_id for item in items], limit=1,
+        ):
+            raise DirectoryScrapeConflictError("文件已有待核实的回收操作，请打开原整理日志核对")
         self._verify_items(items)
         directory_cache: dict[str, list[GuangYaFile]] = {}
         for item in items:
@@ -1535,6 +1569,7 @@ class OrganizeCorrectionService:
         transitions: list[AppliedTransition],
         parent_path: str = "",
         confirmation_actor: str = "human",
+        correction: dict | None = None,
     ) -> list[str]:
         warnings: list[str] = []
         if confirmation_actor != "agent" and match and str(match.get("provider") or "tmdb").strip().lower() == "tmdb":
@@ -1550,28 +1585,58 @@ class OrganizeCorrectionService:
             except Exception as exc:
                 warnings.append(f"TMDB 映射锁保存失败: {exc}")
                 logger.warning(warnings[-1])
+        stats: dict = {"strm": {
+            "ok": True, "skipped": True, "reason": "无变更" if rules.link_strm else "未启用",
+        }}
+        linked = False
         if rules.link_strm and transitions:
             try:
                 changes = self._strm_changes(transitions)
                 if changes:
+                    if correction:
+                        try:
+                            linked = organize_confirmations_repo.register_reorganized_downstream(
+                                **correction, downstream={"strm": "等待 STRM 提交", "media_refresh": "等待 STRM 完成",
+                                                          "partial": False, "error": ""},
+                                notify=rules.notify_enabled and rules.library_notify,
+                                strm_changes=changes,
+                            )
+                        except Exception as exc:
+                            logger.warning("纠正后续回执绑定失败 type=%s", type(exc).__name__)
+                            warnings.append("纠正回执暂无法关联原确认组")
+                        if linked:
+                            for change in changes:
+                                change[organize_confirmations_repo.CORRECTION_STRM_KEY] = {
+                                    **correction, "change_count": len(changes),
+                                }
                     stats = {"moved": len(transitions), "strm_changes": changes}
                     Organizer._post_organize_link(stats, rules, sync_mode="fast")
-                    if error := organize_strm_error(stats):
-                        warnings.append(f"云端操作已完成，STRM/Jellyfin 后处理未受理：{error}")
             except Exception as exc:
-                warnings.append(f"云端操作已完成，STRM/Jellyfin 后处理未受理：{exc}")
+                stats["strm"] = {"ok": False, "error": str(exc)}
+            if error := organize_strm_error(stats):
+                warnings.append(f"云端操作已完成，STRM/Jellyfin 后处理未受理：{error}")
+        if correction:
+            from app.modules.organize_confirmations import _confirmation_handoff_downstream
+
+            downstream = _confirmation_handoff_downstream(stats)
+            try:
+                if linked:
+                    # 零延迟调度可能已回执；仓储拒绝让排队回执覆盖真实运行。
+                    organize_confirmations_repo.update_reorganized_downstream(**correction, downstream=downstream)
+                else:
+                    organize_confirmations_repo.register_reorganized_downstream(
+                        **correction, downstream=downstream, notify=rules.notify_enabled and rules.library_notify,
+                    )
+            except Exception as exc:
+                logger.warning("纠正后续回执保存失败 type=%s", type(exc).__name__)
+                warnings.append("纠正后续回执暂无法保存")
         return warnings
 
-    def _download_recovery_snapshot(self, source_dir_id: str) -> dict | None:
+    def _staging_request_snapshot(self, source_dir_id: str) -> dict | None:
         from app.repositories.download_staging import list_staging_cleanup_requests
 
         rows = list_staging_cleanup_requests(source_id=source_dir_id) if source_dir_id else []
-        if len(rows) != 1:
-            return None
-        row = rows[0]
-        if row['organize_status'] in ('failed', 'partial') or int(row['organize_started'] or 0) < 0:
-            return row
-        return None
+        return rows[0] if len(rows) == 1 else None
 
     def _verified_download_recovery(self, expected: dict | None) -> dict | None:
         if expected is None:
@@ -1596,7 +1661,7 @@ class OrganizeCorrectionService:
 
     def _finalize_reorganized_source(
         self, source_dir_id: str, rules: OrganizeRules, *, request_snapshot: dict | None = None,
-        cleanup_source: bool = True, file_ids: list[str],
+        cleanup_source: bool = True, file_ids: list[str], correction_confirmation_id: str,
     ) -> list[str]:
         """成功提交后闭环旧确认，并复用现有来源/下载隔离目录收尾。"""
         from app.modules.download_staging_cleanup import source_inside_protected_staging
@@ -1618,6 +1683,7 @@ class OrganizeCorrectionService:
             recovery = self._verified_download_recovery(request_snapshot)
             tokens = reconcile_reorganized_confirmations(
                 [source_dir_id], file_ids=file_ids, recovery=recovery,
+                correction_confirmation_id=correction_confirmation_id,
             )
             # 已入库作品纠正的是当前归档位置，不应重读早已清理的下载根。
             # 尚有确认/失败下载恢复工作时，仍走原有严格下载收尾。
@@ -1769,7 +1835,10 @@ class OrganizeCorrectionService:
             and previous_log["current_parent_id"] != previous_log["original_parent_id"]
         )
         cleanup_directories, cleanup_protected, cleanup_warnings = ([], set(), [])
-        request_snapshot = self._download_recovery_snapshot(str(previous_log['source_dir_id'] or ''))
+        staging_request = self._staging_request_snapshot(str(previous_log['source_dir_id'] or ''))
+        request_snapshot = staging_request if staging_request and (
+            staging_request['organize_status'] in ('failed', 'partial') or int(staging_request['organize_started'] or 0) < 0
+        ) else None
         parent_path = str(previous_log["original_path"] or "") if previous_log else ""
         match = preview["match"]
         release_parse = self._decode_release_parse(before["log"].get("release_parse_json")) or {}
@@ -1779,15 +1848,27 @@ class OrganizeCorrectionService:
             release_parse.pop("manual_position", None)
         with db.get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if organize_history_repo.has_organize_recycle_operation(log_id, operation_token, conn=conn):
+                raise DirectoryScrapeConflictError("原回收令牌已使用，请重新预览并确认新操作")
             # 同一确认单可从运行恢复到待选季。旧预览即使日志版本未变化，也不能沿用默认季号写入。
-            self._reorganize_confirmation_id(
+            correction_confirmation_id = self._reorganize_confirmation_id(
                 log_id, previous_log["status"], expected=owner, conn=conn,
                 missing_season=match["media_type"] == "tv" and not preview.get("_season_selected"),
             )
+            if not correction_confirmation_id and previous_log["status"] != "manual":
+                correction_confirmation_id = organize_confirmations_repo.previous_correction_confirmation(
+                    conn, log_id, str(previous_log["operation_token"] or ""),
+                )
+            if not correction_confirmation_id and staging_request:
+                correction_confirmation_id = organize_confirmations_repo.staging_correction_confirmation(
+                    conn, log_id, staging_request,
+                )
             if not db.claim_organize_log_operation(
                 log_id, operation_token, "reorganizing", tuple(REORGANIZE_STATUSES), expected_version, _conn=conn,
             ):
                 raise RuntimeError("日志状态或版本已变化，请刷新后重试")
+        if correction_confirmation_id:
+            before["correction_confirmation_id"] = correction_confirmation_id
         created_dirs: list[GuangYaFile] = []
         completed: list[AppliedTransition] = []
         try:
@@ -1857,6 +1938,8 @@ class OrganizeCorrectionService:
         post_warnings = self._run_post_actions(
             items=items, rules=rules, match=match, transitions=completed,
             parent_path=parent_path, confirmation_actor=confirmation_actor,
+            correction={"confirmation_id": correction_confirmation_id,
+                        "log_id": log_id, "operation_token": operation_token} if correction_confirmation_id else None,
         )
         empty_dirs_cleaned, directory_warnings = self._cleanup_empty_directories(
             log_id=log_id, directories=cleanup_directories,
@@ -1868,6 +1951,7 @@ class OrganizeCorrectionService:
             str(previous_log["source_dir_id"] or "") if previous_log else "", rules,
             request_snapshot=request_snapshot, cleanup_source=not already_archived,
             file_ids=[item.file_id for item in items if item.role == 'video'],
+            correction_confirmation_id=correction_confirmation_id,
         ))
         warnings.extend(self._notify_reorganize_result(preview, items, rules))
         return {
@@ -2152,14 +2236,23 @@ class OrganizeCorrectionService:
         return cleaned, warnings
 
     def _prepare_delete_group(
-        self, log_id: int, confirm_text: str, *, retained: GuangYaFile | None = None,
+        self, log_id: int, operation_token: str, confirm_text: str, *, retained: GuangYaFile | None = None,
     ) -> list[CorrectionItem]:
         detail = self.detail(log_id)
         if retained is None and confirm_text != "DELETE":
             raise ValueError("请输入 DELETE 确认移入光鸭回收站")
-        if not detail["allowed_actions"]["delete"]:
+        if not detail["allowed_actions"]["delete"] or detail["delete_verification_pending"]:
             raise ValueError(detail.get("safety_notice") or "当前状态不能删除")
-        items = self._load_items(log_id)
+        recycled = {item["id"] for item in detail["items"] if item["status"] == "deleted"}
+        if recycled and (
+            retained is not None or not recycled <= organize_history_repo.confirmed_recycled_organize_item_ids(log_id)
+        ):
+            raise DirectoryScrapeConflictError("媒体组存在缺少原回收证据的成员，请核对后刷新日志")
+        if organize_history_repo.has_organize_recycle_operation(log_id, operation_token):
+            raise DirectoryScrapeConflictError("请刷新日志并确认新的回收操作")
+        items = [self._to_item(item) for item in detail["items"] if item["id"] not in recycled]
+        if not items:
+            raise ValueError("媒体组已回收，没有可再次提交的成员")
         ordered = sorted(items, key=lambda item: item.role == "video")
         try:
             if retained is not None and any(item.file_id == retained.file_id for item in ordered):
@@ -2199,6 +2292,7 @@ class OrganizeCorrectionService:
     ) -> dict:
         deleted: set[str] = set()
         batch_deleted = deleted_in_batch if deleted_in_batch is not None else set()
+        confirmed_steps: list[int] = []
         error: Exception | None = None
         try:
             for index, item in enumerate(ordered, start=1):
@@ -2207,6 +2301,7 @@ class OrganizeCorrectionService:
                     file_id=item.file_id, from_parent_id=item.current_parent_id,
                     from_name=item.current_name, status="running",
                 )
+                provider_confirmed = False
                 try:
                     if item.file_id not in batch_deleted:
                         def delete_current(current=item):
@@ -2239,44 +2334,113 @@ class OrganizeCorrectionService:
                             ) if retained is not None else None,
                             organize_log_id=log_id,
                             delete_operation=delete_current,
+                            on_intent=lambda audit_id, generation: organize_history_repo.bind_organize_recycle_intent(
+                                step_id, audit_id, generation,
+                            ),
                         )
+                        provider_confirmed = True
                         deleted.add(item.file_id)
                         batch_deleted.add(item.file_id)
-                    db.update_organize_log_item(item.id, status="deleted", error="")
-                    organize_history_repo.finish_organize_operation_step(step_id, "success")
+                    if not db.update_organize_log_item(item.id, status="deleted", error=""):
+                        raise RuntimeError("删除成员回执未保存")
+                    if not organize_history_repo.finish_organize_operation_step(step_id, "success"):
+                        raise RuntimeError("删除步骤回执未保存")
+                    if provider_confirmed:
+                        confirmed_steps.append(step_id)
                 except Exception as exc:
-                    organize_history_repo.finish_organize_operation_step(step_id, "failed", str(exc))
-                    raise
+                    failure = exc
+                    if provider_confirmed:
+                        failure = OrganizeWriteOutcomeUnknown(
+                            f"光鸭已确认回收，本地步骤待核验：{redact_sensitive_text(exc)}"
+                        )
+                    unknown = isinstance(failure, OrganizeWriteOutcomeUnknown)
+                    try:
+                        organize_history_repo.finish_organize_operation_step(
+                            step_id, "interrupted" if unknown else "failed", str(failure),
+                        )
+                    except Exception as persist_error:
+                        if not unknown:
+                            raise
+                        logger.warning("保存待核验回收步骤失败 log=%s type=%s", log_id, type(persist_error).__name__)
+                    if failure is exc:
+                        raise
+                    raise failure from exc
         except Exception as exc:
             error = exc
         warnings: list[str] = []
-        rules = OrganizeRules.from_config()
-        if deleted and rules.link_strm:
+        if deleted:
             try:
-                cleanup = cleanup_deleted_cloud_files(deleted, refresh_enabled=rules.emby_refresh)
-                warnings = list(cleanup.get("error_samples") or [])
+                warnings = self._cleanup_recycled_strm(deleted)
             except Exception as exc:
                 logger.warning("日志删除后 STRM 收尾失败 log=%s type=%s", log_id, type(exc).__name__)
                 warnings.append("云端文件已移入回收站，但 STRM 本地收尾未完成，请核对后同步")
+        unknown = isinstance(error, OrganizeWriteOutcomeUnknown)
+        message = "；".join([str(error), *warnings] if error is not None else warnings)
+        status = "deleted"
         if error is not None:
-            message = "；".join([str(error), *warnings])
-            db.update_organize_log(
-                log_id, status="partial_failed" if deleted else "failed", error=message,
+            partial = deleted or unknown or any(
+                item["status"] == "deleted" for item in db.list_organize_log_items(log_id)
             )
+            status = "partial_failed" if partial else "failed"
+        elif retained is not None:
+            message = "；".join([f"{_DUPLICATE_DELETE_REASON}（已回收）", *warnings])
+        log_fields = {"status": status, "error": message}
+        if status != "failed":
+            log_fields["operation_type"] = "delete"
+        try:
+            if not db.update_organize_log(log_id, **log_fields):
+                raise RuntimeError("整理日志终态未保存")
+            if not warnings:
+                organize_history_repo.acknowledge_organize_recycle_cleanup(confirmed_steps)
+        except Exception as exc:
+            if not deleted and not unknown:
+                raise
+            raise OrganizeWriteOutcomeUnknown("光鸭回收的本地回执待核验，请勿重复提交") from exc
+        if error is not None:
+            if unknown:
+                raise OrganizeWriteOutcomeUnknown(message) from error
             provider_not_called = bool(getattr(error, "provider_write_not_started", False))
             failure = DirectoryScrapeConflictError(message) if retained is not None and provider_not_called else RuntimeError(message)
             if provider_not_called:
                 setattr(failure, "provider_write_not_started", True)
             raise failure from error
-        message = "；".join(warnings)
-        if retained is not None:
-            message = "；".join([f"{_DUPLICATE_DELETE_REASON}（已回收）", *warnings])
-        db.update_organize_log(
-            log_id, status="deleted", operation_type="delete", error=message,
-        )
         return {
             "success": True, "log_id": log_id, "deleted": len(deleted),
             "warnings": warnings,
+        }
+
+    @staticmethod
+    def _cleanup_recycled_strm(deleted: set[str]) -> list[str]:
+        rules = OrganizeRules.from_config()
+        if not rules.link_strm:
+            return []
+        cleanup = cleanup_deleted_cloud_files(deleted, refresh_enabled=rules.emby_refresh)
+        return list(cleanup.get("error_samples") or [])
+
+    def reconcile_recycle(self, row) -> dict:
+        """仅回读原操作与文件，确认后沿用 STRM 与媒体库的幂等收尾。"""
+        if row["item_id"] is None:
+            raise OrganizeWriteOutcomeUnknown("原媒体组成员已变化，请手动核对原回收操作及 STRM")
+        candidate = DeleteCandidate(row["file_id"], row["file_name"], row["parent_id"], row["size"], row["gcid"])
+        confirmed = row["step_status"] == "success"
+        outcome = read_recycle_outcome(self.client, candidate, row["credential_generation"], confirmed=confirmed)
+        if outcome == "unknown":
+            if confirmed:
+                raise OrganizeWriteOutcomeUnknown("已保存原回收回执，但当前云端文件状态无法安全核对，保留 STRM")
+            raise OrganizeWriteOutcomeUnknown("尚无法核实原文件的回收结果，请核对云盘和回收站，勿重复提交")
+        restored = outcome == "restored"
+        if not restored:
+            try:
+                warnings = self._cleanup_recycled_strm({candidate.file_id})
+            except Exception as exc:
+                raise OrganizeWriteOutcomeUnknown("已核实云端回收，STRM 收尾待核对，可以再次核验原操作") from exc
+            if warnings:
+                raise OrganizeWriteOutcomeUnknown("已核实云端回收，STRM 收尾待核对：" + "；".join(warnings))
+        complete, notice = organize_history_repo.settle_organize_recycle_verification(row, restored=restored)
+        return {
+            "success": True, "partial": not complete, "log_id": row["log_id"], "deleted": int(not restored),
+            **({"restored": 1} if restored else {}),
+            "warnings": [notice] if notice else [],
         }
 
     def delete_group(self, log_id: int, operation_token: str,
@@ -2286,16 +2450,23 @@ class OrganizeCorrectionService:
         """共用回收内核；自动回收由调用方 guard 授权，目录交原整理生命周期收尾。"""
         if retained is not None and before_delete is None:
             raise ValueError("自动回收必须提供删除前归档保留校验")
-        ordered = self._prepare_delete_group(log_id, confirm_text, retained=retained)
+        pending = organize_history_repo.pending_organize_recycle_verifications(log_id=log_id, limit=1)
+        if pending:
+            if retained is not None or confirm_text != "DELETE":
+                raise OrganizeWriteOutcomeUnknown("已有原回收操作待核对，请打开对应整理日志")
+            row = pending[0]
+            if expected_version != row["version"] and operation_token != row["operation_token"]:
+                raise DirectoryScrapeConflictError("原整理日志已变化，请刷新后核对回收记录")
+            return self.reconcile_recycle(row)
+        ordered = self._prepare_delete_group(log_id, operation_token, confirm_text, retained=retained)
         directories, protected, staging_requests, warnings = (
             self._capture_delete_cleanup(
                 {item.current_parent_id for item in ordered}, OrganizeRules.from_config(),
             )
             if retained is None else ([], set(), {}, [])
         )
-        if not db.claim_organize_log_operation(
-            log_id, operation_token, "deleting", tuple(DELETE_STATUSES), expected_version,
-        ):
+        allowed = DELETE_STATUSES if retained is not None else MANUAL_DELETE_STATUSES
+        if not db.claim_organize_log_operation(log_id, operation_token, "deleting", tuple(allowed), expected_version):
             raise RuntimeError("日志状态或版本已变化，请刷新后重试")
         result = self._execute_claimed_delete(
             log_id, operation_token, ordered, retained=retained, before_delete=before_delete,
@@ -2313,3 +2484,21 @@ class OrganizeCorrectionService:
         if warnings or directory_warnings:
             db.update_organize_log(log_id, error="；".join(result["warnings"]))
         return result
+
+
+def recover_organize_recycle_verification(after_step_id: int) -> int | None:
+    """启动后沿原流水账做一次有界回读。调用方持有光鸭写入锁。"""
+    rows = organize_history_repo.pending_organize_recycle_verifications(after_step_id=after_step_id, limit=1)
+    if not rows:
+        return None
+    row = rows[0]
+    service = OrganizeCorrectionService()
+    try:
+        if service.client.logged_in:
+            service.reconcile_recycle(row)
+    except OrganizeWriteOutcomeUnknown:
+        # 证据尚不可用时保留原步骤，后续可从日志单独核对。
+        pass
+    finally:
+        service.close()
+    return int(row["step_id"])

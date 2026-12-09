@@ -7,6 +7,7 @@ from app.modules.scraper import TMDBScraper
 
 import json
 import tempfile
+import time
 from dataclasses import replace
 from pathlib import Path
 import unittest
@@ -26,7 +27,7 @@ from app.modules.organize_execution import execute_organize_plans
 from app.modules.organize_runtime import OrganizeTaskRuntime
 from app.modules.organize_postprocess import replacement_delete_block_reason
 from app.modules.organize_correction import OrganizeCorrectionService
-from app.modules.directory_scrape_errors import DirectoryScrapeConflictError
+from app.modules.directory_scrape_errors import DirectoryScrapeConflictError, OrganizeWriteOutcomeUnknown
 from app.modules.scraper import MatchResult
 from app.modules.organize_delete_audit import (
     DeleteCandidate,
@@ -474,7 +475,7 @@ class ManualRecycleBinDeleteTests(IsolatedDatabaseTestCase):
             return original_delete(ids)
 
         client.delete.side_effect = lose_response
-        with self.assertRaisesRegex(RuntimeError, "回收结果未确认"):
+        with self.assertRaisesRegex(OrganizeWriteOutcomeUnknown, "结果待人工核对"):
             service.delete_group(log_id, "auto-token", 1, "", retained=retained, before_delete=lambda: None)
         detail = service.detail(log_id)
         self.assertEqual(detail["status"], "partial_failed")
@@ -829,7 +830,9 @@ class SkippedLogBatchRecycleTests(IsolatedDatabaseTestCase):
                         self.assertNotIn(chain[0], self.deleted)
                         self.assertNotIn(chain[-1], self.remote)
                         self.assertEqual(request["gy_staging_cleanup_status"], "retained")
-                        self.assertEqual(self.service.detail(logs[1])["status"], "failed")
+                        failed_detail = self.service.detail(logs[1])
+                        self.assertEqual(failed_detail["status"], "partial_failed")
+                        self.assertTrue(failed_detail["delete_verification_pending"])
                         self.assertEqual(db.list_organize_delete_audits(logs[1])[0]["status"], "failed")
                         continue
                     for directory_id in chain:
@@ -899,7 +902,7 @@ class SkippedLogBatchRecycleTests(IsolatedDatabaseTestCase):
                         self.client.delete.side_effect = lose_media_response
 
                     if condition == "unknown-media" and not batch:
-                        with self.assertRaisesRegex(RuntimeError, "媒体回收响应丢失"):
+                        with self.assertRaisesRegex(OrganizeWriteOutcomeUnknown, "结果待人工核对"):
                             self.delete_selected([log_id], batch=batch)
                     else:
                         result = self.delete_selected([log_id], batch=batch)
@@ -1266,6 +1269,89 @@ class LogDeleteSTRMClosureTests(IsolatedDatabaseTestCase):
         self.assertEqual(repeated["metadata_cleaned"], 0)
         self.assertEqual(self.client.delete.call_count, calls)
 
+    def test_recycle_timeout_with_exact_evidence_closes_original_delete(self):
+        log_id, files = self.seed("timeout-immediate")
+        file, = files
+        path = self.index(file)
+
+        def lost_reply(ids):
+            self.remote.pop(ids[0])
+            raise TimeoutError("response lost after recycle")
+
+        self.client.delete.side_effect = lost_reply
+        self.client.list_recycle.return_value = [file]
+        result = self.delete(log_id)
+        self.assertTrue(result["success"] and result["deleted"] == 1)
+        self.assertEqual(self.service.detail(log_id)["status"], "deleted")
+        self.assertFalse(path.exists())
+        self.assertEqual(len(strm_repo.list_strm_refresh_entries()), 1)
+        self.client.delete.assert_called_once_with([file.file_id])
+        self.client.list_recycle.assert_called_once()
+
+    def test_delayed_recycle_evidence_recovers_on_retry_or_after_restart_without_reissuing(self):
+        from app.modules.organize_tasks import OrganizeTaskManager
+
+        for via_restart in (False, True):
+            with self.subTest(via_restart=via_restart), isolated_test_database():
+                log_id, files = self.seed(f"deferred-{via_restart}")
+                file, = files
+                path = self.index(file)
+                self.client.delete.reset_mock()
+                self.client.credential_generation = 17
+
+                def lost_reply(ids):
+                    self.remote.pop(ids[0])
+                    try:
+                        raise TimeoutError("response lost after recycle")
+                    except TimeoutError as exc:
+                        raise OSError("provider wrapped timeout") from exc
+
+                self.client.delete.side_effect = lost_reply
+                self.client.list_recycle.side_effect = [
+                    TimeoutError("first recycle evidence read failed"),
+                    [replace(file, file_id="unrelated")] if not via_restart else [file],
+                    [file],
+                ]
+                original_version = self.service.detail(log_id)["version"]
+                with self.assertRaisesRegex(OrganizeWriteOutcomeUnknown, "结果待人工核对"):
+                    self.service.delete_group(log_id, "delete-token", original_version, "DELETE")
+                detail = self.service.detail(log_id)
+                self.assertTrue(detail["delete_verification_pending"])
+                self.assertEqual(detail["status"], "partial_failed")
+                self.assertTrue(path.is_file())
+                self.assertEqual(strm_repo.list_strm_refresh_entries(), [])
+                if via_restart:
+                    db.init_db()
+                    fresh = OrganizeCorrectionService(client=self.client, scraper=cast(TMDBScraper, object()))
+                    manager = OrganizeTaskManager()
+                    with patch("app.modules.organize_correction.OrganizeCorrectionService", return_value=fresh):
+                        manager.resume()
+                        try:
+                            deadline = time.monotonic() + 3
+                            while self.service.detail(log_id)["delete_verification_pending"] and time.monotonic() < deadline:
+                                time.sleep(0.01)
+                        finally:
+                            self.assertTrue(manager.shutdown(timeout=2))
+                else:
+                    with self.assertRaisesRegex(OrganizeWriteOutcomeUnknown, "尚无法核实"):
+                        self.service.delete_group(log_id, "delete-token", original_version, "DELETE")
+                    self.assertTrue(self.service.detail(log_id)["delete_verification_pending"])
+                    self.assertTrue(path.is_file())
+                    self.assertTrue(self.service.delete_group(
+                        log_id, "delete-token", original_version, "DELETE",
+                    )["success"])
+                final = self.service.detail(log_id)
+                self.assertEqual((final["status"], final["operation_token"]), ("deleted", "delete-token"))
+                self.assertEqual({item["status"] for item in final["items"]}, {"deleted"})
+                self.assertEqual([(row["action"], row["status"]) for row in final["operations"]], [("delete", "success")])
+                self.assertEqual([row["status"] for row in final["delete_audits"]], ["success"])
+                self.assertFalse(path.exists())
+                self.assertEqual(len(strm_repo.list_strm_refresh_entries()), 1)
+                self.client.delete.assert_called_once_with([file.file_id])
+                with self.assertRaises(ValueError):
+                    self.delete(log_id)
+                self.client.delete.assert_called_once()
+
     def test_disabled_refresh_cleans_video_and_metadata_without_new_provider_work(self):
         log_id, files = self.seed(subtitle=True)
         paths = [self.index(file) for file in files]
@@ -1279,6 +1365,289 @@ class LogDeleteSTRMClosureTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.pending(), [])
         self.assertEqual(strm_repo.list_strm_refresh_entries(), [])
         self.wake.assert_not_called()
+
+    def test_local_recycle_settlement_failure_recovers_without_a_second_delete(self):
+        from app.modules.organize_tasks import OrganizeTaskManager
+
+        for table, statuses, via_restart in (
+            ("organize_delete_audit", ("success",), False),
+            ("organize_delete_audit", ("success",), True),
+            ("organize_log_items", ("deleted",), True),
+            ("organize_operation_steps", ("success", "interrupted"), False),
+            ("organize_log", ("deleted",), False),
+            ("organize_log", ("deleted",), True),
+        ):
+            with self.subTest(table=table, via_restart=via_restart), isolated_test_database():
+                log_id, (file,) = self.seed(f"settlement-{table}-{via_restart}")
+                strm_path = self.index(file)
+                self.client.credential_generation = 17
+                self.client.delete.reset_mock()
+                self.client.list_recycle.reset_mock(return_value=True, side_effect=True)
+                original_version = self.service.detail(log_id)["version"]
+                with db.get_conn() as conn:
+                    conn.execute(
+                        f"CREATE TRIGGER fail_recycle_settlement BEFORE UPDATE OF status ON {table} "
+                        f"WHEN NEW.status IN ({','.join(map(repr, statuses))}) "
+                        "BEGIN SELECT RAISE(ABORT,'settlement unavailable'); END"
+                    )
+                with self.assertRaises(OrganizeWriteOutcomeUnknown):
+                    self.service.delete_group(log_id, "delete-token", original_version, "DELETE")
+                pending = self.service.detail(log_id)
+                self.assertEqual(pending["status"], "deleting" if table == "organize_log" else "partial_failed")
+                self.assertTrue(pending["delete_verification_pending"])
+                audit_saved = table != "organize_delete_audit"
+                self.assertEqual(strm_path.is_file(), not audit_saved)
+                self.assertEqual(len(strm_repo.list_strm_refresh_entries()), int(audit_saved))
+                self.client.list_recycle.assert_not_called()
+                with db.get_conn() as conn:
+                    conn.execute("DROP TRIGGER fail_recycle_settlement")
+                self.client.list_recycle.return_value = [file]
+                if via_restart:
+                    db.init_db()
+                    fresh = OrganizeCorrectionService(client=self.client, scraper=cast(TMDBScraper, object()))
+                    manager = OrganizeTaskManager()
+                    manager._recycle_recovery_cursor = 0
+                    with patch("app.modules.organize_correction.OrganizeCorrectionService", return_value=fresh):
+                        manager._retry_task_settlement()
+                else:
+                    self.service.delete_group(log_id, "delete-token", original_version, "DELETE")
+
+                detail = self.service.detail(log_id)
+                self.assertEqual(detail["status"], "deleted")
+                self.assertFalse(detail["delete_verification_pending"])
+                self.assertEqual([row["status"] for row in detail["operations"]], ["success"])
+                self.assertEqual([row["status"] for row in detail["delete_audits"]], ["success"])
+                self.assertFalse(strm_path.exists())
+                self.assertEqual(len(strm_repo.list_strm_refresh_entries()), 1)
+                self.client.delete.assert_called_once_with([file.file_id])
+                # 主日志结算失败时成员、步骤和审计均已有成功事实。
+                self.assertEqual(self.client.list_recycle.call_count, int(table != "organize_log"))
+
+    def test_interrupted_batch_recovers_confirmed_member_and_retries_only_remaining(self):
+        from app.modules.organize_tasks import OrganizeTaskManager
+        from app.repositories import organize_history
+
+        class Interrupted(BaseException):
+            pass
+
+        for receipt in ("running", "success", "legacy_success"):
+            with self.subTest(receipt=receipt), isolated_test_database():
+                step_saved = receipt != "running"
+                log_id, (video, subtitle) = self.seed(subtitle=True)
+                video_path, subtitle_path = self.index(video), self.index(subtitle)
+                self.client.credential_generation = 17
+                self.client.delete.reset_mock()
+                self.client.list_recycle.reset_mock()
+                self.client.list_recycle.return_value = [subtitle]
+                self.wake.return_value.wake.reset_mock()
+                version = self.service.detail(log_id)["version"]
+                finish_step = organize_history.finish_organize_operation_step
+
+                def submit(token, expected_version):
+                    return self.service.run_batch("delete", [{
+                        "log_id": log_id, "operation_token": token, "expected_version": expected_version,
+                    }], "DELETE")
+
+                def interrupt(step_id, status, error=""):
+                    if step_saved:
+                        self.assertTrue(finish_step(step_id, status, error))
+                    raise Interrupted()
+
+                with patch.object(organize_history, "finish_organize_operation_step", side_effect=interrupt):
+                    with self.assertRaises(Interrupted):
+                        submit("original-batch", version)
+                self.client.delete.assert_called_once_with([subtitle.file_id])
+                self.assertTrue(subtitle_path.exists() and video_path.exists())
+                self.assertEqual(strm_repo.list_strm_refresh_entries(), [])
+                interrupted = self.service.detail(log_id)
+                self.assertEqual(interrupted["status"], "deleting")
+                self.assertEqual([(row["file_id"], row["status"]) for row in interrupted["operations"]],
+                                 [(subtitle.file_id, "success" if step_saved else "running")])
+                if receipt == "legacy_success":
+                    with db.get_conn() as conn:
+                        conn.execute(
+                            "UPDATE organize_operation_steps SET state_before_json="
+                            "json_remove(state_before_json,'$.strm_cleanup_pending') WHERE log_id=?",
+                            (log_id,),
+                        )
+
+                db.init_db()
+                manager = OrganizeTaskManager()
+                manager._recycle_recovery_cursor = 0
+                cold_service = OrganizeCorrectionService(client=self.client, scraper=cast(TMDBScraper, object()))
+                with patch("app.modules.organize_correction.OrganizeCorrectionService", return_value=cold_service):
+                    manager._retry_task_settlement()
+                    manager._retry_task_settlement()
+                self.assertTrue(manager.shutdown(timeout=2))
+                recovered = self.service.detail(log_id)
+                self.assertEqual((recovered["status"], recovered["operation_token"]), (
+                    "partial_failed", "original-batch",
+                ))
+                self.assertTrue(recovered["allowed_actions"]["delete"])
+                self.assertFalse(recovered["delete_verification_pending"])
+                self.assertFalse(subtitle_path.exists())
+                self.assertTrue(video_path.exists())
+                self.assertEqual(strm_repo.list_strm_index("guangya-meta:library"), [])
+                self.assertEqual(len(strm_repo.list_strm_refresh_entries()), 1)
+                self.wake.return_value.wake.assert_called_once()
+                self.assertEqual(self.client.list_recycle.call_count, int(not step_saved))
+                self.client.delete.assert_called_once_with([subtitle.file_id])
+
+                self.assertFalse(submit("stale-batch", interrupted["version"])["success"])
+                self.assertFalse(submit("original-batch", recovered["version"])["success"])
+                self.remote[video.file_id] = replace(video, etag="changed")
+                self.assertFalse(submit("changed-batch", recovered["version"])["success"])
+                self.client.delete.assert_called_once_with([subtitle.file_id])
+                self.remote[video.file_id] = video
+
+                retried = submit("confirmed-retry", recovered["version"])
+                self.assertTrue(retried["success"])
+                self.assertEqual(retried["deleted"], 1)
+                self.assertEqual(self.client.delete.call_args_list, [
+                    unittest.mock.call([subtitle.file_id]), unittest.mock.call([video.file_id]),
+                ])
+                final = self.service.detail(log_id)
+                self.assertEqual((final["status"], final["operation_token"]), ("deleted", "confirmed-retry"))
+                self.assertEqual([(row["file_id"], row["status"]) for row in final["operations"]],
+                                 [(video.file_id, "success"), (subtitle.file_id, "success")])
+                self.assertFalse(video_path.exists())
+                self.assertEqual(len(strm_repo.list_strm_refresh_entries()), 2)
+
+    def test_batch_restore_settles_only_matching_confirmed_recycle_evidence(self):
+        from app.modules.organize_tasks import OrganizeTaskManager
+        from app.repositories import organize_history
+
+        class Interrupted(BaseException):
+            pass
+
+        for observation in ("restored", "unknown", "changed", "still_in_bin", "stale_live", "wrong_account"):
+            with self.subTest(observation=observation), isolated_test_database():
+                self.remote.clear()
+                self.client.delete.reset_mock()
+                self.client.list_recycle.side_effect = None
+                self.client.list_recycle.return_value = []
+                self.client.credential_generation = 17
+                log_id, (video, subtitle) = self.seed(subtitle=True)
+                paths = [self.index(file) for file in (video, subtitle)]
+                original_token = "interrupted-recycle"
+                original_version = self.service.detail(log_id)["version"]
+                finish_step = organize_history.finish_organize_operation_step
+
+                def submit(token, version):
+                    return self.service.run_batch("delete", [{
+                        "log_id": log_id, "operation_token": token, "expected_version": version,
+                    }], "DELETE")
+
+                def interrupt(step_id, status, error=""):
+                    if observation != "unknown":
+                        self.assertTrue(finish_step(step_id, status, error))
+                    raise Interrupted()
+
+                with patch.object(organize_history, "finish_organize_operation_step", side_effect=interrupt):
+                    with self.assertRaises(Interrupted):
+                        submit(original_token, original_version)
+                before_recovery = self.service.detail(log_id)
+                self.remote[subtitle.file_id] = (
+                    replace(subtitle, etag="different-gcid") if observation == "changed" else subtitle
+                )
+                if observation == "still_in_bin":
+                    self.client.list_recycle.return_value = [subtitle]
+                if observation == "stale_live":
+                    def changed_after_read():
+                        self.remote.pop(subtitle.file_id)
+                        return []
+
+                    self.client.list_recycle.side_effect = changed_after_read
+                if observation == "wrong_account":
+                    self.client.credential_generation = 18
+
+                db.init_db()
+                manager = OrganizeTaskManager()
+                manager._recycle_recovery_cursor = 0
+                cold_service = OrganizeCorrectionService(client=self.client, scraper=cast(TMDBScraper, object()))
+                with patch("app.modules.organize_correction.OrganizeCorrectionService", return_value=cold_service):
+                    manager._retry_task_settlement()
+                self.assertTrue(manager.shutdown(timeout=2))
+                recovered = self.service.detail(log_id)
+                self.assertTrue(all(path.is_file() for path in paths))
+                self.assertEqual(len(strm_repo.list_strm_index("guangya-meta:library")), 1)
+                self.assertEqual(strm_repo.list_strm_refresh_entries(), [])
+                self.client.delete.assert_called_once_with([subtitle.file_id])
+                self.assertEqual(recovered["delete_audits"], before_recovery["delete_audits"])
+                if observation != "restored":
+                    self.assertTrue(recovered["delete_verification_pending"])
+                    with self.assertRaisesRegex(ValueError, "原回收待核验或待收尾"):
+                        submit("fresh-confirmation", recovered["version"])
+                    self.client.delete.assert_called_once_with([subtitle.file_id])
+                    continue
+
+                self.assertFalse(recovered["delete_verification_pending"])
+                self.assertEqual(recovered["status"], "interrupted")
+                self.assertTrue(recovered["allowed_actions"]["reorganize"])
+                self.assertTrue(recovered["allowed_actions"]["delete"])
+                self.assertGreater(recovered["version"], before_recovery["version"])
+                self.assertEqual({item["status"] for item in recovered["items"]}, {"success"})
+                old_step = recovered["operations"][0]
+                self.assertEqual((old_step["operation_token"], old_step["status"], old_step["finished_at"]),
+                                 (original_token, "success", before_recovery["operations"][0]["finished_at"]))
+                self.assertEqual(json.loads(old_step["state_before_json"])["strm_cleanup_outcome"], "restored")
+                self.assertFalse(submit(original_token, recovered["version"])["success"])
+                self.assertFalse(submit("stale-confirmation", before_recovery["version"])["success"])
+                self.assertEqual(self.service.detail(log_id)["version"], recovered["version"])
+                self.client.delete.assert_called_once_with([subtitle.file_id])
+
+                retried = submit("fresh-confirmation", recovered["version"])
+                self.assertTrue(retried["success"])
+                self.assertEqual(retried["deleted"], 2)
+                self.assertEqual(self.client.delete.call_args_list, [
+                    unittest.mock.call([subtitle.file_id]), unittest.mock.call([subtitle.file_id]),
+                    unittest.mock.call([video.file_id]),
+                ])
+
+    def test_interrupted_batch_with_all_cloud_steps_confirmed_finishes_each_local_member(self):
+        from app.modules.organize_tasks import OrganizeTaskManager
+        from app.repositories import organize_history
+
+        class Interrupted(BaseException):
+            pass
+
+        log_id, (video, subtitle) = self.seed(subtitle=True)
+        video_path, subtitle_path = self.index(video), self.index(subtitle)
+        entry = {"log_id": log_id, "operation_token": "batch-complete-cloud",
+                 "expected_version": self.service.detail(log_id)["version"]}
+        finish_step = organize_history.finish_organize_operation_step
+
+        def stop_after_video(step_id, status, error=""):
+            self.assertTrue(finish_step(step_id, status, error))
+            if video.file_id not in self.remote:
+                raise Interrupted()
+            return True
+
+        with patch.object(organize_history, "finish_organize_operation_step", side_effect=stop_after_video):
+            with self.assertRaises(Interrupted):
+                self.service.run_batch("delete", [entry], "DELETE")
+
+        db.init_db()
+        manager = OrganizeTaskManager()
+        manager._recycle_recovery_cursor = 0
+        with patch("app.modules.organize_correction.OrganizeCorrectionService", return_value=self.service):
+            manager._retry_task_settlement()
+            self.assertFalse(subtitle_path.exists())
+            self.assertTrue(video_path.exists())
+            self.assertEqual(self.service.detail(log_id)["status"], "partial_failed")
+            self.assertTrue(self.service.detail(log_id)["delete_verification_pending"])
+            self.assertEqual(len(strm_repo.list_strm_refresh_entries()), 1)
+            manager._retry_task_settlement()
+            manager._retry_task_settlement()
+        self.assertTrue(manager.shutdown(timeout=2))
+        self.assertEqual(self.service.detail(log_id)["status"], "deleted")
+        self.assertFalse(self.service.detail(log_id)["delete_verification_pending"])
+        self.assertFalse(video_path.exists())
+        self.assertEqual(len(strm_repo.list_strm_refresh_entries()), 2)
+        self.client.list_recycle.assert_not_called()
+        self.assertEqual(self.client.delete.call_args_list, [
+            unittest.mock.call([subtitle.file_id]), unittest.mock.call([video.file_id]),
+        ])
 
     def test_only_confirmed_cloud_deletions_are_cleaned_after_partial_failure(self):
         log_id, files = self.seed(subtitle=True)
@@ -1440,6 +1809,23 @@ class LogDeleteSTRMClosureTests(IsolatedDatabaseTestCase):
         self.assertTrue(strm.STRM_OPERATION_LOCK.acquire(blocking=False))
         strm.STRM_OPERATION_LOCK.release()
         self.assertEqual(self.client.delete.call_count, 1)
+        self.assertTrue(self.service.detail(log_id)["delete_verification_pending"])
+
+        # 同一 ID 的内容已变化，旧成功回执不能清理冲突索引。
+        self.remote[files[0].file_id] = replace(files[0], etag="different-gcid")
+        with self.assertRaisesRegex(OrganizeWriteOutcomeUnknown, "保留 STRM"):
+            self.delete(log_id)
+        self.assertTrue(path.exists())
+        self.client.delete.assert_called_once_with([files[0].file_id])
+        self.client.list_recycle.assert_not_called()
+
+        self.remote.clear()
+        self.assertTrue(self.delete(log_id)["success"])
+        self.assertFalse(self.service.detail(log_id)["delete_verification_pending"])
+        self.assertFalse(path.exists())
+        self.assertEqual(len(strm_repo.list_strm_refresh_entries()), 1)
+        self.client.delete.assert_called_once_with([files[0].file_id])
+        self.client.list_recycle.assert_not_called()
 
     def test_cleanup_ack_failure_keeps_receipt_for_idempotent_local_recovery(self):
         log_id, files = self.seed()
@@ -1459,11 +1845,12 @@ class LogDeleteSTRMClosureTests(IsolatedDatabaseTestCase):
         log_id, files = self.seed()
         path = self.index(files[0])
         with patch.object(db, "update_organize_log_item", side_effect=RuntimeError("log write failed")):
-            with self.assertRaisesRegex(RuntimeError, "log write failed"):
+            with self.assertRaisesRegex(OrganizeWriteOutcomeUnknown, "本地步骤待核验"):
                 self.delete(log_id)
         self.assertFalse(path.exists())
         self.assertEqual(self.pending(), [])
         self.assertEqual(self.client.delete.call_count, 1)
+        self.assertTrue(self.service.detail(log_id)["delete_verification_pending"])
 
 
 class AutomaticReplacementDeleteTests(IsolatedDatabaseTestCase):

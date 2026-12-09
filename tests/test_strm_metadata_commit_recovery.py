@@ -506,13 +506,19 @@ raise AssertionError("crash checkpoint not reached")
 
     def assert_move_restart(self, stage):
         old = self.queue_move()
+        preview_before_install = strm_repo.capture_strm_metadata_backlog()
+        self.assertEqual(preview_before_install["count"], 1)
         self.crash_after_install(stage, check_empty_refresh=False)
+        self.assertEqual(json.loads(self.queue_row()["refresh_handoff_json"])["path"], str(self.target))
         entries = {row["path"] for row in strm_repo.list_strm_refresh_entries()}
         self.assertTrue(
             str(old) in entries or strm_repo.list_strm_path_cleanup("guangya-meta:source"),
             "确认旧凭据前必须先持久化刷新",
         )
         self.assertEqual(strm_repo.recover_stale_strm_metadata_jobs(force=True), 1)
+        self.assertEqual(strm_repo.capture_strm_metadata_backlog()["count"], 0)
+        with self.assertRaisesRegex(ValueError, "队列已变化"):
+            strm_repo.cancel_strm_metadata_backlog(preview_before_install)
         with patch("app.modules.strm.requests.get", side_effect=AssertionError("must reuse installed bytes")):
             self.assertTrue(self.worker._process_one())
         self.assertEqual(self.queue_row()["status"], "completed")
@@ -529,6 +535,73 @@ raise AssertionError("crash checkpoint not reached")
 
     def test_move_exit_after_index_recovers_without_scan_or_download(self):
         self.assert_move_restart("after_index")
+
+    def test_v49_upgrade_keeps_legacy_policy_and_only_backfills_installed_handoffs(self):
+        states = {
+            "waiting": "retry_wait", "interrupted": "running",
+            "old-path": "retry_wait", "unstarted": "queued", "new-revision": "running",
+            "missing-file": "retry_wait", "modified-file": "retry_wait",
+            "relative-index": "retry_wait", "legacy-root": "retry_wait",
+            "unbound-index": "retry_wait",
+        }
+        media_root = self.root / STRM_SUBDIR
+        policy = json.dumps({"media_root": str(media_root), "allow_emby": False}, ensure_ascii=False, indent=2)
+        policies = {
+            file_id: "{}" if file_id in {"legacy-root", "unbound-index"} else policy
+            for file_id in states
+        }
+        for file_id, status in states.items():
+            filename = f"{file_id}.nfo"
+            rel_path = Path(STRM_SUBDIR, filename)
+            strm_repo.enqueue_strm_metadata_jobs([{
+                **self.job, "file_id": file_id, "filename": filename, "target_rel_path": str(rel_path),
+            }])
+            installed_path = media_root / "Old" / filename if file_id == "old-path" else self.root / rel_path
+            installed_path.parent.mkdir(parents=True, exist_ok=True)
+            installed_path.write_bytes(b"metadata")
+            fingerprint = strm._content_fingerprint(installed_path)
+            indexed_path = rel_path if file_id in {"relative-index", "unbound-index"} else installed_path
+            strm_repo.upsert_strm_index(
+                "guangya-meta:source", file_id, "m1", 8, filename, str(indexed_path), fingerprint,
+            )
+            if file_id == "missing-file":
+                installed_path.unlink()
+            elif file_id == "modified-file":
+                installed_path.write_bytes(b"modified")
+            with db.get_conn() as conn:
+                conn.execute(
+                    "UPDATE strm_metadata_queue SET status=?,last_attempt_at=?,dirty=?,refresh_policy_json=? WHERE file_id=?",
+                    (status, db.now() if status != "queued" else None, int(file_id == "new-revision"), policies[file_id], file_id),
+                )
+        with db.get_conn() as conn:
+            conn.execute("ALTER TABLE strm_metadata_queue DROP COLUMN refresh_handoff_json")
+            conn.execute("PRAGMA user_version=49")
+
+        db.init_db()
+        db.init_db()
+        with db.get_conn() as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
+        rows = {row["file_id"]: row for row in strm_repo.list_strm_metadata_queue()}
+        self.assertEqual({key: row["status"] for key, row in rows.items()}, states)
+        self.assertEqual({key: row["refresh_policy_json"] for key, row in rows.items()}, policies)
+        protected = {
+            "waiting": str(media_root / "waiting.nfo"),
+            "interrupted": str(media_root / "interrupted.nfo"),
+            "relative-index": str(Path(STRM_SUBDIR, "relative-index.nfo")),
+            "legacy-root": str(media_root / "legacy-root.nfo"),
+        }
+        self.assertEqual(
+            {key: json.loads(row["refresh_handoff_json"])["path"] for key, row in rows.items() if row["refresh_handoff_json"]},
+            protected,
+        )
+        self.assertEqual(strm_repo.recover_stale_strm_metadata_jobs(force=True), 2)
+        frozen = strm_repo.capture_strm_metadata_backlog()
+        self.assertEqual(frozen["count"], len(states) - len(protected))
+        self.assertEqual(strm_repo.cancel_strm_metadata_backlog(frozen), len(states) - len(protected))
+        self.assertEqual(
+            {row["file_id"] for row in strm_repo.list_strm_metadata_queue(status="retry_wait")},
+            set(protected),
+        )
 
     def test_move_exit_after_delete_recovers_without_scan_or_download(self):
         self.assert_move_restart("after_delete")

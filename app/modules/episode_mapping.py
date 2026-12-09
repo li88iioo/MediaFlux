@@ -978,12 +978,15 @@ def classify_episode_position(
     source_season: int | None,
     source_episode: int | None,
     source_episode_end: int | None = None,
+    source_season_end: int | None = None,
     target_season: int | None,
     target_episode: int | None,
     mapping: EpisodeMappingPlan | None = None,
     end_mapping: EpisodeMappingPlan | None = None,
 ) -> EpisodePositionMatch:
     """用唯一映射语义判定发布位置是否覆盖目标季集。"""
+    if source_season_end is not None and source_season_end != source_season:
+        return EpisodePositionMatch("unknown", "cross_season_pack")
     season = _positive_int(source_season)
     episode = _positive_int(source_episode)
     episode_end = _positive_int(source_episode_end) or episode

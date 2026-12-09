@@ -444,12 +444,17 @@ class ProbeNotificationDeliveryTests(IsolatedDatabaseTestCase):
         with tempfile.TemporaryDirectory() as root:
             old_path = generate_strm(old, "season", "http://example.invalid", root)
             strm_repo.upsert_strm_index("guangya:s", old.file_id, old.etag, old.size, old.name, str(old_path), "sha256:" + hashlib.sha256(old_path.read_bytes()).hexdigest())
-            client = _IncrementalClient({new.file_id: new})
-            stats = sync_strm_incremental("s", target["changes"], "http://example.invalid", root, client=cast(GuangYaClient, client))
+            client = _IncrementalClient({
+                "target": GuangYaFile("target", "season", True, parent_id="s"),
+                new.file_id: new,
+            }, allow_list=True)
+            with patch.object(client, "list_dir", wraps=client.list_dir) as pages:
+                stats = sync_strm_incremental("s", target["changes"], "http://example.invalid", root, client=cast(GuangYaClient, client))
             self.assertFalse(stats["fallback_required"])
             self.assertFalse(old_path.exists())
             self.assertEqual(len(list(Path(root).rglob("New.strm"))), 1)
-            self.assertEqual(client.list_calls, 0)
+            self.assertEqual([call.args[0] for call in pages.call_args_list], ["s", "target"])
+            self.assertEqual(stats["scanned_files"], 0)
 
     def test_download_parent_routes_remain_frozen_after_request_route_changes(self):
         from app.modules.organize_probe_notifications import build_notification_context

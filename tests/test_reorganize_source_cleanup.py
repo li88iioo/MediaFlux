@@ -32,6 +32,7 @@ from tests.support import IsolatedDatabaseTestCase, isolated_test_database, rele
 
 class _Cloud:
     supports_guarded_empty_directory_delete = True
+    iter_dir = GuangYaClient.iter_dir
 
     def __init__(self):
         self.nodes: dict[str, GuangYaFile] = {}
@@ -56,12 +57,22 @@ class _Cloud:
         return replace(self.nodes[file_id]) if file_id in self.nodes else None
 
     def list_dir(self, parent_id):
+        return self._directory_children(parent_id)
+
+    def _directory_children(self, parent_id):
         if parent_id not in self.nodes:
             raise FileNotFoundError(parent_id)
         items = [replace(item) for item in self.nodes.values() if item.parent_id == parent_id]
         if parent_id == self.fail_empty_scan and not items:
             raise RuntimeError("synthetic scan failure")
         return items
+
+    def _iter_directory_pages(self, parent_id, page_size, should_stop):
+        items = self._directory_children(parent_id or "0")
+        for start in range(0, max(len(items), 1), page_size):
+            if should_stop and should_stop():
+                return
+            yield iter(items[start:start + page_size]), len(items)
 
     def _touch(self, parent_id):
         parent = self.nodes[parent_id]
@@ -207,7 +218,7 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
         video = self.cloud.nodes["video"]
         organize_confirmations_repo.create_organize_confirmation(
             token=token, fingerprint=token, chat_id="synthetic-chat", source_name="Synthetic source",
-            directory_path="Season 1", payload={
+            directory_path="Season 1", organize_task_id="bug1-task", payload={
                 "source_dir_id": "source", "source_parent_id": "leaf",
                 "organize_task_id": "bug1-task", "download_request_ids": [request_id],
                 "rules": {"clean_empty": self.rules.clean_empty},
@@ -325,8 +336,8 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
         update = db.update_organize_log
         connect = db._connect
 
-        def short_timeout():
-            conn = connect()
+        def short_timeout(*, setup_wal=True):
+            conn = connect(setup_wal=setup_wal)
             conn.execute("PRAGMA busy_timeout=30")
             return conn
 
@@ -512,13 +523,17 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
         self.rules.link_strm = True
         outcomes = []
         batches = []
+        paged_directory_ids = []
         with tempfile.TemporaryDirectory() as root:
             def submit(_trigger, **options):
                 changes = options["organize_changes"]
                 batches.append(changes)
                 self.assertEqual(options["sync_mode"], "fast")
-                # 真实执行增量写文件/更新索引；禁止退回列云端目录。
-                with patch.object(self.cloud, "list_dir", side_effect=AssertionError("不应全量扫描")):
+                # 允许精准分页核对，仍禁止退回全量目录读取。
+                with (
+                    patch.object(self.cloud, "list_dir", side_effect=AssertionError("不应全量扫描")),
+                    patch.object(self.cloud, "_iter_directory_pages", wraps=self.cloud._iter_directory_pages) as pages,
+                ):
                     for source_id in options["selected_source_ids"]:
                         result = sync_strm_incremental(
                             source_id, changes, "http://synthetic.invalid", root,
@@ -526,7 +541,16 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
                         )
                         self.assertFalse(result["fallback_required"], result)
                         outcomes.append(result)
+                paged_directory_ids.append([call.args[0] for call in pages.call_args_list])
                 return {"ok": True}
+
+            def archive_chain():
+                chain = []
+                directory_id = self.cloud.nodes["video"].parent_id
+                while directory_id != "0":
+                    chain.append(directory_id)
+                    directory_id = self.cloud.nodes[directory_id].parent_id
+                return list(reversed(chain))
 
             with patch("app.modules.organize.get", side_effect=lambda key, default="": {
                 "GY_STRM_BASE_URL": "http://synthetic.invalid", "STRM_ROOT": root,
@@ -535,6 +559,8 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
                 self.assertEqual(self._reorganize()["warnings"], [])
                 first = list((Path(root) / STRM_SUBDIR).rglob("*.strm"))
                 self.assertEqual(len(first), 1)
+                original_archive = archive_chain()
+                self.assertEqual(len(original_archive), 4)
                 # 改分类后重新整理，同 file_id 旧路径应退休，只有新路径留下。
                 self.rules.year_split = True
                 self.assertEqual(self._reorganize()["warnings"], [])
@@ -542,11 +568,16 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
                 self.assertEqual(len(current), 1)
                 self.assertNotEqual(current, first)
                 self.assertFalse(first[0].exists())
+                current_archive = archive_chain()
+                self.assertEqual(len(current_archive), 5)
+                self.assertEqual((original_archive[0], current_archive[0]), ("target", "target"))
                 result = self.service.return_to_source(
                     self.log_id, "return-incremental", self.service.detail(self.log_id)["version"],
                 )
                 self.assertEqual(result["warnings"], [])
+                self.assertEqual(paged_directory_ids, [[], original_archive, current_archive])
                 self.assertEqual(list((Path(root) / STRM_SUBDIR).rglob("*.strm")), [])
+                self.assertEqual(strm_repo.list_strm_index("guangya:target"), [])
                 self.assertEqual(batches[-1][0]["action"], "remove")
                 self.assertTrue(self.cloud.file_info("video"))
             self.assertTrue(all(item["scanned_files"] == 0 for item in outcomes))
@@ -917,7 +948,11 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
         confirmation = organize_confirmations_repo.get_organize_confirmation(token)
         assert confirmation is not None
         self.assertEqual(confirmation["status"], "completed")
-        self.assertEqual(json.loads(confirmation["result_json"])["previous_confirmation"]["status"], "expired")
+        receipt = json.loads(confirmation["result_json"])
+        self.assertEqual(receipt["previous_confirmation"]["status"], "expired")
+        self.assertEqual(receipt["_downstream"], {
+            "strm": "未启用", "media_refresh": "未触发", "partial": False, "error": "",
+        })
         request = download_requests_repo.get_download_request(request_id)
         assert request is not None
         self.assertEqual((request["organize_status"], request["gy_staging_cleanup_status"]),

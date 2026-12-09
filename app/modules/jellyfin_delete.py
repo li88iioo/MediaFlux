@@ -14,6 +14,7 @@ from app.modules.directory_scrape_errors import (
     DirectoryScrapeConflictError,
     DirectoryScrapePublicError,
     DirectoryScrapeRequestError,
+    OrganizeWriteOutcomeUnknown,
     public_error_message,
 )
 from app.modules.download_staging_cleanup import assert_guangya_download_delete_allowed
@@ -494,6 +495,8 @@ def execute_delete(payload: dict, expected: tuple[DeleteTarget, ...]) -> dict:
             "云端删除结果未能确认，请在 MF 核对删除审计，不要盲目重试"
             if write_attempted else "删除前校验失败，未执行云端删除，请检查光鸭连接或文件状态"
         )
+        if isinstance(exc, OrganizeWriteOutcomeUnknown):
+            error = f"{error}。请在 MF 核对删除审计"
         logger.warning("Jellyfin 联动删除未完成 type=%s completed=%s", type(exc).__name__, len(completed))
     finally:
         close_guangya_client(client)

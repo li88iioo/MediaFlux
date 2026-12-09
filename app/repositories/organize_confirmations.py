@@ -18,6 +18,8 @@ MAX_REVIEW_FILES = 80
 MAX_REVIEW_CASE_FILES = 1500
 MAX_REVIEW_ATTEMPTS = 3
 _MAX_CORRECTION_LOGS = 50
+CORRECTION_STRM_KEY = "_organize_correction_receipt"
+ARCHIVE_SETTLEMENT_KEY = "_archive_settlement_pending"
 
 # review_status / review_result_json 是每组的“建议槽”，Agent 复核与人工审阅共用：
 # - Agent：waiting → pending → running → approved / abstained / failed；
@@ -129,13 +131,14 @@ def create_organize_confirmation(
 
 def _log_confirmation_owners(
     conn: sqlite3.Connection, log_ids: list[int], *, minimum_confirmation_id: int = 0,
+    correction_log_id: int | None = None,
 ) -> dict[int, sqlite3.Row]:
     if not log_ids:
         return {}
     rows = conn.execute(
         """
         WITH logs AS (
-            SELECT id,file_id,updated_at FROM organize_log
+            SELECT id,file_id,source_dir_id,updated_at FROM organize_log
             WHERE id IN (SELECT value FROM json_each(?))
               AND source='guangya' AND status='manual' AND file_id<>''
         ), latest AS (
@@ -149,6 +152,9 @@ def _log_confirmation_owners(
                                        THEN c.payload_json ELSE '{}' END,'$.kind'),'guangya')='guangya'
               AND CAST(json_extract(CASE WHEN f.type='object' THEN f.value ELSE '{}' END,'$.file_id') AS TEXT)
                   IN (SELECT file_id FROM logs)
+              AND (? IS NULL OR CAST(json_extract(CASE WHEN json_valid(c.payload_json)
+                  THEN c.payload_json ELSE '{}' END,'$.source_dir_id') AS TEXT)=
+                  (SELECT source_dir_id FROM logs WHERE id=?))
             GROUP BY 1
         )
         SELECT l.id AS log_id,c.token,c.status,c.expires_at,
@@ -166,7 +172,8 @@ def _log_confirmation_owners(
                 AND l.id<=json_extract(c.payload_json,'$._organize_log_upper_bound') AND l.updated_at<=c.created_at)
                OR (json_type(c.payload_json,'$._organize_log_upper_bound') IS NULL AND l.updated_at<c.created_at))
           ELSE 0 END
-        """, (json.dumps(log_ids), minimum_confirmation_id, f"$.{MANUAL_SEASON_CORRECTION_KEY}"),
+        """, (json.dumps(log_ids), minimum_confirmation_id, correction_log_id, correction_log_id,
+              f"$.{MANUAL_SEASON_CORRECTION_KEY}"),
     )
     return {row["log_id"]: row for row in rows}
 
@@ -198,7 +205,56 @@ def correction_log_confirmation(
             if expected is None:
                 return None
             minimum_id = expected["id"]
-        return _log_confirmation_owners(connection, [log_id], minimum_confirmation_id=minimum_id).get(log_id)
+        return _log_confirmation_owners(
+            connection, [log_id], minimum_confirmation_id=minimum_id, correction_log_id=log_id,
+        ).get(log_id)
+
+
+def previous_correction_confirmation(conn: sqlite3.Connection, log_id: int, operation_token: str) -> str:
+    """只认领同一日志前次纠正实际冻结的待确认单，普通日志无需反查确认历史。"""
+    if not operation_token:
+        return ""
+    row = conn.execute(
+        "SELECT c.token FROM organize_operation_steps s JOIN organize_confirmations c "
+        "ON c.token=CASE WHEN json_valid(s.state_before_json) "
+        "THEN json_extract(s.state_before_json,'$.correction_confirmation_id') END "
+        "WHERE s.log_id=? AND s.operation_token=? AND s.step_index=1 AND s.action='move_rename' "
+        "AND c.status='pending' AND c.expires_at>? "
+        "AND NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
+        "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id)",
+        (log_id, operation_token, db.now()),
+    ).fetchone()
+    return str(row["token"]) if row else ""
+
+
+def staging_correction_confirmation(conn: sqlite3.Connection, log_id: int, request: dict) -> str:
+    """找回真实隔离任务中的旧票；只用整理任务索引及其精确来源。"""
+    from app.repositories.download_staging import _RELOCATED_CONFIRMATION_SQL, requests_for_download_confirmation
+
+    task_id = str(request["organize_task_id"] or "")
+    if not task_id:
+        return ""
+    candidates = []
+    for row in conn.execute(
+        "SELECT c.token,c.payload_json FROM organize_confirmations c JOIN organize_log l ON l.id=? "
+        "WHERE c.organize_task_id=? AND c.status IN ('pending','failed','expired','cancelled') "
+        f"AND NOT {_RELOCATED_CONFIRMATION_SQL} "
+        "AND NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
+        "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id) "
+        "AND CASE WHEN json_valid(c.payload_json) THEN "
+        "CAST(json_extract(c.payload_json,'$.source_dir_id') AS TEXT)=l.source_dir_id "
+        "AND EXISTS (SELECT 1 FROM json_each(c.payload_json,'$.files') f "
+        "WHERE json_extract(CASE WHEN f.type='object' THEN f.value END,'$.file_id')=l.file_id) ELSE 0 END",
+        (log_id, task_id),
+    ):
+        payload = json.loads(row["payload_json"])
+        try:
+            owners = requests_for_download_confirmation(payload, strict=True, conn=conn)
+        except ValueError:
+            continue
+        if owners and owners[0]["id"] == request["id"] and owners[0]["organize_task_id"] == task_id:
+            candidates.append(str(row["token"]))
+    return candidates[0] if len(candidates) == 1 else ""
 
 
 def _matches_pending_member(item: sqlite3.Row, snapshot: dict) -> bool:
@@ -1095,6 +1151,147 @@ def update_organize_confirmation(token: str, **fields) -> None:
         )
 
 
+def stage_cloud_archive_settlement(token: str, stats: dict) -> None:
+    """保存在同一确认下已结束的归档结果，供终态和下游入队失败后恢复。"""
+    with db.get_conn() as conn:
+        cursor = conn.execute(
+            "UPDATE organize_confirmations SET result_json=?,updated_at=? WHERE token=? AND status='running'",
+            (json.dumps({**stats, ARCHIVE_SETTLEMENT_KEY: True}, ensure_ascii=False, default=str), db.now(), token),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("原确认已变化，归档回执待核验")
+
+
+def next_cloud_archive_settlement(after_id: int = 0, *, token: str = "") -> sqlite3.Row | None:
+    with db.get_conn() as conn:
+        return conn.execute(
+            """
+            SELECT c.* FROM organize_confirmations c
+             WHERE (?='' OR c.token=?) AND (
+                (c.status IN ('running','completed') AND CASE WHEN json_valid(c.result_json) THEN
+                 json_extract(c.result_json,'$._archive_settlement_pending') END=1)
+                OR (c.status IN ('running','failed') AND
+                    NULLIF(CASE WHEN json_valid(c.payload_json)
+                           THEN json_array_length(c.payload_json,'$.files') END,0)=(
+                    SELECT COUNT(*) FROM organize_log l
+                    WHERE l.operation_token='recognition-confirm:' || c.token
+                      AND l.source='guangya' AND l.status='success'
+                ) AND (c.status='running' OR NOT EXISTS (
+                    SELECT 1 FROM organize_confirmations newer
+                    WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id
+                )))
+             )
+             ORDER BY (c.id<=?),c.id LIMIT 1
+            """,
+            (token, token, after_id),
+        ).fetchone()
+
+
+def cloud_archive_settlement_result(row: sqlite3.Row, *, conn: sqlite3.Connection | None = None) -> dict | None:
+    """终态写入前断电时，只从覆盖整张确认的原归档流水重建可提交回执。"""
+    try:
+        result = json.loads(row["result_json"] or "{}")
+        payload = json.loads(row["payload_json"] or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("kind", "guangya") != "guangya":
+        return None
+    if isinstance(result, dict) and result.get(ARCHIVE_SETTLEMENT_KEY) is True:
+        return result
+    if row["status"] not in {"running", "failed"}:
+        return None
+    files, candidates, rules = (payload.get(key) for key in ("files", "candidates", "rules"))
+    selected = row["selected_index"]
+    if (
+        not isinstance(files, list) or not files or not isinstance(candidates, list)
+        or type(selected) is not int or not 0 <= selected < len(candidates)
+        or not isinstance(candidates[selected], dict) or not isinstance(rules, dict)
+        or not (target_id := rules.get("target_dir_id"))
+    ):
+        return None
+    candidate = candidates[selected]
+    provider = candidate.get("provider") or "tmdb"
+    external_id = str(candidate.get("tmdb_id" if provider == "tmdb" else "external_id") or "")
+    if not external_id:
+        return None
+    inputs = {str(item.get("file_id") or ""): item for item in files if isinstance(item, dict)}
+    if "" in inputs or len(inputs) != len(files):
+        return None
+    companion_entries = payload.get("companions") or []
+    if not isinstance(companion_entries, list):
+        return None
+    companions = {str(item.get("file_id") or ""): item for item in companion_entries if isinstance(item, dict)}
+    operation_token = "recognition-confirm:" + row["token"]
+    with (nullcontext(conn) if conn is not None else db.get_conn()) as connection:
+        logs = connection.execute(
+            """
+            SELECT original.* FROM organize_log original
+            WHERE original.operation_token=?
+              AND NOT EXISTS (
+                  SELECT 1 FROM organize_log newer
+                  WHERE newer.file_id=original.file_id AND newer.source='guangya'
+                    AND newer.id>original.id
+                    AND newer.status IN ('success','deleted','returned','reverted','interrupted','partial_failed',
+                                         'reorganizing','returning','reverting','deleting')
+              )
+            ORDER BY original.id
+            """,
+            (operation_token,),
+        ).fetchall()
+        if len(logs) != len(inputs) or {log["file_id"] for log in logs} != inputs.keys():
+            return None
+        members = connection.execute(
+            "SELECT item.* FROM organize_log_items item JOIN organize_log log"
+            " ON log.id=item.log_id WHERE log.operation_token=? ORDER BY item.id",
+            (operation_token,),
+        ).fetchall()
+    by_log: dict[int, list[sqlite3.Row]] = {}
+    for item in members:
+        by_log.setdefault(item["log_id"], []).append(item)
+    changes = []
+    metadata_moved = subtitle_moved = 0
+    for log in logs:
+        items = by_log.get(log["id"], [])
+        rel_dir, _, name = str(log["new_path"] or "").rpartition("/")
+        video = [item for item in items if item["role"] == "video"]
+        log_id = log["tmdb_id"] if provider == "tmdb" else log["external_id"]
+        if (
+            log["source"] != "guangya" or log["operation_type"] != "organize" or log["status"] != "success"
+            or log["legacy_incomplete"] or str(log_id) != external_id
+            or (log["provider"] or "tmdb") != provider or log["media_type"] != candidate.get("media_type")
+            or len(video) != 1 or video[0]["file_id"] != log["file_id"] or not name
+            or name != video[0]["current_name"] or log["current_parent_id"] != video[0]["current_parent_id"]
+        ):
+            return None
+        for item in items:
+            is_video = item["role"] == "video"
+            original = (inputs if is_video else companions).get(item["file_id"])
+            if (
+                original is None or item["status"] != "success"
+                or (item["original_parent_id"], item["original_name"], item["size"], item["etag"]) != (
+                    str(original.get("parent_id") or ""), str(original.get("name") or ""),
+                    original.get("size") or 0, str(original.get("etag") or ""),
+                )
+                or not item["current_name"] or item["current_parent_id"] != log["current_parent_id"]
+            ):
+                return None
+            changes.append({
+                "source_id": target_id, "rel_dir": rel_dir, "action": "upsert",
+                "kind": "video" if is_video else "metadata", "file_id": item["file_id"],
+                "name": item["current_name"], "parent_id": item["current_parent_id"],
+                "etag": item["etag"], "size": item["size"],
+            })
+            metadata_moved += not is_video
+            subtitle_moved += item["role"] == "subtitle"
+    return {
+        ARCHIVE_SETTLEMENT_KEY: True, "total": len(inputs), "moved": len(inputs),
+        "failed": 0, "skipped": 0, "need_confirm": 0, "metadata_moved": metadata_moved,
+        "subtitle_moved": subtitle_moved, "strm_changes": changes,
+        # 日志能证明归档，不能补授予原下载目录的清理权限。
+        "download_staging_identity": {},
+    }
+
+
 def complete_organize_confirmation_with_delivery(
     token: str,
     *,
@@ -1103,6 +1300,7 @@ def complete_organize_confirmation_with_delivery(
     chat_id: str,
     message_id: int | None,
     enqueue_delivery: bool = True,
+    recover_failed: bool = False,
 ) -> None:
     """原子保存成功终态、下载收尾意图与可选回执。"""
     timestamp = db.now()
@@ -1111,8 +1309,8 @@ def complete_organize_confirmation_with_delivery(
         cursor = conn.execute(
             "UPDATE organize_confirmations SET status='completed',result_json=?,error='',"
             "completed_at=?,rollup_applied=0,updated_at=? "
-            "WHERE token=? AND status='running'",
-            ((result_json or "{}"), timestamp, timestamp, (token or "")),
+            "WHERE token=? AND status=?",
+            ((result_json or "{}"), timestamp, timestamp, (token or ""), "failed" if recover_failed else "running"),
         )
         if cursor.rowcount != 1:
             raise ValueError("确认操作不存在或已失效")
@@ -1320,16 +1518,331 @@ def complete_reorganized_confirmation_conn(
     )
 
 
-def fail_interrupted_running_confirmations_conn(conn: sqlite3.Connection, *, timestamp: str) -> None:
-    """启动恢复：上次进程执行中的确认一律标记失败，等待重新整理。"""
+def fail_interrupted_running_confirmations_conn(
+    conn: sqlite3.Connection, *, timestamp: str, tokens: list[str],
+) -> None:
+    """只收束缺少归档证据的中断确认。"""
     conn.execute(
         "UPDATE organize_confirmations SET status='failed',"
         "error=CASE WHEN COALESCE(error,'')='' "
         "THEN '上次进程在 Telegram 确认整理执行期间中断，请重新执行整理' "
         "ELSE error END,completed_at=COALESCE(completed_at,?),"
-        "rollup_applied=0,updated_at=? WHERE status='running'",
-        (timestamp, timestamp),
+        "rollup_applied=0,updated_at=? WHERE status='running' AND token IN (SELECT value FROM json_each(?))",
+        (timestamp, timestamp, json.dumps(tokens)),
     )
+
+
+def _summarize_reorganized_receipts(receipts: list[dict], *, missing: bool = False) -> dict:
+    strm = list(dict.fromkeys(item["strm"] for item in receipts if item["strm"]))
+    if missing:
+        strm.append("回执缺失")
+    elif "完成" in strm and set(strm) <= {"完成", "未启用", "已跳过", "无变更", "退役清理完成"}:
+        strm = ["完成"]
+    refresh = list(dict.fromkeys(
+        label for item in receipts for label in item["media_refresh"].split(" / ") if label
+    ))
+    if missing:
+        refresh.append("部分成员状态未知" if receipts else "状态未知")
+    return {
+        "strm": "；".join(strm), "media_refresh": " / ".join(refresh),
+        "partial": missing or any(item["partial"] for item in receipts),
+        "error": "；".join(dict.fromkeys(item["error"] for item in receipts if item["error"]))[:500],
+    }
+
+
+def project_reorganized_downstream(result: dict, entries: dict) -> None:
+    """只汇总本组实际采用的日志操作，未关联的归档成员保持缺证据。"""
+    operations = result["_correction_operations"]
+    matched = {
+        key: entries[key] for key, operation in operations.items()
+        if operation and key in entries and entries[key]["operation_token"] == operation
+    }
+    result["_correction_receipts"] = matched
+    result["_downstream_run_id"] = max((entry["run_id"] or 0 for entry in matched.values()), default=0)
+    result["_downstream"] = _summarize_reorganized_receipts(
+        [entry["downstream"] for entry in matched.values()], missing=len(matched) < len(operations),
+    )
+
+
+def correction_strm_change_key(change: dict) -> str:
+    """STRM 队列在同一来源内合并的是同种类、同文件 ID 的变化。"""
+    return json.dumps([str(change.get("kind") or "video").lower(), change["file_id"]], ensure_ascii=False)
+
+
+def correction_strm_receipt_scopes(
+    changes: Iterable[dict], *, source_ids: set[str] | None = None,
+) -> list[dict]:
+    """只交接传入范围的变化，纠正的其余来源和文件各自结算。"""
+    scopes: dict[tuple[str, int, str], dict] = {}
+    for change in changes:
+        marker = change.get(CORRECTION_STRM_KEY)
+        source_id = change.get("source_id")
+        if not isinstance(marker, dict) or not isinstance(source_id, str) or not source_id or not change.get("file_id"):
+            continue
+        if source_ids is not None and source_id not in source_ids:
+            continue
+        confirmation_id, log_id, token = (marker.get(key) for key in ("confirmation_id", "log_id", "operation_token"))
+        if not isinstance(confirmation_id, str) or type(log_id) is not int or not isinstance(token, str):
+            continue
+        scope = scopes.setdefault((confirmation_id, log_id, token), {
+            "confirmation_id": confirmation_id, "log_id": log_id, "operation_token": token,
+            "strm_targets": {}, "expected_change_count": marker.get("change_count"),
+        })
+        if scope["expected_change_count"] != marker.get("change_count"):
+            scope["expected_change_count"] = None
+        members = scope["strm_targets"].setdefault(source_id, [])
+        member = correction_strm_change_key(change)
+        if member not in members:
+            members.append(member)
+    return list(scopes.values())
+
+
+def _project_reorganized_strm_work(entry: dict) -> None:
+    receipts: list[dict] = []
+    run_id = 0
+    for source in entry["strm_work"].values():
+        for work in source["changes"].values():
+            run_id = max(run_id, work["run_id"] or 0)
+        if retirement := source.get("retirement"):
+            receipts.append({"strm": {
+                "pending": "来源退役，等待完整校准",
+                "cleaned": "退役清理完成",
+                "calibrated": "完成",
+                "skipped": "已跳过",
+            }[retirement], "media_refresh": "", "partial": False, "error": ""})
+        else:
+            receipts.extend(work["downstream"] for work in source["changes"].values())
+    entry["run_id"] = run_id or None
+    entry["downstream"] = _summarize_reorganized_receipts(receipts)
+
+
+def _freeze_reorganized_strm_work(entry: dict, targets: dict[str, list[str]]) -> None:
+    entry["strm_work"] = {
+        source_id: {"changes": {member: {
+            "run_id": entry["run_id"], "downstream": entry["downstream"],
+            "refresh_projection": bool(entry.get("refresh_projection")),
+        } for member in members}}
+        for source_id, members in targets.items()
+    }
+
+
+def _recover_legacy_reorganized_strm_work(
+    conn: sqlite3.Connection, entry: dict, scope: dict,
+) -> bool:
+    """历史总数仅在原队列仍有对应成员证据时可恢复为逐项工作。"""
+    from app.repositories.strm import _load_changes
+
+    expected = scope.get("expected_change_count")
+    if type(expected) is not int or expected < 1:
+        return False
+    targets = {source: list(members) for source, members in scope["strm_targets"].items()}
+    if sum(map(len, targets.values())) < expected:
+        token = json.dumps(scope["operation_token"], ensure_ascii=False)
+        rows = conn.execute(
+            "SELECT pending_changes_json,inflight_changes_json FROM strm_change_queue "
+            "WHERE provider='guangya' AND state IN ('queued','running','dirty','failed') "
+            "AND (instr(pending_changes_json,?) OR instr(inflight_changes_json,?))",
+            (token, token),
+        )
+        for candidate in correction_strm_receipt_scopes(change for row in rows for value in row for change in _load_changes(value)):
+            if all(candidate[key] == scope[key] for key in ("confirmation_id", "log_id", "operation_token", "expected_change_count")):
+                for source, members in candidate["strm_targets"].items():
+                    targets[source] = list(dict.fromkeys([*targets.get(source, ()), *members]))
+    if sum(map(len, targets.values())) != expected:
+        return False
+    _freeze_reorganized_strm_work(entry, targets)
+    return True
+
+
+def _save_reorganized_downstream(conn: sqlite3.Connection, row: sqlite3.Row, result: dict, *, notify: bool) -> None:
+    completed = row["status"] == "completed"
+    if completed:
+        project_reorganized_downstream(result, result["_correction_receipts"])
+    timestamp = db.now()
+    conn.execute("UPDATE organize_confirmations SET result_json=?,updated_at=? WHERE id=?",
+                 (json.dumps(result, ensure_ascii=False), timestamp, row["id"]))
+    if completed and notify and row["chat_id"]:
+        from app.modules.organize_confirmations import enqueue_reorganized_confirmation_delivery
+
+        current = conn.execute("SELECT * FROM organize_confirmations WHERE id=?", (row["id"],)).fetchone()
+        enqueue_reorganized_confirmation_delivery(conn, current, timestamp=timestamp)
+
+
+def register_reorganized_downstream(
+    confirmation_id: str, log_id: int, operation_token: str, downstream: dict, *, notify: bool,
+    strm_changes: list[dict] | None = None,
+) -> bool:
+    """以本次纠正冻结的确认身份建立回执槽；最终文件归属仍由原收口事务验证。"""
+    from app.repositories.download_staging_reconcile import _object
+
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT c.* FROM organize_confirmations c JOIN organize_log l ON l.id=? "
+            "JOIN organize_operation_steps s ON s.log_id=l.id AND s.operation_token=l.operation_token "
+            "AND s.step_index=1 AND s.action='move_rename' AND s.status='success' "
+            "WHERE c.token=? AND l.operation_token=? AND l.status='success' AND l.operation_type='reorganize' "
+            "AND c.token=CASE WHEN json_valid(s.state_before_json) "
+            "THEN json_extract(s.state_before_json,'$.correction_confirmation_id') END "
+            "AND NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
+            "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id)",
+            (log_id, confirmation_id, operation_token),
+        ).fetchone()
+        if row is None:
+            return False
+        result = _object(row["result_json"])
+        key = str(log_id)
+        if row["status"] in {"running", "queued"} or (
+            row["status"] == "completed" and result.get("_correction_operations", {}).get(key) != operation_token
+        ):
+            return False
+        entries = result.setdefault("_correction_receipts", {})
+        if entries.get(key, {}).get("operation_token") != operation_token:
+            entry = {"operation_token": operation_token, "run_id": None,
+                     "notify": notify, "downstream": downstream}
+            if strm_changes:
+                targets: dict[str, list[str]] = {}
+                for change in strm_changes:
+                    targets.setdefault(change["source_id"], []).append(correction_strm_change_key(change))
+                _freeze_reorganized_strm_work(entry, targets)
+            entries[key] = entry
+            _save_reorganized_downstream(conn, row, result, notify=notify)
+        return True
+
+
+def _advance_reorganized_receipt(entry: dict, downstream: dict, run_id: int | None, refresh_projection: bool) -> bool:
+    previous_run = entry["run_id"]
+    if (previous_run is not None and (run_id is None or run_id < previous_run)
+            or (run_id == previous_run and entry.get("refresh_projection") and not refresh_projection)):
+        return False
+    if (previous_run, entry["downstream"], bool(entry.get("refresh_projection"))) == (run_id, downstream, refresh_projection):
+        return False
+    entry.update(run_id=run_id, downstream=downstream, refresh_projection=refresh_projection)
+    return True
+
+
+def _current_correction_receipt(conn: sqlite3.Connection, confirmation_id: str, log_id: int,
+                                operation_token: str) -> tuple[sqlite3.Row, dict, dict] | None:
+    from app.repositories.download_staging_reconcile import _object
+
+    row = conn.execute(
+        "SELECT c.* FROM organize_confirmations c JOIN organize_log l "
+        "ON l.id=? AND l.operation_token=? AND l.status='success' AND l.operation_type='reorganize' "
+        "WHERE c.token=? AND NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
+        "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id) "
+        "AND NOT EXISTS (SELECT 1 FROM organize_log newer "
+        "WHERE newer.source=l.source AND newer.file_id=l.file_id AND newer.id>l.id)",
+        (log_id, operation_token, confirmation_id),
+    ).fetchone()
+    if row is not None:
+        result = _object(row["result_json"])
+        entry = result.get("_correction_receipts", {}).get(str(log_id))
+        if entry and entry["operation_token"] == operation_token:
+            return row, result, entry
+    return None
+
+
+def update_reorganized_downstream(
+    confirmation_id: str, log_id: int, operation_token: str, downstream: dict,
+    *, run_id: int | None = None, refresh_projection: bool = False,
+    strm_targets: dict[str, list[str]] | None = None, expected_change_count: int | None = None,
+) -> None:
+    """同一纠正中逐次推进，旧纠正与旧运行的迟到回执均失效。"""
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _current_correction_receipt(conn, confirmation_id, log_id, operation_token)
+        if current is None:
+            return
+        row, result, entry = current
+        restored = False
+        if strm_targets is not None and not entry.get("strm_work"):
+            restored = _recover_legacy_reorganized_strm_work(conn, entry, {
+                "confirmation_id": confirmation_id, "log_id": log_id, "operation_token": operation_token,
+                "strm_targets": strm_targets, "expected_change_count": expected_change_count,
+            })
+        if work := entry.get("strm_work"):
+            changed = restored
+            for source_id, source in work.items():
+                if source.get("retirement"):
+                    continue
+                selected = strm_targets.get(source_id, ()) if strm_targets is not None else source["changes"]
+                for change_id in selected:
+                    if member := source["changes"].get(change_id):
+                        changed |= _advance_reorganized_receipt(member, downstream, run_id, refresh_projection)
+            if changed:
+                _project_reorganized_strm_work(entry)
+        else:
+            # 旧载荷只有总数。完整作用域仍可结算，缺失成员按证据不足保存。
+            if strm_targets is not None and expected_change_count != sum(map(len, strm_targets.values())):
+                if entry["run_id"] is not None:
+                    return
+                downstream = {"strm": "回执缺失", "media_refresh": "状态未知", "partial": True,
+                              "error": "旧纠正缺少完整的 STRM 变化归属，请查看运行记录"}
+                run_id = None
+            changed = _advance_reorganized_receipt(entry, downstream, run_id, refresh_projection)
+        if changed:
+            _save_reorganized_downstream(conn, row, result, notify=entry["notify"])
+
+
+def mark_reorganized_strm_retirements(
+    conn: sqlite3.Connection, scopes: Iterable[dict], pending_sources: set[str],
+) -> None:
+    """只撤销退役队列里带原操作凭据的变化，已结算的历史不参加。"""
+    for scope in scopes:
+        current = _current_correction_receipt(conn, scope["confirmation_id"], scope["log_id"], scope["operation_token"])
+        if current is None:
+            continue
+        row, result, entry = current
+        changed = not entry.get("strm_work") and _recover_legacy_reorganized_strm_work(conn, entry, scope)
+        for source_id, members in scope["strm_targets"].items():
+            source = entry.get("strm_work", {}).get(source_id)
+            if not source or source.get("retirement") or not any(member in source["changes"] for member in members):
+                continue
+            source["retirement"] = "pending" if source_id in pending_sources else "skipped"
+            changed = True
+        if changed:
+            _project_reorganized_strm_work(entry)
+            _save_reorganized_downstream(conn, row, result, notify=entry["notify"])
+
+
+def complete_reorganized_strm_retirements(
+    conn: sqlite3.Connection, source_ids: Iterable[str], *, reactivated: bool = False,
+) -> None:
+    """沿当前纠正令牌推进退役来源，和来源队列或清理记录在同一事务提交。"""
+    from app.repositories.download_staging_reconcile import _object
+
+    rows = conn.execute(
+        "SELECT c.*, receipt.key AS correction_log_id, work.key AS strm_source_id "
+        "FROM organize_confirmations c "
+        "JOIN json_each(CASE WHEN json_valid(c.result_json) THEN c.result_json ELSE '{}' END, "
+        "'$._correction_receipts') AS receipt "
+        "JOIN json_each(CASE WHEN receipt.type='object' THEN receipt.value ELSE '{}' END, '$.strm_work') AS work "
+        "ON work.key IN (SELECT value FROM json_each(?)) "
+        "JOIN organize_log l ON l.id=CAST(receipt.key AS INTEGER) "
+        "AND l.operation_token=json_extract(CASE WHEN receipt.type='object' THEN receipt.value ELSE '{}' END, '$.operation_token') "
+        "AND l.operation_type='reorganize' AND l.status='success' "
+        "WHERE c.status NOT IN ('running','queued') "
+        "AND instr(c.result_json, '\"retirement\"')>0 "
+        "AND json_extract(CASE WHEN work.type='object' THEN work.value ELSE '{}' END, '$.retirement')='pending' "
+        "AND NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
+        "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id) "
+        "AND NOT EXISTS (SELECT 1 FROM organize_log newer "
+        "WHERE newer.source=l.source AND newer.file_id=l.file_id AND newer.id>l.id)",
+        (json.dumps(list(source_ids)),),
+    ).fetchall()
+    updates: dict[int, tuple[sqlite3.Row, dict]] = {}
+    notified: set[int] = set()
+    for row in rows:
+        if row["id"] not in updates:
+            updates[row["id"]] = (row, _object(row["result_json"]))
+        entry = updates[row["id"]][1]["_correction_receipts"][row["correction_log_id"]]
+        source = entry["strm_work"][row["strm_source_id"]]
+        source["retirement"] = "calibrated" if reactivated else "cleaned"
+        _project_reorganized_strm_work(entry)
+        if entry["notify"]:
+            notified.add(row["id"])
+    for row, result in updates.values():
+        _save_reorganized_downstream(conn, row, result, notify=row["id"] in notified)
 
 
 def set_confirmation_downstream(
@@ -1360,8 +1873,8 @@ def set_confirmation_strm_handoff(
 ) -> None:
     """只补交接字段，不覆盖已异步到达的 STRM/刷新终态或整理执行事实。"""
     result = (
-        "json_insert(json_set(CASE WHEN json_valid(result_json) THEN result_json ELSE '{}' END,"
-        "'$.strm',json(?)),'$._downstream',json(?))"
+        "json_remove(json_insert(json_set(CASE WHEN json_valid(result_json) THEN result_json ELSE '{}' END,"
+        "'$.strm',json(?)),'$._downstream',json(?)),'$._archive_settlement_pending')"
     )
     values: list = [json.dumps(handoff, ensure_ascii=False), json.dumps(downstream, ensure_ascii=False)]
     if warnings is not None:

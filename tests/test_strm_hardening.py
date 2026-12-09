@@ -989,6 +989,243 @@ class StrmHardeningTests(IsolatedDatabaseTestCase):
             self.assertRegex(path1.name, r"~[0-9a-f]{12}\.strm$")
             self.assertFalse(list(path1.parent.glob("*.part")))
 
+    def test_long_video_and_companions_share_the_actual_strm_basename(self):
+        source = "long-episode-sidecars"
+        stem = "山河入梦" * 20 + ".S01E02CutX"
+        sidecars = {"same": ".srt", "forced": ".zho.forced.srt", "episode": ".nfo"}
+        payload = b"metadata bytes"
+        self.assertEqual(len((stem + ".mkv").encode()), 255)
+        client = _TreeClient({source: [
+            GuangYaFile("video", stem + ".mkv", False, 150, "v1", source),
+            *[GuangYaFile(file_id, stem + suffix, False, len(payload), file_id, source)
+              for file_id, suffix in sidecars.items()],
+        ]})
+        with tempfile.TemporaryDirectory() as root, patch(
+            "app.modules.strm.requests.get", side_effect=lambda *_args, **_kwargs: _Response(payload),
+        ):
+            result = sync_strm(source, "https://media.invalid", root, client=cast(GuangYaClient, client),
+                               skip_threshold_mb=0, metadata_exts={"srt", "nfo"})
+            self.assertEqual((result["generated"], result["metadata_queued"], result["failed"]), (1, 3, 0))
+            self.assertEqual(_drain_metadata_jobs(client, root, {"srt", "nfo"}), 3)
+            video = Path(strm_repo.list_strm_index(f"guangya:{source}")[0]["strm_path"])
+            indexed = {row["file_id"]: Path(row["strm_path"])
+                       for row in strm_repo.list_strm_index(f"guangya-meta:{source}")}
+            self.assertEqual(indexed, {file_id: video.with_name(video.stem + suffix)
+                                       for file_id, suffix in sidecars.items()})
+            self.assertTrue(all(path.read_bytes() == payload for path in indexed.values()))
+
+    def test_migrates_long_legacy_layout_with_full_scan_or_sidecar_only_incremental(self):
+        for stem_bytes, mode in ((208, "full"), (250, "incremental"), (225, "deep"),
+                                 (251, "resume"), (250, "old_conflict"), (250, "new_conflict")):
+            with self.subTest(stem_bytes=stem_bytes, mode=mode), isolated_test_database(), tempfile.TemporaryDirectory() as root:
+                source = "legacy-long"
+                base_url = "https://media.invalid"
+                suffix = ".S01E02"
+                left = stem_bytes - len(suffix)
+                stem = "山" * (left // 3) + "x" * (left % 3) + suffix
+                self.assertEqual(len(stem.encode()), stem_bytes)
+                parts = [f"{index:02d}" + "d" * 253 for index in range(11)] if mode == "deep" else []
+                old_folder = Path(root, STRM_SUBDIR, *parts)
+                old_folder.mkdir(parents=True)
+                rel_dir = "/".join(parts)
+                parent = source
+                tree = {}
+                for index, part in enumerate(parts):
+                    child = f"folder-{index}"
+                    tree[parent] = [GuangYaFile(child, part, True, parent_id=parent)]
+                    parent = child
+                subtitle_bytes = b"1\n00:00:00,000 --> 00:00:01,000\nHello\n"
+                nfo_bytes = b"<episodedetails><title>Sample</title></episodedetails>"
+                video = GuangYaFile("v", stem + ".mkv", False, 150, "v1", parent)
+                subtitle = GuangYaFile("srt", stem + ".zho.forced.srt", False, len(subtitle_bytes), "s1", parent)
+                nfo = GuangYaFile("nfo", stem + ".nfo", False, len(nfo_bytes), "n1", parent)
+                tree[parent] = [video, nfo, subtitle]
+                cloud = _TreeClient(tree)
+                old_video = old_folder / safe_path_component(stem, extra_suffix=".strm")
+                old_nfo = old_folder / safe_path_component(nfo.name)
+                old_video.write_text(strm_module.build_play_url(base_url, video.file_id, video.etag, video.size, video.name))
+                old_nfo.write_bytes(nfo_bytes)
+                manual = old_folder / "user-edited.srt"
+                manual.write_bytes(b"keep my custom subtitle")
+                new_video = strm_module._strm_target(video, rel_dir, root)
+                self.assertNotEqual(old_video, new_video)
+                if mode == "deep":
+                    self.assertNotEqual(old_video.parent, new_video.parent)
+                for namespace, file, legacy in ((f"guangya:{source}", video, old_video),
+                                                (f"guangya-meta:{source}", nfo, old_nfo)):
+                    # 覆盖历史索引缺指纹，由已验证的播放地址和完整伴随文件回读补齐。
+                    strm_repo.upsert_strm_index(namespace, file.file_id, file.etag, file.size, file.name, str(legacy))
+
+                def incremental():
+                    return strm_module.sync_strm_incremental(
+                        source, [{"source_id": source, "kind": "metadata", "action": "upsert",
+                                  "file_id": subtitle.file_id, "parent_id": parent, "name": subtitle.name,
+                                  "etag": subtitle.etag, "size": subtitle.size, "rel_dir": rel_dir}],
+                        base_url, root, client=cast(GuangYaClient, cloud), skip_threshold_mb=0,
+                        metadata_exts={"srt", "nfo"},
+                    )
+
+                with patch("app.modules.strm.requests.get", side_effect=lambda url, **_: _Response(
+                    subtitle_bytes if url.endswith("/srt") else nfo_bytes,
+                )) as get_content:
+                    if mode in {"old_conflict", "new_conflict"}:
+                        conflict = old_video if mode == "old_conflict" else new_video
+                        conflict.parent.mkdir(parents=True, exist_ok=True)
+                        conflict.write_bytes(b"manually replaced pointer")
+                        result = incremental()
+                        self.assertTrue(result["fallback_required"], result)
+                        self.assertEqual((result["generated"], result["metadata_queued"]), (0, 0))
+                        self.assertEqual(conflict.read_bytes(), b"manually replaced pointer")
+                        self.assertTrue(old_video.is_file() and old_nfo.is_file())
+                        self.assertEqual(strm_repo.list_strm_index(f"guangya:{source}")[0]["strm_path"], str(old_video))
+                        get_content.assert_not_called()
+                        continue
+                    if mode == "resume":
+                        with patch.object(strm_repo, "enqueue_strm_metadata_jobs", side_effect=OSError("queue temporarily unavailable")):
+                            interrupted = incremental()
+                        self.assertTrue(interrupted["fallback_required"] and new_video.is_file() and old_nfo.is_file())
+                    if mode == "full":
+                        result = sync_strm(source, base_url, root, client=cast(GuangYaClient, cloud),
+                                           skip_threshold_mb=0, metadata_exts={"srt", "nfo"})
+                    else:
+                        result = incremental()
+                    self.assertFalse(result.get("fallback_required"), result)
+                    self.assertEqual((result["generated"], result["metadata_queued"]), (int(mode != "resume"), 2))
+                    self.assertEqual(_drain_metadata_jobs(cloud, root, {"srt", "nfo"}), 2)
+                    self.assertEqual(incremental()["metadata_skipped"], 1)
+                self.assertEqual(new_video.with_name(new_video.stem + ".zho.forced.srt").read_bytes(), subtitle_bytes)
+                self.assertEqual(new_video.with_suffix(".nfo").read_bytes(), nfo_bytes)
+                self.assertEqual(manual.read_bytes(), b"keep my custom subtitle")
+                self.assertFalse(old_video.exists() or old_nfo.exists())
+                for namespace, expected_paths in (
+                    (f"guangya:{source}", {new_video}),
+                    (f"guangya-meta:{source}", {new_video.with_suffix(".nfo"), new_video.with_name(new_video.stem + ".zho.forced.srt")}),
+                ):
+                    self.assertEqual({Path(row["strm_path"]) for row in strm_repo.list_strm_index(namespace)}, expected_paths)
+                    self.assertEqual(strm_repo.list_strm_path_cleanup(namespace), [])
+
+    def test_incremental_remove_promotes_same_path_video_from_old_directory(self):
+        primary = GuangYaFile("primary", "Movie.mkv", False, 900, "primary-etag", "season")
+        alternate = GuangYaFile("alternate", "Movie.mp4", False, 600, "alternate-etag", "season")
+        tree = {"source": [GuangYaFile("season", "Season 1", True, parent_id="source")],
+                "season": [primary, alternate]}
+        client = cast(GuangYaClient, _TreeClient(tree))
+        base_url = "https://play.invalid"
+        with isolated_test_database(), tempfile.TemporaryDirectory() as root:
+            sync_strm("source", base_url, root, client=client, video_exts={"mkv", "mp4"})
+            path = Path(root, STRM_SUBDIR, "Season 1", "Movie.strm")
+            self.assertIn("/playgy/primary/", path.read_text())
+            tree["season"] = [alternate]
+            result = strm_module.sync_strm_incremental("source", [
+                {"source_id": "source", "kind": "video", "action": "remove", "file_id": primary.file_id,
+                 "parent_id": "unrelated", "rel_dir": "Season 1", "name": primary.name},
+            ], base_url, root, client=client, video_exts={"mkv", "mp4"})
+
+            self.assertFalse(result["fallback_required"], result)
+            self.assertEqual((result["generated"], result["cleaned"]), (1, 0))
+            self.assertIn("/playgy/alternate/", path.read_text())
+            rows = strm_repo.list_strm_index("guangya:source")
+            self.assertEqual([(row["file_id"], row["strm_path"]) for row in rows],
+                             [("alternate", str(path))])
+
+    def test_incremental_nfo_replacement_preserves_old_owner_until_worker_commits(self):
+        previous, replacement = b"<movie><title>Old</title></movie>", b"<movie><title>New</title></movie>"
+        old = GuangYaFile("old", "Movie.nfo", False, len(previous), "old-etag", "source")
+        new = GuangYaFile("new", "Movie.nfo", False, len(replacement), "new-etag", "source")
+        tree = {"source": [old]}
+        cloud = _TreeClient(tree)
+        client = cast(GuangYaClient, cloud)
+        base_url = "https://play.invalid"
+        metadata_exts = {"nfo"}
+        for separate_batches in (False, True):
+            with self.subTest(separate_batches=separate_batches), isolated_test_database(), tempfile.TemporaryDirectory() as root:
+                tree["source"] = [old]
+                sync_strm("source", base_url, root, client=client, metadata_exts=metadata_exts)
+                with patch("app.modules.strm.requests.get", return_value=_Response(previous)):
+                    self.assertEqual(_drain_metadata_jobs(cloud, root, metadata_exts), 1)
+                tree["source"] = [new]
+                add = {"source_id": "source", "kind": "metadata", "action": "upsert", **vars(new)}
+                remove = {"source_id": "source", "kind": "metadata", "action": "remove", "file_id": "old"}
+                if separate_batches:
+                    queued = strm_module.sync_strm_incremental("source", [add], base_url, root, client=client,
+                                                               metadata_exts=metadata_exts)
+                    self.assertEqual(queued["metadata_queued"], 1)
+                result = strm_module.sync_strm_incremental(
+                    "source", [remove] if separate_batches else [add, remove], base_url, root, client=client,
+                    metadata_exts=metadata_exts,
+                )
+                self.assertFalse(result["fallback_required"], result)
+                self.assertEqual(result["metadata_cleaned"], 0)
+                path = Path(root, STRM_SUBDIR, "Movie.nfo")
+                with patch("app.modules.strm.requests.get", side_effect=RuntimeError("暂时无法下载")):
+                    self.assertEqual(_drain_metadata_jobs(cloud, root, metadata_exts), 1)
+                self.assertEqual(path.read_bytes(), previous)
+                self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya-meta:source")], ["old"])
+                self.assertTrue(any(row["file_id"] == "new" and row["status"] == "retry_wait"
+                                    for row in strm_repo.list_strm_metadata_queue()))
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE strm_metadata_queue SET next_attempt_at=? WHERE file_id='new'", (db.now(),))
+                with patch("app.modules.strm.requests.get", return_value=_Response(replacement)):
+                    self.assertEqual(_drain_metadata_jobs(cloud, root, metadata_exts), 1)
+                self.assertEqual(path.read_bytes(), replacement)
+                self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya-meta:source")], ["new"])
+
+    def test_incremental_subtitle_uses_full_scan_winner_and_revokes_losing_lease(self):
+        preferred, alternate = b"subtitle longer verified content", b"other"
+        large = GuangYaFile("large", "Silver Pines.zh.srt", False, len(preferred), "large-etag", "source")
+        small = GuangYaFile("small", "Silver  Pines.zh.srt", False, len(alternate), "small-etag", "source")
+        tree = {"source": [small]}
+        cloud = _TreeClient(tree)
+        client = cast(GuangYaClient, cloud)
+        base_url = "https://play.invalid"
+        metadata_exts = {"srt"}
+        with isolated_test_database(), tempfile.TemporaryDirectory() as root:
+            sync_strm("source", base_url, root, client=client, metadata_exts=metadata_exts)
+            lease, = strm_repo.claim_due_strm_metadata_jobs(owner="old-worker")
+            tree["source"].append(large)
+            result = strm_module.sync_strm_incremental("source", [
+                {"source_id": "source", "kind": "metadata", "action": "upsert", **vars(small)},
+            ], base_url, root, client=client, metadata_exts=metadata_exts)
+            self.assertFalse(result["fallback_required"], result)
+            self.assertFalse(strm_repo.strm_metadata_job_is_current(
+                lease["id"], expected_owner="old-worker", expected_revision=lease["revision"],
+                expected_lease_generation=lease["lease_generation"],
+            ))
+            with patch("app.modules.strm.requests.get", return_value=_Response(preferred)) as download:
+                self.assertEqual(_drain_metadata_jobs(cloud, root, metadata_exts), 1)
+                self.assertTrue(download.call_args.args[0].endswith("/large"))
+            self.assertEqual(Path(root, STRM_SUBDIR, large.name).read_bytes(), preferred)
+            self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya-meta:source")], ["large"])
+            replay = strm_module.sync_strm_incremental("source", [
+                {"source_id": "source", "kind": "metadata", "action": "upsert", **vars(small)},
+            ], base_url, root, client=client, metadata_exts=metadata_exts)
+            self.assertFalse(replay["fallback_required"], replay)
+            self.assertEqual((replay["metadata_queued"], replay["metadata_skipped"]), (0, 1))
+            self.assertEqual(Path(root, STRM_SUBDIR, large.name).read_bytes(), preferred)
+
+    def test_incremental_metadata_ranks_colliding_paths_across_changed_directories(self):
+        preferred, alternate = b"preferred subtitle content", b"other"
+        large = GuangYaFile("large", "Movie.zh.srt", False, len(preferred), "large-etag", "dir-a")
+        small = GuangYaFile("small", "Movie.zh.srt", False, len(alternate), "small-etag", "dir-b")
+        cloud = _TreeClient({
+            "source": [GuangYaFile("dir-a", "Silver Pines", True, parent_id="source"),
+                       GuangYaFile("dir-b", "Silver  Pines", True, parent_id="source")],
+            "dir-a": [large], "dir-b": [small],
+        })
+        with isolated_test_database(), tempfile.TemporaryDirectory() as root:
+            result = strm_module.sync_strm_incremental("source", [
+                {"source_id": "source", "kind": "metadata", "action": "upsert",
+                 "rel_dir": "Silver  Pines", **vars(small)},
+                {"source_id": "source", "kind": "metadata", "action": "upsert",
+                 "rel_dir": "Silver Pines", **vars(large)},
+            ], "https://play.invalid", root, client=cast(GuangYaClient, cloud), metadata_exts={"srt"})
+            self.assertFalse(result["fallback_required"], result)
+            self.assertEqual(result["metadata_queued"], 1)
+            with patch("app.modules.strm.requests.get", return_value=_Response(preferred)) as download:
+                self.assertEqual(_drain_metadata_jobs(cloud, root, {"srt"}), 1)
+                self.assertTrue(download.call_args.args[0].endswith("/large"))
+            self.assertEqual(Path(root, STRM_SUBDIR, "Silver Pines", large.name).read_bytes(), preferred)
+
     def test_remote_directory_components_cannot_escape_root(self):
         source_id = f"source-{uuid.uuid4().hex}"
         dangerous_dir = GuangYaFile("dir-1", "../危险\\目录", True, parent_id=source_id)

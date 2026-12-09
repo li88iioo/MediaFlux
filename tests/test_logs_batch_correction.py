@@ -1,7 +1,7 @@
 """真实批量纠偏服务/API 回归测试；云端与 SQLite 均隔离在临时资源中。"""
 from __future__ import annotations
 
-from tests.support import assert_present
+from tests.support import PagedDirectoryTestMixin, assert_present
 
 from collections.abc import Iterator
 
@@ -18,6 +18,7 @@ import shutil
 import threading
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI, Request
@@ -26,12 +27,13 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app import database as db
 from app.clients.guangya import GuangYaFile
+from app.modules import telegram_confirmation_batch as batch
 from app.modules.directory_scrape_errors import DirectoryScrapeConflictError
 from app.modules.organize import OrganizeRules
 from app.modules.organize_correction import OrganizeCorrectionService
 from app.modules.scraper import MatchResult
 from app.repositories import organize_confirmations as confirmation_repo
-from tests.support import authenticated_session, isolated_test_database, release_parse_result
+from tests.support import authenticated_session, isolated_test_database, media_refresh_providers, release_parse_result
 
 
 CANDIDATE = {
@@ -122,7 +124,7 @@ class _OfflineScraper:
         self.closed = True
 
 
-class _MemoryCloud:
+class _MemoryCloud(PagedDirectoryTestMixin):
     """临时目录 backing 的光鸭协议替身，保留真实读校验和 move/rename 行为。"""
 
     def __init__(self, root: Path) -> None:
@@ -351,7 +353,7 @@ def _add_log(
     return log_id
 
 
-def _pending_group(harness: _Harness, episodes: int) -> tuple[list[int], dict]:
+def _pending_group(harness: _Harness, episodes: int, *, batch: str = "", chat: str = "") -> tuple[list[int], dict]:
     ids = [_add_log(harness.cloud, f"Series.S01E{episode:02}.mkv", status="manual")
            for episode in range(1, episodes + 1)]
     subtitle_id = "subtitle-1"
@@ -373,8 +375,11 @@ def _pending_group(harness: _Harness, episodes: int) -> tuple[list[int], dict]:
         "files": [snapshot(assert_present(db.get_organize_log(log_id))["file_id"]) for log_id in ids],
         "companions": [snapshot(subtitle_id)], "_notification_suppressed": True,
     }
+    if batch:
+        payload["_confirmation_batch"] = batch
+        payload["_notification_suppressed"] = False
     confirmation_repo.create_organize_confirmation(
-        token="pending-group", fingerprint="pending-group", chat_id="", source_name="incoming",
+        token="pending-group", fingerprint="pending-group", chat_id=chat, source_name="incoming",
         directory_path="/incoming/Series", payload=payload, expires_at="2099-01-01 00:00:00",
     )
     return ids, payload
@@ -806,6 +811,112 @@ def chapter_tmdb(harness: _Harness, monkeypatch: pytest.MonkeyPatch):
     return detail
 
 
+def test_restored_recycle_requires_a_new_manual_preview_and_confirmation(
+    logs_api_client, harness: _Harness, archive_rules, monkeypatch: pytest.MonkeyPatch, request,
+):
+    from time import monotonic, sleep
+
+    from app.modules import organize_correction, organize_tasks
+    from app.repositories import organize_history
+    from app.routes import logs_api
+
+    class Interrupted(BaseException):
+        pass
+
+    archive_rules.clean_empty = archive_rules.link_strm = archive_rules.notify_enabled = False
+    manager = organize_tasks.OrganizeTaskManager()
+    request.addfinalizer(lambda: manager.shutdown(timeout=2))
+    monkeypatch.setattr(manager, "_wake_download_tracker", lambda: None)
+    monkeypatch.setattr(organize_tasks, "get_organize_manager", lambda: manager)
+    monkeypatch.setattr(logs_api, "get_organize_manager", lambda: manager)
+    monkeypatch.setattr(organize_correction, "OrganizeCorrectionService", harness.service)
+    cloud = harness.cloud
+    log_id = _add_log(cloud, "Series.S01E01.mkv", log_file_id="video")
+    subtitle_path = cloud.add_file("subtitle", "Series.S01E01.zh.srt")
+    subtitle = cloud.files["subtitle"]
+    db.add_organize_log_items(log_id, [{
+        "file_id": "subtitle", "role": "subtitle",
+        "original_parent_id": "source", "current_parent_id": "source",
+        "original_name": subtitle["name"], "current_name": subtitle["name"],
+        "size": subtitle["size"], "etag": subtitle["etag"],
+    }])
+    recycle_bin = cloud.root / "recycled-subtitle"
+
+    def recycle(ids):
+        assert ids == ["subtitle"]
+        cloud.files.pop("subtitle")
+        subtitle_path.rename(recycle_bin)
+        cloud.write_calls.append(("recycle", "subtitle"))
+        return True
+
+    monkeypatch.setattr(cloud, "delete", recycle, raising=False)
+    monkeypatch.setattr(cloud, "list_recycle", lambda: [], raising=False)
+    monkeypatch.setattr(cloud, "credential_generation", 17, raising=False)
+
+    client = logs_api_client
+    assert client.post("/__test/login").status_code == 200
+    endpoint = f"/api/logs/organize/{log_id}"
+    candidate = {**CANDIDATE, "season": 1, "episode": 1}
+    preview_before = client.post(f"{endpoint}/reorganize/preview", json=candidate)
+    assert preview_before.status_code == 200, preview_before.text
+    old = preview_before.json()
+    original_token = "original-subtitle-recycle"
+    finish_step = organize_history.finish_organize_operation_step
+
+    def interrupt(step_id, status, error=""):
+        assert finish_step(step_id, status, error)
+        raise Interrupted()
+
+    with monkeypatch.context() as fault:
+        fault.setattr(organize_history, "finish_organize_operation_step", interrupt)
+        with pytest.raises(Interrupted):
+            harness.service().run_batch("delete", [{
+                "log_id": log_id, "operation_token": original_token, "expected_version": old["version"],
+            }], "DELETE")
+    recycle_bin.rename(subtitle_path)
+    cloud.files["subtitle"] = subtitle
+    db.init_db()
+
+    def receipt(response):
+        assert response.status_code == 200, response.text
+        task_id = response.json()["task_id"]
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            status = manager.task_status()
+            if status.get("id") == task_id and status["status"] not in {"running", "stopping"}:
+                return status
+            sleep(0.01)
+        pytest.fail("后台操作没有结算")
+
+    current = client.get(endpoint).json()
+    assert current["delete_verification_pending"]
+    verification = receipt(client.request("DELETE", endpoint, json={
+        "confirm": "DELETE", "operation_token": "verify-restoration", "expected_version": current["version"],
+    }))
+    assert (verification["result"]["restored"], verification["result"]["deleted"]) == (1, 0)
+    assert subtitle_path.is_file()
+    assert cloud.write_calls == [("recycle", "subtitle")]
+
+    new = client.post(f"{endpoint}/reorganize/preview", json=candidate)
+    assert new.status_code == 200, new.text
+    fresh = new.json()
+    assert fresh["version"] > current["version"] and fresh["items"] == old["items"]
+
+    def confirm(preview, token):
+        return client.post(f"{endpoint}/reorganize", json={
+            **candidate, "operation_token": token, "expected_version": preview["version"],
+            "preview_digest": preview["preview_digest"],
+        })
+
+    assert confirm(old, "stale-preview-token").status_code == 409
+    assert confirm(fresh, original_token).status_code == 409
+    assert cloud.write_calls == [("recycle", "subtitle")]
+    task = receipt(confirm(fresh, "fresh-manual-preview"))
+    assert task["status"] == "completed", task
+    assert [files for action, files, *_ in cloud.write_calls if action == "move"] == ["video", "subtitle"]
+    assert cloud.files["video"]["parent_id"] == cloud.files["subtitle"]["parent_id"] != "source"
+
+
 def test_selected_confirmation_poll_skips_pending_log_resolution(
     logs_api_client, harness: _Harness, monkeypatch: pytest.MonkeyPatch,
 ):
@@ -874,7 +985,7 @@ def test_pending_group_handoff_and_retry_settle_all_eight_logs(
     assert [row["log_id"] for row in receipt["completed"]] == log_ids[:-1]
     assert [row["log_id"] for row in receipt["failed"]] == [failed_id]
     card = assert_present(confirmation_repo.get_organize_confirmation("pending-group"))
-    assert card["status"] == "pending" and not card["result_json"]
+    assert card["status"] == "pending" and not json.loads(card["result_json"] or "{}").get("_downstream")
     item, = client.post(query, json=selection).json()["items"]
     assert item["log_ids"] == []
     assert harness.cloud.files[failed_file]["parent_id"] == "source"
@@ -890,6 +1001,9 @@ def test_pending_group_handoff_and_retry_settle_all_eight_logs(
     assert card["status"] == "completed"
     result = json.loads(card["result_json"])
     assert (result["resolution"], result["moved"], result["organize_log_ids"]) == ("reorganized", 8, log_ids)
+    assert result["_downstream"] == {
+        "strm": "未启用", "media_refresh": "未触发", "partial": False, "error": "",
+    }
     assert [assert_present(db.get_organize_log(log_id))["episode"] for log_id in log_ids] == list(range(1, 9))
     for log_id in log_ids:
         members = db.list_organize_log_items(log_id)
@@ -898,6 +1012,301 @@ def test_pending_group_handoff_and_retry_settle_all_eight_logs(
             assert member["status"] == "success"
             remote = harness.cloud.files[member["file_id"]]
             assert (remote["parent_id"], remote["name"]) == (member["current_parent_id"], member["current_name"])
+
+
+@pytest.mark.parametrize(("link_strm", "in_scope", "expected"), [
+    (False, True, "未启用"),
+    (True, False, "无变更"),
+    (True, True, "启动失败"),
+])
+def test_log_correction_records_actual_strm_handoff_state(
+    isolated_db, harness: _Harness, archive_rules, monkeypatch, link_strm, in_scope, expected,
+):
+    from app.modules import organize, organize_correction, scheduler
+
+    archive_rules.clean_empty = archive_rules.notify_enabled = False
+    archive_rules.link_strm = link_strm
+    log_ids, _ = _pending_group(harness, 1)
+    harness.cloud.directory_parents.update(source="0", archive="0")
+    file_info = harness.cloud.file_info
+    monkeypatch.setattr(harness.cloud, "file_info", lambda file_id: (
+        GuangYaFile(file_id, harness.cloud.directory_names[file_id], True,
+                    parent_id=harness.cloud.directory_parents[file_id])
+        if file_id in harness.cloud.directories else file_info(file_id)
+    ))
+    monkeypatch.setattr(organize_correction, "configured_strm_source_plans", lambda: (
+        [{"id": "archive" if in_scope else "unrelated", "name": "STRM"}], "",
+    ))
+    monkeypatch.setattr(organize, "get", lambda key, default="": {
+        "GY_STRM_BASE_URL": "http://play.invalid", "STRM_ROOT": "/isolated-strm",
+    }.get(key, default))
+    trigger = Mock(return_value={"ok": False, "error": "调度器正在停止"})
+    worker = Mock(trigger=trigger)
+    monkeypatch.setattr(scheduler, "get_scheduler", lambda: worker)
+
+    service = harness.service()
+    log_id = log_ids[0]
+    preview = service.preview_reorganize(log_id, **CANDIDATE)
+    result = service._execute_reorganize(log_id, "handoff-receipt", preview["version"], preview)
+    assert result["success"]
+    confirmation = assert_present(confirmation_repo.get_organize_confirmation("pending-group"))
+    assert confirmation["status"] == "completed"
+    downstream = json.loads(confirmation["result_json"])["_downstream"]
+    assert downstream["strm"] == expected
+    assert downstream["media_refresh"] == "未触发"
+    assert downstream["partial"] is (expected == "启动失败")
+    assert trigger.call_count == int(link_strm and in_scope)
+    if expected == "启动失败":
+        assert "调度器正在停止" in downstream["error"]
+        assert "调度器正在停止" in "；".join(result["warnings"])
+
+
+@pytest.fixture
+def correction_strm_worker(archive_rules, harness: _Harness, monkeypatch, tmp_path: Path):
+    from app.modules import organize, organize_correction, scheduler, strm
+
+    archive_rules.link_strm = archive_rules.emby_refresh = True
+    archive_rules.clean_empty = False
+    sources = strm.plan_strm_sources([{"id": "archive", "name": "归档库"}], prefixes={"archive": ""})
+    monkeypatch.setattr(organize_correction, "configured_strm_source_plans", lambda: (sources, ""))
+    values = {"GY_STRM_BASE_URL": "http://play.invalid", "STRM_ROOT": str(tmp_path / "strm")}
+    monkeypatch.setattr(organize, "get", lambda key, default="": values.get(key, default))
+    monkeypatch.setattr(scheduler, "get", lambda key, default="": values.get(key, default))
+    monkeypatch.setattr(scheduler, "get_int", lambda key, default=0: 0 if key == "STRM_SKIP_THRESHOLD_MB" else default)
+    monkeypatch.setattr(scheduler, "get_bool", lambda key, *_args: key == "GY_ORGANIZE_EMBY_REFRESH")
+    harness.cloud.add_directory("source", parent_id="0")
+    harness.cloud.directory_parents.update(source="0", archive="0")
+    file_info = harness.cloud.file_info
+    monkeypatch.setattr(harness.cloud, "file_info", lambda file_id: (
+        GuangYaFile(file_id, harness.cloud.directory_names[file_id], True,
+                    parent_id=harness.cloud.directory_parents[file_id])
+        if file_id in harness.cloud.directories else file_info(file_id)
+    ))
+    monkeypatch.setattr(scheduler, "sync_strm_incremental", lambda **kwargs:
+                        strm.sync_strm_incremental(client=cast(GuangYaClient, harness.cloud), **kwargs))
+    monkeypatch.setattr("app.modules.strm_metadata_worker.get_strm_metadata_worker", Mock())
+    worker = scheduler.STRMScheduler()
+    monkeypatch.setattr(worker, "_source_dirs", lambda: sources)
+    monkeypatch.setattr(worker, "_video_exts", lambda: {"mkv"})
+    monkeypatch.setattr(worker, "_metadata_exts", lambda: set())
+    monkeypatch.setattr(worker, "_schedule_persisted_change_queue", Mock())
+    monkeypatch.setattr(worker, "validate_config", lambda: "")
+    monkeypatch.setattr(scheduler, "get_scheduler", lambda: worker)
+    yield worker
+    assert worker.stop(timeout=5)
+
+
+def _correct_log(service: OrganizeCorrectionService, log_id: int, operation_token: str, *, episode: int | None = None) -> None:
+    preview = service.preview_reorganize(log_id, **CANDIDATE, episode=episode)
+    assert service._execute_reorganize(log_id, operation_token, preview["version"], preview)["success"]
+
+
+@pytest.mark.parametrize("mode", ["invalid_config", "stop_before_claim"])
+def test_correction_worker_settles_before_claim_failure(
+    isolated_db, harness: _Harness, archive_rules, correction_strm_worker, monkeypatch, mode,
+):
+    from app.modules import scheduler
+
+    archive_rules.notify_enabled = False
+    log_ids, _ = _pending_group(harness, 1)
+    worker = correction_strm_worker
+    trigger = worker.trigger
+    statuses = []
+
+    def wait_until_settled(trigger_type, **options):
+        if mode == "stop_before_claim":
+            options["debounce_seconds"] = 30
+        reply = trigger(trigger_type, **options)
+        assert reply["ok"], reply
+        if mode == "stop_before_claim":
+            assert reply["queued"] and worker.stop(timeout=5)
+        else:
+            assert worker._run_released_event.wait(5)
+        statuses.append(reply)
+        return reply
+
+    monkeypatch.setattr(worker, "trigger", wait_until_settled)
+    if mode == "invalid_config":
+        monkeypatch.setattr(worker, "validate_config", lambda: "配置已变化")
+    _correct_log(harness.service(), log_ids[0], "early-worker-failure")
+    card = assert_present(confirmation_repo.get_organize_confirmation("pending-group"))
+    assert card["status"] == "completed"
+    downstream = json.loads(card["result_json"])["_downstream"]
+    assert downstream["strm"] == ("失败" if mode == "invalid_config" else "已停止")
+    assert downstream["partial"] and "等待" not in downstream["media_refresh"]
+    if mode == "invalid_config":
+        run_id = statuses[0]["run_id"]
+        run = assert_present(db.get_task_run(run_id))
+        assert run["task_name"] == scheduler.TASK_NAME and run["status"] == "failed"
+        assert json.loads(run["result"])["media_refresh_origin"]["completion"]["strm_status"] == "失败"
+
+
+def test_correction_receipt_survives_persisted_strm_queue_recovery(
+    isolated_db, harness: _Harness, archive_rules, correction_strm_worker, monkeypatch,
+):
+    from app.repositories import strm
+
+    archive_rules.emby_refresh = archive_rules.notify_enabled = False
+    log_ids, _ = _pending_group(harness, 1)
+    worker = correction_strm_worker
+    with monkeypatch.context() as queued:
+        def persist_only(_trigger, **options):
+            assert strm.enqueue_strm_change_targets(options["organize_changes"]) == 1
+            return {"ok": True, "queued": True}
+
+        queued.setattr(worker, "trigger", persist_only)
+        _correct_log(harness.service(), log_ids[0], "persisted-strm-correction")
+    card = assert_present(confirmation_repo.get_organize_confirmation("pending-group"))
+    assert json.loads(card["result_json"])["_downstream"]["strm"] == "已排队"
+    # 没有原 trigger 的任何内存参数，从队列领取并执行真实增量。
+    result = worker.run_blocking("organize", sync_mode="fast")
+    assert result["ok"] and result["stats"]["generated"] == 1
+    card = assert_present(confirmation_repo.get_organize_confirmation("pending-group"))
+    assert json.loads(card["result_json"])["_downstream"] == {
+        "strm": "完成", "media_refresh": "未启用或无目标", "partial": False, "error": "",
+    }
+
+
+def test_correction_workers_update_original_multigroup_batch_after_delayed_refresh(
+    isolated_db, harness: _Harness, archive_rules, correction_strm_worker, monkeypatch, tmp_path: Path,
+):
+    from app.modules import media_refresh_coordinator as refresh
+    from app.modules import organize_confirmations, telegram_notification_center as tg
+    from app.modules.telegram_notification_policy import NotificationTopic
+    from app.notifier import TelegramSendResult
+    from app.repositories.media_refresh_queue import claim_due_media_refreshes
+
+    batch_id, chat_id = "a" * 32, "100"
+    log_ids, payload = _pending_group(harness, 2, batch=batch_id, chat=chat_id)
+    confirmation_repo.create_organize_confirmation(
+        token="other-source", fingerprint="other-source", chat_id="200", source_name="Other",
+        directory_path="/other/Series", expires_at="2099-01-01 00:00:00",
+        payload={**payload, "source_dir_id": "other-source", "_confirmation_batch": "b" * 32},
+    )
+    second_log = _add_log(harness.cloud, "Series.S01E03.mkv", status="manual")
+    second_file = assert_present(db.get_organize_log(second_log))["file_id"]
+    second_snapshot = harness.cloud.files[second_file]
+    with db.get_conn() as conn:
+        conn.execute("UPDATE organize_log SET source_dir_id='source-config-b' WHERE id=?", (second_log,))
+    confirmation_repo.create_organize_confirmation(
+        token="second-group", fingerprint="second-group", chat_id=chat_id, source_name="incoming-b",
+        directory_path="/incoming-b/Series", expires_at="2099-01-01 00:00:00",
+        organize_task_id="original-task-b", payload={
+            "_confirmation_batch": batch_id, "source_dir_id": "source-config-b", "organize_task_id": "original-task-b",
+            "files": [{"file_id": second_file, **{key: second_snapshot[key] for key in ("name", "parent_id", "size", "etag")}}],
+        },
+    )
+    archive_rules.notify_enabled = archive_rules.library_notify = True
+    worker = correction_strm_worker
+    trigger = worker.trigger
+    execute = worker._execute_locked
+    worker_threads = []
+    runs = []
+
+    def record_worker(*args):
+        worker_threads.append(threading.current_thread())
+        return execute(*args)
+
+    def wait_for_worker(trigger_type, **options):
+        assert options["selected_source_ids"] == ["archive"]
+        worker._run_released_event.clear()
+        result = trigger(trigger_type, **options)
+        assert result["ok"], result
+        assert worker._run_released_event.wait(5)
+        thread = worker_threads[-1]
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        runs.append(result["run_id"])
+        return result
+
+    monkeypatch.setattr(worker, "_execute_locked", record_worker)
+    monkeypatch.setattr(worker, "trigger", wait_for_worker)
+    monkeypatch.setattr(refresh, "get_media_refresh_coordinator", Mock())
+    monkeypatch.setattr("app.services.clear_dashboard_cache", Mock())
+    monkeypatch.setattr(OrganizeCorrectionService, "_notify_reorganize_result", lambda *_args: [])
+    monkeypatch.setattr(tg, "_dispatch_stop", threading.Event())
+    monkeypatch.setattr(tg, "allows_notification", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(tg, "wake_telegram_notification_dispatcher", Mock())
+    send = Mock(return_value=TelegramSendResult(True, message_id=77))
+    edit = Mock(return_value=TelegramSendResult(True, message_id=77))
+    monkeypatch.setattr(tg, "send_event_result", send)
+    monkeypatch.setattr(tg, "edit_event_result", edit)
+    assert batch.publish_batch_summary(batch_id, chat_id=chat_id, deliver_now=True)
+
+    def card(token):
+        row = assert_present(confirmation_repo.get_organize_confirmation(token))
+        return row["status"], json.loads(row["result_json"] or "{}")
+
+    def delivery():
+        while organize_confirmations._dispatch_due_confirmation_delivery():
+            pass
+        tg.drain_telegram_notifications()
+        snapshot = assert_present(tg.get_notification_thread_snapshot(
+            f"confirmation-batch:{batch_id}", topic=NotificationTopic.CONFIRMATION, chat_id=chat_id,
+        ))
+        assert snapshot.message_id == 77
+        return snapshot.event.lifecycle["confirmation_batch"]
+
+    delayed_started, release_delayed = threading.Event(), threading.Event()
+
+    def delayed_failure(*_args, **_kwargs):
+        delayed_started.set()
+        assert release_delayed.wait(10)
+        return {"ok": False, "fallback": "旧运行刷新失败"}
+
+    service = harness.service()
+    with media_refresh_providers("jellyfin"):
+        _correct_log(service, log_ids[0], "old-first-episode")
+        assert card("pending-group")[0] == "pending"
+        coordinator = refresh.MediaRefreshCoordinator()
+        first, = claim_due_media_refreshes(owner=coordinator._owner, force=True)
+        delayed_client = Mock()
+        delayed_client.refresh_for_paths.side_effect = delayed_failure
+        monkeypatch.setattr(coordinator, "_client_for", lambda *_args: delayed_client)
+        thread = threading.Thread(target=coordinator._process_group, args=(first,))
+        thread.start()
+        try:
+            assert delayed_started.wait(5)
+            _correct_log(service, log_ids[0], "new-first-episode", episode=4)
+            archive_rules.emby_refresh = False
+            _correct_log(service, second_log, "unrelated-second-group")
+            interim = delivery()
+            assert interim["progress"] == {"completed": 1, "pending": 1}
+            assert card("second-group")[1]["_downstream"]["media_refresh"] == "未启用或无目标"
+            archive_rules.emby_refresh = True
+            _correct_log(service, log_ids[1], "second-episode")
+            status, combined = card("pending-group")
+            assert status == "completed"
+            assert combined["_downstream"]["strm"] == "完成"
+            assert "Jellyfin 已排队" in combined["_downstream"]["media_refresh"]
+            assert delivery()["downstream"]["submitted"] == 1
+        finally:
+            release_delayed.set()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+        old_run = assert_present(db.get_task_run(runs[0]))
+        assert json.loads(old_run["result"])["media_refresh"] == {"Jellyfin": "failed"}
+        assert card("pending-group")[1] == combined
+        success_client = Mock()
+        success_client.refresh_for_paths.return_value = {"ok": True, "succeeded_target_ids": ["series-1"]}
+        monkeypatch.setattr(coordinator, "_client_for", lambda *_args: success_client)
+        groups = claim_due_media_refreshes(owner=coordinator._owner, force=True)
+        assert groups
+        for group in groups:
+            coordinator._process_group(group)
+        result = card("pending-group")[1]
+        assert result["_downstream"] == {
+            "strm": "完成", "media_refresh": "Jellyfin 请求已受理", "partial": False, "error": "",
+        }
+    assert sorted(path.name for path in tmp_path.rglob("*.strm")) == [
+        f"Selected Series.2024.S01E{episode:02}.strm" for episode in (2, 3, 4)
+    ]
+    assert delivery()["downstream"]["completed"] == 2
+    assert card("other-source") == ("pending", {})
+    assert send.call_count == 1
+    assert edit.call_count >= 2
+    assert all(call.kwargs["chat_id"] == chat_id and call.kwargs["message_id"] == 77 for call in edit.call_args_list)
 
 
 @pytest.mark.parametrize(("channel", "mixed"), [
@@ -1388,3 +1797,60 @@ def test_bound_batch_cannot_convert_only_part_of_a_pending_group(isolated_db, ha
     assert preview["can_execute"], preview
     assert [item["confirmation_id"] for item in preview["items"]] == ["pending-group"] * 3
     assert harness.cloud.write_calls == []
+
+
+@pytest.mark.parametrize(("chapter", "season"), [("黎明王朝篇前传", 1), ("黎明王朝篇", 2), ("", 1)])
+def test_web_correction_previews_and_archives_the_matched_official_chapter(
+    logs_api_client, harness: _Harness, archive_rules, monkeypatch: pytest.MonkeyPatch, chapter, season,
+):
+    from app.modules import organize_correction, organize_tasks
+
+    archive_rules.clean_empty = archive_rules.link_strm = archive_rules.notify_enabled = False
+    detail = {
+        "id": 4242, "name": "赭海纪行", "original_name": "赭海纪行", "original_language": "zh",
+        "first_air_date": "2024-01-01", "origin_country": ["CN"], "genres": [],
+        "seasons": [
+            {"season_number": 1, "name": "黎明王朝篇前传", "episode_count": 12},
+            {"season_number": 2, "name": "黎明王朝篇", "episode_count": 12},
+        ],
+    }
+    monkeypatch.setattr(TMDBScraper, "get_detail", lambda self, *_args, **_kwargs: detail)
+    monkeypatch.setattr(TMDBScraper, "get_detail_with_credits", lambda self, *_args, **_kwargs: detail)
+    monkeypatch.setattr(TMDBScraper, "confirm", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(harness, "scraper", TMDBScraper())
+    filename = f"{' '.join(filter(None, (detail['name'], chapter)))} - 03.mkv"
+    log_id = _add_log(harness.cloud, filename, original_path="/incoming/赭海纪行", log_file_id="video")
+
+    client = logs_api_client
+    assert client.post("/__test/login").status_code == 200
+    endpoint = f"/api/logs/organize/{log_id}/reorganize"
+    candidate = {"tmdb_id": "4242", "media_type": "tv"}
+    response = client.post(f"{endpoint}/preview", json=candidate)
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert (preview["season"], preview["episode"]) == (season, 3)
+    assert preview["target_path"].endswith(f"/Season {season}")
+    assert harness.cloud.write_calls == []
+
+    manager = Mock()
+    callbacks = []
+
+    def enqueue(_name, _reference, callback, **_kwargs):
+        callbacks.append(callback)
+        return {"ok": True, "task_id": "chapter-correction-task"}
+
+    manager.start_operation.side_effect = enqueue
+    monkeypatch.setattr(organize_tasks, "get_organize_manager", lambda: manager)
+    monkeypatch.setattr(organize_correction, "OrganizeCorrectionService", harness.service)
+    confirmed = client.post(endpoint, json={
+        **candidate, "operation_token": "chapter-correction", "expected_version": preview["version"],
+        "preview_digest": preview["preview_digest"],
+    })
+    assert confirmed.status_code == 200, confirmed.text
+    execute, = callbacks
+    assert execute()["success"]
+    video = harness.cloud.files["video"]
+    assert harness.cloud.directory_names[video["parent_id"]] == f"Season {season}"
+    assert f"S{season:02}E03" in video["name"]
+    log = assert_present(db.get_organize_log(log_id))
+    assert (log["status"], log["season"], log["episode"]) == ("success", season, 3)

@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Generator, Callable, Iterable
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator
 from concurrent.futures import (
     FIRST_COMPLETED,
     Future,
@@ -59,6 +59,7 @@ from app.modules.strm_recovery import (
 )
 from app.repositories.strm import (
     StrmRefreshPolicy,
+    StrmVideoTakeover,
     list_strm_path_cleanup_sources,
     resolve_strm_failure_with_refresh,
     retire_deleted_strm_files,
@@ -331,6 +332,9 @@ def validate_strm_extensions(
 STRM_SUBDIR = "光鸭云盘"
 MAX_PATH_COMPONENT_BYTES = 255
 MAX_RELATIVE_PATH_BYTES = 3072
+# 给常用的字幕语言、forced/default 标志和扩展名预留空间，后来加字幕仍使用同一基名。
+_STRM_STEM_BYTES = MAX_PATH_COMPONENT_BYTES - 48
+_SUBTITLE_EXTENSIONS = frozenset({"srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi", "sami"})
 DEFAULT_SCAN_WORKERS = 15
 MAX_SCAN_WORKERS = 32
 DEFAULT_VERIFY_WORKERS = 8
@@ -443,6 +447,8 @@ def safe_path_component(
 
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:_HASH_LENGTH]
     marker = f"~{digest}"
+    if len(f"{marker}{suffix}{extra_suffix}".encode("utf-8")) >= max_bytes:
+        stem, suffix = cleaned, ""
     reserved = len(f"{marker}{suffix}{extra_suffix}".encode("utf-8"))
     stem_budget = max(1, max_bytes - reserved)
     short_stem = _truncate_utf8(stem, stem_budget).rstrip(" .") or "_"
@@ -479,10 +485,11 @@ def _relative_size(parts: list[str]) -> int:
     return len("/".join(parts).encode("utf-8"))
 
 
-def _bounded_rel_parts(dir_parts: list[str], filename: str) -> list[str]:
-    """限制完整相对路径；超预算时稳定折叠中间目录。"""
-    relative = [STRM_SUBDIR, *dir_parts, filename]
-    if _relative_size(relative) <= MAX_RELATIVE_PATH_BYTES:
+def _bounded_directory_parts(dir_parts: list[str]) -> list[str]:
+    """目录预留完整文件名空间，同目录的指针和伴随文件采用同一折叠结果。"""
+    directory_budget = MAX_RELATIVE_PATH_BYTES - MAX_PATH_COMPONENT_BYTES - 1
+    relative = [STRM_SUBDIR, *dir_parts]
+    if _relative_size(relative) <= directory_budget:
         return relative
 
     digest_source = "/".join(dir_parts)
@@ -491,10 +498,10 @@ def _bounded_rel_parts(dir_parts: list[str], filename: str) -> list[str]:
         compressed_dirs = [dir_parts[0], marker, dir_parts[-1]]
     else:
         compressed_dirs = [marker]
-    relative = [STRM_SUBDIR, *compressed_dirs, filename]
-    if _relative_size(relative) <= MAX_RELATIVE_PATH_BYTES:
+    relative = [STRM_SUBDIR, *compressed_dirs]
+    if _relative_size(relative) <= directory_budget:
         return relative
-    return [STRM_SUBDIR, marker, filename]
+    return [STRM_SUBDIR, marker]
 
 
 def _require_target_within_root(target: Path, strm_root: str) -> Path:
@@ -504,8 +511,8 @@ def _require_target_within_root(target: Path, strm_root: str) -> Path:
 
 
 def _target_path(strm_root: str, rel_dir: str, filename: str) -> Path:
-    parts = _bounded_rel_parts(_safe_rel_parts(rel_dir), filename)
-    target = Path(strm_root).expanduser().joinpath(*parts)
+    parts = _bounded_directory_parts(_safe_rel_parts(rel_dir))
+    target = Path(strm_root).expanduser().joinpath(*parts, filename)
     return _require_target_within_root(target, strm_root)
 
 
@@ -529,22 +536,111 @@ def _index_path_aliases(path: Path, strm_root: str) -> tuple[str, str]:
     return str(path), str(path.relative_to(Path(strm_root).expanduser().resolve(strict=False)))
 
 
+def _strm_stem(stem: str) -> str:
+    return safe_path_component(stem, max_bytes=_STRM_STEM_BYTES)
+
+
+def _visible_video_stem(name: str) -> str:
+    visible = _jellyfin_visible_name(name)
+    # 去扩展名时保留完整云端名称，路径分隔符由安全组件算法清洗并消歧。
+    return visible.removesuffix(Path(visible).suffix)
+
+
 def _strm_target(file: GuangYaFile, rel_dir: str, strm_root: str) -> Path:
-    # 本地 STRM 使用媒体主文件名，而不是 ``.mkv.strm`` 双扩展名。
-    # 原始容器类型仍保留在 STRM 内容的 /playgy/.../{filename} URL 中。
-    visible_name = _jellyfin_visible_name(file.name)
-    suffix = Path(visible_name).suffix
-    stem = visible_name[:-len(suffix)] if suffix else visible_name
-    return _target_path(
-        strm_root,
-        rel_dir,
-        safe_path_component(stem, extra_suffix=".strm"),
-    )
+    return _target_path(strm_root, rel_dir, _strm_stem(_visible_video_stem(file.name)) + ".strm")
 
 
-def _metadata_target(file: GuangYaFile, rel_dir: str, strm_root: str) -> Path:
-    visible_name = _jellyfin_visible_name(file.name)
-    return _target_path(strm_root, rel_dir, safe_path_component(visible_name))
+def _companion_prefixes(name: str) -> Iterator[str]:
+    """按最长候选优先匹配真实同目录视频，保留字幕语言及标志。"""
+    stem, _, extension = name.rpartition(".")
+    extension = extension.casefold()
+    if extension == "nfo" and stem:
+        yield stem
+    elif extension in _SUBTITLE_EXTENSIONS:
+        while stem:
+            yield stem
+            stem = stem.rpartition(".")[0]
+
+
+def _videos_by_stem(files: Iterable[GuangYaFile], video_exts: set[str], threshold_bytes: int) -> dict[str, GuangYaFile]:
+    videos: dict[str, GuangYaFile] = {}
+    for item in files:
+        if item.is_dir or item.name.rpartition(".")[2].lower() not in video_exts or 0 < item.size < threshold_bytes:
+            continue
+        stem = _visible_video_stem(item.name)
+        current = videos.get(stem)
+        if current is None or _candidate_sort_key((item, "")) < _candidate_sort_key((current, "")):
+            videos[stem] = item
+    return videos
+
+
+def _companion_owner(name: str, video_stems: Collection[str]) -> str:
+    return next((prefix for prefix in _companion_prefixes(name) if prefix in video_stems), "")
+
+
+def _companion_basename(name: str, owner: str) -> str:
+    default = safe_path_component(name)
+    stem = _strm_stem(owner)
+    if stem == owner and default == name:
+        return name
+    suffix_budget = MAX_PATH_COMPONENT_BYTES - len(stem.encode("utf-8")) - 1
+    tail = safe_path_component(name[len(owner) + 1:], max_bytes=suffix_budget)
+    return f"{stem}.{tail}"
+
+
+def _metadata_target(file: GuangYaFile, rel_dir: str, strm_root: str, *,
+                     video_stems: Collection[str] = ()) -> Path:
+    name = _jellyfin_visible_name(file.name)
+    owner = _companion_owner(name, video_stems)
+    return _target_path(strm_root, rel_dir, _companion_basename(name, owner) if owner else safe_path_component(name))
+
+
+def _incremental_parent_files(
+    client: GuangYaClient, parent_id: str,
+    snapshots: dict[str, dict[str, GuangYaFile]], should_stop: Callable[[], bool] | None,
+) -> dict[str, GuangYaFile]:
+    if parent_id not in snapshots:
+        snapshots[parent_id] = {
+            row.file_id: row for row in client.iter_dir(
+                parent_id, should_stop=should_stop, max_items=_INCREMENTAL_PARENT_BATCH_MAX_ITEMS,
+            ) if row.file_id
+        }
+    if should_stop and should_stop():
+        raise _STRMStopped("增量目录核对已停止")
+    return snapshots[parent_id]
+
+
+def _metadata_target_for_change(
+    file: GuangYaFile, rel_dir: str, strm_root: str, *, client: GuangYaClient,
+    video_exts: set[str], threshold_bytes: int, videos_by_parent: dict[str, dict[str, GuangYaFile]],
+    parent_snapshots: dict[str, dict[str, GuangYaFile]],
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[Path, GuangYaFile | None]:
+    name = _jellyfin_visible_name(file.name)
+    parts = _safe_rel_parts(rel_dir)
+    if not any(_companion_prefixes(name)) or (
+        safe_path_component(name, max_bytes=_STRM_STEM_BYTES) == name
+        and _bounded_directory_parts(parts) == [STRM_SUBDIR, *parts]
+    ):
+        return _metadata_target(file, rel_dir, strm_root), None
+    parent_id = file.parent_id or "0"
+    if parent_id not in videos_by_parent:
+        siblings = _incremental_parent_files(client, parent_id, parent_snapshots, should_stop)
+        videos_by_parent[parent_id] = _videos_by_stem(siblings.values(), video_exts, threshold_bytes)
+    siblings = videos_by_parent[parent_id]
+    owner = siblings.get(_companion_owner(name, siblings))
+    return _metadata_target(file, rel_dir, strm_root, video_stems=siblings), owner
+
+
+def _metadata_job_target(job: dict[str, Any], file: GuangYaFile, rel_dir: str, strm_root: str) -> Path:
+    """续跑复用扫描选定的目标，旧任务的展示路径仍须通过目录与文件名校验。"""
+    default = _metadata_target(file, rel_dir, strm_root)
+    planned = _safe_indexed_path(job.get("target_rel_path"), strm_root)
+    if planned is not None and planned != default and planned.parent == default.parent:
+        name = _jellyfin_visible_name(file.name)
+        if any(_companion_basename(name, prefix) == planned.name for prefix in _companion_prefixes(name)):
+            return planned
+    return default
 
 
 def _metadata_queue_payload(
@@ -552,17 +648,14 @@ def _metadata_queue_payload(
     rel_dir: str,
     strm_root: str,
     *,
+    target: Path | None = None,
     source_id: str,
     source_name: str,
     force: bool = False,
     refresh_policy: StrmRefreshPolicy | None = None,
 ) -> dict[str, Any]:
     """生成不含签名直链的持久化元数据任务快照。"""
-    target = _metadata_target(file, rel_dir, strm_root)
-    try:
-        target_rel_path = str(target.relative_to(Path(strm_root).expanduser()))
-    except ValueError:
-        target_rel_path = str(target)
+    target = target if target is not None else _metadata_target(file, rel_dir, strm_root)
     return {
         "source_id": source_id,
         "source_name": (source_name or source_id),
@@ -572,7 +665,7 @@ def _metadata_queue_payload(
         "etag": (file.etag or ""),
         "size": max(0, (file.size or 0)),
         "rel_dir": (rel_dir or ""),
-        "target_rel_path": target_rel_path,
+        "target_rel_path": str(target.relative_to(Path(strm_root).expanduser().resolve())),
         "force": force,
         "refresh_policy": asdict(refresh_policy or StrmRefreshPolicy(
             media_root=str((Path(strm_root).expanduser() / STRM_SUBDIR).resolve()),
@@ -588,7 +681,7 @@ def _atomic_write_text(
     target: Path,
     text: str,
     *,
-    before_replace: Callable[[Path], None] | None = None,
+    before_replace: Callable[[Path, str], None] | None = None,
     on_replaced: Callable[[Path, str], None] | None = None,
 ) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -597,7 +690,7 @@ def _atomic_write_text(
         temp.write_text(text, encoding="utf-8")
         prepared_fingerprint = _content_fingerprint(temp)
         if before_replace:
-            before_replace(target)
+            before_replace(target, prepared_fingerprint)
         temp.replace(target)
         if on_replaced:
             on_replaced(target, prepared_fingerprint)
@@ -831,7 +924,7 @@ def generate_strm(
     base_url: str,
     strm_root: str,
     *,
-    before_replace: Callable[[Path], None] | None = None,
+    before_replace: Callable[[Path, str], None] | None = None,
     on_replaced: Callable[[Path, str], None] | None = None,
 ) -> Path:
     """为单个光鸭文件原子生成 .strm，返回生成路径。"""
@@ -856,6 +949,7 @@ def prepare_metadata_download(
     strm_root: str,
     client: Optional[GuangYaClient] = None,
     *,
+    target: Path | None = None,
     download_url: str = "",
     should_stop: Callable[[], bool] | None = None,
 ) -> PreparedMetadataDownload:
@@ -866,7 +960,7 @@ def prepare_metadata_download(
         raise ValueError("元数据文件超过下载大小上限")
     deadline_seconds = _metadata_download_deadline_seconds()
     started = time.monotonic()
-    target = _metadata_target(file, rel_dir, strm_root)
+    target = _require_target_within_root(target, strm_root) if target is not None else _metadata_target(file, rel_dir, strm_root)
     target.parent.mkdir(parents=True, exist_ok=True)
     temp = _temporary_path(target)
     requester = (
@@ -1079,6 +1173,126 @@ def _update_video_index_snapshot(
     return snapshot
 
 
+def _recover_retry_video_paths(
+    source_key: str, strm_root: str, file_ids: set[str], valid_ids: set[str], *,
+    should_stop: Callable[[], bool] | None, refresh_policy: StrmRefreshPolicy | None,
+    recovery: dict[str, Any] | None = None,
+) -> None:
+    if recovery is None:
+        recovery = {"cleaned": 0}
+    if recover_pending_paths(
+        source_key, strm_root, recovery, valid_ids=valid_ids, only_file_ids=file_ids,
+        should_stop=should_stop, on_refresh_paths=refresh_policy,
+    ):
+        return
+    if recovery.get("stop_stage") == "recovery-cleanup":
+        raise _STRMStopped("旧 STRM 路径交接已取消，保留待重试")
+    detail = next(iter(recovery.get("error_samples", ())), "旧 STRM 路径交接未完成")
+    raise RuntimeError(detail)
+
+
+def _settle_video_takeover(
+    takeover: StrmVideoTakeover, target: Path, strm_root: str, *,
+    should_stop: Callable[[], bool] | None, cleanup_refresh_policy: StrmRefreshPolicy | None,
+    retry_failure_id: int | None = None, recovery: dict[str, Any] | None = None,
+) -> None:
+    if takeover.committed:
+        current = strm_repo.list_strm_index(takeover.source, only_file_ids={takeover.file_id})
+        if not current or current[0]["strm_path"] != str(target) or current[0]["content_fingerprint"] != takeover.after:
+            raise _STRMOwnershipError("STRM 接管后的索引已变化，请核对本地文件")
+    else:
+        takeover.commit()
+    if takeover.failure_id is not None and takeover.failure_id != retry_failure_id:
+        policy = takeover.refresh_policy
+        assert policy is not None
+        scope = {takeover.file_id}
+        _recover_retry_video_paths(
+            takeover.source, strm_root, scope, scope, should_stop=should_stop,
+            refresh_policy=cleanup_refresh_policy, recovery=recovery,
+        )
+        if not resolve_strm_failure_with_refresh(
+            takeover.failure_id, [str(target)] if policy.enabled else [],
+            allow_emby=policy.allow_emby, refresh_targets=policy.refresh_targets,
+            expected_status="open", takeover_source=takeover.source,
+        ):
+            raise RuntimeError("STRM 接管原失败项尚在重试，已保留刷新凭据")
+
+
+def _recover_video_takeovers(
+    source_key: str, strm_root: str, *, only_file_ids: set[str] | None = None,
+    should_stop: Callable[[], bool] | None = None, retry_failure_id: int | None = None,
+) -> None:
+    for takeover in strm_repo.list_strm_video_takeovers(source_key):
+        if only_file_ids is not None and only_file_ids.isdisjoint((takeover.file_id, *takeover.conflicting_file_ids)):
+            continue
+        if retry_failure_id is not None and takeover.failure_id not in (None, retry_failure_id):
+            continue
+        if should_stop and should_stop():
+            raise _STRMStopped("STRM 接管恢复已取消")
+        target = _safe_indexed_path(takeover.paths[0], strm_root)
+        if target is None or str(target) != takeover.paths[0]:
+            continue
+        observed = _content_fingerprint(target) if target.is_file() else ""
+        if observed == takeover.after:
+            _settle_video_takeover(
+                takeover, target, strm_root, should_stop=should_stop,
+                cleanup_refresh_policy=takeover.refresh_policy, retry_failure_id=retry_failure_id,
+            )
+        else:
+            # 尚未替换或已被外部修改，由本轮正常校验决定如何处理原目标。
+            if observed and observed != takeover.before:
+                logger.warning("STRM 接管恢复保留外部修改 source=%s file=%s", source_key, takeover.file_id)
+            takeover.discard()
+
+
+def _recover_retired_video_takeovers(
+    source_key: str, result: dict[str, Any], *,
+    should_stop: Callable[[], bool] | None, refresh_policy: StrmRefreshPolicy | None,
+) -> list[tuple[StrmVideoTakeover, str]]:
+    """先结算已证实的接管，待核验项保留原凭据和关联索引。"""
+    takeovers = strm_repo.list_strm_video_takeovers(source_key)
+    if not takeovers:
+        return []
+    roots = _cleanup_roots(source_key, "")
+    blocked = []
+    for takeover in takeovers:
+        if should_stop and should_stop():
+            raise _STRMStopped("STRM 退役接管恢复已取消")
+        recovery: dict[str, Any] = {"cleaned": 0}
+        try:
+            location = _cleanup_location(takeover.paths[0], roots)
+            if location is None or str(location[1]) != takeover.paths[0] or not (location[0] / STRM_SUBDIR).is_dir():
+                raise _STRMOwnershipError("无法核实 STRM 接管的原输出根，已保留凭据")
+            root, target = location
+            if target.exists() and not target.is_file():
+                raise _STRMOwnershipError("STRM 接管目标不再是普通文件，已保留凭据")
+            try:
+                observed = _content_fingerprint(target)
+            except FileNotFoundError:
+                observed = ""
+            if observed == takeover.after:
+                # 安装回执兑现原策略，退役时新删除的旧路径按本轮策略刷新。
+                _settle_video_takeover(
+                    takeover, target, str(root), should_stop=should_stop,
+                    cleanup_refresh_policy=refresh_policy, recovery=recovery,
+                )
+            elif not observed or (observed == takeover.before and not takeover.committed):
+                takeover.discard()
+            else:
+                raise _STRMOwnershipError("本地文件与 STRM 接管凭据不一致，已保留原索引和文件")
+        except _STRMStopped:
+            raise
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            blocked.append((takeover, str(exc)))
+        finally:
+            result["cleaned"] += recovery["cleaned"]
+            result["removed_paths"].extend(recovery.get("changed_strm_paths") or [])
+        if recovery.get("stop_stage") == "refresh-persist":
+            result["stopped"] = True
+            break
+    return blocked
+
+
 def _install_video_candidate(
     file: GuangYaFile,
     rel_dir: str,
@@ -1089,6 +1303,7 @@ def _install_video_candidate(
     existing_by_id: dict[str, Any],
     existing_by_path: dict[str, dict[str, Any]],
     *, refresh_policy: StrmRefreshPolicy | None = None, verified_fingerprint: str = "",
+    failure_id: int | None = None,
 ) -> tuple[int, str]:
     """事务式安装视频赢家；失败时仅回滚仍由本事务持有的内容。"""
     current_raw = existing_by_id.get(file.file_id)
@@ -1138,28 +1353,47 @@ def _install_video_candidate(
 
     index_changed = False
     state = {"installed_fingerprint": "", "previous_deleted": False}
+    takeover = None
+    conflicting_file_ids = tuple(row["file_id"] for row in conflicts)
+
+    def before_replace(target: Path, new_fingerprint: str) -> None:
+        nonlocal takeover
+        if target_fingerprint:
+            _require_file_snapshot(target, target_fingerprint, "安装 STRM")
+        else:
+            _require_owned_file(target, target_owners, "覆盖 STRM")
+        if conflicting_file_ids:
+            before = _content_fingerprint(target) if target.is_file() else ""
+            policy = refresh_policy
+            if policy is not None and policy.request_owners is not None:
+                policy = replace(policy, request_owners=list(policy.request_owners))
+            takeover = StrmVideoTakeover(
+                source=source_key, paths=_index_path_aliases(target, strm_root),
+                file_id=file.file_id, etag=file.etag, size=file.size, filename=file.name,
+                before=before, after=new_fingerprint,
+                conflicting_file_ids=conflicting_file_ids, refresh_policy=policy,
+                failure_id=failure_id,
+            ).persist()
+            if before:
+                _require_file_snapshot(target, before, "安装 STRM")
+            elif target.exists() or target.is_symlink():
+                raise _STRMOwnershipError(f"安装 STRM：目标已被占用 {target}")
+
     try:
         generate_strm(
             file, rel_dir, base_url, strm_root,
-            before_replace=(
-                (lambda target: _require_file_snapshot(
-                    target, target_fingerprint, "安装 STRM"
-                ))
-                if target_fingerprint
-                else (lambda target: _require_owned_file(
-                    target, target_owners, "覆盖 STRM"
-                ))
-            ),
+            before_replace=before_replace,
             on_replaced=lambda _target, fingerprint: state.__setitem__(
                 "installed_fingerprint", fingerprint
             ),
         )
-        strm_repo.upsert_strm_index(
-            source_key, file.file_id, file.etag, file.size, file.name, str(expected),
-            state["installed_fingerprint"],
-            conflicting_file_ids=tuple(row["file_id"] for row in conflicts),
-            refresh_policy=refresh_policy,
-        )
+        if takeover is not None:
+            takeover.commit()
+        else:
+            strm_repo.upsert_strm_index(
+                source_key, file.file_id, file.etag, file.size, file.name, str(expected),
+                state["installed_fingerprint"], refresh_policy=refresh_policy if failure_id is None else None,
+            )
         index_changed = True
         cleaned = 0
         if previous_path and previous_path != expected and not _retained_indexed_paths([str(previous_path)], strm_root):
@@ -1172,13 +1406,15 @@ def _install_video_candidate(
         return cleaned, (state["installed_fingerprint"] or "")
     except Exception:
         try:
-            _restore_installed_file(
+            restored = _restore_installed_file(
                 expected, target_backup, state["installed_fingerprint"], "STRM"
             )
             if state["previous_deleted"] and previous_path:
                 _restore_deleted_file(previous_path, previous_backup, "旧 STRM")
             else:
                 _discard_backup(previous_backup)
+            if takeover is not None and (restored or not state["installed_fingerprint"]):
+                replace(takeover, committed=index_changed and takeover.failure_id is not None).discard()
         finally:
             _rollback_index(
                 source_key, file.file_id, current, conflicts, index_changed
@@ -1195,6 +1431,12 @@ def _video_generation_is_update(
     return expected.is_file() or str(file_id) in existing_by_id
 
 
+def _can_verify_legacy_metadata_path(current, file: GuangYaFile, previous: Path, target: Path, strm_root: str) -> bool:
+    return bool(current and not current["content_fingerprint"] and current["filename"] == file.name
+                and previous.suffix.casefold() == target.suffix.casefold()
+                and _index_matches(current, file, previous, strm_root))
+
+
 def _install_metadata_candidate(
     file: GuangYaFile,
     rel_dir: str,
@@ -1206,6 +1448,7 @@ def _install_metadata_candidate(
     client: Optional[GuangYaClient] = None,
     should_stop: Callable[[], bool] | None = None,
     prepared: PreparedMetadataDownload | None = None,
+    metadata_claim: dict[str, Any] | None = None,
 ) -> int:
     """事务式安装元数据；失败时仅回滚仍由本事务持有的内容。"""
     current_raw = next(
@@ -1227,7 +1470,7 @@ def _install_metadata_candidate(
     ]
     prepared = prepared or prepare_metadata_download(
         file, rel_dir, strm_root, client,
-        download_url=download_url, should_stop=should_stop,
+        target=expected, download_url=download_url, should_stop=should_stop,
     )
     target_backup = previous_backup = None
     index_changed = False
@@ -1243,6 +1486,11 @@ def _install_metadata_candidate(
             target_backup = _copy_backup(expected)
         if previous_path and previous_path != expected:
             if not _retained_indexed_paths([str(previous_path)], strm_root, removing={(source_key, file.file_id)}):
+                if (current and _can_verify_legacy_metadata_path(current, file, previous_path, expected, strm_root)
+                        and _fingerprint_matches(previous_path, prepared.fingerprint)):
+                    # 旧索引只在已下载内容逐字节吻合时补指纹，路径迁移才能留下恢复凭据。
+                    current["content_fingerprint"] = prepared.fingerprint
+                    strm_repo.upsert_strm_index_batch(source_key, [current])
                 _require_owned_file(previous_path, [current], "删除旧元数据")
             previous_backup = _copy_backup(previous_path)
         if adopt:
@@ -1255,6 +1503,7 @@ def _install_metadata_candidate(
             source_key, file.file_id, file.etag, file.size, file.name, str(expected),
             prepared.fingerprint,
             conflicting_file_ids=tuple(row["file_id"] for row in conflicts),
+            metadata_claim=metadata_claim,
         )
         index_changed = True
         cleaned = 0
@@ -1320,7 +1569,7 @@ def _prepare_strm_metadata_job_with_client(
         ):
             raise RuntimeError("远端元数据快照已变化，等待下轮扫描更新队列")
     rel_dir = str(job.get("rel_dir") or "")
-    expected = _metadata_target(remote, rel_dir, strm_root)
+    expected = _metadata_job_target(job, remote, rel_dir, strm_root)
     current = next((row for row in strm_repo.list_strm_installation_rows(
         f"guangya-meta:{job.get('source_id') or ''}", file_id, _index_path_aliases(expected, strm_root)
     ) if str(row["file_id"]) == file_id), None)
@@ -1328,12 +1577,15 @@ def _prepare_strm_metadata_job_with_client(
         # 安装成功而 ACK 前中断时，复用同一索引/指纹判定补交接，不重新
         # 获取直链和下载。这里不持写锁；commit 仍必须再次确认本地文件。
         return {"file": remote, "rel_dir": rel_dir, "prepared": None}
+    if job.get("status") == "running" and job.get("refresh_handoff_json"):
+        # 已安装文件被改写或移除时，这次领取重新进入下载阶段。
+        strm_repo.set_strm_metadata_refresh_handoff(job)
     url = (runtime_client.get_download_url(file_id) or "")
     if not url:
         raise RuntimeError("无法获取元数据下载直链")
     prepared = prepare_metadata_download(
         remote, rel_dir, strm_root, runtime_client,
-        download_url=url, should_stop=should_stop,
+        target=expected, download_url=url, should_stop=should_stop,
     )
     return {"file": remote, "rel_dir": rel_dir, "prepared": prepared}
 
@@ -1372,7 +1624,7 @@ def commit_strm_metadata_job(
     ):
         raise ValueError("元数据准备结果无效")
     rel_dir = str(prepared_job.get("rel_dir") or job.get("rel_dir") or "")
-    expected = _metadata_target(remote, rel_dir, strm_root)
+    expected = _metadata_job_target(job, remote, rel_dir, strm_root)
     metadata_source_key = f"guangya-meta:{source_id}"
     existing_rows = strm_repo.list_strm_installation_rows(
         metadata_source_key, file_id, _index_path_aliases(expected, strm_root)
@@ -1382,15 +1634,20 @@ def commit_strm_metadata_job(
     )
     cleaned = 0
     status = "skipped"
+    metadata_claim = job if job.get("status") == "running" else None
     if current and _metadata_state_matches(current, remote, expected, strm_root):
         if prepared is not None:
             prepared.temp.unlink(missing_ok=True)
+        if metadata_claim is not None:
+            strm_repo.set_strm_metadata_refresh_handoff(
+                metadata_claim, (str(expected), current["content_fingerprint"]),
+            )
     else:
         if prepared is None:
             raise RuntimeError("已安装元数据在准备后发生变化，等待重新下载")
         cleaned = _install_metadata_candidate(
             remote, rel_dir, expected, strm_root, metadata_source_key,
-            existing_rows, "", should_stop=should_stop, prepared=prepared,
+            existing_rows, "", should_stop=should_stop, prepared=prepared, metadata_claim=metadata_claim,
         )
         status = "completed"
     # 正常安装与中断复用只从持久凭据恢复旧路径；冻结策略先提交刷新，
@@ -1940,6 +2197,24 @@ def _sync_strm_incremental_impl(
     upserts = [item for item in normalized.values() if item["action"] == "upsert"]
     removed_video_ids = {file_id for (kind, file_id), item in normalized.items()
                          if kind == "video" and item["action"] == "remove"}
+    removed_metadata_ids = {file_id for (kind, file_id), item in normalized.items()
+                            if kind == "metadata" and item["action"] == "remove"}
+    changed_video_ids = {file_id for kind, file_id in normalized if kind == "video"}
+    if changed_video_ids:
+        try:
+            _recover_video_takeovers(video_key, strm_root, only_file_ids=changed_video_ids, should_stop=should_stop)
+        except _STRMStopped:
+            stop_requested("recovery-takeover")
+            return stats
+        except Exception as exc:
+            stats["fallback_required"] = True
+            stats["fallback_reason"] = f"STRM 接管恢复失败：{redact_sensitive_text(str(exc))}"
+            _append_error_sample(stats, "恢复 STRM 接管", source_dir_id, exc)
+            return stats
+    previous_videos = {
+        row["file_id"]: row for row in strm_repo.list_strm_index(video_key, only_file_ids=changed_video_ids)
+    } if changed_video_ids else {}
+    root = Path(strm_root).expanduser().resolve()
     total_work = len(normalized)
     completed = 0
     generate_started = time.monotonic()
@@ -1960,6 +2235,13 @@ def _sync_strm_incremental_impl(
         return stats
 
     remote_files: dict[str, GuangYaFile | None] = {}
+    videos_by_parent: dict[str, dict[str, GuangYaFile]] = {}
+    metadata_by_directory: dict[tuple[str, str], dict[str, tuple[GuangYaFile, str, int]]] = {}
+    video_replacements: dict[tuple[str, str], dict[str, tuple[GuangYaFile, str, int]]] = {}
+    promoted_upserts: set[str] = set()
+    checked_companions: set[tuple[str, str]] = set()
+    processed_metadata_paths: set[Path] = set()
+    metadata_plan: dict[str, tuple[GuangYaFile, str, int]] = {}
 
     def lookup_competitor(owner_id: str) -> GuangYaFile | None:
         if owner_id not in remote_files:
@@ -1967,7 +2249,254 @@ def _sync_strm_incremental_impl(
             remote_files[owner_id] = client.file_info(owner_id)
         return remote_files[owner_id]
 
-    for change in upserts:
+    def sync_video(file: GuangYaFile, rel_dir: str, *, departed_file_id: str = "") -> bool:
+        file_id = file.file_id
+        expected = _strm_target(file, rel_dir, strm_root)
+        # 仅装载本项及目标冲突；保留本批已核验但尚未补写的指纹，
+        # 后续互相迁移/覆盖不能用数据库中的旧快照替换它。
+        for row in strm_repo.list_strm_installation_rows(video_key, file.file_id, _index_path_aliases(expected, strm_root)):
+            owner_id = str(row["file_id"])
+            if owner_id and owner_id not in video_by_id:
+                video_by_id[owner_id] = row
+                owner_path = _safe_indexed_path(row["strm_path"], strm_root)
+                if owner_path is not None:
+                    video_by_path.setdefault(str(owner_path), {})[owner_id] = row
+
+        if not _video_candidate_wins(
+            file, rel_dir, expected, strm_root, video_by_path,
+            lookup_file=lookup_competitor, video_exts=exts,
+            threshold_bytes=threshold_bytes,
+            removed_ids=removed_video_ids | {departed_file_id} if departed_file_id else removed_video_ids,
+        ):
+            stats["duplicates_skipped"] += 1
+            stats["skipped"] += 1
+            pending_resolutions["generate"][file_id] = (file, rel_dir)
+            return False
+        current = video_by_id.get(file_id)
+        expected_url = build_play_url(
+            base_url, file.file_id, file.etag, file.size, file.name
+        )
+        content_matches, content_fingerprint = _read_strm_state(
+            expected, expected_url
+        )
+        is_current = _index_matches(current, file, expected, strm_root) and content_matches
+        if is_current:
+            if str(_row_field(current, "content_fingerprint", "") or "") != content_fingerprint:
+                fingerprint_backfills.append({
+                    "file_id": file.file_id,
+                    "etag": file.etag,
+                    "size": file.size,
+                    "filename": file.name,
+                    "strm_path": str(expected),
+                    "content_fingerprint": content_fingerprint,
+                })
+                _update_video_index_snapshot(
+                    video_by_id, video_by_path, file, expected,
+                    content_fingerprint, strm_root=strm_root,
+                )
+            stats["skipped"] += 1
+        else:
+            is_update = _video_generation_is_update(
+                file.file_id, expected, video_by_id
+            )
+            cleaned, installed_fingerprint = _install_video_candidate(
+                file, rel_dir, expected, base_url, strm_root, video_key,
+                video_by_id, video_by_path, refresh_policy=refresh_policy,
+            )
+            stats["cleaned"] += cleaned
+            if cleaned and current:
+                _track_change(stats, "removed", current["strm_path"], strm_root, on_refresh_paths=on_refresh_paths)
+            _update_video_index_snapshot(
+                video_by_id, video_by_path, file, expected,
+                installed_fingerprint, strm_root=strm_root,
+            )
+            stats["generated"] += 1
+            stats["updated" if is_update else "created"] += 1
+            _track_change(stats, "generated", expected, strm_root, on_refresh_paths=on_refresh_paths)
+        pending_resolutions["generate"][file_id] = (file, rel_dir)
+        return True
+
+    def promote_video(change: dict, previous, *, moving_to: Path | None = None) -> None:
+        old_path = _safe_indexed_path(previous["strm_path"], strm_root)
+        if old_path is None or not old_path.is_relative_to(root / STRM_SUBDIR) or not previous["filename"]:
+            raise RuntimeError("无法核对旧 STRM 的云端目录，需要完整校准")
+        prefix = _safe_rel_parts(_incremental_rel_dir("", rel_prefix))
+        hint = _incremental_rel_dir(str(change.get("rel_dir") or ""), rel_prefix)
+        if "rel_dir" in change and _target_path(strm_root, hint, old_path.name).parent == old_path.parent:
+            rel_dir = hint
+            parts = _safe_rel_parts(hint)[len(prefix):]
+        else:
+            indexed = old_path.parent.relative_to(root / STRM_SUBDIR).parts
+            if list(indexed[:len(prefix)]) != prefix or any(part.startswith("~path-") for part in indexed):
+                raise RuntimeError("旧 STRM 路径无法还原到源目录，需要完整校准")
+            rel_dir = "/".join(indexed)
+            parts = list(indexed[len(prefix):])
+        departed = GuangYaFile(previous["file_id"], previous["filename"], False)
+        target = _strm_target(departed, rel_dir, strm_root)
+        if target == moving_to:
+            return  # 旧文件名规则迁移仍指向同一个逻辑目标。
+        parent = source_dir_id
+        for part in parts:
+            folders = [
+                folder for folder in _incremental_parent_files(client, parent, parent_snapshots, should_stop).values()
+                if folder.is_dir and source_directory_component(folder.name) == part
+            ]
+            if len(folders) > 1:
+                raise RuntimeError("旧 STRM 目录匹配多个云端位置，需要完整校准")
+            if not folders:
+                return
+            parent = folders[0].file_id
+        key = (parent, rel_dir)
+        if key not in video_replacements:
+            siblings = _incremental_parent_files(client, parent, parent_snapshots, should_stop)
+            videos = _videos_by_stem(
+                (file for file in siblings.values() if file.file_id not in removed_video_ids),
+                exts, threshold_bytes,
+            )
+            candidates: dict[str, tuple[GuangYaFile, str, int]] = {}
+            for file in videos.values():
+                _record_candidate(candidates, _strm_target(file, rel_dir, strm_root), (file, rel_dir))
+            video_replacements[key] = candidates
+        winner = video_replacements[key].get(str(target))
+        if winner is None:
+            return
+        file = winner[0]
+        if file.file_id == departed.file_id:
+            raise RuntimeError("旧 STRM 目录仍列出已迁移视频，需要完整校准")
+        active_change = normalized.get(("video", file.file_id))
+        if active_change and active_change["action"] == "upsert":
+            if _incremental_rel_dir(str(active_change.get("rel_dir") or ""), rel_prefix) != rel_dir:
+                raise RuntimeError("旧 STRM 的备用视频也已迁移，需要完整校准")
+            if moving_to is None:
+                return  # 显式删除会在本轮视频更新之后清理。
+            active_previous = previous_videos.get(file.file_id)
+            if active_previous and _safe_indexed_path(active_previous["strm_path"], strm_root) != target:
+                return  # 另一项也有旧路径，沿本轮各自已经核对的迁移顺序处理。
+        verified = lookup_competitor(file.file_id)
+        file = _validate_incremental_remote_file(verified, vars(file))
+        if active_change:
+            _validate_incremental_remote_file(file, active_change)
+        stats["total"] += 1
+        if sync_video(file, rel_dir, departed_file_id=departed.file_id):
+            normalized.setdefault(("video", file.file_id), {"action": "upsert"})
+            if active_change:
+                promoted_upserts.add(file.file_id)
+
+    def metadata_winners(parent_id: str, rel_dir: str) -> dict[str, tuple[GuangYaFile, str, int]]:
+        key = (parent_id, rel_dir)
+        if key not in metadata_by_directory:
+            siblings = _incremental_parent_files(client, parent_id, parent_snapshots, should_stop)
+            videos = _videos_by_stem(
+                (file for file in siblings.values() if file.file_id not in removed_video_ids),
+                exts, threshold_bytes,
+            )
+            videos_by_parent[parent_id] = videos
+            winners: dict[str, tuple[GuangYaFile, str, int]] = {}
+            for sibling in siblings.values():
+                if (not sibling.is_dir and sibling.file_id not in removed_metadata_ids
+                        and sibling.name.rpartition(".")[2].lower() in metadata):
+                    target = _metadata_target(sibling, rel_dir, strm_root, video_stems=videos)
+                    _record_candidate(winners, target, (sibling, rel_dir))
+            metadata_by_directory[key] = winners
+        return metadata_by_directory[key]
+
+    def queue_metadata(file: GuangYaFile, rel_dir: str, expected: Path, *, competing: bool) -> None:
+        stats["metadata_total"] += 1
+        if expected in processed_metadata_paths:
+            stats["metadata_skipped"] += 1
+            return
+        file_id = file.file_id
+        if competing:
+            file = _validate_incremental_remote_file(lookup_competitor(file_id), vars(file))
+        current = next(iter(strm_repo.list_strm_index(metadata_key, only_file_ids={file_id})), None)
+        if current and _metadata_state_matches(current, file, expected, strm_root):
+            stats["metadata_skipped"] += 1
+            pending_resolutions["metadata"][file_id] = (file, rel_dir)
+            if competing:
+                stats["metadata_queue_cancelled"] += strm_repo.cancel_competing_strm_metadata_jobs(
+                    source_dir_id, str(expected.relative_to(root)), file_id,
+                )
+        else:
+            job = _metadata_queue_payload(
+                file, rel_dir, strm_root, target=expected,
+                source_id=source_dir_id,
+                source_name=display_source_name,
+                force=True,
+                refresh_policy=refresh_policy,
+            )
+            queued = strm_repo.enqueue_strm_metadata_jobs([job], replace_competitors=competing)
+            if (queued.get("failed", 0) or 0):
+                stats["metadata_queue_failed"] += 1
+                raise RuntimeError("胜出的元数据替换任务未能入队")
+            stats["metadata_queued"] += 1
+            stats["metadata_queue_cancelled"] += queued.get("cancelled", 0)
+        processed_metadata_paths.add(expected)
+
+    def sync_metadata(file: GuangYaFile, rel_dir: str, expected: Path, *, competing: bool) -> None:
+        _, video = _metadata_target_for_change(
+            file, rel_dir, strm_root, client=client, video_exts=exts, threshold_bytes=threshold_bytes,
+            videos_by_parent=videos_by_parent, parent_snapshots=parent_snapshots, should_stop=should_stop,
+        )
+        if video is not None:
+            parent_id = file.parent_id or "0"
+            video_path = _strm_target(video, rel_dir, strm_root)
+            owners = strm_repo.list_strm_index(video_key, only_file_ids={video.file_id})
+            if not owners:
+                raise RuntimeError("伴随文件对应的视频尚无可核对的 STRM，请先同步视频")
+            original = _safe_indexed_path(owners[0]["strm_path"], strm_root)
+            if original != video_path:
+                # 只新增字幕时也可能需要迁移长名视频和已入库的同组元数据。
+                video = _validate_incremental_remote_file(lookup_competitor(video.file_id), vars(video))
+                stats["total"] += 1
+                if not sync_video(video, rel_dir):
+                    raise RuntimeError("伴随文件对应的 STRM 目标已由其它视频占用")
+            else:
+                pointer = build_play_url(base_url, video.file_id, video.etag, video.size, video.name)
+                if not _read_strm_state(video_path, pointer)[0]:
+                    raise RuntimeError("伴随文件对应的 STRM 已变化，请先同步视频")
+            normalized.setdefault(("video", video.file_id), {"action": "upsert"})
+            family = (parent_id, video.file_id)
+            if family not in checked_companions:
+                # 在视频落盘后中断也要继续检查旧伴随文件的索引路径。
+                checked_companions.add(family)
+                siblings = videos_by_parent[parent_id]
+                old_sidecars = {
+                    sibling.file_id: sibling for sibling in parent_snapshots[parent_id].values()
+                    if not sibling.is_dir and sibling.file_id != file.file_id
+                    and ("metadata", sibling.file_id) not in normalized
+                    and sibling.name.rpartition(".")[2].lower() in metadata
+                    and _companion_owner(_jellyfin_visible_name(sibling.name), siblings)
+                    == _visible_video_stem(video.name)
+                }
+                for row in strm_repo.list_strm_index(metadata_key, only_file_ids=set(old_sidecars)):
+                    sibling = old_sidecars[str(row["file_id"])]
+                    placement = _metadata_target(sibling, rel_dir, strm_root, video_stems=siblings)
+                    if str(placement) not in metadata_plan and _safe_indexed_path(row["strm_path"], strm_root) != placement:
+                        winner, _, duplicates = metadata_winners(parent_id, rel_dir)[str(placement)]
+                        queue_metadata(winner, rel_dir, placement, competing=bool(duplicates))
+        queue_metadata(file, rel_dir, expected, competing=competing)
+
+    # 先补齐即将移出的视频路径。随后同批的字幕/NFO 可以核对到实际胜出的指针。
+    for file_id, previous in previous_videos.items():
+        if file_id not in removed_video_ids:
+            continue
+        if stop_requested("incremental"):
+            break
+        try:
+            promote_video(normalized[("video", file_id)], previous)
+        except _STRMStopped:
+            stop_requested("incremental")
+            break
+        except Exception as exc:
+            stats["failed"] += 1
+            stats["fallback_required"] = True
+            stats["fallback_reason"] = f"核对旧 STRM {file_id} 失败：{redact_sensitive_text(str(exc))}"
+            _append_error_sample(stats, "核对旧 STRM", file_id, exc)
+            break
+
+    for change in sorted(upserts, key=lambda item: item["kind"] != "video"):
+        if stats["fallback_required"]:
+            break
         if stop_requested("incremental"):
             _flush_failure_resolutions(stats, source_dir_id, pending_resolutions, failure_snapshots, rel_prefix=rel_prefix)
             stats["generate_elapsed_seconds"] = round(
@@ -1976,6 +2505,10 @@ def _sync_strm_incremental_impl(
             return stats
         kind = change["kind"]
         file_id = str(change["file_id"])
+        if kind == "video" and file_id in promoted_upserts:
+            completed += 1
+            progress.emit("generate", completed, total_work, "精准更新 STRM")
+            continue
         try:
             parent_id = str(change.get("parent_id") or "").strip()
             if parent_id in parent_snapshots:
@@ -2003,97 +2536,35 @@ def _sync_strm_incremental_impl(
                 stats["total"] += 1
                 if ext not in exts:
                     raise RuntimeError("精准增量对象不属于已配置视频类型")
+                previous = previous_videos.get(file_id)
+                target = _strm_target(file, rel_dir, strm_root)
+                if previous and _safe_indexed_path(previous["strm_path"], strm_root) != target:
+                    # 备用项先按原路径所有权安装；不可核对时保留原入口待完整校准。
+                    promote_video(change, previous, moving_to=target)
                 if threshold_bytes and 0 < file.size < threshold_bytes:
                     stats["skipped"] += 1
                     change["action"] = "remove"
                     continue
-                expected = _strm_target(file, rel_dir, strm_root)
-                # 仅装载本项及目标冲突；保留本批已核验但尚未补写的指纹，
-                # 后续互相迁移/覆盖不能用数据库中的旧快照替换它。
-                for row in strm_repo.list_strm_installation_rows(video_key, file.file_id, _index_path_aliases(expected, strm_root)):
-                    owner_id = str(row["file_id"])
-                    if owner_id and owner_id not in video_by_id:
-                        video_by_id[owner_id] = row
-                        owner_path = _safe_indexed_path(row["strm_path"], strm_root)
-                        if owner_path is not None:
-                            video_by_path.setdefault(str(owner_path), {})[owner_id] = row
-
-                if not _video_candidate_wins(
-                    file, rel_dir, expected, strm_root, video_by_path,
-                    lookup_file=lookup_competitor, video_exts=exts,
-                    threshold_bytes=threshold_bytes, removed_ids=removed_video_ids,
-                ):
-                    stats["duplicates_skipped"] += 1
-                    stats["skipped"] += 1
-                    pending_resolutions["generate"][file_id] = (file, rel_dir)
+                if not sync_video(file, rel_dir):
                     # 同目标的旧索引或重命名前路径仍需按受管文件规则退役。
                     change["action"] = "remove"
                     continue
-                current = video_by_id.get(file_id)
-                expected_url = build_play_url(
-                    base_url, file.file_id, file.etag, file.size, file.name
-                )
-                content_matches, content_fingerprint = _read_strm_state(
-                    expected, expected_url
-                )
-                is_current = _index_matches(current, file, expected, strm_root) and content_matches
-                if is_current:
-                    if str(_row_field(current, "content_fingerprint", "") or "") != content_fingerprint:
-                        fingerprint_backfills.append({
-                            "file_id": file.file_id,
-                            "etag": file.etag,
-                            "size": file.size,
-                            "filename": file.name,
-                            "strm_path": str(expected),
-                            "content_fingerprint": content_fingerprint,
-                        })
-                        _update_video_index_snapshot(
-                            video_by_id, video_by_path, file, expected,
-                            content_fingerprint, strm_root=strm_root,
-                        )
-                    stats["skipped"] += 1
-                else:
-                    is_update = _video_generation_is_update(
-                        file.file_id, expected, video_by_id
-                    )
-                    cleaned, installed_fingerprint = _install_video_candidate(
-                        file, rel_dir, expected, base_url, strm_root, video_key,
-                        video_by_id, video_by_path, refresh_policy=refresh_policy,
-                    )
-                    stats["cleaned"] += cleaned
-                    if cleaned and current:
-                        _track_change(stats, "removed", current["strm_path"], strm_root, on_refresh_paths=on_refresh_paths)
-                    _update_video_index_snapshot(
-                        video_by_id, video_by_path, file, expected,
-                        installed_fingerprint, strm_root=strm_root,
-                    )
-                    stats["generated"] += 1
-                    stats["updated" if is_update else "created"] += 1
-                    _track_change(stats, "generated", expected, strm_root, on_refresh_paths=on_refresh_paths)
-                pending_resolutions["generate"][file_id] = (file, rel_dir)
             else:
-                stats["metadata_total"] += 1
                 if ext not in metadata:
                     raise RuntimeError("精准增量对象不属于已配置伴随文件类型")
-                expected = _metadata_target(file, rel_dir, strm_root)
-                current = next(iter(strm_repo.list_strm_index(metadata_key, only_file_ids={file_id})), None)
-                if current and _metadata_state_matches(current, file, expected, strm_root):
-                    stats["metadata_skipped"] += 1
-                    pending_resolutions["metadata"][file_id] = (file, rel_dir)
+                parent_id = file.parent_id or "0"
+                siblings = _incremental_parent_files(client, parent_id, parent_snapshots, should_stop)
+                _validate_incremental_remote_file(siblings.get(file_id), vars(file))
+                winners = metadata_winners(parent_id, rel_dir)
+                expected = _metadata_target(file, rel_dir, strm_root, video_stems=videos_by_parent[parent_id])
+                file, _, duplicates = winners[str(expected)]
+                if str(expected) in metadata_plan:
+                    _record_candidate(metadata_plan, expected, (file, rel_dir))
                 else:
-                    queued = strm_repo.enqueue_strm_metadata_jobs([
-                        _metadata_queue_payload(
-                            file, rel_dir, strm_root,
-                            source_id=source_dir_id,
-                            source_name=display_source_name,
-                            force=True,
-                            refresh_policy=refresh_policy,
-                        )
-                    ])
-                    if (queued.get("failed", 0) or 0):
-                        stats["metadata_queue_failed"] += 1
-                    else:
-                        stats["metadata_queued"] += 1
+                    metadata_plan[str(expected)] = (file, rel_dir, duplicates)
+        except _STRMStopped:
+            stop_requested("incremental")
+            break
         except Exception as exc:
             label = str(change.get("name") or file_id)
             logger.warning("STRM 精准增量失败 %s: %s", label, exc)
@@ -2106,16 +2577,26 @@ def _sync_strm_incremental_impl(
         completed += 1
         progress.emit("generate", completed, total_work, "精准更新 STRM")
 
-    _flush_failure_resolutions(stats, source_dir_id, pending_resolutions, failure_snapshots, rel_prefix=rel_prefix)
-    _flush_fingerprint_backfills(video_key, fingerprint_backfills, video_by_id)
+    if not stats["fallback_required"] and not stats["stopped"]:
+        for target, (file, rel_dir, duplicates) in metadata_plan.items():
+            if stop_requested("incremental"):
+                break
+            try:
+                sync_metadata(file, rel_dir, Path(target), competing=bool(duplicates))
+            except _STRMStopped:
+                stop_requested("incremental")
+                break
+            except Exception as exc:
+                stats["metadata_failed"] += 1
+                stats["fallback_required"] = True
+                stats["fallback_reason"] = f"{file.name}: {redact_sensitive_text(str(exc))}"
+                _append_error_sample(stats, "精准增量", file.name, exc)
+                break
 
     if not stats["fallback_required"] and not stats["stopped"]:
-        for change in (item for item in normalized.values() if item["action"] == "remove"):
+        for change in tuple(item for item in normalized.values() if item["action"] == "remove"):
             if stop_requested("incremental-cleanup"):
-                stats["generate_elapsed_seconds"] = round(
-                    time.monotonic() - generate_started, 3
-                )
-                return stats
+                break
             kind = change["kind"]
             file_id = str(change["file_id"])
             try:
@@ -2126,6 +2607,12 @@ def _sync_strm_incremental_impl(
                         reason="精准增量确认远端元数据已删除",
                     )
                 rows = strm_repo.list_strm_index(source_key, only_file_ids={file_id})
+                if kind == "metadata" and rows:
+                    old_path = _safe_indexed_path(rows[0]["strm_path"], strm_root)
+                    if old_path is not None and strm_repo.has_unsettled_strm_metadata_replacement(
+                        source_dir_id, str(old_path.relative_to(root)), removed_metadata_ids,
+                    ):
+                        rows = []
                 cleanup = _remove_indexed_rows(source_key, rows,
                     strm_root, refresh_policy=refresh_policy)
                 if cleanup["errors"]:
@@ -2136,6 +2623,9 @@ def _sync_strm_incremental_impl(
                     stats["cleaned"] += cleanup["cleaned"]
                 for removed_path in cleanup["removed_paths"]:
                     _track_change(stats, "removed", removed_path, strm_root, on_refresh_paths=on_refresh_paths)
+            except _STRMStopped:
+                stop_requested("incremental-cleanup")
+                break
             except Exception as exc:
                 logger.warning("STRM 精准清理失败 file=%s: %s", file_id, exc)
                 stats["fallback_required"] = True
@@ -2144,6 +2634,9 @@ def _sync_strm_incremental_impl(
                 break
             completed += 1
             progress.emit("generate", completed, total_work, "精准更新 STRM")
+
+    _flush_failure_resolutions(stats, source_dir_id, pending_resolutions, failure_snapshots, rel_prefix=rel_prefix)
+    _flush_fingerprint_backfills(video_key, fingerprint_backfills, video_by_id)
 
     if not stats["fallback_required"] and not stats["stopped"] and not stats["failed"]:
         for kind, namespace in (("video", video_key), ("metadata", metadata_key)):
@@ -2264,16 +2757,16 @@ def _source_snapshot_directories(
 
 def _rebase_strm_candidates(
     candidates: dict[str, tuple[GuangYaFile, str, int]],
-    preferred: str, strm_root: str, target_for: Callable[[GuangYaFile, str, str], Path],
+    preferred: str, strm_root: str,
     should_stop: Callable[[], bool] | None,
 ) -> dict[str, tuple[GuangYaFile, str, int]]:
     """复用正常生成的路径规则；新前缀可能改变超长路径的折叠结果。"""
     rebased = {}
-    for file, rel_dir, duplicates in candidates.values():
+    for path, (file, rel_dir, duplicates) in candidates.items():
         if should_stop and should_stop():
             raise ValueError("STRM 目录核对已取消")
         target_dir = str(Path(preferred, *Path(rel_dir).parts[1:]))
-        target = str(target_for(file, target_dir, strm_root))
+        target = str(_target_path(strm_root, target_dir, Path(path).name))
         if target in rebased or duplicates:
             raise ValueError("云端文件映射到同一目标，无法唯一确认目录")
         rebased[target] = (file, target_dir, duplicates)
@@ -2580,6 +3073,7 @@ def _sync_strm_impl(
                     stats["directories"] += 1
 
                     child_dirs: list[tuple[str, tuple[str, ...]]] = []
+                    video_stems = _videos_by_stem(files, exts, threshold_bytes) if metadata else {}
                     for file in files:
                         if stop_requested("scan"):
                             abort_scan()
@@ -2602,7 +3096,7 @@ def _sync_strm_impl(
                         ext = file.name.rsplit(".", 1)[-1].lower() if "." in file.name else ""
                         if ext in metadata:
                             candidates, count_key = metadata_candidates, "metadata_total"
-                            target = _metadata_target(file, rel_dir, strm_root)
+                            target = _metadata_target(file, rel_dir, strm_root, video_stems=video_stems)
                         elif ext in exts:
                             if threshold_bytes and 0 < file.size < threshold_bytes:
                                 # 旧实例的小视频仍可用于核实迁入目录的归属。
@@ -2662,12 +3156,23 @@ def _sync_strm_impl(
         )
         return stats
 
+    try:
+        _recover_video_takeovers(source_key, strm_root, should_stop=should_stop)
+    except _STRMStopped:
+        stop_requested("recovery-takeover")
+        return stats
+    except Exception as exc:
+        stats["failed"] += 1
+        stats["clean_skipped"] = True
+        _append_error_sample(stats, "恢复 STRM 接管", source_dir_id, exc)
+        return stats
+
     adopted_fingerprints: dict[str, str] = {}
     if preferred:
         from app.modules.strm_adoption import verify_strm_adoption
 
         try:
-            videos = _rebase_strm_candidates(video_candidates, component, strm_root, _strm_target, should_stop)
+            videos = _rebase_strm_candidates(video_candidates, component, strm_root, should_stop)
             verified = verify_strm_adoption(
                 Path(strm_root).expanduser().resolve(strict=False), component,
                 chain(
@@ -2676,7 +3181,7 @@ def _sync_strm_impl(
                 ),
                 should_stop=should_stop,
             )
-            companions = _rebase_strm_candidates(metadata_candidates, component, strm_root, _metadata_target, should_stop)
+            companions = _rebase_strm_candidates(metadata_candidates, component, strm_root, should_stop)
             if stop_requested("scan"):
                 return stats
             db.adopt_verified_strm_directory(source_dir_id, strm_root, rel_prefix, preferred, verified)
@@ -2935,7 +3440,8 @@ def _sync_strm_impl(
                         target_owners = metadata_rows_by_path.get(str(expected), {})
                         if target_owners:
                             _require_owned_file(expected, target_owners.values(), "排队元数据覆盖")
-                        if previous_path and previous_path != expected:
+                        if (previous_path and previous_path != expected
+                                and not _can_verify_legacy_metadata_path(current, file, previous_path, expected, strm_root)):
                             _require_owned_file(
                                 previous_path,
                                 [current] if current is not None else [],
@@ -2983,7 +3489,7 @@ def _sync_strm_impl(
                     )
                     continue
                 queue_batch.append(_metadata_queue_payload(
-                    file, rel_dir, strm_root,
+                    file, rel_dir, strm_root, target=expected,
                     source_id=source_dir_id,
                     source_name=display_source_name,
                     force=True,
@@ -3727,6 +4233,8 @@ def _process_claimed_strm_failures(
     video_exts = set(runtime["video_exts"])
     metadata_exts = set(runtime["metadata_exts"])
     threshold_bytes = runtime["skip_threshold_mb"] * 1024 * 1024
+    videos_by_parent: dict[str, dict[str, GuangYaFile]] = {}
+    parent_snapshots: dict[str, dict[str, GuangYaFile]] = {}
     for completed, row in enumerate(rows, 1):
         failure_id = int(row["id"])
         try:
@@ -3787,12 +4295,28 @@ def _process_claimed_strm_failures(
             )
             try:
                 target = _require_target_within_root(target, strm_root)
+                if action == "metadata":
+                    target, video = _metadata_target_for_change(
+                        file, rel_dir, strm_root, client=client, video_exts=video_exts,
+                        threshold_bytes=threshold_bytes, videos_by_parent=videos_by_parent,
+                        parent_snapshots=parent_snapshots, should_stop=should_stop,
+                    )
+                    if video is not None:
+                        pointer = build_play_url(base_url, video.file_id, video.etag, video.size, video.name)
+                        if not _read_strm_state(_strm_target(video, rel_dir, strm_root), pointer)[0]:
+                            raise RuntimeError("伴随文件对应的 STRM 尚未同步，请先同步视频再重试")
                 metadata_job = None
                 refresh_paths = [str(target)]
+                takeover_source = ""
                 if action == "generate":
                     source_key = source["source_key"]
+                    takeover_source = source_key
                     file_ids = {file.file_id}
                     valid_ids: set[str] = set()
+                    _recover_video_takeovers(
+                        source_key, strm_root, only_file_ids=file_ids, should_stop=should_stop,
+                        retry_failure_id=failure_id,
+                    )
                     existing_by_id, existing_by_path = _build_index_maps(
                         strm_repo.list_strm_installation_rows(source_key, file.file_id, _index_path_aliases(target, strm_root)),
                         strm_root,
@@ -3802,9 +4326,10 @@ def _process_claimed_strm_failures(
                         lookup_file=client.file_info,
                         video_exts=video_exts, threshold_bytes=threshold_bytes,
                     ):
+                        # 人工重试先结清旧路径，再由失败项 ACK 持久化新目标刷新。
                         _install_video_candidate(
                             file, rel_dir, target, base_url, strm_root, source_key,
-                            existing_by_id, existing_by_path,
+                            existing_by_id, existing_by_path, refresh_policy=refresh_policy, failure_id=failure_id,
                         )
                         valid_ids = file_ids
                     else:
@@ -3816,18 +4341,13 @@ def _process_claimed_strm_failures(
                         if cleanup["errors"]:
                             raise cleanup["errors"][0][1]
                         refresh_paths = cleanup["removed_paths"]
-                    recovery: dict[str, Any] = {"cleaned": 0}
-                    if not recover_pending_paths(
-                        source_key, strm_root, recovery, valid_ids=valid_ids, only_file_ids=file_ids,
-                        should_stop=should_stop, on_refresh_paths=refresh_policy,
-                    ):
-                        if recovery.get("stop_stage") == "recovery-cleanup":
-                            raise _STRMStopped("旧 STRM 路径交接已取消，保留待重试")
-                        detail = next(iter(recovery.get("error_samples", ())), "旧 STRM 路径交接未完成")
-                        raise RuntimeError(detail)
+                    _recover_retry_video_paths(
+                        source_key, strm_root, file_ids, valid_ids, should_stop=should_stop,
+                        refresh_policy=refresh_policy,
+                    )
                 elif action == "metadata":
                     metadata_job = _metadata_queue_payload(
-                        file, rel_dir, strm_root, source_id=source["id"],
+                        file, rel_dir, strm_root, target=target, source_id=source["id"],
                         source_name=source["name"], refresh_policy=refresh_policy,
                     )
                     # 人工恢复与后台任务共用准备/安装链；扫描已提供远端快照。
@@ -3850,7 +4370,7 @@ def _process_claimed_strm_failures(
                     refresh_paths if refresh_policy.enabled else [],
                     allow_emby=refresh_policy.allow_emby,
                     refresh_targets=refresh_policy.refresh_targets,
-                    expected_status="retrying", metadata_job=metadata_job,
+                    expected_status="retrying", metadata_job=metadata_job, takeover_source=takeover_source,
                 ):
                     raise RuntimeError("STRM 失败项状态已变化，拒绝覆盖")
                 result["resolved"] += 1
@@ -4056,11 +4576,33 @@ def clean_retired_strm_sources(
             result["errors"].append(f"{source_id}: {error}")
             continue
         owned_root = Path(os.path.abspath(os.path.expanduser(root_text))) / STRM_SUBDIR if root_text else None
-        namespaces = (f"guangya:{source_id}", f"guangya-meta:{source_id}")
-        blocked = 0
+        video_key = f"guangya:{source_id}"
+        namespaces = (video_key, f"guangya-meta:{source_id}")
+        try:
+            pending_takeovers = _recover_retired_video_takeovers(
+                video_key, result, should_stop=should_stop, refresh_policy=refresh_policy,
+            )
+        except _STRMStopped as exc:
+            result["stopped"] = True
+            db.update_strm_retired_source_error(source_id, str(exc))
+            break
+        blocked = len(pending_takeovers)
+        result["blocked"] += blocked
+        result["errors"].extend(f"{source_id}: {takeover.paths[0]}: {exc}" for takeover, exc in pending_takeovers)
+        if result["stopped"]:
+            db.update_strm_retired_source_error(source_id, "旧目录刷新交接未完成，退役清理待重试")
+            break
+        pending_ids = {takeover.file_id for takeover, _ in pending_takeovers}
+        for takeover, _ in pending_takeovers:
+            pending_ids.update(takeover.conflicting_file_ids)
+            pending_ids.update(str(row["file_id"]) for row in takeover.owners)
+        pending_paths = {path for takeover, _ in pending_takeovers for path in takeover.paths}
         for namespace in namespaces:
+            rows = strm_repo.list_strm_index(namespace)
+            if namespace == video_key and pending_takeovers:
+                rows = [row for row in rows if row["file_id"] not in pending_ids and row["strm_path"] not in pending_paths]
             cleanup = _remove_indexed_rows(
-                namespace, strm_repo.list_strm_index(namespace), "",
+                namespace, rows, "",
                 should_stop=should_stop, refresh_policy=refresh_policy,
             )
             result["cleaned"] += cleanup["cleaned"]
@@ -4104,7 +4646,7 @@ def clean_retired_strm_sources(
             error = f"仍有 {blocked} 个文件无法安全清理"
             db.update_strm_retired_source_error(source_id, error)
             continue
-        db.delete_strm_retired_source(source_id)
+        db.delete_strm_retired_source(source_id, cleanup_complete=True)
         if owned_root is None:
             continue
         if clean_empty_dirs:
@@ -4122,6 +4664,7 @@ def clean_retired_strm_sources(
             )
         else:
             result["empty_dir_roots"].append(str(owned_root))
+    result["removed_paths"] = list(dict.fromkeys(result["removed_paths"]))
     return result
 
 

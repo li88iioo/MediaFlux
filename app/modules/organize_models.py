@@ -20,6 +20,8 @@ from app.modules.organize_runtime import OrganizeTaskRuntime
 from app.modules.organize_scan import OrganizeScanResult, ScanRestriction
 from app.modules.scraper import MatchResult
 
+FrozenProbePayloads = Mapping[tuple[str, str, int], str]
+
 
 class OrganizeScanUnsafeError(RuntimeError):
     """扫描快照不可信，整个来源必须失败关闭。
@@ -81,6 +83,7 @@ class OrganizePlan:
     multipart_ambiguous: bool = False
     confirmation_constraint: str = ""
     archive_episode_detail: dict | None = field(default=None, repr=False, compare=False)
+    media_probe_profile: MediaProfile | None = field(default=None, repr=False, compare=False)
 
     def require_confirmation(self, reason: str, *, constraint: str = "") -> None:
         """将身份/位置拒绝统一投影到识别结果和执行计划，不覆盖位置证据。"""
@@ -129,6 +132,8 @@ class OrganizeContext:
     group_progress: Callable[[dict], None] | None = None
     # 显式选择整源快照规划；预览和 max_files 保持整源语义。
     group_pipeline: bool = True
+    # 人工确认的整批计划在写入前核对，写入阶段沿用同一份计划。
+    validate_plan: Callable[[list[OrganizePlan]], list[OrganizeGroupTask]] | None = field(default=None, repr=False, compare=False)
     # 单次调用的审计归属键；用于精确回读本轮日志，避免并发任务污染。
     operation_token: str = ""
     # 来源适配器可提供显式媒体类型提示；普通光鸭整理保持空值，继续依赖
@@ -163,6 +168,8 @@ class OrganizeContext:
     source_entries: Mapping[str, tuple[GuangYaFile, ...]] | None = field(
         default=None, repr=False, compare=False,
     )
+    # 已确认计划的原始探测结果。空快照表示全部沿用当时的文件名推断。
+    frozen_probe_payloads: FrozenProbePayloads | None = field(default=None, repr=False, compare=False)
 
     def for_group(self, restriction: ScanRestriction, video_exts: set[str]) -> OrganizeContext:
         """按目录子树或根层媒体单元同时切片成员、版本约束及扫描结果。"""
@@ -197,6 +204,8 @@ class OrganizeContext:
 
     @property
     def probe_cache_only(self) -> bool:
+        if self.frozen_probe_payloads is not None:
+            return True
         if self.media_probe_cache_only is None:
             return self.dry_run
         return self.media_probe_cache_only

@@ -222,7 +222,7 @@
         event.preventDefault();
         event.stopPropagation();
         if (action.disabled || action.hasAttribute('aria-busy') || [...taskPollEntries.values()].some(entry =>
-            entry.fileId === String(item.file_id) && fileChangeLabels[entry.kind]
+            entry.fileId === String(item.file_id) && isFileOperationTask(entry.kind)
         )) return;
         closeMenu();
         state.activeItem = item;
@@ -303,6 +303,10 @@
         return Boolean(state.inspection?.nsfw_only);
     }
 
+    function searchActionLabel() {
+        return isNsfwOnly() ? '识别番号' : '搜索';
+    }
+
     function syncRecognitionMode() {
         const nsfwOnly = isNsfwOnly();
         modal.toggleAttribute('data-nsfw-only', nsfwOnly);
@@ -319,7 +323,7 @@
         if (candidateTitle) candidateTitle.textContent = nsfwOnly ? 'MetaTube 精确候选' : '媒体候选';
         if (candidateTab) candidateTab.textContent = nsfwOnly ? '番号候选' : '媒体候选';
         if (elements.externalBtn) elements.externalBtn.hidden = nsfwOnly;
-        setButtonContent(elements.search, 'search', nsfwOnly ? '识别番号' : '搜索');
+        setButtonContent(elements.search, 'search', searchActionLabel());
     }
 
     function syncEpisodeFields(mediaType = elements.type.value) {
@@ -422,7 +426,6 @@
         elements.run.disabled = true;
         elements.run.querySelector('span').textContent = '确认并开始刮削';
         elements.search.disabled = false;
-        elements.search.querySelector('span').textContent = '搜索';
         invalidateExternalHints();
         syncRecognitionMode();
         elements.candidateCount.textContent = '0 项';
@@ -991,7 +994,6 @@
                 ? '候选返回后，请核对番号、标题与最终成人归档分类目录。'
                 : '搜索结果更新后，请选择候选核对季集映射和最终归档名称。',
         );
-        const previous = elements.search.querySelector('span')?.textContent || '搜索';
         elements.search.disabled = true;
         elements.search.querySelector('span').textContent = '搜索中';
         elements.candidates.classList.add('is-loading');
@@ -1015,7 +1017,7 @@
         } finally {
             if (state.searchController === controller) {
                 elements.search.disabled = false;
-                elements.search.querySelector('span').textContent = previous;
+                elements.search.querySelector('span').textContent = searchActionLabel();
                 elements.candidates.classList.remove('is-loading');
                 state.searchController = null;
                 state.pendingSearchKey = '';
@@ -1059,6 +1061,10 @@
     const TASK_POLL_TIMEOUT_MS = 8000;
     const TASK_POLL_MAX_ATTEMPTS = 1800;
     const fileChangeLabels = {copy: '复制', move: '移动', mkdir: '新建文件夹'};
+    function isFileOperationTask(kind) {
+        return kind === 'delete' || Object.hasOwn(fileChangeLabels, kind);
+    }
+
     function taskProgressLabel(kind, itemLabel = '项目') {
         if (fileChangeLabels[kind]) return `正在${fileChangeLabels[kind]}`;
         return kind === 'delete' ? `正在删除${itemLabel}` : '目录刮削任务执行中';
@@ -1073,9 +1079,11 @@
 
     function saveTrackedScrapes() {
         const active = [...taskPollEntries.values()]
-            .filter(entry => entry.kind === 'scrape' || fileChangeLabels[entry.kind])
-            .map(({taskId, fileId, parentId, targetId, sourceParentId, kind}) =>
-                ({taskId, fileId, parentId, targetId, sourceParentId, kind}));
+            .filter(entry => entry.kind === 'scrape' || isFileOperationTask(entry.kind))
+            .map(({taskId, fileId, parentId, targetId, sourceParentId, kind, itemLabel, itemName}) => ({
+                taskId, fileId, parentId, targetId, sourceParentId, kind,
+                ...(kind === 'delete' ? {itemLabel, itemName} : {}),
+            }));
         try {
             if (active.length) sessionStorage.setItem(ACTIVE_SCRAPE_TASKS_KEY, JSON.stringify(active));
             else sessionStorage.removeItem(ACTIVE_SCRAPE_TASKS_KEY);
@@ -1089,7 +1097,7 @@
             const active = JSON.parse(sessionStorage.getItem(ACTIVE_SCRAPE_TASKS_KEY) || '[]');
             for (const entry of active.slice(-32)) {
                 const kind = entry.kind || 'scrape';
-                if (typeof entry.taskId === 'string' && entry.taskId && (kind === 'scrape' || Object.hasOwn(fileChangeLabels, kind))) {
+                if (typeof entry.taskId === 'string' && entry.taskId && (kind === 'scrape' || isFileOperationTask(kind))) {
                     taskPollEntries.set(entry.taskId, {...entry, kind, attempts: 0});
                 }
             }

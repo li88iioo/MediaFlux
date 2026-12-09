@@ -14,6 +14,7 @@ from app.clients.guangya import GuangYaFile
 from app.logger import get_logger
 from app.modules.directory_scrape_errors import DirectoryScrapeConflictError, safe_organize_failure
 from app.modules.guangya_compensation import restore_guangya_file
+from app.modules.organize_groups import group_key
 from app.modules.organize_delete_audit import (
     DeleteCandidate,
     execute_recycle_bin_delete,
@@ -69,6 +70,7 @@ def execute_organize_plans(
     notification_context: dict | None = None,
     task_runtime: OrganizeTaskRuntime | None = None,
     source_snapshots: Mapping[str, GuangYaFile] | None = None,
+    confirmed_plan: bool = False,
 ) -> None:
     operation_token = (operation_token or "").strip()
     from app.modules.organize_probe_notifications import apply_notification_context
@@ -142,7 +144,8 @@ def execute_organize_plans(
         present = {item.file_id for item in entries}
         return [item for item in companions if item.file_id in present and item.file_id not in shared]
     moved_companions: set[str] = set()
-    directory_stats: dict[str, dict[str, Any]] = {}
+    directory_stats: dict[tuple[str, str], dict[str, Any]] = {}
+    checked_confirmed_targets: set[str] = set()
     runtime = task_runtime or OrganizeTaskRuntime()
     target_episode_inventory_cache = runtime.target_episode_inventory_cache
     # 光鸭目录创建后列表可能短时间仍返回旧数据。同一批整理必须复用
@@ -183,18 +186,19 @@ def execute_organize_plans(
                 stats.get("target_revision_checkpoints", 0) or 0
             ) + 1
     source_group_rows = {
-        f"{str(row.get('id') or '')}\x1f{str(row.get('path') or '')}": row
+        group_key(str(row.get("id") or ""), str(row.get("path") or "")): row
         for row in (stats.get("source_groups") or [])
         if isinstance(row, dict)
     }
     source_group_paths: dict[str, set[str]] = {}
+
+    def directory_key(plan: OrganizePlan) -> tuple[str, str]:
+        return group_key(plan.source_group_id or source_dir_id, plan.source_group_path), plan.original_path or "/"
+
     for plan in plans:
-        group_key = (
-            f"{(plan.source_group_id or source_dir_id)}\x1f"
-            f"{(plan.source_group_path or '__root__')}"
-        )
-        source_group_paths.setdefault(group_key, set()).add(plan.original_path or "/")
-        current = directory_stats.setdefault(plan.original_path or "/", {
+        key = directory_key(plan)
+        source_group_paths.setdefault(key[0], set()).add(key[1])
+        current = directory_stats.setdefault(key, {
             "total": 0, "moved": 0, "metadata_moved": 0,
             "skipped": 0, "need_confirm": 0, "failed": 0,
             "confirmations": [], "skip_reasons": [],
@@ -216,7 +220,7 @@ def execute_organize_plans(
 
     def record_runtime_skip(plan, target_parent_id: str, reason: str) -> None:
         stats["skipped"] += 1
-        current = directory_stats[plan.original_path or "/"]
+        current = directory_stats[directory_key(plan)]
         current["skipped"] += 1
         organizer._append_reason(stats, "skip_reasons", reason)
         organizer._append_reason(current, "skip_reasons", reason)
@@ -264,19 +268,16 @@ def execute_organize_plans(
     halted_group_reasons: dict[str, str] = {}
     plan_total = len(plans)
     for plan_index, p in enumerate(plans, start=1):
-        group_key = (
-            f"{(p.source_group_id or source_dir_id)}\x1f"
-            f"{(p.source_group_path or '__root__')}"
-        )
-        if group_key != active_group_key:
+        current_group_key, _ = directory_key(p)
+        if current_group_key != active_group_key:
             if active_group_key and active_group_key not in completed_group_keys:
                 previous = source_group_rows.get(active_group_key)
                 if previous is not None and previous.get("status") == "running":
                     previous["status"] = "completed"
                 completed_group_keys.add(active_group_key)
                 stats["source_groups_completed"] = len(completed_group_keys)
-            active_group_key = group_key
-            current_group = source_group_rows.get(group_key)
+            active_group_key = current_group_key
+            current_group = source_group_rows.get(current_group_key)
             if current_group is not None:
                 current_group["status"] = "running"
                 stats["current_source_group"] = str(
@@ -291,15 +292,15 @@ def execute_organize_plans(
         if cancel_event and cancel_event.is_set():
             stats["stopped"] = 1
             break
-        if group_key in halted_group_reasons:
+        if current_group_key in halted_group_reasons:
             # 云端写入不是可回滚的数据库事务。同一媒体组一旦出现不可恢复
             # 写入失败，继续处理余下文件可能形成半季、重复版本或伴随文件错位。
             # 因此只停止当前组，记录余下计划为安全跳过；外层目录组流水线
             # 仍会继续下一个媒体组，实现 fail-fast 与组间失败隔离兼得。
-            failure_reason = halted_group_reasons[group_key]
+            failure_reason = halted_group_reasons[current_group_key]
             skip_reason = f"同媒体目录前序写入失败，已停止本组剩余操作：{failure_reason}"
             stats["skipped"] += 1
-            current_directory = directory_stats[p.original_path or "/"]
+            current_directory = directory_stats[directory_key(p)]
             current_directory["skipped"] += 1
             organizer._append_reason(current_directory, "skip_reasons", skip_reason)
             match = p.match or MatchResult()
@@ -430,6 +431,10 @@ def execute_organize_plans(
             runtime.remember_target_path(
                 (rules.target_dir_id or ""), p.target_path, target_id,
             )
+            if confirmed_plan and target_id not in checked_confirmed_targets:
+                # 首次写入读取执行时库存，后续继续使用目录版本与文件级复核。
+                runtime.invalidate_inventory(target_id)
+                checked_confirmed_targets.add(target_id)
             target_snapshot = runtime.load_target_inventory(
                 target_id, list_files=organizer.client.list_dir,
                 read_revision=read_target_revision, stats=stats,
@@ -448,6 +453,14 @@ def execute_organize_plans(
             existing, conflict_decision, conflict_note = organizer._resolve_variant_conflict(
                 p, target_files, rules, evidence_names
             )
+            if confirmed_plan and (
+                (conflict_decision == "replace") != (p.conflict_decision == "replace")
+                or (existing is not None and conflict_decision == "replace" and (
+                    existing.file_id != p.conflict_existing_id or existing.name != p.conflict_existing_name
+                ))
+            ):
+                # 实时库存仍需复核，但不能把已确认的移动变成替换，或改换回收对象。
+                raise DirectoryScrapeConflictError("归档冲突状态已变化，请重新检查并确认")
             p.conflict_decision = conflict_decision
             p.conflict_note = conflict_note
             existing_original_name = existing.name if existing else ""
@@ -648,10 +661,10 @@ def execute_organize_plans(
                 stats["subtitle_moved"] += sum(
                     1 for item in companions if media_role(item.name) == "subtitle"
                 )
-                directory_stats[p.original_path or "/"]["metadata_moved"] += len(companions)
+                directory_stats[directory_key(p)]["metadata_moved"] += len(companions)
             moved_companions.add(companion_key)
             stats["moved"] += 1
-            directory_stats[p.original_path or "/"]["moved"] += 1
+            directory_stats[directory_key(p)]["moved"] += 1
             if p.identity_guard_required and p.media_root_path:
                 runtime.remember_root_identity(p.media_root_path, organizer._plan_identity(p))
             parsed = organizer._parse_media_fields(p.original_name)
@@ -832,9 +845,9 @@ def execute_organize_plans(
                     ),
                 )
             stats["failed"] += 1
-            directory_stats[p.original_path or "/"]["failed"] += 1
-            halted_group_reasons[group_key] = failure_message
-            current_group = source_group_rows.get(group_key)
+            directory_stats[directory_key(p)]["failed"] += 1
+            halted_group_reasons[current_group_key] = failure_message
+            current_group = source_group_rows.get(current_group_key)
             if current_group is not None:
                 current_group["write_halted"] = True
                 current_group["error"] = failure_message
@@ -953,7 +966,7 @@ def execute_organize_plans(
                     plan.action = "recycled"
                     plan.note = plan.conflict_note = "同版本保留现有版本，新文件及其专属伴随文件已移入光鸭回收站"
                     stats["duplicate_recycled"] = int(stats.get("duplicate_recycled", 0)) + 1
-                    current = directory_stats[plan.original_path or "/"]
+                    current = directory_stats[directory_key(plan)]
                     current["duplicate_recycled"] = int(current.get("duplicate_recycled", 0)) + 1
                     parents = stats.setdefault("duplicate_cleanup_parent_ids", [])
                     if plan.original_parent_id not in parents:
@@ -962,7 +975,7 @@ def execute_organize_plans(
                     message = safe_organize_failure(exc)
                     stats["failed"] += 1
                     stats["duplicate_cleanup_failed"] = int(stats.get("duplicate_cleanup_failed", 0)) + 1
-                    directory_stats[plan.original_path or "/"]["failed"] += 1
+                    directory_stats[directory_key(plan)]["failed"] += 1
                     organizer._append_reason(stats, "skip_reasons", f"同版本自动回收未完成：{message}")
                     # 回收内核已结算 partial_failed/failed 时不得覆盖真实结果。
                     row = db.get_organize_log(log_id)
@@ -974,15 +987,15 @@ def execute_organize_plans(
             correction.close()
     if active_group_key and active_group_key not in completed_group_keys:
         completed_group_keys.add(active_group_key)
-    for group_key, row in source_group_rows.items():
+    for key, row in source_group_rows.items():
         totals = {
             "moved": 0, "metadata_moved": 0, "skipped": 0,
             "need_confirm": 0, "failed": 0, "duplicate_recycled": 0,
         }
-        for path in source_group_paths.get(group_key, set()):
-            current = directory_stats.get(path, {})
-            for key in totals:
-                totals[key] += int(current.get(key, 0) or 0)
+        for path in source_group_paths.get(key, set()):
+            current = directory_stats[(key, path)]
+            for field in totals:
+                totals[field] += int(current.get(field, 0) or 0)
         row.update(totals)
         if stats.get("stopped") and row.get("status") == "running":
             row["status"] = "stopped"
@@ -999,4 +1012,12 @@ def execute_organize_plans(
         if row.get("status") in {"completed", "partial", "attention"}
     )
     stats["current_source_group"] = ""
-    stats["directories"] = directory_stats
+    directories: dict[str, dict[str, Any]] = {}
+    for (_, path), current in directory_stats.items():
+        combined = directories.setdefault(path, {})
+        for key, value in current.items():
+            if isinstance(value, list):
+                combined[key] = list(dict.fromkeys([*combined.get(key, []), *value]))[:20]
+            else:
+                combined[key] = combined.get(key, 0) + value
+    stats["directories"] = directories

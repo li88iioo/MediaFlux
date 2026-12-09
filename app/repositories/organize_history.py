@@ -201,7 +201,7 @@ def _has_duplicate_recycle_receipt(
 
 def reconcile_reorganized_confirmations(
     source_ids: list[str] | None = None, *, file_ids: list[str] | None = None,
-    conn=None, recovery: dict | None = None,
+    conn=None, recovery: dict | None = None, correction_confirmation_id: str | None = None,
 ) -> list[str]:
     """以成功重整快照关闭旧确认，同事务登记收尾和回执，并补齐旧重整终态。"""
     if source_ids == [] or file_ids == []:
@@ -225,7 +225,7 @@ def reconcile_reorganized_confirmations(
     if source_ids is None:
         # 实时每个视频只核对相关 pending；启动恢复只扫描一次未决候选，不重扫历史回执。
         clauses.append("c.status='pending'")
-    else:
+    elif correction_confirmation_id is None:
         clauses.append("(c.status IN ('pending','failed','expired','cancelled') OR "
                        "(c.status='completed' AND CASE WHEN json_valid(c.result_json) THEN "
                        "json_extract(c.result_json,'$.resolution') END='reorganized'))")
@@ -241,6 +241,17 @@ def reconcile_reorganized_confirmations(
     with (nullcontext(conn) if conn is not None else db.get_conn()) as connection:
         if conn is None:
             connection.execute('BEGIN IMMEDIATE')
+        if correction_confirmation_id is not None:
+            # 实时纠正优先按准入冻结的主键。无绑定时仅检查待确认，隔离源保留
+            # 既有失败/过期恢复；普通日志的纠正无需扫描历史完成记录。
+            if correction_confirmation_id:
+                clauses.extend(("c.token=?", "c.status IN ('pending','failed','expired','cancelled')"))
+                params.append(correction_confirmation_id)
+            elif source_ids and any(list_staging_cleanup_requests(source_id=source, conn=connection)
+                                    for source in source_ids):
+                clauses.append("c.status IN ('pending','failed','expired','cancelled')")
+            else:
+                clauses.append("c.status='pending'")
         if recovery is not None:
             _recover_reorganized_request(connection, recovery, source_ids=source_ids or [])
         confirmations = connection.execute(
@@ -283,6 +294,7 @@ def reconcile_reorganized_confirmations(
                     "JOIN organize_log l ON l.id=i.log_id WHERE l.source='guangya'", companion_ids,
                 )}
             log_ids: set[int] = set()
+            move_operations: dict[str, str] = {}
             recycle_logs: set[int] = set()
             member_ids: set[str] = set()
             recycled = 0
@@ -360,6 +372,10 @@ def reconcile_reorganized_confirmations(
                 if is_recycled:
                     recycle_logs.add(log_id)
                     recycled += index < len(files)
+                else:
+                    move_operations[str(log_id)] = (
+                        str(evidence['log_operation_token'] or '') if evidence['operation_type'] == 'reorganize' else ''
+                    )
             else:
                 # 同组字幕等伴随文件也必须落稳，不能只凭视频的成功记录释放目录。
                 move_logs = log_ids - recycle_logs
@@ -399,15 +415,20 @@ def reconcile_reorganized_confirmations(
                                    for row in recycled_members)):
                         continue
                 timestamp = db.now()
-                stats = {
+                previous_result = _object(confirmation['result_json'])
+                correction_receipts = previous_result.pop('_correction_receipts', {})
+                stats: dict[str, Any] = {
                     'total': len(files), 'moved': len(files) - recycled, 'skipped': recycled,
                     'duplicate_recycled': recycled, 'failed': 0, 'need_confirm': 0,
                     'resolution': 'reorganized', 'organize_log_ids': sorted(log_ids),
                     'previous_confirmation': {
                         'status': confirmation['status'], 'error': confirmation['error'],
-                        'result': _object(confirmation['result_json']),
+                        'result': previous_result,
                     },
                 }
+                if any(move_operations.values()):
+                    stats['_correction_operations'] = move_operations
+                    organize_confirmations_repo.project_reorganized_downstream(stats, correction_receipts)
                 organize_confirmations_repo.complete_reorganized_confirmation_conn(
                     connection, int(confirmation['id']), expected_status=confirmation['status'],
                     stats=stats, timestamp=timestamp,
@@ -488,6 +509,193 @@ def finish_organize_operation_step(step_id: int, status: str, error: str = "") -
             (status, error, db.now(), step_id),
         )
         return cur.rowcount == 1
+
+
+def bind_organize_recycle_intent(step_id: int, audit_id: int, generation: int | None) -> None:
+    """在回收请求前持久绑定原步骤、文件审计和光鸭凭据世代。"""
+    state = json.dumps({
+        "delete_audit_id": audit_id, "credential_generation": generation, "strm_cleanup_pending": 1,
+    })
+    with db.get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE organize_operation_steps SET state_before_json=? "
+            "WHERE id=? AND action='delete' AND status='running' AND state_before_json=''",
+            (state, step_id),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError("原整理回收步骤已变化")
+
+
+_RECYCLE_RECEIPT_JOINS = """
+    JOIN organize_delete_audit AS audit
+      ON audit.id=CASE WHEN json_valid(step.state_before_json)
+          THEN json_extract(step.state_before_json,'$.delete_audit_id') END
+     AND audit.organize_log_id=step.log_id AND audit.file_id=step.file_id
+     AND audit.parent_id=step.from_parent_id AND audit.file_name=step.from_name
+     AND audit.provider='guangya' AND audit.trigger IN ('manual','duplicate_cleanup')
+    LEFT JOIN organize_log_items AS item ON item.log_id=step.log_id AND item.file_id=audit.file_id
+     AND item.current_parent_id=audit.parent_id AND item.current_name=audit.file_name
+     AND item.size=audit.size AND item.etag=audit.gcid
+"""
+_CONFIRMED_RECYCLE = (
+    "step.status='success' AND audit.status='success' AND item.status='deleted' "
+    "AND COALESCE(CASE WHEN json_valid(step.state_before_json) "
+    "THEN json_extract(step.state_before_json,'$.strm_cleanup_outcome') END,'')!='restored'"
+)
+_UNVERIFIED_RECYCLE = (
+    "step.status IN ('running','interrupted') AND audit.status IN ('pending','failed','interrupted','success')"
+)
+_RECYCLE_CLEANUP_FLAG = (
+    "CASE WHEN json_valid(step.state_before_json) "
+    "THEN json_extract(step.state_before_json,'$.strm_cleanup_pending') END"
+)
+
+
+def confirmed_recycled_organize_item_ids(log_id: int) -> set[int]:
+    """新确认重试只能跳过有原步骤、审计及成员快照三重证据的对象。"""
+    with db.get_conn() as conn:
+        return {row["id"] for row in conn.execute(
+            f"SELECT DISTINCT item.id FROM organize_operation_steps AS step {_RECYCLE_RECEIPT_JOINS} "
+            f"WHERE step.log_id=? AND step.action='delete' AND {_CONFIRMED_RECYCLE}",
+            (log_id,),
+        )}
+
+
+def has_organize_recycle_operation(
+    log_id: int, operation_token: str, *, conn: sqlite3.Connection | None = None,
+) -> bool:
+    """原回收令牌只用于核对该次回执，不能认领新的云端写操作。"""
+    with (nullcontext(conn) if conn is not None else db.get_conn()) as connection:
+        return connection.execute(
+            "SELECT 1 FROM organize_operation_steps WHERE log_id=? AND operation_token=? AND action='delete' LIMIT 1",
+            (log_id, operation_token),
+        ).fetchone() is not None
+
+
+def acknowledge_organize_recycle_cleanup(step_ids: list[int]) -> None:
+    """仅在已确认回收且下游交接完成后关闭原步骤的本地待办。"""
+    if not step_ids:
+        return
+    with db.get_conn() as conn:
+        changed = conn.execute(
+            "UPDATE organize_operation_steps "
+            "SET state_before_json=json_set(state_before_json,'$.strm_cleanup_pending',0) "
+            "WHERE action='delete' AND status='success' AND id IN (SELECT value FROM json_each(?))",
+            (json.dumps(step_ids),),
+        ).rowcount
+        if changed != len(step_ids):
+            raise RuntimeError("原回收步骤已变化，未保存 STRM 交接回执")
+
+
+def pending_organize_recycle_verifications(
+    *, log_id: int | None = None, file_ids: list[str] | None = None, after_step_id: int = 0, limit: int = 20,
+) -> list[sqlite3.Row]:
+    with db.get_conn() as conn:
+        return conn.execute(
+            f"""
+            SELECT log.id AS log_id,log.version,log.operation_token,log.status AS log_status,
+                   step.id AS step_id,step.status AS step_status,item.id AS item_id,
+                   audit.id AS audit_id,audit.file_id,audit.file_name,audit.parent_id,audit.size,audit.gcid,
+                   json_extract(step.state_before_json,'$.credential_generation') AS credential_generation
+              FROM organize_log AS log
+              JOIN organize_operation_steps AS step
+                ON step.log_id=log.id AND step.operation_token=log.operation_token
+              {_RECYCLE_RECEIPT_JOINS}
+             WHERE step.action='delete' AND (
+                   (log.status IN ('partial_failed','interrupted') AND {_UNVERIFIED_RECYCLE})
+                   OR ({_CONFIRMED_RECYCLE} AND (
+                       (log.status IN ('deleting','partial_failed','interrupted')
+                        AND COALESCE({_RECYCLE_CLEANUP_FLAG},1)=1)
+                       OR (log.status='deleted' AND {_RECYCLE_CLEANUP_FLAG}=1)
+                   ))
+               )
+               AND (? IS NULL OR log.id=?)
+               AND (? OR step.file_id IN (SELECT value FROM json_each(?)))
+               AND step.id>?
+             ORDER BY step.id LIMIT ?
+            """,
+            (log_id, log_id, file_ids is None, json.dumps(file_ids), after_step_id, limit),
+        ).fetchall()
+
+
+def settle_organize_recycle_verification(row: sqlite3.Row, *, restored: bool = False) -> tuple[bool, str]:
+    """保存原成员的回收与本地交接回执，按同一操作的剩余事实投影组状态。"""
+    timestamp = db.now()
+    log_id, token, step_id = row["log_id"], row["operation_token"], row["step_id"]
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute(
+            "SELECT 1 FROM organize_log WHERE id=? AND version=? AND operation_token=? "
+            "AND status=?",
+            (log_id, row["version"], token, row["log_status"]),
+        ).fetchone():
+            raise RuntimeError("原整理日志已变化，请刷新后核对回收记录")
+        cleanup_state: dict[str, int | str] = {"strm_cleanup_pending": 0}
+        if restored:
+            receipt = conn.execute(
+                f"SELECT 1 FROM organize_operation_steps AS step {_RECYCLE_RECEIPT_JOINS} "
+                f"WHERE step.id=? AND step.log_id=? AND step.operation_token=? AND step.action='delete' "
+                f"AND {_CONFIRMED_RECYCLE} AND COALESCE({_RECYCLE_CLEANUP_FLAG},1)=1 "
+                "AND audit.id=? AND item.id=? AND audit.file_id=? AND audit.parent_id=? "
+                "AND audit.file_name=? AND audit.size=? AND audit.gcid=? "
+                "AND json_extract(step.state_before_json,'$.credential_generation') IS ?",
+                (step_id, log_id, token, row["audit_id"], row["item_id"], row["file_id"], row["parent_id"],
+                 row["file_name"], row["size"], row["gcid"], row["credential_generation"]),
+            ).fetchone()
+            if not receipt:
+                raise RuntimeError("原回收凭据或媒体组成员已变化，请人工核对")
+            cleanup_state["strm_cleanup_outcome"] = "restored"
+        # 已确认的成功步骤只补交接凭据，保留原云盘回执和完成时间。
+        if conn.execute(
+            "UPDATE organize_operation_steps SET status='success',error='',"
+            "finished_at=CASE WHEN status='success' THEN finished_at ELSE ? END,"
+            "state_before_json=json_patch(state_before_json,?) "
+            "WHERE id=? AND log_id=? AND operation_token=? AND status=?",
+            (timestamp, json.dumps(cleanup_state), step_id, log_id, token, row["step_status"]),
+        ).rowcount != 1:
+            raise RuntimeError("原回收步骤或媒体组成员已变化，请人工核对")
+        if restored or row["step_status"] != "success":
+            if conn.execute(
+                "UPDATE organize_log_items SET status=?,error='' "
+                "WHERE id=? AND log_id=? AND file_id=? AND current_parent_id=? AND current_name=? AND size=? AND etag=?",
+                ("success" if restored else "deleted", row["item_id"], log_id, row["file_id"], row["parent_id"],
+                 row["file_name"], row["size"], row["gcid"]),
+            ).rowcount != 1:
+                raise RuntimeError("原回收步骤或媒体组成员已变化，请人工核对")
+        if row["step_status"] != "success":
+            conn.execute(
+                "UPDATE organize_delete_audit SET status='success',error='',provider_result=?,updated_at=? "
+                "WHERE id=? AND status!='success'",
+                ("回收响应未确认，已按原文件 ID 核实移入光鸭回收站", timestamp, row["audit_id"]),
+            )
+        remaining = conn.execute(
+            "SELECT 1 FROM organize_log_items WHERE log_id=? AND status!='deleted' LIMIT 1", (log_id,),
+        ).fetchone()
+        pending = conn.execute(
+            f"SELECT 1 FROM organize_operation_steps AS step {_RECYCLE_RECEIPT_JOINS} "
+            f"WHERE step.log_id=? AND step.operation_token=? AND step.action='delete' "
+            f"AND ({_UNVERIFIED_RECYCLE} OR ({_CONFIRMED_RECYCLE} AND COALESCE({_RECYCLE_CLEANUP_FLAG},1)=1)) "
+            "LIMIT 1",
+            (log_id, token),
+        ).fetchone()
+        complete = not remaining and not pending
+        status = "deleted" if complete or (row["log_status"] == "deleted" and not remaining) else "partial_failed"
+        error = ""
+        if pending:
+            error = "原回收操作仍有待核验或待完成的本地收尾"
+        elif restored:
+            if not conn.execute(
+                "SELECT 1 FROM organize_log_items WHERE log_id=? AND status='deleted' LIMIT 1", (log_id,),
+            ).fetchone():
+                status = "interrupted"
+            error = "已核实原文件已恢复并保留 STRM。请刷新后重新预览或确认"
+        elif remaining:
+            error = "已核实原回收操作，其余未提交的媒体组成员保留在云盘"
+        conn.execute(
+            "UPDATE organize_log SET status=?,operation_type='delete',error=?,version=version+1,updated_at=? WHERE id=?",
+            (status, error, timestamp, log_id),
+        )
+        return complete, error
 
 
 def begin_return_compensation(log_id: int, token: str, step_ids: list[int]) -> None:
@@ -583,6 +791,8 @@ def _validated_snapshot(value: Any) -> dict[str, Any]:
         if learning is not None and not isinstance(learning, dict):
             raise ValueError("人工学习前像格式无效")
         state["manual_episode_confirmation"] = learning
+    if isinstance(value.get("correction_confirmation_id"), str) and value["correction_confirmation_id"]:
+        state["correction_confirmation_id"] = value["correction_confirmation_id"]
     return state
 
 
@@ -785,10 +995,13 @@ def _recover_after_restart(conn, timestamp: str) -> None:
     ).fetchall():
         _settle_organize_task_run_conn(conn, int(run["id"]), json.loads(run["result"]), timestamp)
     interrupted_confirmations = conn.execute(
-        "SELECT token,chat_id,directory_path,payload_json FROM organize_confirmations "
-        "WHERE status='running'"
+        "SELECT * FROM organize_confirmations WHERE status='running'"
     ).fetchall()
+    unproven_tokens: list[str] = []
     for interrupted in interrupted_confirmations:
+        if organize_confirmations_repo.cloud_archive_settlement_result(interrupted, conn=conn) is not None:
+            continue
+        unproven_tokens.append(str(interrupted["token"]))
         try:
             stored_payload = json.loads(
                 str(interrupted["payload_json"] or "{}")
@@ -820,7 +1033,10 @@ def _recover_after_restart(conn, timestamp: str) -> None:
             timestamp=timestamp,
         )
 
-    organize_confirmations_repo.fail_interrupted_running_confirmations_conn(conn, timestamp=timestamp)
+    if unproven_tokens:
+        organize_confirmations_repo.fail_interrupted_running_confirmations_conn(
+            conn, timestamp=timestamp, tokens=unproven_tokens,
+        )
     # pending 候选由 Telegram 确认调度器统一过期并投递终态卡片；
     # 这里提前改状态会让卡片与父任务汇总失去主动收口机会。
     conn.execute(

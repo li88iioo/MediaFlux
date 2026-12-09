@@ -1203,15 +1203,16 @@ class OrganizeCorrectionTests(unittest.TestCase):
         self.assertEqual(execute.call_args_list[1].args, (2, "b", 7, previews[1]))
 
     def test_partial_failure_is_frozen_for_manual_reconciliation(self):
+        self.enterContext(isolated_test_database())
         service = OrganizeCorrectionService(client=cast(GuangYaClient, object()), scraper=cast(TMDBScraper, object()))
-        row = {
-            "id": 5,
-            "status": "partial_failed",
-            "legacy_incomplete": 0,
-            "operation_token": "",
-            "version": 2,
-        }
-        items = [
+        log_id = db.add_organize_log(
+            "guangya", "/source/Movie.mkv", "/target/电影.mkv", "video", "partial_failed",
+            original_parent_id="source",
+            original_name="Movie.mkv",
+            current_parent_id="target",
+            current_name="电影.mkv",
+        )
+        db.add_organize_log_items(log_id, [
             {
                 "file_id": "video",
                 "role": "video",
@@ -1220,15 +1221,10 @@ class OrganizeCorrectionTests(unittest.TestCase):
                 "current_parent_id": "target",
                 "current_name": "电影.mkv",
             }
-        ]
-        with (
-            patch("app.database.get_organize_log", return_value=row),
-            patch("app.database.list_organize_log_items", return_value=items),
-            patch("app.repositories.organize_history.list_related_organize_logs", return_value=[]),
-            patch("app.repositories.organize_history.list_organize_operation_steps", return_value=[]),
-            patch("app.database.list_organize_delete_audits", return_value=[]),
-        ):
-            detail = service.detail(5)
+        ])
+
+        detail = service.detail(log_id)
+        self.assertFalse(detail["delete_verification_pending"])
         self.assertTrue(detail["allowed_actions"]["search"])
         self.assertTrue(detail["allowed_actions"]["preview"])
         for action in ("reorganize", "return_to_source", "revert", "delete"):

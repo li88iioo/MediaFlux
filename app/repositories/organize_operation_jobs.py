@@ -27,6 +27,8 @@ _ALLOWED_KINDS = {
 }
 _TERMINAL_STATUSES = {"completed", "partial", "failed", "cancelled", "manual_review"}
 _MAX_JSON_BYTES = 131_072
+FROZEN_DIRECTORY_SCRAPE_VERSION = 4
+_MAX_FROZEN_DIRECTORY_SCRAPE_BYTES = 8 * 1024 * 1024
 _MAX_RESULT_JSON_BYTES = 1_048_576
 _MAX_TEXT = 240
 _MAX_TERMINAL_HISTORY_PER_OWNER = 64
@@ -520,7 +522,11 @@ def enqueue_organize_operation_job(
         # job_id 必须进入签名后的私有 payload，使执行器能够对计划状态做
         # queued(job_id) -> running(job_id) 的 CAS，而不是只靠易竞态的文件状态。
         payload_to_store["job_id"] = safe_id
-    safe_payload = _safe_json(payload_to_store, field="光鸭操作任务参数")
+    # 目录检查最多接受两万项。逐文件规格随原任务保留，沿用单行事务和原有签名。
+    max_payload_bytes = _MAX_FROZEN_DIRECTORY_SCRAPE_BYTES if (
+        safe_kind == "directory_scrape" and payload_to_store.get("version") == FROZEN_DIRECTORY_SCRAPE_VERSION
+    ) else _MAX_JSON_BYTES
+    safe_payload = _safe_json(payload_to_store, field="光鸭操作任务参数", max_bytes=max_payload_bytes)
     digest = organize_operation_dedupe_digest(owner_digest, dedupe_key)
     auth = _payload_auth(
         job_id=safe_id,

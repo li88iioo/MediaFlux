@@ -250,7 +250,10 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                                 conn.set_progress_handler(count, 1)
                                 yield conn
 
-                        client = _IncrementalClient({file.file_id: file})
+                        needs_parent = (kind, action) in {("video", "remove"), ("metadata", "upsert")}
+                        client = _IncrementalClient(
+                            {file.file_id: file} if action == "upsert" else {}, allow_list=needs_parent,
+                        )
                         with patch.object(db, "get_conn", measured):
                             stats = sync_strm_incremental(
                                 source, [{"source_id": source, "kind": kind, "action": action,
@@ -264,7 +267,7 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                                          int(action == "upsert"))
                         self.assertEqual(stats["cleaned" if kind == "video" else "metadata_cleaned"],
                                          int(action == "remove"))
-                        self.assertEqual(client.list_calls, 0)
+                        self.assertEqual(client.list_calls, int(needs_parent))
                         with db.get_conn() as conn:
                             self.assertEqual(conn.execute(
                                 "SELECT COUNT(*) FROM strm_index WHERE file_id LIKE 'background-%'",
@@ -644,7 +647,11 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
         source_key = f"guangya:{source_id}"
         old = GuangYaFile("old", "Old.mkv", False, 100, "old-etag", "target")
         new = GuangYaFile("new", "New.mkv", False, 200, "new-etag", "target")
-        client = _IncrementalClient({new.file_id: new})
+        client = _IncrementalClient({
+            new.file_id: new,
+            "movies": GuangYaFile("movies", "电影", True, parent_id=source_id),
+            "target": GuangYaFile("target", "示例", True, parent_id="movies"),
+        }, allow_list=True)
         with tempfile.TemporaryDirectory() as root:
             old_path = generate_strm(old, "电影/示例", "http://media.invalid", root)
             strm_repo.upsert_strm_index(
@@ -677,6 +684,7 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
         self.assertFalse(old_exists)
         self.assertEqual([row["file_id"] for row in rows], ["new"])
         self.assertEqual(len(new_files), 1)
+        self.assertEqual(client.list_calls, 3)
 
     def test_full_sync_same_file_id_rename_counts_as_update(self):
         source_id = "full-rename"
@@ -841,24 +849,29 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
             target = Path(root) / STRM_SUBDIR / "Movie.strm"
             before = target.read_bytes()
             moved = GuangYaFile("loser", "Movie.mp4", False, 100, "new", "source")
+            client = _IncrementalClient({"loser": moved, "winner": winner}, allow_list=True)
             stats = sync_strm_incremental(**options, changes=[{
                 "source_id": "source", "file_id": "loser",
-            }], client=cast(GuangYaClient, _IncrementalClient({"loser": moved, "winner": winner})))
+            }], client=cast(GuangYaClient, client))
             self.assertFalse(stats["fallback_required"], stats)
             self.assertEqual(stats["generated"], 0)
             self.assertEqual(stats["cleaned"], 1)
             self.assertEqual(target.read_bytes(), before)
             self.assertFalse((target.parent / "Other.strm").exists())
             self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya:source")], ["winner"])
+            self.assertEqual(client.list_calls, 1)
 
     def test_incremental_mutual_rename_keeps_latest_owners_and_relative_old_paths(self):
         source = "incremental-swap"
         namespace = f"guangya:{source}"
-        old_files = [GuangYaFile("a", "A.mkv", False, 100, "a", source),
-                     GuangYaFile("b", "B.mkv", False, 100, "b", source)]
-        new_files = [GuangYaFile("a", "B.mkv", False, 100, "new-a", source),
-                     GuangYaFile("b", "A.mkv", False, 100, "new-b", source)]
-        client = _IncrementalClient({file.file_id: file for file in new_files})
+        old_files = [GuangYaFile("a", "A.mkv", False, 100, "a", "movie"),
+                     GuangYaFile("b", "B.mkv", False, 100, "b", "movie")]
+        new_files = [GuangYaFile("a", "B.mkv", False, 100, "new-a", "movie"),
+                     GuangYaFile("b", "A.mkv", False, 100, "new-b", "movie")]
+        client = _IncrementalClient({
+            "movie": GuangYaFile("movie", "Movie", True, parent_id=source),
+            **{file.file_id: file for file in new_files},
+        }, allow_list=True)
         with tempfile.TemporaryDirectory() as root:
             for file in old_files:
                 target = generate_strm(file, "Movie", "http://media.invalid", root)
@@ -884,6 +897,7 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                 expected = generate_strm(file, "Expected", "http://media.invalid", root)
                 self.assertEqual(target.read_bytes(), expected.read_bytes())
                 self.assertEqual(rows[file.file_id]["content_fingerprint"], self._fingerprint(target))
+            self.assertEqual(client.list_calls, 2)
 
     def test_scheduler_routes_trusted_organize_changes_to_incremental(self):
         scheduler = self._new_scheduler()

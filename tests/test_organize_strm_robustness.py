@@ -628,6 +628,11 @@ class StrmRobustnessTests(IsolatedDatabaseTestCase):
 
 class PlayGyRouteRobustnessTests(unittest.TestCase):
     def setUp(self) -> None:
+        from app.modules import media_proxy
+
+        runtime = media_proxy._SignedMediaProbeExecutorRuntime()
+        self.enterContext(patch.object(media_proxy, "_signed_media_probe_runtime", runtime))
+        self.addCleanup(runtime.shutdown)
         proxy_routes._playgy_signed_urls.clear()
 
     @staticmethod

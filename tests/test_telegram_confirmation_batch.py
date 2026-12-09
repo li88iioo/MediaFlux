@@ -839,6 +839,31 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertTrue(batch.publish_batch_summary(self.batch_id, chat_id="100"))
         self.assertEqual(self._snapshot().event.lifecycle["confirmation_batch"]["detail_token"], tokens[0])
 
+    def test_refresh_closes_log_correction_without_a_linked_downstream_receipt(self):
+        corrected, skipped = self._create(2)
+        batch.publish_batch_summary(self.batch_id, chat_id="100", deliver_now=True)
+        old_refresh = self._action("刷新摘要")
+        organize_confirmations_repo.update_organize_confirmation(
+            skipped, status="cancelled", result_json=json.dumps({"resolution": "skipped"}),
+        )
+        organize_confirmations_repo.update_organize_confirmation(
+            corrected, status="completed", result_json=json.dumps({
+                "resolution": "reorganized", "moved": 1, "organize_log_ids": [16592],
+            }),
+        )
+        self._callback(old_refresh)
+        event = self._snapshot().event
+        self.assertEqual(event.title, "整理批次已结束")
+        self.assertIn("未关联", render_event(event))
+        self.assertNotIn("等待回执", render_event(event))
+        self.assertEqual(event.actions, ())
+        self.assertEqual(self._snapshot().message_id, 77)
+        confirmations.update_confirmation_lifecycle_downstream(
+            corrected, chat_id="100", strm_status="完成", media_refresh="Jellyfin 请求已受理",
+        )
+        self.assertEqual(self._snapshot().event.title, "✅ 整理批次已完成")
+        self.assertNotIn("未关联", render_event(self._snapshot().event))
+
     def test_completed_strm_and_refresh_handoff_close_batch_without_claiming_library_completion(self):
         tokens = self._create(3)
         for token in tokens:

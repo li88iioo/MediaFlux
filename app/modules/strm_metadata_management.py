@@ -54,7 +54,7 @@ def metadata_status() -> dict[str, Any]:
         "sampled_at": datetime.now(timezone.utc)
         .astimezone()
         .isoformat(timespec="seconds"),
-        "cancellable": counts["queued"] + counts["retry_wait"],
+        "cancellable": max(0, int(raw.get("cancellable") or 0)),
         "enabled": enabled,
         "worker_running": worker,
         "worker_scope": "current_process",
@@ -116,7 +116,7 @@ def prepare_backlog_cancel(owner: str) -> tuple[dict[str, Any], str]:
         "retry_wait": snapshot["counts"]["retry_wait"],
         "enabled": config.get_bool(_POLICY_KEY, False),
         "effects": [
-            "仅将本次预览中的排队／等待重试任务标记为已取消，保留取消记录。",
+            "取消本次预览中尚未安装的下载任务，保留取消记录及已落盘任务的刷新交接。",
             "不启动同步，不改变伴随同步开关，不中断正在处理的任务。",
             "不删除任何已落盘的 NFO、字幕、海报、STRM 或媒体文件，不影响 Jellyfin／Emby 已补全的信息。",
             "预览之后新增任务不在本次范围；以后重新开启并扫描可能重新产生待办。",
