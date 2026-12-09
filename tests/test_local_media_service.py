@@ -14,7 +14,7 @@ import threading
 import time
 import unittest
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -24,6 +24,7 @@ from app import database as db
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
 from app.clients.guangya import GuangYaFile
+from app.clients.qbittorrent import TorrentFile, TorrentTask
 from app.modules.local_media_service import (
     LocalMediaService,
     LocalMediaServiceError,
@@ -32,7 +33,7 @@ from app.modules.local_media_service import (
 from app.modules.organize import OrganizeRules
 from app.modules.organize_scan import OrganizeScanResult, ScannedVideo
 from app.modules.scraper import MatchResult, TMDBScraper
-from app.modules.local_media_models import LocalMediaTask
+from app.modules.local_media_models import LocalMediaTask, qb_torrent_identity
 
 from tests.support import (
     IsolatedDatabaseTestCase,
@@ -46,6 +47,22 @@ def _require_task(task_id: int, *, owner: str = "admin") -> LocalMediaTask:
     task = local_media_repo.get_local_media_task(task_id, owner=owner)
     assert task is not None
     return task
+
+
+def qb_torrent_at(path: Path | str, torrent_hash: str, *, state: str = "uploading") -> TorrentTask:
+    return TorrentTask(torrent_hash, Path(path).name, 1.0, state, str(Path(path).parent),
+                       str(path), 100, 100, 0, 0, 0, 0.0, "", 1)
+
+
+def qb_fixture_files(content: Path, torrent: TorrentTask) -> list[TorrentFile]:
+    """Build qB's save-path-relative listing for a fixture's declared payload."""
+    relative = PurePosixPath(torrent.content_path).relative_to(PurePosixPath(torrent.save_path))
+    paths = [content] if content.is_file() else sorted(path for path in content.rglob("*") if path.is_file())
+    return [TorrentFile(index, (relative / path.relative_to(content).as_posix()).as_posix(), path.stat().st_size, 1.0)
+            for index, path in enumerate(paths)]
+
+
+QB_FIXTURE_URL = "http://qb.invalid"
 
 
 class FakeScraper:
@@ -139,8 +156,10 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                     owner="admin", media_type="movie",
                 )
                 local_media_repo.upsert_local_library_target(source_id, "movie", str(target_root))
+                qb_state = qb_torrent_at(source_root, f"{int(restore_fails) + 1:040x}")
                 task_id, _created = local_media_repo.admit_local_media_task(
-                    source_id, f"{int(restore_fails) + 1:040x}", str(source_root), trigger="qb_completed",
+                    source_id, qb_state.hash, str(source_root), trigger="qb_completed",
+                    qb_identity=qb_torrent_identity(qb_state, QB_FIXTURE_URL),
                     operation_token=f"retirement-test-{restore_fails}",
                 )
                 self.assertTrue(local_media_repo.claim_local_media_task(task_id))
@@ -150,8 +169,16 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                     notify_enabled=False, library_notify=False,
                 )
                 calls = []
+
+                def pause(_):
+                    qb_state.state = "stoppedUP"
+                    calls.append("pause")
+
                 qb = SimpleNamespace(
-                    pause_torrents=lambda _: calls.append("pause"),
+                    url=QB_FIXTURE_URL,
+                    list_torrents=lambda: [qb_state],
+                    get_torrent_files=lambda _: qb_fixture_files(source_root, qb_state),
+                    pause_torrents=pause,
                     resume_torrents=lambda _: calls.append("resume"),
                     delete_torrents=lambda *_a, **_k: calls.append("delete"),
                 )
@@ -551,8 +578,10 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
             movie = source_root / "Movie.2026.mkv"
             movie.write_bytes(b"video")
             source_id = self._source(source_root, target_root, "movie")
+            qb_state = qb_torrent_at(movie, "f" * 40)
             task_id, _created = local_media_repo.admit_local_media_task(
-                source_id, "f" * 40, str(movie), owner="admin", trigger="qb_completed",
+                source_id, qb_state.hash, str(movie), owner="admin", trigger="qb_completed",
+                qb_identity=qb_torrent_identity(qb_state, QB_FIXTURE_URL),
             )
             self.assertTrue(local_media_repo.claim_local_media_task(task_id, owner="admin"))
             service = LocalMediaService(scraper=cast(TMDBScraper, FakeScraper(MatchResult(
@@ -572,6 +601,17 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                     state["leased"] = False
 
             class QBClient:
+                url = QB_FIXTURE_URL
+
+                def list_torrents(inner_self):
+                    self.assertTrue(state["leased"])
+                    return [qb_state]
+
+                def get_torrent_files(inner_self, torrent_hash):
+                    self.assertTrue(state["leased"])
+                    self.assertEqual(torrent_hash, qb_state.hash)
+                    return qb_fixture_files(movie, qb_state)
+
                 def pause_torrents(inner_self, torrent_hash):
                     del inner_self
                     self.assertTrue(state["leased"])
@@ -582,6 +622,7 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                         get_local_media_task_result.status,
                         "moving",
                     )
+                    qb_state.state = "stoppedUP"
 
                 def delete_torrents(inner_self, torrent_hash, *, delete_files):
                     del inner_self
@@ -628,8 +669,10 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
             movie = source_root / "Movie.2026.mkv"
             movie.write_bytes(b"video")
             source_id = self._source(source_root, target_root, "movie")
+            qb_state = qb_torrent_at(movie, "9" * 40)
             task_id, _created = local_media_repo.admit_local_media_task(
-                source_id, "9" * 40, str(movie), owner="admin", trigger="qb_completed",
+                source_id, qb_state.hash, str(movie), owner="admin", trigger="qb_completed",
+                qb_identity=qb_torrent_identity(qb_state, QB_FIXTURE_URL),
             )
             self.assertTrue(local_media_repo.claim_local_media_task(task_id, owner="admin"))
             service = LocalMediaService(scraper=cast(TMDBScraper, FakeScraper(MatchResult(
@@ -648,10 +691,22 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                     state["leased"] = False
 
             class QBClient:
+                url = QB_FIXTURE_URL
+
+                def list_torrents(inner_self):
+                    self.assertTrue(state["leased"])
+                    return [qb_state]
+
+                def get_torrent_files(inner_self, torrent_hash):
+                    self.assertTrue(state["leased"])
+                    self.assertEqual(torrent_hash, qb_state.hash)
+                    return qb_fixture_files(movie, qb_state)
+
                 def pause_torrents(inner_self, torrent_hash):
                     del inner_self
                     self.assertTrue(state["leased"])
                     state["calls"].append(("pause", torrent_hash))
+                    qb_state.state = "pausedUP"
 
                 def resume_torrents(inner_self, torrent_hash):
                     del inner_self
@@ -1040,7 +1095,7 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                 for episode in range(start, start + 4):
                     name = f"龙珠改布欧篇{episode:0{width}d}（龙论版）.mp4"
                     (source_root / name).write_bytes(b"video")
-                source_id = self._source(source_root, target_root, "tv")
+                source_id = self._source(source_root, target_root, "anime")
                 service = LocalMediaService(scraper=cast(TMDBScraper, SequenceScraper(MatchResult(
                     tmdb_id="42", title="龙珠改", year="2009", media_type="tv",
                     confidence=1.0,
@@ -1302,7 +1357,7 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
             "app.modules.local_media_service.OrganizeRules.from_config",
             return_value=configured,
         ):
-            restored = LocalMediaService._restore_rules_snapshot(json.dumps(tampered))
+            restored, _ = LocalMediaService._restore_rules_snapshot(json.dumps(tampered))
         self.assertEqual(restored.nsfw_metatube_endpoint, "http://127.0.0.1:8080")
         self.assertEqual(restored.nsfw_metatube_token, "server-secret")
         self.assertEqual(restored.nsfw_timeout_seconds, 8)
@@ -1605,7 +1660,7 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                 stable_seconds=0, owner="admin",
             )
             local_media_repo.upsert_local_library_target(
-                source_id, "tv", str(target_root), owner="admin"
+                source_id, "anime", str(target_root), owner="admin"
             )
             service = LocalMediaService(scraper=cast(TMDBScraper, SharedPositionFakeScraper(MatchResult(
                 tmdb_id="261403",
@@ -1735,7 +1790,7 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
             target_root.mkdir()
             (show / "Example.Show.S02E13.mkv").write_bytes(b"episode-13")
             (show / "Example.Show.S02E14.mkv").write_bytes(b"episode-14")
-            source_id = self._source(source_root, target_root, "tv")
+            source_id = self._source(source_root, target_root, "anime")
             service = LocalMediaService(scraper=cast(TMDBScraper, SeasonDetailScraper(MatchResult(
                 tmdb_id="42", title="Example Show", year="2026",
                 media_type="tv", confidence=1.0,
@@ -1788,7 +1843,7 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                 stable_seconds=0,
                 owner="admin",
             )
-            local_media_repo.upsert_local_library_target(source_id, "tv", str(target_root), owner="admin")
+            local_media_repo.upsert_local_library_target(source_id, "anime", str(target_root), owner="admin")
             service = LocalMediaService(scraper=cast(TMDBScraper, SeasonDetailScraper(MatchResult(
                 tmdb_id="42", title="Example Show", year="2026",
                 media_type="tv", confidence=1.0,
@@ -2462,7 +2517,11 @@ def test_web_reuses_failed_automatic_task_with_manual_preview_semantics(local_pr
     from unittest.mock import Mock
     case = local_preview
     qb_hash = "fake-qb-hash" if trigger == "qb_completed" else ""
-    task_id, _created = local_media_repo.admit_local_media_task(case.source_id, qb_hash, str(case.source), trigger=trigger)
+    qb_state = qb_torrent_at(case.source, qb_hash, state="stoppedUP")
+    task_id, _created = local_media_repo.admit_local_media_task(
+        case.source_id, qb_hash, str(case.source), trigger=trigger,
+        qb_identity=qb_torrent_identity(qb_state, QB_FIXTURE_URL),
+    )
     local_media_repo.update_local_media_task(task_id, status="failed", error="prior failure")
     case.scraper.result.confidence = 0.82
     case.preview = case.service.preview(
@@ -2477,7 +2536,9 @@ def test_web_reuses_failed_automatic_task_with_manual_preview_semantics(local_pr
     assert stored.trigger == trigger and stored.qb_hash == qb_hash
     assert stored is not None
     assert stored.season_override == (2 if fixed_candidate else None)
-    qb = Mock()
+    qb = Mock(url=QB_FIXTURE_URL)
+    qb.list_torrents.return_value = [qb_state]
+    qb.get_torrent_files.return_value = qb_fixture_files(case.source, qb_state)
     with patch.object(case.service, "preview", wraps=case.service.preview) as replan:
         result = case.service.execute_task("admin", task_id, qb_client=qb if qb_hash else None)
     assert replan.call_args.kwargs["automatic"] is False

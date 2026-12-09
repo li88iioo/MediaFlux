@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Generator, Iterable, Iterator
 
+from app.modules.local_media_sidecars import sidecar_video_owners, sidecar_video_stems
 from app.modules.local_path_mapping import assert_within
 from app.modules.organize import METADATA_EXTS, VIDEO_EXTS
 from app.modules.subtitle_identity import SubtitleIdentity, plan_subtitle_companions
@@ -101,6 +102,7 @@ class LocalSiblingScanBatch:
             self._seen: set[Path] = set()
             self._videos: dict[str, list[Path]] = {}
             self._subtitles: dict[str, list[Path]] = {}
+            self._sidecars: dict[str, list[Path]] = {}
 
     @staticmethod
     def _directory_identity(directory: Path) -> tuple[int, int, int, int]:
@@ -113,10 +115,11 @@ class LocalSiblingScanBatch:
 
     def candidates(
         self, video: Path, adapter: LocalFilesystemAdapter, *, new_inspection: bool,
+        include_sidecars: bool = False,
     ) -> tuple[list[Path], tuple[int, int, int, int]]:
         with self._lock:
             directory = video.parent
-            scope = (adapter.allowed_root, directory, adapter.item_limit)
+            scope = (adapter.allowed_root, directory, adapter.item_limit, include_sidecars)
             identity = self._directory_identity(directory)
             if (
                 self._scope != scope or self._identity != identity
@@ -138,6 +141,9 @@ class LocalSiblingScanBatch:
                         media_stem = SubtitleIdentity.parse(candidate.name).media_stem.casefold()
                         for key in {stem, media_stem}:
                             self._subtitles.setdefault(key, []).append(candidate)
+                    elif include_sidecars:
+                        for key in sidecar_video_stems(candidate, role):
+                            self._sidecars.setdefault(key, []).append(candidate)
                 if self._directory_identity(directory) != identity:
                     self.clear()
                     raise LocalContentChanged("字幕目录在扫描期间发生变化，请重新检查")
@@ -148,13 +154,16 @@ class LocalSiblingScanBatch:
                 self._seen.add(video)
             stem = self._stem(video)
             subtitles = self._subtitles.get(stem, [])
+            sidecars = self._sidecars.get(video.stem.lower(), [])
             # exact stem 优先于语言后缀归一化；必须一并纳入这两组视频，
             # 否则 Show.en.mkv 会被错误地当成 Show.mkv 的英文字幕来源。
             video_stems = {stem}
             for subtitle in subtitles:
                 video_stems.add(self._stem(subtitle))
                 video_stems.add(SubtitleIdentity.parse(subtitle.name).media_stem.casefold())
-            candidates = set(subtitles)
+            for sidecar in sidecars:
+                video_stems.update(key.casefold() for key in sidecar_video_stems(sidecar, adapter.role_for(sidecar)))
+            candidates = set(subtitles) | set(sidecars)
             for key in video_stems:
                 candidates.update(self._videos.get(key, []))
             return sorted(candidates, key=lambda item: item.name.casefold()), identity
@@ -346,17 +355,32 @@ class LocalFilesystemAdapter:
         include_non_media: bool = False,
         sibling_batch: LocalSiblingScanBatch | None = None,
         new_inspection: bool = False,
+        include_sidecars: bool = False,
+        only_files: frozenset[Path] | None = None,
     ) -> list[LocalFileSnapshot]:
-        start = assert_within(Path(path) if path is not None else self.allowed_root, self.allowed_root)
+        declared = Path(path).expanduser().absolute() if path is not None else self.allowed_root
+        start = assert_within(declared, self.allowed_root)
+        if start != declared or start.is_symlink():
+            raise LocalStorageError("禁止扫描符号链接")
         relative_parts = start.relative_to(self.allowed_root).parts
         if any(is_ignored_local_media_directory(part) for part in relative_parts):
             return []
-        if start.is_symlink():
-            raise LocalStorageError("禁止扫描符号链接")
-        candidates: list[Path] = []
-        if start.is_file():
+        if only_files is not None:
+            if len(only_files) > self.item_limit:
+                raise LocalScanLimitExceeded("目录文件数量超过安全上限")
+            candidates = []
+            for candidate in only_files:
+                if not candidate.is_relative_to(start) or assert_within(candidate, self.allowed_root) != candidate:
+                    raise LocalStorageError("文件清单超出所选路径或包含符号链接")
+                parents = candidate.relative_to(self.allowed_root).parts[:-1]
+                if len(candidate.relative_to(start).parts) > self.depth_limit + 1:
+                    raise LocalScanLimitExceeded("目录扫描深度超过安全上限")
+                if not any(is_ignored_local_media_directory(part) for part in parents):
+                    candidates.append(candidate)
+        elif start.is_file():
             candidates = self._single_video_candidates(
                 start, sibling_batch=sibling_batch, new_inspection=new_inspection,
+                include_sidecars=include_sidecars,
             )
         elif start.is_dir():
             candidates = list(self._walk_files(start, strict=True))
@@ -382,14 +406,16 @@ class LocalFilesystemAdapter:
     def _single_video_candidates(
         self, video: Path, *, sibling_batch: LocalSiblingScanBatch | None = None,
         new_inspection: bool = False,
+        include_sidecars: bool = False,
     ) -> list[Path]:
-        """单视频任务只附带能唯一匹配该视频的同级字幕。"""
+        """单视频任务只附带能唯一匹配该视频的同级文件。"""
         if self.role_for(video) != "video":
             return [video]
         batch = sibling_batch if sibling_batch is not None else LocalSiblingScanBatch()
         try:
             entries, directory_identity = batch.candidates(
                 video, self, new_inspection=new_inspection,
+                include_sidecars=include_sidecars,
             )
         except OSError as exc:
             batch.clear()
@@ -397,6 +423,7 @@ class LocalFilesystemAdapter:
 
         videos: list[_SiblingMediaFile] = []
         subtitles: list[_SiblingMediaFile] = []
+        sidecars: list[tuple[Path, str]] = []
         for candidate in entries:
             if self.is_temporary(candidate):
                 continue
@@ -418,6 +445,8 @@ class LocalFilesystemAdapter:
                 videos.append(item)
             elif role == "subtitle":
                 subtitles.append(item)
+            elif include_sidecars and role in {"nfo", "image"}:
+                sidecars.append((candidate, role))
 
         if batch._directory_identity(video.parent) != directory_identity:
             batch.clear()
@@ -429,6 +458,13 @@ class LocalFilesystemAdapter:
             for item in subtitle_result.plans
             if item.video_file_id == selected_id
         ]
+        if sidecars:
+            videos_by_stem: dict[str, list[Path]] = {}
+            for item in videos:
+                videos_by_stem.setdefault(item.path.stem.lower(), []).append(item.path)
+            matched.extend(path for path, role in sidecars if sidecar_video_owners(
+                path, role, videos_by_stem,
+            ) == [video])
         return [video, *matched]
 
     @staticmethod

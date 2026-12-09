@@ -104,8 +104,13 @@ raise AssertionError("child did not reach retirement")
                     manifest["source"], manifest["incoming"], snapshot_digest="preview:fixture", owner="admin"
                 )
             self.assertFalse(local_media_repo.reset_local_media_task(task_id, owner="admin"))
+            steps = [dict(step) for step in local_media_repo.list_local_media_operation_steps(task_id)]
+            self.assertEqual(len(steps), 1)
+            self.assertEqual(local_media_repo.delete_local_media_tasks([task_id]),
+                             {"requested": 1, "deleted": 0, "skipped_busy": 1, "missing": 0, "skipped_interrupted": 1})
             db.init_db()
             self.assertEqual(local_media_repo.get_local_media_task(task_id), recovered)
+            self.assertEqual([dict(step) for step in local_media_repo.list_local_media_operation_steps(task_id)], steps)
             target = Path(manifest["target"])
             retired = list(target.parent.glob(".*.mediaflux-replaced-*"))
             self.assertEqual(len(retired), 1)

@@ -1,21 +1,23 @@
 """本地媒体页面结构、导航和稳定占位契约。"""
 from __future__ import annotations
 
-import re
 import mimetypes
+import re
+import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
+from fastapi.testclient import TestClient
 from jinja2 import Environment, FileSystemLoader
 
-from fastapi.testclient import TestClient
-
 from app.main import create_app
-from tests.support import IsolatedDatabaseTestCase
+from app.repositories import local_media as local_media_repo
 from tests import test_agent_kernel_browser as browser_support
+from tests.support import IsolatedDatabaseTestCase, initialized_web_runtime
 
 if TYPE_CHECKING:
     from playwright.sync_api import Browser
@@ -23,7 +25,6 @@ if TYPE_CHECKING:
 
 class LocalMediaBrowserTests(IsolatedDatabaseTestCase):
     def test_page_has_four_stable_work_areas_and_navigation(self):
-        from tests.support import initialized_web_runtime
         self.enterContext(initialized_web_runtime())
         with TestClient(create_app(start_background=False)) as client:
             login = client.get("/login")
@@ -65,7 +66,7 @@ class LocalMediaBrowserTests(IsolatedDatabaseTestCase):
         self.assertIn("正在读取来源配置", page.text)
         self.assertRegex(page.text, re.compile(r'class="[^"]*\blocal-media-page\b[^"]*"'))
         self.assertIn('class="app-modal lm-modal"', page.text)
-        self.assertIn("待整理（你的qB下载路径）", page.text)
+        self.assertIn("来源目录（容器内路径）", page.text)
         self.assertIn("/media/downloads", page.text)
         for legacy_marker in (
             'data-windows-package', 'id="lmSmbAuthSection"', 'id="lmSmbUser"',
@@ -102,7 +103,6 @@ class LocalMediaBrowserTests(IsolatedDatabaseTestCase):
         self.assertIn("activeNsfwSource", js)
         self.assertIn("lmSourceMode", page.text)
         self.assertNotIn("row.dataset.libraryRequest", js)
-        self.assertIn("allowRoot: !isRootsMode && Boolean(sourceId)", js)
         self.assertIn('id="lmTaskMore"', page.text)
         self.assertIn("taskDisplayLimit = 60", js)
         self.assertIn("function schedulePoll()", js)
@@ -215,6 +215,256 @@ class LocalMediaBrowserTests(IsolatedDatabaseTestCase):
 
 
 @unittest.skipIf(browser_support.sync_playwright is None, '系统环境未安装 Playwright')
+class LocalMediaSourceEditorBrowserTests(unittest.TestCase):
+    browser: Browser
+
+    @classmethod
+    def setUpClass(cls):
+        browser_support.AgentKernelBrowserTests.setUpClass.__func__(cls)
+
+    @contextmanager
+    def source_browser(self, width):
+        with tempfile.TemporaryDirectory(prefix='mediaflux-source-editor-') as directory:
+            root = Path(directory)
+            for name in ('下载', 'library/动漫', 'library/电影', 'library/备用'):
+                (root / name).mkdir(parents=True)
+            with (
+                initialized_web_runtime(),
+                patch('app.modules.local_directory_browser._configured_roots', return_value=[root]),
+                patch('app.modules.local_media_service._local_source_reload', return_value=True),
+                TestClient(create_app(start_background=False)) as client,
+                self.browser.new_context(
+                    viewport={'width': width, 'height': 800},
+                    has_touch=width < 760, reduced_motion='reduce', service_workers='block',
+                ) as context,
+            ):
+                match = re.search(r'name="csrf_token"\s+value="([^"]+)"', client.get('/login').text)
+                assert match is not None
+                login = client.post('/login', data={
+                    'username': 'admin', 'password': '123456', 'csrf_token': match.group(1),
+                }, follow_redirects=False)
+                self.assertEqual(login.status_code, 302)
+                writes, errors, unexpected = [], [], []
+
+                def serve(route):
+                    request = route.request
+                    url = urlsplit(request.url)
+                    if url.netloc != 'testserver':
+                        unexpected.append(request.url)
+                        route.abort()
+                        return
+                    headers = {key: value for key, value in request.headers.items()
+                               if key in {'content-type', 'x-csrf-token', 'accept'}}
+                    response = client.request(
+                        request.method, url.path + (f'?{url.query}' if url.query else ''),
+                        content=request.post_data_buffer, headers=headers, follow_redirects=False,
+                    )
+                    if request.method in {'POST', 'PUT'} and url.path.startswith('/api/local-media/sources'):
+                        writes.append((response.status_code, request.post_data_json))
+                    route.fulfill(status=response.status_code, body=response.content,
+                                  content_type=response.headers.get('content-type', 'application/octet-stream'))
+
+                context.route('**/*', serve)
+                context.route_web_socket('**/*', lambda socket: socket.close())
+                page = context.new_page()
+                page.set_default_timeout(4000)
+                page.on('pageerror', lambda error: errors.append(str(error)))
+                yield page, root, client, writes
+                self.assertEqual(errors, [])
+                self.assertEqual(unexpected, [])
+
+    def choose_directory(self, page, button_id, mount, directory):
+        trigger = page.locator(button_id)
+        trigger.click()
+        picker = page.locator('#localMediaDirModal')
+        picker.wait_for()
+        choose = picker.get_by_role('button', name='选择当前目录', exact=True)
+        self.assertTrue(choose.is_disabled())
+        for name in (mount.name, *directory.relative_to(mount).parts):
+            picker.get_by_title(f'进入 {name}', exact=True).click()
+        choose.click()
+        picker.wait_for(state='detached')
+        self.assertTrue(trigger.evaluate('button => document.activeElement === button'))
+
+    @staticmethod
+    def archive_mode(page, mode):
+        page.locator(f'input[name="lmArchiveMode"][value="{mode}"]').check()
+
+    def assert_editor_fits(self, page, width):
+        dialog = page.locator('#lmSourceModal [role="dialog"]')
+        bounds = dialog.bounding_box()
+        assert bounds is not None
+        self.assertGreaterEqual(bounds['x'], 0)
+        self.assertGreaterEqual(bounds['y'], 0)
+        self.assertLessEqual(bounds['x'] + bounds['width'], width)
+        self.assertLessEqual(bounds['y'] + bounds['height'], 800)
+        self.assertTrue(dialog.locator('.lm-dialog-body').evaluate('node => node.scrollWidth <= node.clientWidth'))
+        save = dialog.get_by_role('button', name='保存来源', exact=True)
+        self.assertTrue(save.is_visible())
+
+    def test_no_target_edit_and_new_total_library(self):
+        with self.source_browser(1280) as (page, root, client, writes):
+            source_id = local_media_repo.create_local_media_source('浏览来源', 'qb', '', str(root / '下载'))
+            page.goto('http://testserver/local-media#sources')
+            page.locator(f'[data-edit-source="{source_id}"]').click()
+            preview = page.locator('#lmSourceArchivePreviewPath')
+            self.assertEqual(preview.inner_text(), '未配置归档目标')
+            page.locator('#lmSourceName').fill('浏览来源改名')
+            page.locator('#lmSaveSourceBtn').click()
+            page.locator('#lmSourceGrid').get_by_text('浏览来源改名', exact=True).wait_for()
+            status, payload = writes[0]
+            self.assertEqual(status, 200)
+            self.assertNotIn('targets', payload)
+            self.assertNotIn('qb_profile', payload)
+            saved = client.get('/api/local-media/sources').json()['sources'][0]
+            self.assertEqual((saved['targets'], saved['qb_profile']), ([], 'qb'))
+
+            page.locator('#lmAddSourceBtn').click()
+            page.locator('#lmSourceName').fill('总库来源')
+            self.choose_directory(page, '#lmPickLocalRootBtn', root, root / '下载')
+            self.archive_mode(page, 'library')
+            page.locator('#lmSourceArchivePath').fill(str(root / '下载'))
+            page.locator('#lmSaveSourceBtn').click()
+            self.assertEqual(len(writes), 1)
+            self.choose_directory(page, '#lmPickArchivePathBtn', root, root / 'library')
+            self.assertEqual(preview.inner_text(), f'{root}/library/〈分类〉/〈作品目录〉')
+            self.assert_editor_fits(page, 1280)
+            page.locator('#lmSaveSourceBtn').click()
+            page.locator('#lmSourceGrid').get_by_text('总库来源', exact=True).wait_for()
+            status, payload = writes[1]
+            self.assertEqual(status, 200)
+            self.assertIs(payload['enabled'], True)
+            self.assertEqual(payload['targets'], [{'category': 'default', 'path': str(root / 'library')}])
+
+    def test_specialized_directory_guesses_last_component_and_accepts_correction_on_phone(self):
+        with self.source_browser(320) as (page, root, _client, writes):
+            page.goto('http://testserver/local-media#sources')
+            page.locator('#lmAddSourceMobileBtn').tap()
+            page.locator('#lmSourceName').fill('专类来源')
+            page.locator('#lmLocalRoot').fill(str(root / '下载'))
+            self.archive_mode(page, 'category')
+            self.choose_directory(page, '#lmPickArchivePathBtn', root, root / 'library/备用')
+            category = page.locator('#lmSourceArchiveCategory')
+            self.assertEqual(category.input_value(), '')
+            page.locator('#lmSaveSourceBtn').tap()
+            self.assertEqual(writes, [])
+            path = root / 'library/动漫'
+            self.choose_directory(page, '#lmPickArchivePathBtn', root, path)
+            self.assertEqual(category.input_value(), 'anime')
+            category.select_option('tv')
+            self.assertEqual(page.locator('#lmSourceArchivePreviewPath').inner_text(), f'{path}/〈作品目录〉')
+            self.assert_editor_fits(page, 320)
+            page.locator('#lmSaveSourceBtn').tap()
+            card = page.locator('.lm-source-card').filter(has_text='专类来源')
+            card.wait_for()
+            status, payload = writes[0]
+            self.assertEqual(status, 200)
+            self.assertEqual(payload['targets'], [{'category': 'tv', 'path': str(path)}])
+            card.get_by_role('button', name='编辑', exact=True).tap()
+            self.assertEqual(category.input_value(), 'tv')
+            page.locator('#lmSourceArchivePath').fill(f'{path}/')
+            self.assertEqual(category.input_value(), 'tv')
+            page.locator('#lmSaveSourceBtn').tap()
+            page.locator('#lmSourceModal').wait_for(state='hidden')
+            self.assertNotIn('targets', writes[1][1])
+
+    def test_in_place_follows_source_and_disables_qb_only_while_selected(self):
+        with self.source_browser(390) as (page, root, client, writes):
+            page.goto('http://testserver/local-media#sources')
+            preview = page.locator('#lmSourceArchivePreviewPath')
+            category = page.locator('#lmSourceArchiveCategory')
+            qb = page.locator('#lmSourceEnabled')
+            for name, path, expected_category, suffix in (
+                ('总库原地', root / 'library', 'default', '〈分类〉/〈作品目录〉'),
+                ('动漫原地', root / 'library/动漫', 'anime', '〈作品目录〉'),
+            ):
+                with self.subTest(category=expected_category):
+                    page.locator('#lmAddSourceMobileBtn').tap()
+                    page.locator('#lmSourceName').fill(name)
+                    self.archive_mode(page, 'in-place')
+                    self.assertTrue(qb.is_disabled())
+                    self.assertEqual(qb.input_value(), 'false')
+                    self.assertEqual(preview.inner_text(), '请选择来源目录')
+                    self.choose_directory(page, '#lmPickLocalRootBtn', root, path)
+                    self.assertEqual(category.input_value(), expected_category)
+                    self.assertEqual(preview.inner_text(), f'{path}/{suffix}')
+                    self.archive_mode(page, 'library')
+                    self.assertTrue(qb.is_enabled())
+                    self.assertEqual(qb.input_value(), 'true')
+                    self.archive_mode(page, 'in-place')
+                    self.assert_editor_fits(page, 390)
+                    if expected_category == 'anime':
+                        category.select_option('tv')
+                        self.assertIn('仅整理匹配分类', page.locator('#lmSourceArchiveNote').inner_text())
+                    page.locator('#lmSaveSourceBtn').tap()
+                    page.locator('#lmSourceGrid').get_by_text(name, exact=True).wait_for()
+                    status, payload = writes[-1]
+                    self.assertEqual(status, 200)
+                    self.assertIs(payload['enabled'], False)
+                    self.assertEqual(payload['local_root'], str(path))
+                    self.assertEqual(payload['targets'], [{
+                        'category': 'tv' if expected_category == 'anime' else 'default', 'path': str(path),
+                    }])
+            self.assertEqual([source['enabled'] for source in client.get('/api/local-media/sources').json()['sources']],
+                             [False, False])
+
+    def test_legacy_targets_survive_ordinary_edit_and_explicit_replacement_keeps_matching_binding(self):
+        with self.source_browser(390) as (page, root, client, writes):
+            source_id = local_media_repo.create_local_media_source('历史来源', 'default', '', str(root / '下载'))
+            anime_path = root / 'library/动漫'
+            local_media_repo.upsert_local_library_target(
+                source_id, 'anime', str(anime_path),
+                provider='jellyfin', library_id='anime-id', library_name='番剧', server_path='/srv/anime',
+            )
+            local_media_repo.upsert_local_library_target(source_id, 'movie', str(root / 'library/电影'))
+            old_targets = client.get('/api/local-media/sources').json()['sources'][0]['targets']
+            page.goto('http://testserver/local-media#sources')
+            edit = page.locator(f'[data-edit-source="{source_id}"]')
+            edit.tap()
+            rows = page.locator('#lmSourceArchiveExisting li')
+            self.assertEqual(rows.count(), 2)
+            self.assertIn(str(anime_path), rows.first.inner_text())
+            self.assertIn(str(root / 'library/电影'), rows.last.inner_text())
+            page.locator('#lmSourceName').fill('历史来源改名')
+            page.locator('#lmSaveSourceBtn').tap()
+            page.locator('#lmSourceGrid').get_by_text('历史来源改名', exact=True).wait_for()
+            self.assertEqual(writes[0][0], 200)
+            self.assertNotIn('targets', writes[0][1])
+            self.assertNotIn('qb_profile', writes[0][1])
+            source = client.get('/api/local-media/sources').json()['sources'][0]
+            self.assertEqual((source['targets'], source['qb_profile']), (old_targets, 'default'))
+
+            edit.tap()
+            self.archive_mode(page, 'category')
+            page.locator('#lmSourceArchivePath').fill(str(anime_path))
+            notice = page.locator('#lmSourceArchiveReplaceNotice')
+            self.assertIn('现有 2 条归档映射', notice.inner_text())
+            page.locator('#lmRestoreArchiveBtn').tap()
+            rows.first.wait_for(state='visible')
+            self.archive_mode(page, 'category')
+            self.choose_directory(page, '#lmPickArchivePathBtn', root, anime_path)
+            page.locator('#lmSaveSourceBtn').tap()
+            self.assertIn(str(anime_path), page.locator('#appConfirmMessage').inner_text())
+            page.locator('#appConfirmCancel').tap()
+            self.assertEqual(len(writes), 1)
+            self.assertTrue(notice.is_visible())
+            page.locator('#lmSaveSourceBtn').tap()
+            page.get_by_role('button', name='替换并保存', exact=True).tap()
+            page.locator('#lmSourceModal').wait_for(state='hidden')
+            status, payload = writes[1]
+            self.assertEqual(status, 200)
+            self.assertEqual(payload['targets'], [{'category': 'anime', 'path': str(anime_path)}])
+            saved_targets = client.get('/api/local-media/sources').json()['sources'][0]['targets']
+            self.assertEqual(len(saved_targets), 1)
+            self.assertEqual({key: saved_targets[0][key] for key in (
+                'category', 'path', 'provider', 'library_id', 'library_name', 'server_path',
+            )}, {
+                'category': 'anime', 'path': str(anime_path), 'provider': 'jellyfin',
+                'library_id': 'anime-id', 'library_name': '番剧', 'server_path': '/srv/anime',
+            })
+
+
+@unittest.skipIf(browser_support.sync_playwright is None, '系统环境未安装 Playwright')
 class LocalMediaExecutionBrowserTests(unittest.TestCase):
     browser: Browser
 
@@ -254,7 +504,7 @@ class LocalMediaExecutionBrowserTests(unittest.TestCase):
             context.add_init_script(r"""(() => {
             const fixture = window.__lmFixture = {
                 calls: [], executes: [], refreshes: [], holdRefresh: false, failResources: [], previewSerial: 0,
-                previews: [], holdPreview: false, retries: [],
+                previews: [], holdPreview: false, previewResponses: [], retries: [],
             };
             const json = (body, status = 200) => new Response(JSON.stringify(body), {
                 status, headers: {'Content-Type': 'application/json'},
@@ -290,7 +540,7 @@ class LocalMediaExecutionBrowserTests(unittest.TestCase):
                     video_count: 1, file_count: 1, suggested_query: body.path,
                 });
                 if (path === '/api/local-media/preview') {
-                    const result = json({status: 'planned',
+                    const result = json(fixture.previewResponses.shift() || {status: 'planned',
                         preview_digest: `digest:${body.inspection_id}:${++fixture.previewSerial}`,
                         plans: [{target_path: `/archive/${body.inspection_id.split('/').pop()}.${fixture.previewSerial}`,
                             target_name: body.inspection_id.split('/').pop(), action: 'move', role: 'video'}],
@@ -316,6 +566,213 @@ class LocalMediaExecutionBrowserTests(unittest.TestCase):
         page.locator('[data-open-item-menu]').nth(index).click()
         page.locator('[data-item-action="auto"]').click()
         page.wait_for_function("!document.querySelector('#lmExecuteBtn').disabled && document.querySelector('#lmScrapeStatus').textContent === '计划已就绪'")
+
+    def test_conflicting_in_place_preview_displays_review_reason_and_prevents_execution(self):
+        conflict = {'source_name': 'A.mp4', 'reason': '原地整理目标已被占用，已保留现有文件'}
+        plan = {'target_path': '/fixture/其他节目/B.mp4', 'target_name': 'B.mp4', 'action': 'move', 'role': 'video'}
+        for status, plans in (('requires_manual', []), ('planned', [plan])):
+            with self.subTest(status=status), self.make_page(390) as (page, unexpected, errors):
+                page.evaluate("""() => {
+                    const source = window.__lmFixture.resources.sources.sources[0];
+                    source.targets[0].path = source.local_root;
+                    source.enabled = false;
+                }""")
+                page.locator('#lmRefreshBtn').click()
+                page.locator('#appMessageClose').click()
+                page.evaluate('result => window.__lmFixture.previewResponses.push(result)', {
+                    'status': status, 'plans': plans, 'pending_confirmations': [conflict],
+                })
+                page.locator('[data-open-item-menu]').first.click()
+                page.locator('[data-item-action="auto"]').click()
+                notice = page.locator('#lmScrapeDetail').get_by_text('待人工核对', exact=True)
+                notice.wait_for()
+                detail = page.locator('#lmScrapeDetail').inner_text()
+                self.assertIn('A.mp4 · 原地整理目标已被占用，已保留现有文件', detail)
+                self.assertNotIn('覆盖', detail)
+                self.assertTrue(page.locator('#lmExecuteBtn').is_disabled())
+                self.assertEqual(page.evaluate('window.__lmFixture.executes'), [])
+                self.assertEqual((unexpected, errors), ([], []))
+
+    def test_external_target_preview_and_confirmation_show_only_actual_replacements(self):
+        actions = [
+            {'target_path': '/archive/A.mp4', 'target_name': 'A.mp4', 'action': 'replace', 'role': 'video'},
+            {'target_path': '/archive/B.mp4', 'target_name': 'B.mp4', 'action': 'skip', 'role': 'video'},
+        ]
+        with self.make_page(1280) as (page, unexpected, errors):
+            page.evaluate('result => window.__lmFixture.previewResponses.push(result)', {
+                'status': 'planned', 'plans': actions,
+            })
+            self.open_plan(page, 0)
+            self.assertEqual(page.locator('#lmPlanSummary').inner_text(), '1 项覆盖 · 1 项保留')
+            page.locator('#lmExecuteBtn').click()
+            self.assertIn('1 个将覆盖现有文件，保留 1 个文件', page.locator('#appConfirmMessage').inner_text())
+            page.locator('#appConfirmCancel').click()
+            self.assertEqual(page.evaluate('window.__lmFixture.executes'), [])
+            self.assertEqual((unexpected, errors), ([], []))
+
+    def test_expired_preview_rechecks_original_item_and_requires_fresh_confirmation(self):
+        for width, receipt in ((1280, 'changed'), (390, 'expired'), (320, 'mixed')):
+            with self.subTest(width=width, receipt=receipt), self.make_page(width) as (page, unexpected, errors):
+                from_task = receipt == 'mixed'
+                endpoint = '/api/local-media/tasks/7/inspect' if from_task else '/api/local-media/inspect'
+                payload = {} if from_task else {'source_id': 1, 'path': '/fixture/A.mp4'}
+                first_inspection = {'path': endpoint, 'body': payload}
+                page.evaluate("""endpoint => {
+                    const fixture = window.__lmFixture;
+                    const fetchFixture = window.fetch.bind(window);
+                    const responds = (result, status = 200) => new Response(JSON.stringify(result), {
+                        status, headers: {'Content-Type': 'application/json'},
+                    });
+                    fixture.inspections = [];
+                    fixture.freshInspections = [];
+                    window.fetch = async (url, options) => {
+                        const path = new URL(String(url), location.href).pathname;
+                        if (path === '/api/local-media/search') {
+                            return responds({candidates: [{tmdb_id: '42', title: '选定剧集', media_type: 'tv'}]});
+                        }
+                        if (path === endpoint) {
+                            fixture.inspections.push({path, body: JSON.parse(options.body)});
+                            if (fixture.inspections.length > 1) {
+                                return new Promise(resolve => fixture.freshInspections.push(
+                                    (result, status) => resolve(responds(result, status)),
+                                ));
+                            }
+                            if (path === '/api/local-media/tasks/7/inspect') {
+                                return responds({
+                                    inspection_id: '/fixture/A.mp4', source_id: 1, selected_name: 'A.mp4',
+                                    selected_kind: 'file', video_count: 1, file_count: 1, media_type: 'tv',
+                                });
+                            }
+                        }
+                        return fetchFixture(url, options);
+                    };
+                }""", endpoint)
+                if from_task:
+                    page.evaluate("""() => window.__lmFixture.resources.tasks.tasks = [
+                        {id: 7, status: 'requires_manual', content_name: 'A.mp4', media_type: 'tv', source_name: '来源'},
+                    ]""")
+                    page.locator('#lmRefreshBtn').click()
+                    page.locator('#appMessageClose').click()
+                    page.locator('#lmTabReviewBtn').click()
+                    page.locator('#lmReviewList [data-review-task="7"]').click()
+                else:
+                    page.locator('[data-open-item-menu]').first.click()
+                    page.locator('[data-item-action="search"]').click()
+                page.locator('[data-candidate="0"]').wait_for()
+                page.locator('#lmMediaType').select_option('tv')
+                page.locator('#lmScrapeSeason').fill('2')
+                page.locator('#lmScrapeEpisode').fill('3')
+                page.locator('#lmScrapeNumbering').select_option('standard')
+                page.locator('[data-candidate="0"]').click()
+                page.wait_for_function("!document.getElementById('lmExecuteBtn').disabled")
+                original_button = page.locator('#lmAutoPreviewBtn').bounding_box()
+                assert original_button is not None
+                self.start_execute(page)
+                if receipt == 'changed':
+                    self.release_execute(page, 'repreview', in_current_modal=True)
+                    reason = '原计划需重新确认'
+                elif receipt == 'expired':
+                    reason = '检查记录不存在或已过期'
+                    page.evaluate('reason => window.__lmFixture.executes[0]({error: reason}, 400)', reason)
+                else:
+                    reason = '仍有一组媒体需要人工核对'
+                    page.evaluate("""reason => window.__lmFixture.executes[0]({
+                        status: 'requires_manual', task_id: 1, reason,
+                        preview: {status: 'planned', pending_confirmations: [{reason}]},
+                    })""", reason)
+                page.locator('#lmScrapeDetail').get_by_text(reason, exact=True).wait_for()
+                self.assertTrue(page.locator('#lmExecuteBtn').is_disabled())
+                retry = page.get_by_role('button', name='重新预览', exact=True)
+                retry_box = retry.bounding_box()
+                assert retry_box is not None
+                self.assertEqual(retry_box['width'], original_button['width'])
+                self.assertLessEqual(retry_box['x'] + retry_box['width'], width)
+                retry.click()
+                page.wait_for_function('window.__lmFixture.freshInspections.length === 1')
+                self.assertTrue(retry.is_disabled())
+                retry.evaluate('button => button.click()')
+                self.assertEqual(page.evaluate('window.__lmFixture.inspections'), [first_inspection, first_inspection])
+                self.assertEqual(len(page.evaluate('window.__lmFixture.executes')), 1)
+                if receipt == 'expired':
+                    failure = '暂时无法读取来源目录'
+                    page.evaluate('error => window.__lmFixture.freshInspections[0]({error}, 400)', failure)
+                    page.locator('#lmScrapeDetail').get_by_text(failure, exact=True).wait_for()
+                    retry.click()
+                    page.wait_for_function('window.__lmFixture.freshInspections.length === 2')
+                page.evaluate('window.__lmFixture.holdPreview = true')
+                page.evaluate("""() => window.__lmFixture.freshInspections.at(-1)({
+                    inspection_id: '/fixture/A.mp4:新的检查', selected_name: 'A.mp4',
+                    selected_kind: 'file', source_id: 1, video_count: 1, file_count: 1,
+                })""")
+                page.wait_for_function('window.__lmFixture.previews.length === 1')
+                self.assertTrue(retry.is_disabled())
+                self.assertTrue(page.locator('#lmExecuteBtn').is_disabled())
+                page.evaluate('window.__lmFixture.previews[0]()')
+                page.wait_for_function("!document.getElementById('lmExecuteBtn').disabled")
+                calls = page.evaluate('window.__lmFixture.calls')
+                preliminary = [call['body'] for call in calls if call['path'] == '/api/local-media/preview']
+                selected = {'tmdb_id': '42', 'media_type': 'tv', 'season': 2, 'episode': 3,
+                            'numbering_mode': 'standard'}
+                self.assertEqual(preliminary, [
+                    {**selected, 'inspection_id': '/fixture/A.mp4'},
+                    {**selected, 'inspection_id': '/fixture/A.mp4:新的检查'},
+                ])
+                self.assertEqual(page.locator('#lmScrapeSeason').input_value(), '2')
+                self.assertEqual(page.locator('#lmScrapeEpisode').input_value(), '3')
+                self.assertEqual(page.locator('#lmScrapeNumbering').input_value(), 'standard')
+                self.assertEqual(len(page.evaluate('window.__lmFixture.executes')), 1)
+                page.locator('#lmExecuteBtn').click()
+                page.locator('#appConfirmSubmit').wait_for()
+                self.assertEqual(len(page.evaluate('window.__lmFixture.executes')), 1)
+                page.locator('#appConfirmSubmit').click()
+                page.wait_for_function('window.__lmFixture.executes.length === 2')
+                submitted = page.evaluate("""() => window.__lmFixture.calls
+                    .filter(call => call.path === '/api/local-media/execute').map(call => call.body)""")
+                self.assertEqual(submitted, [
+                    {'inspection_id': '/fixture/A.mp4', 'preview_digest': 'digest:/fixture/A.mp4:1'},
+                    {'inspection_id': '/fixture/A.mp4:新的检查', 'preview_digest': 'digest:/fixture/A.mp4:新的检查:2'},
+                ])
+                self.release_execute(page, 'completed', 1)
+                page.locator('#lmScrapeModal').wait_for(state='hidden')
+                self.assertEqual((unexpected, errors), ([], []))
+
+    def test_late_reinspection_cannot_preview_in_a_new_workspace(self):
+        with self.make_page(390) as (page, unexpected, errors):
+            self.open_plan(page, 0)
+            self.start_execute(page)
+            self.release_execute(page, 'repreview', in_current_modal=True)
+            page.evaluate("""() => {
+                const fixture = window.__lmFixture;
+                const fetchFixture = window.fetch.bind(window);
+                window.fetch = async (url, options) => {
+                    if (url === '/api/local-media/inspect' && JSON.parse(options.body).path === '/fixture/A.mp4') {
+                        return new Promise(resolve => {
+                            fixture.finishReinspection = () => resolve(new Response(JSON.stringify({
+                                inspection_id: '/fixture/A.mp4:late', selected_name: 'A.mp4', selected_kind: 'file',
+                                source_id: 1, video_count: 1, file_count: 1,
+                            })));
+                        });
+                    }
+                    return fetchFixture(url, options);
+                };
+            }""")
+            page.get_by_role('button', name='重新预览', exact=True).click()
+            page.wait_for_function('Boolean(window.__lmFixture.finishReinspection)')
+            page.locator('#lmScrapeCloseBtn').click()
+            self.open_plan(page, 1)
+            close = page.locator('#lmScrapeCloseBtn')
+            close.focus()
+            before = self.plan_snapshot(page)
+            page.evaluate("""() => {
+                window.__lmFixture.finishReinspection();
+                return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            }""")
+            self.assertEqual(self.plan_snapshot(page), before)
+            self.assertTrue(close.evaluate('node => document.activeElement === node'))
+            inspections = page.evaluate("""() => window.__lmFixture.calls
+                .filter(call => call.path === '/api/local-media/preview').map(call => call.body.inspection_id)""")
+            self.assertEqual(inspections, ['/fixture/A.mp4', '/fixture/B.mp4'])
+            self.assertEqual((unexpected, errors), ([], []))
 
     def test_interrupted_write_retry_requires_user_confirmation_on_both_views(self):
         for width in (390, 1280):
@@ -369,14 +826,17 @@ class LocalMediaExecutionBrowserTests(unittest.TestCase):
         })""")
 
     @staticmethod
-    def release_execute(page, outcome, index=0):
+    def release_execute(page, outcome, index=0, *, in_current_modal=False):
         page.evaluate("""({outcome, index}) => {
             const result = outcome === 'error' ? {error: '执行请求失败'} : outcome === 'repreview'
                 ? {status: 'requires_manual', repreview_required: true, preview: {reason: '原计划需重新确认'}}
                 : {status: 'completed', moved: ['media.mp4'], deleted_junk: []};
             window.__lmFixture.executes[index](result, outcome === 'error' ? 503 : 200);
         }""", {'outcome': outcome, 'index': index})
-        page.locator('.app-toast-message').last.wait_for()
+        if outcome == 'repreview' and in_current_modal:
+            page.get_by_role('button', name='重新预览', exact=True).wait_for()
+        else:
+            page.locator('.app-toast-message').last.wait_for()
 
     def assert_plan_unchanged(self, page, before):
         self.assertTrue(page.locator('#lmScrapeModal').is_visible())
@@ -504,7 +964,7 @@ class LocalMediaExecutionBrowserTests(unittest.TestCase):
                 with self.subTest(width=width, outcome=outcome), self.make_page(width) as (page, unexpected, errors):
                     self.open_plan(page, 0)
                     self.start_execute(page)
-                    self.release_execute(page, outcome)
+                    self.release_execute(page, outcome, in_current_modal=True)
                     self.assertTrue(page.locator('#lmScrapeModal').is_visible())
                     self.assertEqual(page.locator('#lmExecuteBtn').is_disabled(), outcome == 'repreview')
                     self.assertIn('确认并开始整理', page.locator('#lmExecuteBtn').inner_text())

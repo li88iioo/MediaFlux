@@ -97,8 +97,10 @@ def delete_cleanup_items(
     selected_path: Path | None = None,
     source_parent_dirs: Iterable[Path] = (),
     remove_empty_dirs: bool = True,
+    empty_dir_scope: Path | None = None,
+    protected_empty_dirs: Iterable[str | Path] = (),
 ) -> CleanupResult:
-    """安全删除确定垃圾，并从已删除/成功移动的来源目录向上清理空目录。"""
+    """安全删除确定垃圾，并沿腾空的来源目录向上清理，到已配置的根前停止。"""
     root = Path(allowed_root).expanduser().resolve(strict=False)
     adapter = LocalFilesystemAdapter(root)
     result = CleanupResult()
@@ -236,6 +238,23 @@ def delete_cleanup_items(
         if not remove_empty_dirs:
             return result
 
+        try:
+            protected = {Path(directory).expanduser().resolve(strict=False) for directory in protected_empty_dirs}
+        except (OSError, RuntimeError, ValueError):
+            result.warnings.append("无法核验已配置来源与归档根，已跳过空目录清理")
+            return result
+
+        scope_relative = Path()
+        if empty_dir_scope is not None:
+            scope = Path(empty_dir_scope).expanduser().absolute()
+            try:
+                if assert_within(scope, root) != scope:
+                    raise PathMappingError("选中目录路径链包含符号链接")
+                scope_relative = scope.relative_to(root)
+            except (ValueError, OSError) as exc:
+                result.warnings.append(f"来源目录已变化，跳过空目录清理: {exc}")
+                return result
+
         parent_dirs.update(
             Path(directory).expanduser().absolute() for directory in source_parent_dirs
         )
@@ -264,13 +283,15 @@ def delete_cleanup_items(
                     result.warnings.append(f"来源目录已变化，跳过空目录清理: {exc}")
                     warned_path_change = True
                 continue
-            while relative.parts:
+            while relative.parts and relative.is_relative_to(scope_relative):
+                candidate_dir = root / relative
+                if candidate_dir in protected:
+                    break
                 parent_fd: int | None = None
                 try:
                     parent_fd = open_source_parent(Path(*relative.parts[:-1]))
                     os.rmdir(relative.parts[-1], dir_fd=parent_fd)
-                    removed = root.joinpath(*relative.parts)
-                    result.removed_dirs.append(str(removed))
+                    result.removed_dirs.append(str(candidate_dir))
                 except FileNotFoundError:
                     pass
                 except OSError as exc:

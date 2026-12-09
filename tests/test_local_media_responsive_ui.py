@@ -87,21 +87,13 @@ console.log('page loader: complete, failure, invalid cursor, malformed response 
         self.assertIn(".lm-review-item,", css)
         self.assertIn("static_url('js/local-media.js')", template)
 
-    def test_media_source_dialog_stays_inside_mobile_viewport_and_defers_archive_mapping(self):
-        template = Path("app/templates/local_media.html").read_text(encoding="utf-8")
-        js = Path("app/static/js/local-media.js").read_text(encoding="utf-8")
+    def test_media_source_dialog_stays_inside_mobile_viewport(self):
         css = Path("app/static/css/local-media.css").read_text(encoding="utf-8")
 
         self.assertIn(".lm-modal { padding: 10px; }", css)
         self.assertIn("width: 100%; max-width: 100%; max-height: calc(100dvh - 20px)", css)
         self.assertIn(".lm-dialog-body { padding: 14px; overflow-x: hidden; }", css)
         self.assertIn("grid-template-columns: minmax(0, 1fr);", css)
-        self.assertIn("归档目录统一在“媒体库”页面维护", template)
-        self.assertNotIn('id="lmTargetRows"', template)
-        self.assertNotIn("data-target-row", js)
-        self.assertNotIn("data-target-library", js)
-        self.assertNotIn(".lm-target-editor", css)
-        self.assertNotIn(".lm-target-binding", css)
 
     def test_all_initial_tab_loading_hints_are_delayed_and_have_minimum_visible_time(self):
         template = Path("app/templates/local_media.html").read_text(encoding="utf-8")

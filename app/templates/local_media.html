@@ -83,7 +83,7 @@
             <div class="lm-panel-subhead">
                 <div>
                     <h2 id="lmSourcesTitle">媒体来源配置</h2>
-                    <p>管理 qBittorrent 下载路径映射与完成后自动接管；归档目录统一在“媒体库”页面维护。</p>
+                    <p>管理来源路径、归档目标及 qBittorrent 下载完成后的处理方式。</p>
                 </div>
                 <button class="btn btn-primary lm-compact-btn lm-mobile-add-btn" type="button" id="lmAddSourceMobileBtn"><i data-lucide="plus"></i><span>新增来源</span></button>
             </div>
@@ -160,9 +160,9 @@
     "external_id": "lmScrapeExternalBtn", "external_label": "外部线索", "external_hints_id": "lmScrapeExternalHints", "detail_title_id": "lmScrapeDetailTitle",
     "status_id": "lmScrapeStatus", "detail_id": "lmScrapeDetail",
     "detail_placeholder_title": "选择媒体候选或自动匹配",
-    "detail_placeholder_copy": "这里会逐项展示移动、覆盖和清理动作；不会生成编号副本。",
+    "detail_placeholder_copy": "预览会逐项列出文件的处理动作与待核对事项。",
     "inspection_id": "", "inspection_summary_id": "lmScrapeInspectionSummary",
-    "inspection_hint_id": "", "inspection_hint": "手动整理遇到同名目标时安全覆盖",
+    "inspection_hint_id": "", "inspection_hint": "请在预览中核对归档动作和冲突提示。",
     "plan_summary_id": "lmPlanSummary", "archive_target_id": "lmScrapeTarget",
     "target_noun": "媒体库", "archive_placeholder": "目标路径将在识别后显示",
     "cancel_id": "lmScrapeCancelBtn", "run_id": "lmExecuteBtn", "run_label": "确认并开始整理"
@@ -186,9 +186,7 @@
     <div class="card lm-source-dialog" role="dialog" aria-modal="true" aria-labelledby="lmSourceDialogTitle">
         <header class="lm-dialog-head">
             <div class="lm-dialog-head-main">
-                <span class="subscription-eyebrow">MEDIA SOURCE</span>
                 <h2 id="lmSourceDialogTitle">新增媒体来源</h2>
-                <p>配置下载路径映射与 qB 自动整理；归档目录统一在“媒体库”页面维护。</p>
             </div>
             <button class="icon-action" id="lmCloseSourceBtn" type="button" data-modal-close aria-label="关闭媒体来源配置"><i data-lucide="x"></i></button>
         </header>
@@ -202,9 +200,66 @@
                         <label class="lm-field"><span>qB 路径前缀</span><input class="form-input" id="lmQbPrefix" placeholder="/downloads"></label>
                     </div>
                     <div class="lm-source-routing-row">
-                        <label class="lm-field"><span>待整理（你的qB下载路径）</span><span class="lm-path-control"><input class="form-input" id="lmLocalRoot" required placeholder="例如：/media/downloads"><button class="jump-btn lm-picker-btn" type="button" id="lmPickLocalRootBtn" aria-label="浏览容器目录" title="浏览容器目录"><i data-lucide="folder-open"></i></button></span></label>
+                        <div class="lm-field">
+                            <label for="lmLocalRoot">来源目录（容器内路径）</label>
+                            <div class="lm-path-control">
+                                <input class="form-input" id="lmLocalRoot" required placeholder="/media/downloads">
+                                <button class="jump-btn lm-picker-btn" type="button" id="lmPickLocalRootBtn" aria-label="浏览来源目录" title="浏览来源目录"><i data-lucide="folder-open"></i></button>
+                            </div>
+                        </div>
                         <label class="lm-field"><span>识别范围</span><select class="form-select" id="lmSourceMediaType"><option value="auto">自动判断</option><option value="movie">仅电影</option><option value="tv">剧集 / 动漫</option><option value="nsfw">成人番号（仅 MetaTube）</option></select></label>
                         <label class="lm-field"><span>qB 自动整理</span><select class="form-select" id="lmSourceEnabled"><option value="true">开启</option><option value="false">关闭</option></select></label>
+                    </div>
+                </section>
+                <section class="lm-dialog-section">
+                    <fieldset class="lm-archive-fieldset">
+                        <legend>归档目标</legend>
+                        <div class="lm-archive-modes">
+                            <label class="lm-archive-mode">
+                                <input type="radio" name="lmArchiveMode" value="library">
+                                <span><strong>总库按分类</strong><small>在总库下按识别分类建目录</small></span>
+                            </label>
+                            <label class="lm-archive-mode">
+                                <input type="radio" name="lmArchiveMode" value="category">
+                                <span><strong>专类目录</strong><small>归档到指定分类目录</small></span>
+                            </label>
+                            <label class="lm-archive-mode">
+                                <input type="radio" name="lmArchiveMode" value="in-place">
+                                <span><strong>手动原地</strong><small>在来源目录内整理，qB 不接管</small></span>
+                            </label>
+                        </div>
+                    </fieldset>
+                    <div class="lm-archive-fields" id="lmSourceArchiveFields" hidden>
+                        <div class="lm-field lm-archive-directory" id="lmSourceArchiveDirectory" hidden>
+                            <label for="lmSourceArchivePath">归档目录（容器内路径）</label>
+                            <div class="lm-path-control">
+                                <input class="form-input" id="lmSourceArchivePath" required disabled placeholder="/media/library">
+                                <button class="jump-btn lm-picker-btn" type="button" id="lmPickArchivePathBtn" aria-label="浏览归档目录" title="浏览归档目录"><i data-lucide="folder-open"></i></button>
+                            </div>
+                        </div>
+                        <label class="lm-field" id="lmSourceArchiveCategoryField" hidden>
+                            <span>归档分类</span>
+                            <select class="form-select" id="lmSourceArchiveCategory" required disabled>
+                                <option value="">请选择分类</option>
+                                <option value="default" id="lmArchiveAllCategories">按识别分类</option>
+                                <option value="movie">电影</option><option value="tv">剧集</option>
+                                <option value="anime">动漫</option><option value="documentary">纪录片</option>
+                                <option value="variety">综艺</option><option value="concert">演唱会</option>
+                                <option value="kids">儿童节目</option>
+                            </select>
+                        </label>
+                    </div>
+                    <div class="lm-archive-preview">
+                        <div class="lm-archive-preview-head">
+                            <strong id="lmSourceArchivePreviewTitle">当前归档目标</strong>
+                            <button class="jump-btn" type="button" id="lmRestoreArchiveBtn" hidden>恢复原目标</button>
+                        </div>
+                        <div aria-live="polite">
+                            <code id="lmSourceArchivePreviewPath">未配置归档目标</code>
+                            <ul class="lm-archive-existing" id="lmSourceArchiveExisting" hidden></ul>
+                            <p id="lmSourceArchiveNote" hidden></p>
+                            <p class="lm-archive-replace" id="lmSourceArchiveReplaceNotice" hidden></p>
+                        </div>
                     </div>
                 </section>
             </div>

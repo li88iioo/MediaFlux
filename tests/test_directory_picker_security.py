@@ -9,7 +9,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_JS = ROOT / "app" / "static" / "js" / "app.js"
-LOCAL_MEDIA_JS = ROOT / "app" / "static" / "js" / "local-media.js"
 
 
 class DirectoryPickerSecurityCodeContractTests(unittest.TestCase):
@@ -36,21 +35,8 @@ class DirectoryPickerSecurityCodeContractTests(unittest.TestCase):
         self.assertIn("fetchDirectory(nextId, {signal: controller.signal})", js)
         self.assertIn("navigator?.cancel();", js)
 
-    def test_local_media_js_has_virtual_root_and_allow_root_contracts(self):
-        js = LOCAL_MEDIA_JS.read_text(encoding="utf-8")
-        self.assertIn("const isRootsMode = effectiveRootId === '__roots__';", js)
-        self.assertIn("allowRoot: !isRootsMode && Boolean(sourceId),", js)
-        self.assertIn("lower === 'undefined' || lower === 'null'", js)
-        self.assertIn("input.value = safeId;", js)
-        self.assertIn("input.dispatchEvent(new Event('input', {bubbles: true}));", js)
-        self.assertIn("input.dispatchEvent(new Event('change', {bubbles: true}));", js)
-
     def test_all_custom_directory_loaders_forward_abort_signal(self):
         expected_contracts = {
-            "app/static/js/local-media.js": (
-                "fetchDirectory: async (path, {signal} = {}) =>",
-                "api(`/api/local-media/directories?${query.toString()}`, {signal})",
-            ),
             "app/static/js/media-libraries.js": (
                 "fetchDirectory: async (path, {signal} = {}) =>",
                 "api(`${endpoint}?${query}`, {signal})",
@@ -371,103 +357,51 @@ class DirectoryPickerSecurityNodeHarnessTests(unittest.TestCase):
                 self.assertEqual(results[name], {"disabled": True, "value": None})
         self.assertEqual(results["logical"], {"disabled": False, "value": {"id": "0", "name": "根目录", "path": []}})
 
-    def test_local_media_on_select_rejects_virtual_roots(self):
+    def test_local_media_picker_preserves_abort_signal_and_accepts_only_container_paths(self):
         harness = textwrap.dedent(
             r"""
             const fs = require('fs');
-            const path = require('path');
-
-            class MockElement {
-                constructor(tagName = 'div') {
-                    this.tagName = tagName.toUpperCase();
-                    this.value = '';
-                    this._events = [];
-                    this._listeners = {};
-                }
-                addEventListener(evt, fn) {
-                    if (!this._listeners[evt]) this._listeners[evt] = [];
-                    this._listeners[evt].push(fn);
-                }
-                dispatchEvent(event) {
-                    this._events.push(event.type);
-                    const handlers = this._listeners[event.type] || [];
-                    for (const h of handlers) h(event);
-                    return true;
-                }
-            }
-            class MockEvent {
-                constructor(type, init = {}) {
-                    this.type = type;
-                    this.bubbles = init.bubbles || false;
-                }
-            }
-            global.Event = MockEvent;
-
-            let capturedOptions = null;
+            const assert = require('node:assert/strict');
+            const source = fs.readFileSync('app/static/js/local-media.js', 'utf8');
+            const wrapper = source.match(/    function openLocalDirectoryPicker\([\s\S]*?\n    }/);
+            assert.ok(wrapper, '需要读取实际的本地目录选择器');
+            const fixture = {id: '/media/library', name: 'library', is_dir: true};
+            const controller = new AbortController();
+            let capturedOptions;
             global.window = {
                 openGuangYaDirectoryPicker(options) {
                     capturedOptions = options;
                 }
             };
-            global.$ = () => null;
-
-            function openLocalDirectoryPicker(input, {sourceId = 0, rootId = '__roots__', rootName = '容器目录'} = {}) {
-                if (!window.openGuangYaDirectoryPicker) return;
-                const effectiveRootId = sourceId ? rootId : '__roots__';
-                const effectiveRootName = sourceId ? rootName : '容器目录';
-                const isRootsMode = effectiveRootId === '__roots__';
-
-                window.openGuangYaDirectoryPicker({
-                    modalId: 'localMediaDirModal',
-                    title: '选择容器目录',
-                    rootId: effectiveRootId,
-                    rootName: effectiveRootName,
-                    allowRoot: !isRootsMode && Boolean(sourceId),
-                    fetchDirectory: async (path) => [],
-                    onSelect: (directory) => {
-                        const rawId = directory?.id ?? directory?.file_id ?? directory?.path ?? '';
-                        const safeId = String(rawId).trim();
-                        const lower = safeId.toLowerCase();
-                        if (!safeId || lower === '__roots__' || lower === '0' || lower === 'undefined' || lower === 'null' || lower === '[object object]') return false;
-                        input.value = safeId;
-                        input.dispatchEvent(new Event('input', {bubbles: true}));
-                        input.dispatchEvent(new Event('change', {bubbles: true}));
-                        return true;
-                    },
-                });
+            const loader = new Function('api', wrapper[0] + '\nreturn openLocalDirectoryPicker;');
+            const open = loader(async (url, {signal}) => {
+                assert.equal(url, '/api/local-media/directories?path=__roots__');
+                assert.equal(signal, controller.signal);
+                return {directories: [fixture]};
+            });
+            const events = [];
+            const input = {value: '', dispatchEvent(event) { events.push([event.type, event.bubbles]); }};
+            open(input, null, '选择归档目录');
+            assert.equal(capturedOptions.rootId, '__roots__');
+            assert.equal(capturedOptions.allowRoot, false);
+            for (const id of ['__roots__', '0', 'undefined', 'null', '[object object]', '//NAS/Media']) {
+                assert.equal(capturedOptions.onSelect({id}), false);
             }
-
-            const input = new MockElement('input');
-            openLocalDirectoryPicker(input);
-
-            const allowRootInitial = capturedOptions.allowRoot;
-            const res1 = capturedOptions.onSelect({ id: '__roots__', name: '本机目录' });
-            const val1 = input.value;
-            const events1 = [...input._events];
-
-            const res2 = capturedOptions.onSelect({ id: '/media/library', name: 'library' });
-            const val2 = input.value;
-            const events2 = [...input._events];
-
-            console.log(JSON.stringify({
-                allowRootInitial,
-                res1,
-                val1,
-                events1,
-                res2,
-                val2,
-                events2,
-            }));
+            assert.equal(input.value, '');
+            assert.deepEqual(events, []);
+            assert.equal(capturedOptions.onSelect(fixture), true);
+            assert.equal(input.value, '/media/library');
+            assert.deepEqual(events, [['input', true], ['change', true]]);
+            (async () => {
+                const directories = await capturedOptions.fetchDirectory('__roots__', {signal: controller.signal});
+                assert.deepEqual(directories, [fixture]);
+            })().catch((error) => {
+                console.error(error);
+                process.exitCode = 1;
+            });
             """
         )
-        results = self._run_node_script(harness)
-        self.assertFalse(results.get("allowRootInitial"))
-        self.assertFalse(results.get("res1"))
-        self.assertEqual(results.get("val1"), "")
-        self.assertEqual(results.get("events1"), [])
-        self.assertTrue(results.get("res2"))
-        self.assertEqual(results.get("val2"), "/media/library")
-        self.assertEqual(results.get("events2"), ["input", "change"])
+        self._run_node_script(harness)
 
 
 if __name__ == "__main__":

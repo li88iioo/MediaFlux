@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import database as db
+from app.repositories import download_requests as download_requests_repo
 from app.repositories import organize_confirmations as organize_confirmations_repo
 from app.repositories import local_media as local_media_repo
 from app.main import create_app
@@ -97,6 +98,58 @@ class LocalMediaAPITests(IsolatedDatabaseTestCase):
             response = self.client.post('/api/local-media/inspect', headers=headers, json={"source_id": source + .9})
         self.assertEqual(response.status_code, 400)
         service.assert_not_called()
+
+    def test_clearing_logs_keeps_recovered_file_steps_and_download_binding(self):
+        headers = {"X-CSRF-Token": self.login()}
+        source = local_media_repo.create_local_media_source("recover-clear", "", "", str(self.local_root))
+        video = self.local_root / "First.Movie.2026.mkv"
+        subtitle = video.with_suffix(".zh.ass")
+        archived = self.movie_target / video.name
+        subtitle.write_bytes(b"subtitle remains at the source")
+        archived.write_bytes(b"video published before shutdown")
+        torrent_hash = "6" * 40
+        interrupted, _ = local_media_repo.admit_local_media_task(source, torrent_hash, str(video), trigger="qb_completed")
+        interrupted_task = local_media_repo.get_local_media_task(interrupted)
+        assert interrupted_task is not None
+        step = local_media_repo.add_local_media_operation_step(
+            interrupted, interrupted_task.operation_token, 1, "rename", str(video), str(archived),
+        )
+        self.assertTrue(local_media_repo.update_local_media_operation_step(step, "completed"))
+        local_media_repo.update_local_media_task(interrupted, status="moving")
+        request_id, _ = download_requests_repo.create_download_request(torrent_hash, "magnet")
+        download_requests_repo.update_download_request(
+            request_id, status="completed", targets="qb", qb_status="completed", qb_task_id=torrent_hash,
+        )
+        self.assertTrue(download_requests_repo.link_download_request_to_local_media_task(request_id, interrupted, str(video)))
+        completed, _ = local_media_repo.admit_local_media_task(source, "", str(self.local_root / "Completed.mkv"))
+        local_media_repo.update_local_media_task(completed, status="completed")
+        unstarted, _ = local_media_repo.admit_local_media_task(source, "", str(self.local_root / "Needs.Match.mkv"))
+        local_media_repo.update_local_media_task(unstarted, status="requires_manual", error="需要识别确认")
+
+        db.init_db()
+        tasks = {item["id"]: item for item in self.client.get("/api/local-media/tasks").json()["tasks"]}
+        detail = self.client.get(f"/api/local-media/tasks/{interrupted}").json()
+        self.assertTrue(detail["task"]["interrupted_write"])
+        self.assertEqual(detail["steps"][0]["status"], "completed")
+        cleared = self.client.request("DELETE", "/api/local-media/tasks", headers=headers,
+                                      json={"confirm": "CLEAR", "ids": [interrupted, completed, unstarted]})
+        self.assertEqual(cleared.status_code, 200)
+        self.assertEqual(cleared.json(), {
+            "requested": 3, "deleted": 2, "skipped_busy": 1, "missing": 0, "skipped_interrupted": 1,
+        })
+        self.assertFalse(tasks[interrupted]["clearable"] or detail["task"]["clearable"])
+        self.assertTrue(tasks[completed]["clearable"] and tasks[unstarted]["clearable"])
+        self.assertEqual(self.client.get(f"/api/local-media/tasks/{interrupted}").status_code, 200)
+        for task_id in (completed, unstarted):
+            self.assertEqual(self.client.get(f"/api/local-media/tasks/{task_id}").status_code, 404)
+        db.init_db()
+        receipt = download_requests_repo.get_download_request(request_id)
+        assert receipt is not None
+        self.assertEqual((receipt["local_import_status"], receipt["local_import_target"]),
+                         ("requires_manual", f"local-media-task:{interrupted}"))
+        self.assertEqual(len(local_media_repo.list_local_media_operation_steps(interrupted)), 1)
+        self.assertEqual(archived.read_bytes(), b"video published before shutdown")
+        self.assertEqual(subtitle.read_bytes(), b"subtitle remains at the source")
 
     def test_task_list_reads_source_names_once_for_the_whole_page(self):
         self.login()
@@ -301,6 +354,75 @@ class LocalMediaAPITests(IsolatedDatabaseTestCase):
         self.assertEqual(created.status_code, 200, created.text)
         self.assertEqual(created.json()["qb_path_prefix"], r"W:\Downloads")
 
+
+    def test_same_root_is_allowed_only_for_manual_source_configuration(self):
+        headers = {"X-CSRF-Token": self.login()}
+        self.enterContext(patch("app.modules.local_media_scheduler.get_local_media_scheduler"))
+        url = "/api/local-media/sources"
+        payload = {
+            "name": "手动原地整理", "local_root": str(self.local_root),
+            "targets": [{"category": "movie", "path": str(self.local_root)}],
+        }
+        rejected = self.client.post(url, json={**payload, "enabled": True}, headers=headers)
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertIn("不能相同", rejected.json()["error"])
+        self.assertEqual(self.client.get(url).json()["sources"], [])
+
+        created = self.client.post(url, json={**payload, "enabled": False}, headers=headers)
+        self.assertEqual(created.status_code, 200, created.text)
+        saved = created.json()
+        self.assertFalse(saved["enabled"])
+        self.assertEqual(saved["targets"][0]["path"], str(self.local_root))
+        self.assertEqual(saved["targets"][0]["provider"], "")
+
+        rejected = self.client.put(f"{url}/{saved['id']}", json={"enabled": True}, headers=headers)
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertIn("不能相同", rejected.json()["error"])
+        self.assertEqual(self.client.get(url).json()["sources"], [saved])
+
+    def test_targets_omission_preserves_existing_list_and_explicit_list_replaces_it(self):
+        headers = {"X-CSRF-Token": self.login()}
+        self.enterContext(patch("app.modules.local_media_scheduler.get_local_media_scheduler"))
+        url = "/api/local-media/sources"
+        movie = {"category": "movie", "path": str(self.movie_target)}
+        tv = {"category": "tv", "path": str(self.default_target)}
+        created = self.client.post(url, json={
+            "name": "旧来源", "local_root": str(self.local_root),
+            "targets": [{
+                **movie, "provider": "jellyfin", "library_id": "films", "library_name": "电影",
+                "server_path": "/server/movies",
+            }, tv],
+        }, headers=headers)
+        self.assertEqual(created.status_code, 200, created.text)
+        before = created.json()["targets"]
+        self.assertEqual([item["category"] for item in before], ["movie", "tv"])
+        update_url = f"{url}/{created.json()['id']}"
+
+        edited = self.client.put(update_url, json={"name": "只改来源"}, headers=headers)
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(edited.json()["targets"], before)
+
+        invalid = self.client.put(update_url, json={
+            "enabled": False, "targets": [{**movie, "path": str(self.local_root)}, tv],
+        }, headers=headers)
+        self.assertEqual(invalid.status_code, 400, invalid.text)
+        self.assertIn("同根整理只能配置一个归档目标", invalid.json()["error"])
+        self.assertEqual(self.client.get(url).json()["sources"], [edited.json()])
+
+        replaced = self.client.put(update_url, json={"targets": [{**movie, "path": movie["path"] + "/"}]}, headers=headers)
+        self.assertEqual(replaced.status_code, 200, replaced.text)
+        self.assertEqual(replaced.json()["targets"], [before[0]])
+
+        moved = self.client.put(update_url, json={"targets": [{**movie, "path": tv["path"]}]}, headers=headers)
+        self.assertEqual(moved.status_code, 200, moved.text)
+        movie_target, = moved.json()["targets"]
+        self.assertEqual(movie_target["path"], tv["path"])
+        self.assertEqual(movie_target["provider"], "")
+        self.assertEqual(movie_target["library_id"], "")
+        self.assertEqual(movie_target["server_path"], "")
+        cleared = self.client.put(update_url, json={"targets": []}, headers=headers)
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertEqual(cleared.json()["targets"], [])
 
     def test_local_directory_browser_is_authenticated_and_source_scoped(self):
         with tempfile.TemporaryDirectory() as root_raw:
@@ -518,6 +640,7 @@ class LocalMediaAPITests(IsolatedDatabaseTestCase):
         nested_target.mkdir()
         payload = {
             "name": "overlap", "local_root": str(self.local_root),
+            "enabled": False,
             "targets": [{"category": "movie", "path": str(nested_target)}],
         }
         overlap = self.client.post("/api/local-media/sources", json=payload, headers=headers)
@@ -1114,11 +1237,16 @@ class LocalMediaAPITests(IsolatedDatabaseTestCase):
             executed = self.client.post(f"{endpoint}/execute", headers=headers, json=request)
             self.assertEqual(executed.status_code, 200, executed.text)
             self.assertEqual(self.client.post(f"{endpoint}/execute", headers=headers, json=request).status_code, 400)
+            detail = self.client.get(f"{endpoint}/tasks/{executed.json()['task_id']}")
+            self.assertEqual(detail.status_code, 200, detail.text)
+            self.assertEqual(detail.json()["task"]["rules_snapshot"], preview["rules_snapshot"])
+            self.assertNotIn("local_media_probe", preview["rules_snapshot"])
 
         self.assertEqual(competing_runs, [0])
         self.assertEqual(executed.json()["status"], "completed")
         [task] = local_media_repo.list_local_media_tasks()
         self.assertEqual((task.id, task.attempts, task.status), (executed.json()["task_id"], 1, "completed"))
+        self.assertIn("local_media_probe", task.rules_snapshot)
         self.assertFalse(video.exists())
         self.assertEqual(Path(preview["plans"][0]["target_path"]).read_bytes(), b"fixture video")
 

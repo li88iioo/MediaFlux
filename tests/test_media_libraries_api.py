@@ -6,8 +6,10 @@ import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
+import requests
 
 from app import config
 from app.repositories import local_media as local_media_repo
@@ -45,6 +47,12 @@ class MediaLibrariesAPITests(IsolatedDatabaseTestCase):
         )
         self.assertEqual(response.status_code, 302)
         return self._token(self.client.get("/media-libraries").text)
+
+    def mapping_precondition(self, *scopes: str) -> dict:
+        response = self.client.get("/api/media-libraries/overview")
+        self.assertEqual(response.status_code, 200, response.text)
+        revisions = response.json()["mapping_revisions"]
+        return {"expected_revisions": {scope: revisions[scope] for scope in scopes}}
 
     @staticmethod
     def _profiles() -> list[MediaServerProfile]:
@@ -343,6 +351,7 @@ class MediaLibrariesAPITests(IsolatedDatabaseTestCase):
                     "/api/media-libraries/mappings",
                     headers=headers,
                     json={
+                        **self.mapping_precondition("jellyfin", "local"),
                         "strm_mappings": {
                             "jellyfin": [{"local": "/data/strm", "server": "//NAS/STRM"}],
                         },
@@ -414,6 +423,94 @@ class MediaLibrariesAPITests(IsolatedDatabaseTestCase):
             self.assertEqual(config.get("EMBY_PATH_MAPPINGS"), "")
             self.assertEqual(local_media_repo.list_local_library_targets(source_id)[0].path, str(destination))
 
+    def test_local_binding_save_revalidates_the_selected_server_configuration(self):
+        from app.modules.media_refresh_coordinator import MediaRefreshCoordinator, enqueue_media_refresh_paths
+        from app.repositories.media_refresh_queue import claim_due_media_refreshes
+
+        headers = {"X-CSRF-Token": self.login()}
+        old_url, new_url = "http://old-library.invalid", "http://new-library.invalid"
+        film = "/server/movies/Film"
+        refresh_requests = []
+        config.set_and_save({"JELLYFIN_URL": old_url, "JELLYFIN_API_KEY": "audit-only-key", "JELLYFIN_ENABLED": "1",
+                             "EMBY_ENABLED": "0", "PROXY_URL": ""})
+
+        def send(_session, request, **_options):
+            parsed = urlsplit(request.url)
+            response = requests.Response()
+            response.request, response.url, response.status_code = request, request.url, 200
+            if request.method == "POST":
+                refresh_requests.append((parsed.hostname, parsed.path))
+                response.status_code, response._content = 204, b""
+                return response
+            if parsed.path == "/Items":
+                self.assertEqual(parse_qs(parsed.query)["ParentId"], ["new-id"])
+                payload = {"Items": [{"Id": "new-film", "Path": film, "Type": "Folder"}], "TotalRecordCount": 1}
+            else:
+                self.assertEqual(parsed.path, "/Library/VirtualFolders")
+                library_id = {"old-library.invalid": "old-id", "new-library.invalid": "new-id"}[parsed.hostname]
+                payload = [{"ItemId": library_id, "Name": "Movies", "Locations": ["/server/movies"], "CollectionType": "movies"}]
+            response._content = json.dumps(payload).encode()
+            return response
+
+        with TemporaryDirectory() as root, patch.object(requests.Session, "send", autospec=True, side_effect=send):
+            source_path, destination = Path(root) / "downloads", Path(root) / "movies"
+            source_path.mkdir()
+            destination.mkdir()
+            source = self.client.post("/api/local-media/sources", headers=headers, json={
+                "name": "Test movies", "local_root": str(source_path), "enabled": False,
+            })
+            self.assertEqual(source.status_code, 200, source.text)
+            source_id = source.json()["id"]
+
+            def overview():
+                response = self.client.get("/api/media-libraries/overview")
+                self.assertEqual(response.status_code, 200, response.text)
+                snapshot = response.json()
+                server = next(row for row in snapshot["servers"] if row["server_type"] == "jellyfin")
+                return snapshot["mapping_revisions"]["local"], server["libraries"][0]
+
+            def save(revision, library, *, category="movie"):
+                row = {"source_id": source_id, "category": category, "local_path": str(destination), "provider": "jellyfin",
+                       "library_id": library["id"], "library_name": library["name"], "server_path": library["locations"][0]}
+                payload: dict[str, object] = {"local_bindings": [row]}
+                if revision is not None:
+                    payload["expected_revisions"] = {"local": revision}
+                return self.client.post("/api/media-libraries/mappings", headers=headers, json=payload)
+
+            original_revision, original_library = overview()
+            self.assertEqual(original_library["id"], "old-id")
+            changed = self.client.post("/api/config", headers=headers, json={"JELLYFIN_URL": new_url})
+            self.assertEqual(changed.status_code, 200, changed.text)
+            stale = save(original_revision, original_library)
+            self.assertEqual(stale.status_code, 409, stale.text)
+            self.assertIn("Jellyfin", stale.json()["error"])
+            missing = save(None, original_library)
+            self.assertEqual(missing.status_code, 409, missing.text)
+            self.assertEqual(local_media_repo.list_local_library_targets(source_id), [])
+
+            revision, library = overview()
+            self.assertEqual(library["id"], "new-id")
+            changed = self.client.post("/api/config", headers=headers, json={"EMBY_URL": "http://other-emby.invalid"})
+            self.assertEqual(changed.status_code, 200, changed.text)
+            saved = save(revision, library)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            target, = local_media_repo.list_local_library_targets(source_id)
+            self.assertEqual((target.library_id, target.path, target.server_path), ("new-id", str(destination), "/server/movies"))
+            self.assertEqual(enqueue_media_refresh_paths([film], providers=(target.provider,), immediate=True,
+                library_binding={"id": target.library_id, "name": target.library_name}), {"Jellyfin": "queued"})
+            worker = MediaRefreshCoordinator()
+            job, = claim_due_media_refreshes(owner=worker._owner)
+            worker._process_group(job)
+            self.assertEqual(worker.status()["completed_session"], 1)
+            self.assertEqual(refresh_requests, [("new-library.invalid", "/Items/new-film/Refresh")])
+
+            account_revision, _ = overview()
+            changed = self.client.post("/api/config", headers=headers, json={"JELLYFIN_USER_ID": "library-user"})
+            self.assertEqual(changed.status_code, 200, changed.text)
+            stale_account = save(account_revision, library, category="tv")
+            self.assertEqual(stale_account.status_code, 409, stale_account.text)
+            self.assertEqual(local_media_repo.list_local_library_targets(source_id), [target])
+
     def test_mapping_save_replaces_local_bindings_only_when_supplied(self):
         headers = {"X-CSRF-Token": self.login()}
         url = "/api/media-libraries/mappings"
@@ -472,6 +569,56 @@ class MediaLibrariesAPITests(IsolatedDatabaseTestCase):
         self.assertIn("必须选择 Jellyfin 或 Emby", response.text)
         self.assertEqual(local_media_repo.list_local_library_targets(source_id, owner="admin"), [])
 
+    def test_attach_and_detach_server_keeps_source_archive_directory(self):
+        headers = {"X-CSRF-Token": self.login()}
+        with TemporaryDirectory() as temporary, patch("app.modules.local_media_scheduler.get_local_media_scheduler"):
+            source = Path(temporary) / "待整理"
+            target = Path(temporary) / "媒体库"
+            source.mkdir()
+            target.mkdir()
+            source_id = local_media_repo.create_local_media_source(
+                name="下载", qb_profile="", qb_path_prefix="", local_root=str(source),
+            )
+            local_media_repo.upsert_local_library_target(source_id, "default", str(target))
+            archive = {"source_id": source_id, "category": "default", "local_path": str(target)}
+            unrelated_id = local_media_repo.create_local_media_source(
+                name="手动动漫", qb_profile="", qb_path_prefix="", local_root=str(target), enabled=0,
+            )
+            local_media_repo.upsert_local_library_target(unrelated_id, "anime", str(target))
+            unrelated = {"source_id": unrelated_id, "category": "anime", "local_path": str(target)}
+            original = local_media_repo.list_local_library_targets(unrelated_id)
+            for binding in ({"provider": "jellyfin", "library_id": "a", "library_name": "动漫", "server_path": "/media"}, {}):
+                response = self.client.post("/api/media-libraries/mappings", headers=headers, json={
+                    **self.mapping_precondition("local"), "local_bindings": [{**archive, **binding}, unrelated],
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                saved, = local_media_repo.list_local_library_targets(source_id)
+                self.assertEqual((saved.category, saved.path, saved.provider),
+                                 ("default", str(target), binding.get("provider", "")))
+                self.assertEqual(local_media_repo.list_local_library_targets(unrelated_id), original)
+
+    def test_in_place_mapping_rechecks_auto_admission_at_write_time(self):
+        headers = {"X-CSRF-Token": self.login()}
+        with TemporaryDirectory() as root:
+            source_id = local_media_repo.create_local_media_source(
+                name="原地", qb_profile="", qb_path_prefix="", local_root=root, enabled=0,
+            )
+            save = local_media_repo.replace_local_library_targets
+
+            def enable_before_save(bindings, **kwargs):
+                local_media_repo.update_local_media_source(source_id, enabled=True)
+                return save(bindings, **kwargs)
+
+            with patch.object(local_media_repo, "replace_local_library_targets", side_effect=enable_before_save):
+                response = self.client.post("/api/media-libraries/mappings", headers=headers, json={
+                    **self.mapping_precondition("local"),
+                    "local_bindings": [{"source_id": source_id, "category": "anime", "local_path": root,
+                                        "provider": "jellyfin", "library_name": "动漫", "server_path": "/media"}],
+                })
+            self.assertEqual(response.status_code, 400, response.text)
+            self.assertIn("不能相同", response.text)
+            self.assertEqual(local_media_repo.list_local_library_targets(source_id), [])
+
     def test_unified_save_rolls_back_local_bindings_when_config_save_fails(self):
         csrf = self.login()
         headers = {"X-CSRF-Token": csrf}
@@ -501,6 +648,7 @@ class MediaLibrariesAPITests(IsolatedDatabaseTestCase):
                     "/api/media-libraries/mappings",
                     headers=headers,
                     json={
+                        **self.mapping_precondition("jellyfin", "local"),
                         "strm_mappings": {"jellyfin": []},
                         "local_bindings": [{
                             "source_id": source_id,
@@ -546,6 +694,7 @@ class MediaLibrariesAPITests(IsolatedDatabaseTestCase):
                     "/api/media-libraries/mappings",
                     headers=headers,
                     json={
+                        **self.mapping_precondition("jellyfin", "local"),
                         "strm_mappings": {"jellyfin": []},
                         "local_bindings": [{
                             "source_id": source_id,

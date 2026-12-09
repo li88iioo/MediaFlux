@@ -1,11 +1,27 @@
 """本地媒体自动整理的持久化模型与状态约束。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Mapping
+
+if TYPE_CHECKING:
+    from app.clients.qbittorrent import TorrentTask
+
+
+def qb_torrent_identity(torrent: TorrentTask, downloader_url: object) -> str:
+    """绑定实际读到的下载器、种子和原始内容路径，不持久化连接地址。"""
+    url = downloader_url.strip().rstrip("/") if isinstance(downloader_url, str) else ""
+    content_path = (torrent.content_path or "").strip()
+    torrent_hash = (torrent.hash or "").strip().lower()
+    if not (url and content_path and torrent_hash) or type(torrent.added_on) is not int or torrent.added_on <= 0:
+        return ""
+    evidence = json.dumps((url, torrent_hash, content_path, torrent.added_on), ensure_ascii=False)
+    return hashlib.sha256(evidence.encode("utf-8")).hexdigest()
 
 LocalTaskStatus = Literal[
     "waiting_stable",
@@ -149,6 +165,17 @@ class LocalLibraryTarget:
     created_at: str
     updated_at: str
 
+    def in_place_root(self, source_root: Path) -> Path | None:
+        """返回手动原地归档共用的根。旧的非容器路径交由来源校验处理。"""
+        target = Path(self.path)
+        if not source_root.is_absolute() or not target.is_absolute():
+            return None
+        try:
+            root = source_root.resolve()
+            return root if root == target.resolve() else None
+        except (OSError, RuntimeError):
+            return None
+
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "LocalLibraryTarget":
         return cls(
@@ -190,6 +217,7 @@ class LocalMediaTask:
     created_at: str
     updated_at: str
     completed_at: str
+    qb_identity: str = ""
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "LocalMediaTask":
@@ -217,5 +245,5 @@ class LocalMediaTask:
             confirmation_actor=str(_value(row, "confirmation_actor")),
             stable_since=str(_value(row, "stable_since")),
             created_at=str(row["created_at"]), updated_at=str(_value(row, "updated_at")),
-            completed_at=str(_value(row, "completed_at")),
+            completed_at=str(_value(row, "completed_at")), qb_identity=str(_value(row, "qb_identity")),
         )

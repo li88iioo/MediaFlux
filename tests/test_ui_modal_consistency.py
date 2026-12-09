@@ -34,7 +34,8 @@ class UiModalConsistencyTests(unittest.TestCase):
         self.assertIn(".media-config-dialog .form-input", self.main_css)
         self.assertIn(".lm-source-dialog .form-input", self.local_css)
         self.assertIn(".dashboard-page .media-config-actions .jump-btn", self.dashboard_css)
-        self.assertIn("MEDIA SOURCE", self.local_media)
+        self.assertIn('aria-labelledby="lmSourceDialogTitle"', self.local_media)
+        self.assertIn('id="lmSourceDialogTitle">新增媒体来源</h2>', self.local_media)
         self.assertIn("PROXY INSTANCE", self.proxy)
 
     def test_global_confirmation_and_message_dialogs_use_the_same_action_details(self):

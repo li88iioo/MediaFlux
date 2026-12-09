@@ -138,8 +138,7 @@
 
     function inferLibraryChoice(provider, serverPath, libraryId = '') {
         const choices = libraryChoices().filter((choice) => choice.provider === provider);
-        const byId = libraryId && choices.find((choice) => choice.libraryId === String(libraryId));
-        if (byId) return byId;
+        if (libraryId) return choices.find((choice) => choice.libraryId === String(libraryId)) || null;
         const exact = choices.filter((choice) => choice.locations.some(
             (location) => pathKey(location) === pathKey(serverPath),
         ));
@@ -211,6 +210,7 @@
                 libraryId: choice?.libraryId || String(binding.library_id || ''),
                 libraryName: choice?.libraryName || String(binding.library_name || ''),
                 local: String(binding.local_path || ''),
+                savedTarget: String(binding.local_path || ''),
                 server: String(binding.server_path || ''),
                 sourceIds: [Number(binding.source_id || 0)],
                 category: String(binding.category || 'default'),
@@ -278,9 +278,11 @@
     }
 
     function libraryOptions(row) {
-        const options = ['<option value="">请选择媒体库</option>'];
+        const localOnly = row.kind === 'local' && row.savedTarget;
+        const options = [`<option value="">${localOnly ? '仅本地归档' : '请选择媒体库'}</option>`];
         if (row.legacy && row.provider) {
-            const label = `${providerLabels[row.provider] || row.provider} · ${row.libraryName || row.server || '已有映射'}`;
+            const name = row.libraryName || row.server || '已有映射';
+            const label = `${providerLabels[row.provider] || row.provider} · ${name}${row.kind === 'local' ? '（绑定待核对）' : ''}`;
             options.push(`<option value="__legacy__" selected>${esc(label)}</option>`);
         }
         for (const choice of libraryChoices()) {
@@ -520,7 +522,7 @@
         row.libraryId = choice.libraryId;
         row.libraryName = choice.libraryName;
         row.legacy = false;
-        if (row.kind === 'local') row.category = inferLocalCategory(choice);
+        if (row.kind === 'local' && !row.savedTarget) row.category = inferLocalCategory(choice);
         if (replaceServer) row.server = String(choice.locations[0] || '');
     }
 
@@ -668,7 +670,8 @@
                     showRowError(rowElements, index, '本地映射需要可用的本地来源和本地归档目录');
                     return;
                 }
-                if (!row.provider || !row.libraryName || !row.server) {
+                const localOnly = row.savedTarget === row.local && !row.provider && !row.server && !row.libraryName;
+                if (!localOnly && (!row.provider || !row.libraryName || !row.server)) {
                     showRowError(rowElements, index, '本地映射需要选择媒体库并填写服务器路径');
                     return;
                 }
@@ -748,6 +751,7 @@
                 if (!row.provider) applyChoiceToRow(row, libraryChoices()[0]);
             }
             row.local = '';
+            delete row.savedTarget;
             row.legacy = false;
             renderRows();
             const renderedRow = $(`[data-mapping-row="${index}"]`, $('#mlMappingList'));

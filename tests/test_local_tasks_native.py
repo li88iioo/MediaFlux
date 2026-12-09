@@ -117,9 +117,11 @@ class PreviewService:
         self.inspected.append((owner, source_id, path))
         return {"inspection_id": "business-inspection", "digest": self.digest}
 
-    def inspect_task(self, owner, task_id):
+    def inspect_task(self, owner, task_id, *, include_failed=False):
         current = current_task(task_id)
-        assert current is not None and current.status == "requires_manual"
+        assert current is not None and current.status in (
+            {"requires_manual", "failed"} if include_failed else {"requires_manual"}
+        )
         return {**self.inspect_source(owner, current.source_id, current.content_path),
                 "files": [{"name": f"file-{i}.mkv", "relative_path": f"nested/file-{i}.mkv", "role": "video"} for i in range(71)]}
 

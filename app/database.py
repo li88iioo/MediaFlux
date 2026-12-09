@@ -58,14 +58,36 @@ _configured_test_mode = False
 SCHEMA_VERSION = 51
 
 LOCAL_MEDIA_INTERRUPTED_WRITE_ERROR_PREFIX = "上次进程在本地媒体写操作期间中断"
+LOCAL_MEDIA_INCOMPLETE_ROLLBACK_ERROR_PREFIX = "本地媒体移动失败且回滚不完整，文件状态需要人工核验"
+LOCAL_MEDIA_RETIRED_QB_ERROR_PREFIX = "qB 任务已完成移除，但本地媒体后续收尾失败，已禁止自动恢复 qB"
+LOCAL_MEDIA_POST_MOVE_ERROR_PREFIX = "本地媒体文件已完成移动，但后续收尾失败，已禁止自动恢复 qB"
+LOCAL_MEDIA_REPLACEMENT_BACKUP_WARNING_PREFIX = "旧版本备份清理失败:"
 _LOCAL_MEDIA_INTERRUPTED_PREWRITE_ERROR = (
     "上次进程在本地媒体识别或计划期间中断，已释放为可重试"
 )
 
 
-def is_interrupted_local_media_write_error(error: object) -> bool:
-    """识别必须先人工核验、不能直接普通重试的启动恢复错误。"""
-    return str(error or "").startswith(LOCAL_MEDIA_INTERRUPTED_WRITE_ERROR_PREFIX)
+def local_media_write_review_error(error: object, warning: object = "") -> str:
+    """保留需核验的写入结果，包括旧版本只记录在警告里的替换备份。"""
+    diagnostic = str(error or "")
+    if diagnostic.startswith((
+        LOCAL_MEDIA_INTERRUPTED_WRITE_ERROR_PREFIX, LOCAL_MEDIA_INCOMPLETE_ROLLBACK_ERROR_PREFIX,
+        LOCAL_MEDIA_RETIRED_QB_ERROR_PREFIX, LOCAL_MEDIA_POST_MOVE_ERROR_PREFIX,
+    )):
+        return diagnostic
+    warnings = str(warning or "")
+    if any(item.startswith(LOCAL_MEDIA_REPLACEMENT_BACKUP_WARNING_PREFIX) for item in warnings.split("；")):
+        return f"{LOCAL_MEDIA_POST_MOVE_ERROR_PREFIX}：{warnings}"
+    return ""
+
+
+def is_interrupted_local_media_write_error(error: object, warning: object = "") -> bool:
+    return bool(local_media_write_review_error(error, warning))
+
+
+def local_media_write_closeout_required(diagnostic: str, *, has_steps: bool) -> bool:
+    """只有无步骤的旧进程中断可以在确认后重新规划。"""
+    return bool(diagnostic) and (has_steps or not diagnostic.startswith(LOCAL_MEDIA_INTERRUPTED_WRITE_ERROR_PREFIX))
 
 
 _SQLITE_CONTENTION_PHASES = frozenset(
@@ -1593,7 +1615,7 @@ def clear_organize_logs(
         # 选取范围和删除同一事务，避免状态转为执行中后仍按旧快照清理。
         conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
-            f"SELECT t.origin,t.id,t.status,t.raw_status,l.file_id,l.operation_token FROM ({sql}) t "
+            f"SELECT t.origin,t.id,t.status,t.raw_status,t.error,t.warning,l.file_id,l.operation_token FROM ({sql}) t "
             "LEFT JOIN organize_log l ON t.origin='guangya' AND l.id=t.id", params,
         ).fetchall()
         organize_history_repo.reconcile_reorganized_confirmations(
@@ -1607,7 +1629,9 @@ def clear_organize_logs(
             row_origin = row["origin"]
             # 批量清空不是放弃人工任务；显式选中的本地清理仍保留原有放弃入口。
             protected = row["status"] in {"manual", "processing"} or (
-                not local_media_repo.can_clear_local_media_task(row["id"], row["raw_status"], active_local)
+                not local_media_repo.can_clear_local_media_task(
+                    row["id"], row["raw_status"], active_local, error=row["error"], warning=row["warning"],
+                )
                 if row_origin == "local" else row["file_id"] in active_files or row["operation_token"] in active_tokens
             )
             if protected:

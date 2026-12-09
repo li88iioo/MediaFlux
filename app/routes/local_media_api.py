@@ -31,6 +31,8 @@ from app.modules.local_media_service import (
     get_local_media_service,
     payload_boolean,
     payload_text,
+    public_local_media_preview,
+    public_local_media_rules_snapshot,
 )
 from app.modules.local_path_mapping import (
     LEGACY_SOURCE_PATH_ERROR,
@@ -112,9 +114,11 @@ def _task_payload(task, source_name: str, active_confirmations: set[str]) -> dic
         "season": getattr(task, "season_override", None),
         "episode": getattr(task, "episode_override", None),
         "numbering_mode": getattr(task, "numbering_mode", "auto") or "auto",
-        "clearable": can_clear_local_media_task(task.id, task.status, active_confirmations),
+        "clearable": can_clear_local_media_task(
+            task.id, task.status, active_confirmations, error=task.error, warning=task.warning,
+        ),
         "error": task.error, "warning": task.warning,
-        "interrupted_write": db.is_interrupted_local_media_write_error(task.error),
+        "interrupted_write": db.is_interrupted_local_media_write_error(task.error, task.warning),
         "confirmation_actor": getattr(task, "confirmation_actor", "") or "",
         "created_at": task.created_at, "updated_at": task.updated_at,
         "completed_at": task.completed_at,
@@ -130,7 +134,7 @@ def _task_detail_payload(task) -> dict:
         "content_path": task.content_path,
         "qb_hash": task.qb_hash,
         "snapshot_digest": task.snapshot_digest,
-        "rules_snapshot": task.rules_snapshot,
+        "rules_snapshot": public_local_media_rules_snapshot(task.rules_snapshot),
         "title": task.title,
         "year": task.year,
         "version": task.version,
@@ -505,7 +509,7 @@ def preview_media(request: Request, data: dict | None = Body(default=None)):
             ),
             numbering_mode=payload_text(payload, "numbering_mode", max_length=32) or "auto",
         )
-        return {key: value for key, value in result.items() if not key.startswith("_")}
+        return public_local_media_preview(result)
     except Exception as exc:
         return _safe_error(exc)
 
@@ -556,6 +560,8 @@ def execute_media(request: Request, data: dict | None = Body(default=None)):
                 raise LocalMediaServiceError(message) from exc
         result = service.execute_task(_OWNER, task_id, qb_client=qb_client)
         notify_local_media_task(task_id, result, owner=_OWNER)
+        if "preview" in result:
+            result["preview"] = public_local_media_preview(result["preview"])
         return result
     except Exception as exc:
         if notification_task_id is not None:
@@ -602,11 +608,11 @@ def retry_task(task_id: int, request: Request, data: dict | None = Body(default=
         task = local_media_repo.get_local_media_task(task_id, owner=_OWNER)
         if (
             task is not None
-            and db.is_interrupted_local_media_write_error(task.error)
+            and db.is_interrupted_local_media_write_error(task.error, task.warning)
             and not confirm_interrupted_write
         ):
             return api_error(
-                "任务在本地写操作期间中断；请先人工核验文件及 qB 状态，"
+                "任务的本地写入结果需要人工核验；请检查文件及 qB 状态，"
                 "确认后再显式重试",
                 409,
             )

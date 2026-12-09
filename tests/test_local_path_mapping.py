@@ -12,12 +12,26 @@ from app.modules.local_path_mapping import (
     assert_within,
     is_windows_or_unc_path,
     normalize_qb_path,
+    qb_file_relative_to_content,
     require_container_absolute_path,
     validate_source_target_roots,
 )
 
 
 class LocalPathMappingTests(unittest.TestCase):
+    def test_qb_manifest_uses_save_path_and_preserves_the_filename(self):
+        for save, content, filename, expected in (
+            ("/qb", "/qb/Release", "Release/Film.mkv ", ("Film.mkv ",)),
+            ("/qb", "/qb/Film.mkv", "Film.mkv", ()),
+            (r"D:\downloads", r"d:\Downloads\Release", r"release\Film.mkv", ("Film.mkv",)),
+            (r"\\nas\media", r"\\NAS\media\Release", "release/Film.mkv", ("Film.mkv",)),
+        ):
+            with self.subTest(content=content, filename=filename):
+                self.assertEqual(qb_file_relative_to_content(save, content, filename), expected)
+        for filename in ("Other/Film.mkv", "Release/../Film.mkv", "/qb/Release/Film.mkv"):
+            with self.subTest(filename=filename), self.assertRaises(PathMappingError):
+                qb_file_relative_to_content("/qb", "/qb/Release", filename)
+
     def test_immutable_mapping_reuses_normalized_rule_across_batch(self):
         from dataclasses import asdict
         from app.modules import local_path_mapping as module
@@ -101,11 +115,18 @@ class LocalPathMappingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root_raw:
             root = Path(root_raw)
             source = root / "downloads"
-            for target in (source, source / "library", root):
-                with self.subTest(target=target):
-                    with self.assertRaises(PathMappingError):
-                        validate_source_target_roots(source, [target])
-            validate_source_target_roots(source, [root / "library"])
+            with self.assertRaisesRegex(PathMappingError, "不能相同"):
+                validate_source_target_roots(source, [source])
+            validate_source_target_roots(source, [source], allow_same_root=True)
+            library = root / "library"
+            with self.assertRaisesRegex(PathMappingError, "只能配置一个"):
+                validate_source_target_roots(source, iter([library, source]), allow_same_root=True)
+            for allow_same_root in (False, True):
+                for target in (source / "library", root):
+                    with self.subTest(target=target, allow_same_root=allow_same_root):
+                        with self.assertRaisesRegex(PathMappingError, "不能递归包含"):
+                            validate_source_target_roots(source, [target], allow_same_root=allow_same_root)
+            validate_source_target_roots(source, [library])
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ from app.modules.local_media_scheduler import (
     LocalMediaSourceMigrationRequired,
 )
 from app.modules.local_storage import LocalFilesystemAdapter, LocalScanLimitExceeded
-from app.modules.local_media_models import LocalMediaTask
+from app.modules.local_media_models import LocalMediaTask, qb_torrent_identity
 
 from tests.support import IsolatedDatabaseTestCase
 
@@ -179,11 +179,17 @@ class LocalMediaSchedulerTests(IsolatedDatabaseTestCase):
                 stable_seconds=0, owner="admin",
             )
             request_id, _ = download_requests_repo.create_download_request("scheduler-atomic", "magnet")
+            qb_url = "http://qb.invalid"
+            torrent = self.torrent("/downloads/Movie.mkv", hash_value="a" * 40)
+            torrent.added_on = 1
+            download_requests_repo.update_download_request(
+                request_id, status="completed", qb_status="completed", qb_task_id=torrent.hash,
+                qb_completion_identity=qb_torrent_identity(torrent, qb_url),
+            )
             scheduler = LocalMediaScheduler(service=FakeService())
 
             task_id = scheduler.enqueue_completed_torrent(
-                self.torrent("/downloads/Movie.mkv", hash_value="scheduler-atomic"),
-                wake=False, request_id=request_id,
+                torrent, wake=False, request_id=request_id, qb_url=qb_url,
             )
 
             request = download_requests_repo.get_download_request(request_id)

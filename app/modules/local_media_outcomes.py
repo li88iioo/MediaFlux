@@ -9,7 +9,10 @@ from typing import Any
 LOCAL_PREVIEW_WARNING = "仅预览模式：未移动文件"
 LOCAL_CONFLICT_SKIP_PREFIX = "按冲突策略保留现有文件，跳过 "
 LOCAL_REFRESH_NO_TARGET = "媒体库刷新未入队：无可用刷新目标"
-QB_CLEANUP_WARNING = "qB 任务移除失败，任务保持暂停。请在 qB 中手动移除任务并保留文件"
+QB_CLEANUP_WARNING = (
+    "qB 任务移除失败，请在 qB 中核对原种子、状态和文件路径，"
+    "确认原任务已完成且暂停后可手动移除并保留文件"
+)
 LOCAL_REFRESH_LABELS = {
     "completed": "刷新完成 🎯",
     "queued": "已排队（合并刷新） ⏳",
@@ -39,26 +42,31 @@ def local_media_task_outcome(task: Any, items: Iterable[Any]) -> dict[str, Any]:
     )
     status = str(_field(task, "status"))
     preview_only = LOCAL_PREVIEW_WARNING in str(_field(task, "warning"))
-    completed = status == "completed" and not preview_only
-    archived = (
-        sum(_field(item, "action") in {"move", "replace"} for item in videos)
-        if completed
-        else 0
-    )
-    skipped = (
-        sum(_field(item, "action") == "skip" for item in videos) if completed else 0
-    )
-    unknown = len(videos) - archived - skipped
+    archived = skipped = already_in_place = 0
+    if status == "completed" and not preview_only:
+        for item in videos:
+            action = _field(item, "action")
+            if action in {"move", "replace"}:
+                archived += 1
+            elif action == "skip":
+                source = _field(item, "source_path")
+                if source and source == _field(item, "target_path"):
+                    already_in_place += 1
+                else:
+                    skipped += 1
+    unknown = len(videos) - archived - skipped - already_in_place
     if preview_only:
         outcome = "preview_only"
     elif status != "completed":
         outcome = "pending" if status not in {"failed", "cancelled"} else status
     elif not videos or unknown:
-        outcome = "unknown" if not archived and not skipped else "partial"
+        outcome = "unknown" if not (archived or skipped or already_in_place) else "partial"
     elif skipped == len(videos):
         outcome = "conflict_skipped"
     elif archived == len(videos):
         outcome = "archived"
+    elif already_in_place == len(videos):
+        outcome = "already_in_place"
     else:
         outcome = "partial"
     return {
@@ -69,6 +77,7 @@ def local_media_task_outcome(task: Any, items: Iterable[Any]) -> dict[str, Any]:
         "video_count": len(videos),
         "archived_video_count": archived,
         "skipped_video_count": skipped,
+        "already_in_place_video_count": already_in_place,
         "unknown_video_count": unknown,
         "created_at": str(_field(task, "created_at")),
         "updated_at": str(_field(task, "updated_at")),
@@ -83,10 +92,27 @@ def local_media_archive_stage(outcome: Mapping[str, Any]) -> tuple[str, str]:
         return "skipped", "仅预览，未移动文件"
     if kind == "conflict_skipped":
         return "skipped", f"冲突跳过 {skipped} 项，未新增归档"
-    if kind not in {"archived", "partial"} or outcome["unknown_video_count"]:
+    if kind not in {"archived", "already_in_place", "partial"} or outcome["unknown_video_count"]:
         return "manual_review", "归档结果待核对"
-    detail = f"已归档 {archived} 项" + (f" · 冲突跳过 {skipped} 项" if skipped else "")
-    return "completed", detail
+    already_in_place = outcome.get("already_in_place_video_count", 0)
+    details = [f"已归档 {archived} 项"] if archived or not already_in_place else []
+    if already_in_place:
+        details.append(f"{already_in_place} 项已归位，无需移动")
+    if skipped:
+        details.append(f"冲突跳过 {skipped} 项")
+    return "completed", " · ".join(details)
+
+
+def local_media_video_summary(outcome: Mapping[str, Any]) -> str:
+    """单任务和整批 Agent 回执使用同一组视频计数。"""
+    archived, skipped = outcome["archived_video_count"], outcome["skipped_video_count"]
+    already_in_place = outcome["already_in_place_video_count"]
+    details = [f"归档 {archived} 个视频"]
+    if already_in_place:
+        details.append(f"已归位 {already_in_place} 个视频，无需移动")
+    if skipped or not already_in_place:
+        details.append(f"冲突跳过 {skipped} 个视频")
+    return "，".join(details)
 
 
 def _persisted_warnings(task: Any) -> tuple[str, ...]:

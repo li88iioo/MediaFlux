@@ -14,17 +14,19 @@ from typing import Any
 
 from app import database as db
 from app.repositories import local_media as local_media_repo
-from app.clients.qbittorrent import QBittorrentClient, TorrentTask
+from app.clients.qbittorrent import QBittorrentClient, TorrentTask, close_qbittorrent_client
 from app.config import get
 from app.logger import get_logger, log_throttled
 from app.modules.local_media_candidates import discover_local_media_candidates
 from app.modules.local_media_models import (
     MANUAL_SCAN_TOKEN_PREFIX,
     SILENT_MANUAL_SCAN_TOKEN_PREFIX,
+    LocalLibraryTarget,
     LocalMediaSource,
     LocalMediaTask,
     canonical_local_media_content_path,
     local_media_paths_overlap,
+    qb_torrent_identity,
 )
 from app.modules.local_media_notifications import notify_local_media_task
 from app.modules.local_media_scan_runs import (
@@ -38,10 +40,12 @@ from app.modules.local_media_service import (
     LocalMediaService,
 )
 from app.modules.local_path_mapping import (
-    PathMapping,
     PathMappingError,
     assert_within,
+    in_place_source_roots,
+    qb_import_sources,
     require_container_absolute_path,
+    strongest_qb_source_mappings,
 )
 from app.modules.local_storage import LocalFilesystemAdapter, LocalStorageError
 
@@ -51,6 +55,7 @@ logger = get_logger(__name__)
 _MAX_CAPTURED_TASK_RESULTS = 1000
 _DEFAULT_LOCAL_MEDIA_ORGANIZE_WORKERS = 2
 _MAX_LOCAL_MEDIA_ORGANIZE_WORKERS = 3
+_IN_PLACE_MANUAL_ONLY = "原地整理仅支持逐项手动预览并确认，请在本地整理中选择媒体"
 
 
 def resolve_local_media_organize_workers() -> int:
@@ -109,6 +114,10 @@ def _source_path_error(source) -> str:
     except PathMappingError as exc:
         return str(exc)
     return ""
+
+
+def _overlaps_in_place(path: str | Path, roots: dict[int, Path]) -> bool:
+    return any(local_media_paths_overlap(path, root) for root in roots.values())
 
 
 class LocalMediaScheduler:
@@ -215,68 +224,46 @@ class LocalMediaScheduler:
         *,
         wake: bool = True,
         request_id: int | None = None,
+        qb_url: str | None = None,
     ) -> int | None:
         raw_path = (task.content_path or "").strip()
         if not raw_path:
             return None
-        task_save_path = (task.save_path or "").strip()
-        matches = []
-        eligible_sources = []
-        for source in local_media_repo.list_local_media_sources(owner=self.owner, enabled_only=True):
-            if source.qb_profile and source.qb_profile not in {"qb", "configured:qb", "default"}:
-                continue
-            eligible_sources.append(source)
-            source_error = _source_path_error(source)
-            explicit_prefix = (source.qb_path_prefix or "").strip()
-            # 空前缀既支持两端绝对路径相同，也支持 qB 默认保存路径与
-            # MediaFlux 容器挂载路径不同。任务级 save_path 只提供映射前缀，
-            # 最终候选仍必须在来源根目录内真实存在并包含视频。
-            mapping_prefixes = (
-                (explicit_prefix,)
-                if explicit_prefix
-                else ((source.local_root or "").strip(), task_save_path)
-            )
-            seen_prefixes: set[str] = set()
-            for qb_prefix in mapping_prefixes:
-                if not qb_prefix:
-                    continue
-                try:
-                    mapping = PathMapping(
-                        qb_prefix,
-                        Path("/") if source_error else Path(source.local_root),
-                    )
-                    prefix_key = mapping.comparison_prefix
-                    if prefix_key in seen_prefixes:
-                        continue
-                    seen_prefixes.add(prefix_key)
-                    if mapping.matches(raw_path):
-                        matches.append((
-                            len(prefix_key), source, mapping, source_error,
-                        ))
-                except PathMappingError:
-                    continue
-        if not matches:
-            if eligible_sources:
+        sources = local_media_repo.list_local_media_sources(owner=self.owner)
+        targets = local_media_repo.list_local_library_targets(owner=self.owner)
+        in_place_roots = in_place_source_roots(sources, targets)
+        candidates = qb_import_sources(sources, in_place_roots)
+        mappings = strongest_qb_source_mappings(raw_path, task.save_path, candidates, in_place_sources=in_place_roots)
+        if not mappings:
+            if any(candidate.id not in in_place_roots for candidate in candidates):
                 raise LocalMediaSourceMappingRequired(
                     "qB 完成路径未匹配任何已启用的本地媒体来源；"
                     "请在“本地整理”把 qB 路径前缀设置为 qB 所见下载根目录，"
                     "并确认来源目录指向同一宿主机目录"
                 )
             return None
-        longest_prefix = max(item[0] for item in matches)
-        strongest_matches = [item for item in matches if item[0] == longest_prefix]
-        valid_matches = [item for item in strongest_matches if not item[3]]
+        if all(source_id in in_place_roots for source_id in mappings):
+            return None
+        strongest_matches = [(candidate, _source_path_error(candidate)) for candidate in candidates
+                             if candidate.id in mappings]
+        valid_matches = [candidate for candidate, error in strongest_matches if not error]
         if not valid_matches:
-            raise LocalMediaSourceMigrationRequired(strongest_matches[0][3])
-        actual_matches: list[tuple[LocalMediaSource, PathMapping, Path]] = []
+            raise LocalMediaSourceMigrationRequired(strongest_matches[0][1])
+        actual_matches: list[tuple[LocalMediaSource, Path]] = []
         probe_errors: list[str] = []
-        for _, candidate_source, candidate_mapping, _ in valid_matches:
+        for candidate_source in valid_matches:
+            candidate_mapping = mappings[candidate_source.id]
             candidate_path = assert_within(
                 candidate_mapping.local_root.joinpath(
                     *candidate_mapping.relative_parts(raw_path)
                 ),
                 candidate_mapping.local_root,
             )
+            if _overlaps_in_place(candidate_path, in_place_roots):
+                # 同前缀的多个挂载仍按实际路径判断，允许独立来源的真实文件。
+                if candidate_path.exists():
+                    return None
+                continue
             try:
                 contains_video = LocalFilesystemAdapter(
                     candidate_mapping.local_root
@@ -287,13 +274,11 @@ class LocalMediaScheduler:
                 )
                 continue
             if contains_video:
-                actual_matches.append(
-                    (candidate_source, candidate_mapping, candidate_path)
-                )
+                actual_matches.append((candidate_source, candidate_path))
         if len(actual_matches) > 1:
             names = "、".join(
                 str(getattr(candidate_source, "name", "") or candidate_source.id)
-                for candidate_source, _mapping, _path in actual_matches
+                for candidate_source, _path in actual_matches
             )
             raise LocalMediaSourceAmbiguous(
                 f"qB 路径同时命中多个本地媒体来源：{names}；请调整来源路径映射"
@@ -304,15 +289,32 @@ class LocalMediaScheduler:
                 logger.warning("qB 完成内容媒体检查暂时失败: %s", detail)
                 raise LocalMediaProbeRetryable(detail)
             return None
-        source, mapping, local_path = actual_matches[0]
+        source, local_path = actual_matches[0]
+        with db.get_conn() as conn:
+            conn.execute("BEGIN")
+            expected_source = local_media_repo.local_media_source_snapshot(
+                conn, source.id, owner=self.owner,
+            )
+        source_row = expected_source["source"]
+        if (
+            source_row is None
+            or LocalMediaSource.from_row(source_row) != source
+            or [LocalLibraryTarget.from_row(row) for row in expected_source["targets"]]
+            != [target for target in targets if target.source_id == source.id]
+        ):
+            raise local_media_repo.LocalMediaSourceChanged("qB 路径匹配期间来源或归档目标已变化")
+        identity = qb_torrent_identity(task, get("QB_URL", "") if qb_url is None else qb_url)
+        if request_id is not None and not identity:
+            raise ValueError("无法核对原 qB 下载任务的身份；可在本地整理中逐项预览确认")
         if request_id is None:
             task_id, _created = local_media_repo.admit_local_media_task(
                 source.id, task.hash, str(local_path), owner=self.owner,
-                trigger="qb_completed",
+                trigger="qb_completed", qb_identity=identity, expected_source_snapshot=expected_source,
             )
         else:
             task_id, _restarted = local_media_repo.create_and_link_qb_local_media_task(
                 request_id, source.id, task.hash, str(local_path), owner=self.owner,
+                qb_identity=identity, expected_source_snapshot=expected_source,
             )
         if wake:
             self.reload()
@@ -342,7 +344,11 @@ class LocalMediaScheduler:
         selected_source_ids = frozenset(source_ids) if source_ids is not None else None
         prefix = SILENT_MANUAL_SCAN_TOKEN_PREFIX if silent else MANUAL_SCAN_TOKEN_PREFIX
         seen_source_ids: set[int] = set()
-        for source in local_media_repo.list_local_media_sources(owner=self.owner):
+        sources = local_media_repo.list_local_media_sources(owner=self.owner)
+        targets = local_media_repo.list_local_library_targets(owner=self.owner)
+        configured_targets = {target.source_id for target in targets}
+        in_place_roots = in_place_source_roots(sources, targets)
+        for source in sources:
             if selected_source_ids is not None and source.id not in selected_source_ids:
                 continue
             seen_source_ids.add(source.id)
@@ -367,7 +373,10 @@ class LocalMediaScheduler:
             if source.mode == "preview_only":
                 source_result["reason"] = "来源处于仅预览模式"
                 continue
-            if not local_media_repo.list_local_library_targets(source.id, owner=self.owner):
+            if source.id in in_place_roots:
+                source_result["reason"] = _IN_PLACE_MANUAL_ONLY
+                continue
+            if source.id not in configured_targets:
                 source_result["reason"] = "尚未配置归档目标"
                 continue
             candidates, error = self._source_candidates(source)
@@ -376,6 +385,16 @@ class LocalMediaScheduler:
                     candidate for candidate in candidates
                     if _candidate_matches_query(candidate, candidate_query)
                 ]
+            if in_place_roots:
+                safe_candidates = [
+                    candidate for candidate in candidates
+                    if not _overlaps_in_place(candidate, in_place_roots)
+                ]
+                if len(safe_candidates) < len(candidates):
+                    source_result["reason"] = _IN_PLACE_MANUAL_ONLY
+                    if not safe_candidates and not error:
+                        continue
+                    candidates = safe_candidates
             if error and not candidates:
                 error_codes.add("source_unavailable")
                 source_result["error"] = error
@@ -393,8 +412,8 @@ class LocalMediaScheduler:
                         owner=self.owner,
                         trigger="scan",
                         operation_token=f"{prefix}{uuid.uuid4().hex}",
-                        **({"expected_source_snapshot": expected_sources[source.id], "cancelled": cancelled}
-                           if expected_sources is not None else {}),
+                        expected_source_snapshot=expected_sources[source.id] if expected_sources is not None else None,
+                        cancelled=cancelled if expected_sources is not None else None,
                     )
                     source_tasks[task_id] = created or source_tasks.get(task_id, False)
                 except Exception as exc:
@@ -479,7 +498,14 @@ class LocalMediaScheduler:
 
     def _rebuild_manual_review_result(self, task) -> dict[str, Any] | None:
         """为已存在的待确认任务重建只读预览，供 TG 再次生成候选卡。"""
+        if db.is_interrupted_local_media_write_error(task.error, task.warning):
+            return None
         try:
+            source = local_media_repo.get_local_media_source(task.source_id, owner=self.owner)
+            if source is None or in_place_source_roots(
+                [source], local_media_repo.list_local_library_targets(task.source_id, owner=self.owner),
+            ):
+                return None
             inspection = self.service.inspect_task(self.owner, int(task.id))
             preview = self.service.preview(
                 self.owner,
@@ -579,26 +605,35 @@ class LocalMediaScheduler:
             self._path_locks.discard(key)
 
     def _mark_preclaim_failure(self, task, error: str) -> None:
+        review_error = db.local_media_write_review_error(task.error, task.warning)
         local_media_repo.update_local_media_task(
-            task.id, owner=self.owner, status="failed", error=error,
+            task.id, owner=self.owner, status="requires_manual" if review_error else "failed",
+            error=review_error or error,
         )
 
-    def _claim_waiting_task(self, task) -> str | None:
+    def _claim_waiting_task(self, task, in_place_roots: dict[int, Path]) -> str | None:
         source = local_media_repo.get_local_media_source(task.source_id, owner=self.owner)
-        manual_scan = self._is_manual_scan_task(task)
         error = ""
         if source is None:
             error = "本地媒体来源不存在"
-        elif task.trigger == "qb_completed" and not source.enabled:
-            error = "该来源的 qB 完成自动接管已停用"
-        elif task.trigger == "scan" and not manual_scan:
-            error = "目录定时扫描已移除，请使用手动整理重新入队"
+        else:
+            error = _source_path_error(source)
+            # Web/Agent 确认过的重试保留历史 trigger，由写入器复算整个预览。
+            confirmed_preview = task.snapshot_digest.startswith("preview:") or db.is_interrupted_local_media_write_error(
+                task.error, task.warning,
+            )
+            if not error and (
+                (source.id in in_place_roots and source.enabled)
+                or (not confirmed_preview and _overlaps_in_place(task.content_path, in_place_roots))
+            ):
+                error = _IN_PLACE_MANUAL_ONLY
+            if not error and not confirmed_preview:
+                if task.trigger == "qb_completed" and not source.enabled:
+                    error = "该来源的 qB 完成自动接管已停用"
+                elif task.trigger == "scan" and not self._is_manual_scan_task(task):
+                    error = "目录定时扫描已移除，请使用手动整理重新入队"
         if error:
             self._mark_preclaim_failure(task, error)
-            return None
-        source_error = _source_path_error(source)
-        if source_error:
-            self._mark_preclaim_failure(task, source_error)
             return None
 
         key = self._acquire_task_path(task)
@@ -623,7 +658,7 @@ class LocalMediaScheduler:
         try:
             if prepare_error is not None:
                 raise prepare_error
-            # qB Client 只在单 Writer 提交阶段创建，规划 Worker 不触碰下载任务。
+            # 控制 qB 与提交文件共用单 Writer；规划 Worker 只读文件清单。
             qb_client = self.qb_factory() if task.qb_hash else None
             result = self.service.execute_task(
                 self.owner, task.id, qb_client=qb_client,
@@ -631,15 +666,18 @@ class LocalMediaScheduler:
         except Exception as exc:
             self._complete_captured_task_result(task.id, None)
             current = local_media_repo.get_local_media_task(task.id, owner=self.owner)
+            if current is None:
+                return False  # 已撤销的队列项无需再发整理失败通知。
             terminal_statuses = {"completed", "requires_manual", "failed"}
-            if current and current.status not in terminal_statuses:
+            if current.status not in terminal_statuses:
+                review_error = db.local_media_write_review_error(current.error, current.warning)
                 failure_status = (
                     "requires_manual"
-                    if isinstance(exc, LocalMediaPostMoveError)
+                    if review_error or isinstance(exc, LocalMediaPostMoveError)
                     else "failed"
                 )
                 local_media_repo.update_local_media_task(
-                    task.id, owner=self.owner, status=failure_status, error=str(exc),
+                    task.id, owner=self.owner, status=failure_status, error=review_error or str(exc),
                 )
                 current = local_media_repo.get_local_media_task(task.id, owner=self.owner)
             logger.error(
@@ -717,9 +755,9 @@ class LocalMediaScheduler:
                     )
             self._release_task_path(key)
 
-    def _process_waiting(self, task) -> bool:
+    def _process_waiting(self, task, in_place_roots: dict[int, Path]) -> bool:
         try:
-            key = self._claim_waiting_task(task)
+            key = self._claim_waiting_task(task, in_place_roots)
         except Exception as exc:
             # 保持旧语义：认领阶段异常同样进入统一失败落库与通知。
             return self._execute_claimed_task(task, "", prepare_error=exc)
@@ -740,10 +778,14 @@ class LocalMediaScheduler:
         return resolve_local_media_organize_workers()
 
     def _task_supports_parallel_planning(self, task) -> bool:
+        if db.is_interrupted_local_media_write_error(task.error, task.warning):
+            return False
         source = local_media_repo.get_local_media_source(task.source_id, owner=self.owner)
         return source is not None and (source.media_type or "") != "nsfw"
 
-    def _run_parallel_planning_batch(self, tasks: list, workers: int) -> int:
+    def _run_parallel_planning_batch(
+        self, tasks: list, workers: int, in_place_roots: dict[int, Path],
+    ) -> int:
         """支持并行的注入服务同样须提供 operation_lease 与 create_planning_worker。"""
         if not tasks:
             return 0
@@ -763,7 +805,14 @@ class LocalMediaScheduler:
                 return planner
 
             def prepare(task):
-                return planner_for_thread().prepare_task(self.owner, task.id)
+                planner = planner_for_thread()
+                if not task.qb_hash or Path(task.content_path).is_file():
+                    return planner.prepare_task(self.owner, task.id)
+                qb_client = self.qb_factory()
+                try:
+                    return planner.prepare_task(self.owner, task.id, qb_client=qb_client)
+                finally:
+                    close_qbittorrent_client(qb_client)
 
             pending: deque[tuple[LocalMediaTask, str, Future]] = deque()
             iterator = iter(tasks)
@@ -781,7 +830,7 @@ class LocalMediaScheduler:
                     except StopIteration:
                         return
                     try:
-                        key = self._claim_waiting_task(task)
+                        key = self._claim_waiting_task(task, in_place_roots)
                     except Exception as exc:
                         processed += int(self._execute_claimed_task(
                             task, "", prepare_error=exc,
@@ -832,13 +881,19 @@ class LocalMediaScheduler:
 
     def run_once(self) -> int:
         tasks = local_media_repo.list_waiting_local_media_tasks(owner=self.owner, limit=500)
+        if not tasks:
+            return 0
+        in_place_roots = in_place_source_roots(
+            local_media_repo.list_local_media_sources(owner=self.owner),
+            local_media_repo.list_local_library_targets(owner=self.owner),
+        )
         workers = self._parallel_planning_worker_count()
         if workers <= 1:
             processed = 0
             for task in tasks:
                 if self._stop_event.is_set():
                     break
-                processed += int(self._process_waiting(task))
+                processed += int(self._process_waiting(task, in_place_roots))
             return processed
 
         processed = 0
@@ -849,10 +904,10 @@ class LocalMediaScheduler:
             if self._task_supports_parallel_planning(task):
                 batch.append(task)
                 continue
-            processed += self._run_parallel_planning_batch(batch, workers)
+            processed += self._run_parallel_planning_batch(batch, workers, in_place_roots)
             batch.clear()
-            processed += int(self._process_waiting(task))
-        processed += self._run_parallel_planning_batch(batch, workers)
+            processed += int(self._process_waiting(task, in_place_roots))
+        processed += self._run_parallel_planning_batch(batch, workers, in_place_roots)
         return processed
 
     def _loop(self, generation: int) -> None:

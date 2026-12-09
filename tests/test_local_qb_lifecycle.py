@@ -11,8 +11,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from app.clients.qbittorrent import TorrentFile
 from app.modules import telegram_notification_center as center
+from app.modules.local_media_cleanup import CleanupCandidate
 from app.modules.local_media_notifications import notify_local_media_task
+from app.modules.local_media_models import qb_torrent_identity
 from app.notifier import TelegramSendResult
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
@@ -25,15 +28,35 @@ from app.modules.local_media_service import (
 from app.modules.local_storage import LocalFilesystemAdapter
 from app.modules.scraper import MatchResult
 from tests.support import IsolatedDatabaseTestCase, media_refresh_providers
-from tests.test_local_media_service import FakeScraper
+from tests.test_local_media_service import FakeScraper, qb_fixture_files, qb_torrent_at
 
 
 class FakeQB:
-    def __init__(self, delete_error=None):
+    url = "http://qb.invalid"
+
+    def __init__(self, delete_error=None, *, content_path: Path | str = "/downloads", local_content: Path | None = None):
         self.calls = []
         self.delete_error = delete_error
+        self.torrent = qb_torrent_at(content_path, "hash-1")
+        if local_content is not None or content_path != "/downloads":
+            self.files = qb_fixture_files(local_content or Path(content_path), self.torrent)
+        else:
+            self.files = [
+                TorrentFile(0, "downloads/Movie.2025.mkv", 5, 1.0),
+                TorrentFile(1, "downloads/下载必看.txt", 2, 1.0),
+                TorrentFile(2, "downloads/fonts.zip", 4, 1.0),
+            ]
 
-    def pause_torrents(self, value): self.calls.append(("pause", value))
+    def list_torrents(self):
+        return [self.torrent]
+
+    def get_torrent_files(self, torrent_hash):
+        assert torrent_hash == self.torrent.hash
+        return self.files
+
+    def pause_torrents(self, value):
+        self.calls.append(("pause", value))
+        self.torrent.state = "stoppedUP"
     def resume_torrents(self, value): self.calls.append(("resume", value))
     def delete_torrents(self, value, delete_files=False):
         self.calls.append(("delete", value, delete_files))
@@ -53,7 +76,10 @@ class LocalQBLifecycleTests(IsolatedDatabaseTestCase):
             local_root=str(source), stable_seconds=0, owner="admin",
         )
         local_media_repo.upsert_local_library_target(source_id, "movie", str(target), owner="admin")
-        task_id, _created = local_media_repo.admit_local_media_task(source_id, "hash-1", str(source), owner="admin")
+        task_id, _created = local_media_repo.admit_local_media_task(
+            source_id, "hash-1", str(source), owner="admin",
+            qb_identity=qb_torrent_identity(qb_torrent_at("/downloads", "hash-1"), FakeQB.url),
+        )
         local_media_repo.claim_local_media_task(task_id, expected="waiting_stable", owner="admin")
         scraper = FakeScraper(MatchResult(tmdb_id="1", title="Movie", year="2025", media_type="movie", confidence=1))
         return root, source, target, task_id, LocalMediaService(scraper=cast(TMDBScraper, scraper))
@@ -116,7 +142,7 @@ class LocalQBLifecycleTests(IsolatedDatabaseTestCase):
         self.assertTrue((source / "下载必看.txt").exists())
         self.assertTrue(result["qb_cleanup_pending"])
         self.assertEqual(qb.calls, [("pause", "hash-1"), ("delete", "hash-1", False)])
-        self.assertTrue(any("任务保持暂停" in item for item in result["warnings"]))
+        self.assertTrue(any("请在 qB 中核对原种子" in item for item in result["warnings"]))
         self.assertNotIn("入库", "；".join(result["warnings"]))
 
         with (
@@ -144,7 +170,7 @@ class LocalQBLifecycleTests(IsolatedDatabaseTestCase):
         for call in send.call_args_list:
             event = call.args[0]
             self.assertIn("部分完成", str(event.title))
-            self.assertIn("手动移除", str(dict(event.fields)["qB 收尾"]))
+            self.assertIn("核对原种子、状态和文件路径", str(dict(event.fields)["qB 收尾"]))
 
 
     def test_post_commit_database_failure_keeps_qb_paused_and_requires_manual(self):
@@ -205,7 +231,7 @@ class LocalQBLifecycleTests(IsolatedDatabaseTestCase):
         video = source / "Movie.2025.mkv"
         subtitle = source / "Movie.2025.zh.srt"
         subtitle.write_bytes(b"subtitle")
-        qb = FakeQB()
+        qb = FakeQB(local_content=source)
         update_step = local_media_repo.update_local_media_operation_step
         started_steps: list[int] = []
 
@@ -249,7 +275,9 @@ class LocalQBLifecycleTests(IsolatedDatabaseTestCase):
                     note="保留现有版本",
                 )
             ],
-            "_cleanup_candidates": [object()],
+            "_cleanup_candidates": [CleanupCandidate(
+                LocalFilesystemAdapter(source).snapshot(source / "下载必看.txt"), "junk", "推广文字",
+            )],
             "_retained_paths": [],
             "matches": [{
                 "tmdb_id": "1",

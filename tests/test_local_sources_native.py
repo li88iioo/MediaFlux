@@ -138,6 +138,45 @@ def test_crud_preserves_subdirectories_target_identity_and_permissions(backend):
     assert {path: stat.S_IMODE(path.stat().st_mode) for path in modes} == modes
 
 
+def test_agent_confirmation_applies_same_source_target_scope(backend):
+    root = backend.directory / "manual"
+    root.mkdir()
+    target = {"category": "tv", "path": str(root)}
+    other_target = {"category": "movie", "path": str(backend.target)}
+    created = sdk.local.create_source("手动来源", str(root), targets=[
+        {**target, "path": str(backend.target)}, other_target,
+    ])
+    source_id = created["data"]["source_id"]
+
+    async def check():
+        effects = executor()
+        context = await context_for(effects)
+        with pytest.raises(ToolPipelineError, match="同根整理只能配置一个归档目标") as rejected:
+            await effects.prepare("local.update_source", {
+                "source_id": source_id, "targets": [target, other_target],
+            }, context=context)
+        assert rejected.value.code == "precondition_failed"
+
+        result = await effects.prepare("local.update_source", {
+            "source_id": source_id, "targets": [target],
+        }, context=context)
+        plan = result.effect_plan
+        assert plan is not None
+        assert len(sdk.local.source(source_id)["targets"]) == 2
+        accepted = await executor().execute_confirmed(plan.plan_id, context=context)
+        outcome = accepted.outcome.public_content
+        assert outcome["status"] == "completed"
+        before = sdk.local.source(source_id)
+        assert not before["enabled"]
+        saved_target, = before["targets"]
+        assert (saved_target["category"], saved_target["path"], saved_target["provider"]) == ("tv", str(root), "")
+        with pytest.raises(ToolPipelineError, match="不能相同"):
+            await effects.prepare("local.update_source", {"source_id": source_id, "enabled": True}, context=context)
+        assert sdk.local.source(source_id) == before
+
+    asyncio.run(check())
+
+
 def test_active_tasks_keep_web_transaction_guard_and_qb_takeover_config(backend):
     identifier = source(backend)
     task_id, _created = repository.admit_local_media_task(identifier, "torrent-hash", str(backend.directory / "来源" / "Show.mkv"), trigger="qb_completed")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import mimetypes
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict
 from urllib.parse import unquote, urlsplit
@@ -59,7 +60,6 @@ class MediaLibrariesUIContractTests(unittest.TestCase):
 
     def test_page_is_single_unified_mapping_workbench_without_provider_tabs(self):
         self.assertIn("媒体库与路径映射", self.template)
-        self.assertIn("STRM 输出目录和本地归档目录", self.template)
         self.assertIn("添加映射", self.template)
         self.assertIn("保存映射", self.template)
         self.assertNotIn('role="tab"', self.template)
@@ -85,7 +85,6 @@ class MediaLibrariesUIContractTests(unittest.TestCase):
         self.assertIn("sourceIds:", self.js)
         self.assertIn("file-symlink", self.js)
         self.assertIn("hard-drive", self.js)
-        self.assertNotIn("不绑定媒体服务器", self.js)
         self.assertIn("data-mapping-local-path", self.js)
         self.assertIn("data-pick-directory", self.js)
         self.assertIn("openGuangYaDirectoryPicker", self.js)
@@ -284,6 +283,135 @@ class MediaLibrariesPathTestBrowserTests(unittest.TestCase):
                 self.assertNotIn("跳过", result.inner_text())
                 self.assertEqual(fixture["errors"], [])
                 self.assertEqual(fixture["unexpected"], [])
+
+    def test_saved_local_target_can_bind_and_unbind_without_changing_category(self):
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+        from playwright.sync_api import expect
+
+        from app.main import create_app
+        from app.modules.media_server_profiles import MediaServerProfile
+        from app.repositories import local_media
+        from tests.support import initialized_web_runtime
+        from tests.test_config_empty_values_api import login
+
+        profile = MediaServerProfile(
+            source="configured:jellyfin", server_type="jellyfin", label="Jellyfin",
+            url="http://jellyfin.invalid", credential="fixture", enabled=True,
+        )
+        library = {"id": "anime", "name": "动漫", "collection_type": "tvshows", "locations": ["/library/anime"]}
+        with (
+            initialized_web_runtime() as paths,
+            patch("app.routes.media_libraries_api.list_configured_profiles", return_value=[profile]) as profiles,
+            patch("app.routes.media_libraries_api._probe_profile", return_value=("jellyfin", [library], "")) as library_probe,
+            patch("app.modules.local_media_scheduler.get_local_media_scheduler"),
+            TestClient(create_app(start_background=False)) as client,
+            self.browser.new_context(service_workers="block", reduced_motion="reduce") as context,
+        ):
+            total_root = paths.data_dir / "总库"
+            other_download = paths.data_dir / "电影待整理"
+            other_root = paths.data_dir / "电影归档"
+            for directory in (total_root, other_download, other_root):
+                directory.mkdir()
+            total_id = local_media.create_local_media_source("总库", "", "", str(total_root), enabled=0)
+            other_id = local_media.create_local_media_source("电影来源", "", "", str(other_download))
+            local_media.upsert_local_library_target(total_id, "default", str(total_root))
+            local_media.upsert_local_library_target(other_id, "movie", str(other_root))
+            login(client)
+
+            unexpected: list[str] = []
+            errors: list[str] = []
+
+            def serve(route: Route) -> None:
+                request = route.request
+                if not request.url.startswith("http://testserver/"):
+                    unexpected.append(request.url)
+                    route.abort()
+                    return
+                headers = {key: value for key, value in request.headers.items() if key in {"content-type", "x-csrf-token"}}
+                response = client.request(
+                    request.method, request.url, content=request.post_data_buffer, headers=headers, follow_redirects=False,
+                )
+                route.fulfill(
+                    status=response.status_code, content_type=response.headers.get("content-type"), body=response.content,
+                )
+
+            context.route("**/*", serve)
+            context.route_web_socket("**/*", lambda websocket: websocket.close())
+            page = context.new_page()
+            page.set_default_timeout(5000)
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            unbound = {"provider": "", "library_id": "", "library_name": "", "server_path": ""}
+            bound = {"provider": "jellyfin", "library_id": "anime", "library_name": "动漫", "server_path": "/library/anime"}
+            total_target = {"source_id": total_id, "category": "default", "local_path": str(total_root)}
+            other_target = {"source_id": other_id, "category": "movie", "local_path": str(other_root), **unbound}
+            choices = (("Jellyfin · 动漫", "jellyfin:anime", bound), ("仅本地归档", "", unbound))
+
+            for width in (1440, 390):
+                page.set_viewport_size({"width": width, "height": 900})
+                page.goto("http://testserver/media-libraries")
+                rows = page.locator("[data-mapping-row]")
+                expect(rows).to_have_count(2)
+                total_choice = rows.filter(
+                    has=page.locator(f'[data-mapping-local-path][value="{total_root}"]'),
+                ).locator("[data-mapping-library]")
+                other_choice = rows.filter(
+                    has=page.locator(f'[data-mapping-local-path][value="{other_root}"]'),
+                ).locator("[data-mapping-library]")
+                expect(total_choice.locator("option:checked")).to_have_text("仅本地归档")
+                save = page.get_by_role("button", name="保存映射", exact=True)
+                for label, selection, binding in choices:
+                    with self.subTest(width=width, selection=label):
+                        total_choice.select_option(label=label)
+                        expected = [{**total_target, **binding}, other_target]
+                        with page.expect_response("**/api/media-libraries/mappings") as saved:
+                            save.click()
+                        self.assertEqual(saved.value.status, 200, saved.value.text())
+                        payload = saved.value.request.post_data_json
+                        assert isinstance(payload, dict)
+                        self.assertCountEqual(payload["local_bindings"], expected)
+                        expect(save).to_be_disabled()
+
+                        with page.expect_response("**/api/media-libraries/overview") as readback:
+                            page.reload()
+                        self.assertEqual(readback.value.status, 200, readback.value.text())
+                        self.assertCountEqual(
+                            [{key: row[key] for key in other_target} for row in readback.value.json()["local_bindings"]],
+                            expected,
+                        )
+                        expect(total_choice).to_have_value(selection)
+                        expect(other_choice.locator("option:checked")).to_have_text("仅本地归档")
+
+            total_choice.select_option("jellyfin:anime")
+            profiles.return_value = [replace(profile, url="http://replacement-jellyfin.invalid")]
+            library_probe.return_value = ("jellyfin", [{**library, "id": "new-anime"}], "")
+            with page.expect_response("**/api/media-libraries/mappings") as conflict:
+                save.click()
+            self.assertEqual(conflict.value.status, 409, conflict.value.text())
+            expect(page.locator("#mlMappingHint")).to_contain_text("重新选择媒体库")
+            expect(total_choice).to_have_value("jellyfin:anime")
+            self.assertEqual(local_media.list_local_library_targets(total_id)[0].provider, "")
+
+            page.get_by_role("button", name="刷新媒体库状态").click()
+            page.get_by_role("button", name="舍弃并刷新").click()
+            expect(total_choice.locator('option[value="jellyfin:new-anime"]')).to_have_count(1)
+            total_choice.select_option("jellyfin:new-anime")
+            with page.expect_response("**/api/media-libraries/mappings") as updated:
+                save.click()
+            self.assertEqual(updated.value.status, 200, updated.value.text())
+            self.assertEqual(local_media.list_local_library_targets(total_id)[0].library_id, "new-anime")
+
+            # The old server still has the same library name and path. Reloading the
+            # page must keep a missing explicit ID visible until the user picks again.
+            profiles.return_value = [profile]
+            library_probe.return_value = ("jellyfin", [library], "")
+            page.reload()
+            expect(total_choice).to_have_value("__legacy__")
+            expect(total_choice.locator("option:checked")).to_contain_text("绑定待核对")
+            self.assertEqual(local_media.list_local_library_targets(total_id)[0].library_id, "new-anime")
+            self.assertEqual(errors, [])
+            self.assertEqual(unexpected, [])
 
     def test_mapping_path_test_ignores_superseded_draft_and_retry_works(self):
         from playwright.sync_api import expect

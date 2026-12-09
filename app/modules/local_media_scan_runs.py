@@ -20,7 +20,7 @@ _SCAN_COUNTS = (
     "failed_sources", "skipped_sources", "enqueue_failures",
 )
 _RESULT_COUNTS = (
-    "completed", "requires_manual", "failed", "moved_items", "skipped_items",
+    "completed", "requires_manual", "failed", "moved_items", "skipped_items", "already_in_place_items",
 )
 SCAN_FAILURE_MESSAGES = {
     "source_changed": "来源或归档目标在扫描前变化，或扫描已取消，请重新核对后预检。",

@@ -7,6 +7,7 @@ from unittest.mock import patch
 from app import database as db
 from app.repositories import local_media as local_media_repo
 from app.modules.local_media_notifications import build_local_media_event, notify_local_media_task
+from app.modules.telegram_download_lifecycle import build_download_lifecycle_event
 from app.modules.telegram_notification_center import NotificationPublishResult
 from app.notifier import render_event
 from tests.support import IsolatedDatabaseTestCase
@@ -55,6 +56,29 @@ class LocalMediaNotificationTests(IsolatedDatabaseTestCase):
         self.assertNotIn("/media/", rendered)
         self.assertNotIn("/downloads/", rendered)
 
+
+    def test_completed_same_path_skip_reports_already_in_place(self):
+        path = "/downloads/Movie/file.mkv"
+        local_media_repo.add_local_media_task_item(self.task_id, path, path, role="video", action="skip")
+        local_media_repo.update_local_media_task(self.task_id, status="completed", completed_at=db.now())
+        task = local_media_repo.get_local_media_task(self.task_id)
+        source = local_media_repo.get_local_media_source(self.source_id)
+        receipt = {"status": "completed", "moved": [], "warnings": [], "media_refresh_status": "skipped"}
+        for result in (receipt, None):
+            with self.subTest(live_receipt=result is not None):
+                rendered = render_event(build_local_media_event(task, source, result))
+                self.assertIn("本地媒体整理完成", rendered)
+                self.assertIn("已归位，无需移动", rendered)
+                self.assertNotIn("冲突跳过", rendered)
+                self.assertNotIn("已归档", rendered)
+                self.assertNotIn("/downloads/", rendered)
+
+        linked = build_download_lifecycle_event({
+            "id": 0, "status": "completed", "qb_status": "completed", "local_import_status": "completed",
+            "local_import_target": f"local-media-task:{self.task_id}",
+        }, stats=receipt, probe_progress={})
+        self.assertEqual(linked.state, "completed")
+        self.assertIn(("本地整理", "1 项已归位，无需移动"), linked.fields)
 
     def test_refresh_failure_is_not_reported_as_completed(self):
         self._record_archive()

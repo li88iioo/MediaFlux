@@ -3746,6 +3746,7 @@ def _run_local_organize_stage(
     failed = 0
     moved_items = 0
     skipped_items = 0
+    already_in_place_items = 0
     task_results: dict[int, dict] = {}
     task_outcomes: list[dict] = []
     from app.modules.local_media_outcomes import local_media_task_outcome
@@ -3771,6 +3772,7 @@ def _run_local_organize_stage(
         task_outcomes.append({"task_id": task_id, "status": status, **outcome})
         moved_items += int(outcome["archived_video_count"])
         skipped_items += int(outcome["skipped_video_count"])
+        already_in_place_items += int(outcome["already_in_place_video_count"])
     source_errors = [item["message"] for item in scan_result.get("scan_errors", [])]
     summary = {
         **scan_result,
@@ -3779,6 +3781,7 @@ def _run_local_organize_stage(
         "failed": failed,
         "moved_items": moved_items,
         "skipped_items": skipped_items,
+        "already_in_place_items": already_in_place_items,
         "source_errors": source_errors,
         "task_results": task_results,
         "task_outcomes": task_outcomes,
@@ -3795,7 +3798,21 @@ def _run_local_organize_stage(
     return summary
 
 
+def _local_organize_file_summary(summary: dict, *, skip_label: str) -> str:
+    moved = int(summary.get("moved_items", 0) or 0)
+    skipped = int(summary.get("skipped_items", 0) or 0)
+    already_in_place = int(summary.get("already_in_place_items", 0) or 0)
+    details = [f"{moved:,} 已归档"]
+    if already_in_place:
+        details.append(f"{already_in_place:,} 已归位（无需移动）")
+    if skipped or not already_in_place:
+        details.append(f"{skipped:,} {skip_label}")
+    return " · ".join(details)
+
+
 def _local_organize_event(summary: dict) -> NotificationEvent:
+    from app.modules.local_media_outcomes import local_media_archive_stage
+
     attention = bool(
         int(summary.get("requires_manual", 0) or 0)
         or int(summary.get("failed", 0) or 0)
@@ -3806,6 +3823,7 @@ def _local_organize_event(summary: dict) -> NotificationEvent:
         lines.append("下载目录中暂未发现可整理的媒体候选。")
     labels = {
         "archived": "已归档",
+        "already_in_place": "已归位，无需移动",
         "conflict_skipped": "冲突跳过（本次未归档）",
         "partial": "部分归档/跳过，详见批次明细",
         "preview_only": "仅预览（本次未归档）",
@@ -3815,9 +3833,13 @@ def _local_organize_event(summary: dict) -> NotificationEvent:
     outcomes = list(summary.get("task_outcomes") or [])
     for item in outcomes[:4]:
         name = str(item.get("original_filename") or "未命名文件")
-        label = "待确认（未归档）" if item.get("status") == "requires_manual" else labels.get(
-            str(item.get("file_outcome") or ""), "仍在处理中"
-        )
+        kind = str(item.get("file_outcome") or "")
+        if item.get("status") == "requires_manual":
+            label = "待确认（未归档）"
+        elif kind == "partial" and item.get("already_in_place_video_count"):
+            _, label = local_media_archive_stage(item)
+        else:
+            label = labels.get(kind, "仍在处理中")
         lines.append(f"• {name[:160]}：{label}")
     if len(outcomes) > 4:
         lines.append(f"…另有 {len(outcomes) - 4} 项，可按本地扫描编号查看完整明细。")
@@ -3847,11 +3869,7 @@ def _local_organize_event(summary: dict) -> NotificationEvent:
                 f"{int(summary.get('requires_manual', 0) or 0):,} 待确认 · "
                 f"{int(summary.get('failed', 0) or 0):,} 失败",
             ),
-            (
-                "文件",
-                f"{int(summary.get('moved_items', 0) or 0):,} 已归档 · "
-                f"{int(summary.get('skipped_items', 0) or 0):,} 按冲突策略跳过",
-            ),
+            ("文件", _local_organize_file_summary(summary, skip_label="按冲突策略跳过")),
         ),
         lines=tuple(lines),
         footer=(
@@ -3941,13 +3959,7 @@ def _all_organize_event(cloud_state: dict, local_summary: dict) -> NotificationE
                 f"{int(local_summary.get('requires_manual', 0) or 0):,} 待确认 · "
                 f"{int(local_summary.get('failed', 0) or 0):,} 失败",
             ),
-            (
-                "本地文件",
-                (
-                    f"{int(local_summary.get('moved_items', 0) or 0):,} 已归档 · "
-                    f"{int(local_summary.get('skipped_items', 0) or 0):,} 冲突跳过"
-                ),
-            ),
+            ("本地文件", _local_organize_file_summary(local_summary, skip_label="冲突跳过")),
         ),
         lines=tuple(lines),
         footer=footer,

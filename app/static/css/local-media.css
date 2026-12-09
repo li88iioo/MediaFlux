@@ -1311,6 +1311,8 @@ body.lm-scrape-open { overflow: hidden; }
 .lm-dialog-head h2 { margin-top: 5px; font-size: 20px; line-height: 1.25; }
 .lm-dialog-head p { margin-top: 5px; color: var(--text-muted); font-size: 10px; line-height: 1.5; }
 .lm-dialog-head .icon-action { flex: 0 0 auto; }
+.lm-source-dialog .lm-dialog-head { min-height: 0; align-items: center; }
+.lm-source-dialog .lm-dialog-head h2 { margin: 0; }
 .lm-source-dialog form { min-height: 0; min-width: 0; display: flex; flex: 1; flex-direction: column; }
 .lm-dialog-body { min-height: 0; min-width: 0; flex: 1; padding: 20px 22px; overflow: auto; }
 .lm-dialog-section { min-width: 0; }
@@ -1363,6 +1365,66 @@ body.lm-scrape-open { overflow: hidden; }
 .lm-source-dialog .form-input,
 .lm-source-dialog .form-select,
 .lm-source-dialog .form-textarea { width: 100%; border-radius: var(--modal-control-radius); }
+.lm-source-dialog .lm-field {
+    display: grid;
+    gap: 5px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+}
+.lm-source-dialog [hidden] { display: none; }
+
+.lm-archive-fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.lm-archive-fieldset legend { margin-bottom: 10px; padding: 0; font-weight: 700; font-size: 14px; }
+.lm-archive-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.lm-archive-mode {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    min-height: 56px;
+    padding: 8px 12px;
+    gap: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--modal-control-radius);
+    background: var(--panel-surface);
+    cursor: pointer;
+}
+.lm-archive-mode:has(input:checked) { border-color: var(--accent-border); background: var(--accent-soft); }
+.lm-archive-mode input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.lm-archive-mode strong,
+.lm-archive-mode small { display: block; line-height: 1.45; }
+.lm-archive-mode strong { color: var(--text-primary); font-size: 13px; }
+.lm-archive-mode small { color: var(--text-muted); font-size: 11px; }
+.lm-archive-fields {
+    display: flex;
+    align-items: end;
+    gap: 12px;
+    margin-top: 12px;
+}
+.lm-archive-directory { flex: 1; }
+.lm-archive-preview {
+    min-width: 0;
+    margin-top: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--modal-control-radius);
+    background: var(--panel-surface);
+    font-size: 12px;
+    line-height: 1.5;
+}
+.lm-archive-preview-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.lm-archive-preview-head .jump-btn { min-height: 34px; }
+.lm-archive-preview code {
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+.lm-archive-preview p { margin: 6px 0 0; color: var(--text-muted); }
+.lm-archive-preview p.lm-archive-replace { color: var(--warning); }
+.lm-archive-existing { display: grid; gap: 4px; margin: 6px 0 0; padding: 0; list-style: none; }
+.lm-archive-existing li { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); gap: 8px; }
+.lm-archive-existing li > span { color: var(--text-secondary); }
+.lm-scrape-review-note span { font-size: 11px; overflow-wrap: anywhere; }
 
 @keyframes lm-spin { to { transform: rotate(360deg); } }
 
@@ -1518,7 +1580,14 @@ body.lm-scrape-open { overflow: hidden; }
         grid-template-columns: minmax(0, 1fr);
     }
     .lm-form-grid .lm-wide { grid-column: auto; }
-
+    .lm-archive-modes { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+    .lm-archive-mode { min-height: 48px; padding-block: 5px; }
+    .lm-archive-fields { flex-direction: column; align-items: stretch; }
+    .lm-source-dialog .form-input,
+    .lm-source-dialog .form-select { min-height: 44px; font-size: 16px; }
+    .lm-source-dialog .lm-path-control { grid-template-columns: minmax(0, 1fr) 44px; }
+    .lm-source-dialog .lm-picker-btn { min-width: 44px; min-height: 44px; }
+    .lm-archive-preview-head .jump-btn { min-height: 44px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1533,7 +1602,7 @@ body.lm-scrape-open { overflow: hidden; }
     .lm-tab-btn { transition: none; }
 }
 
-/* 本地路径选择与媒体库绑定 */
+/* 本地目录选择 */
 .lm-path-control {
     min-width: 0;
     display: grid;

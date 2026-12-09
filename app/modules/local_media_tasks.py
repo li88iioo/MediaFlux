@@ -7,9 +7,14 @@ from pathlib import Path
 
 from app import database as db
 from app.modules.local_media_models import LOCAL_BUSY_TASK_STATUSES, LOCAL_TASK_STATUSES
-from app.modules.local_media_outcomes import local_media_task_outcome
+from app.modules.local_media_outcomes import local_media_task_outcome, local_media_video_summary
 from app.modules import local_media_scan_runs
-from app.modules.local_media_service import LocalMediaServiceError, get_local_media_service
+from app.modules.local_media_service import (
+    LocalMediaServiceError,
+    get_local_media_service,
+    public_local_media_preview,
+    public_local_media_rules_snapshot,
+)
 from app.modules.web_secret import signed_context_fingerprint
 from app.repositories import local_media as repository
 from app.sensitive_data import is_sensitive_key, redact_sensitive_text
@@ -48,7 +53,8 @@ def _outcome(task: dict, items: list) -> dict:
 
 
 def _task_fact(task: dict, items: list) -> dict:
-    return {**task, **_outcome(task, items), "task_id": task["id"],
+    return {**task, "rules_snapshot": public_local_media_rules_snapshot(task["rules_snapshot"]),
+            **_outcome(task, items), "task_id": task["id"],
             "reason_code": _status_reason(task["status"]),
             "can_inspect": task["status"] == "requires_manual", "can_retry": task["status"] in RETRYABLE,
             "can_refresh_library": task["status"] == "completed", "can_verify_library": task["status"] == "completed"}
@@ -119,7 +125,8 @@ def local_tasks(scope: str = "all", *, source_id: int | None = None, scan_ref: s
             old = snapshots.get(task["id"])
             item["outcome_basis"] = "scan_snapshot" if old else "current_task_state"
             if old:
-                item.update({**old, "task_id": task["id"], "current_status": task["status"], "scan_outcome": old})
+                item.update({"already_in_place_video_count": 0, **old, "task_id": task["id"],
+                             "current_status": task["status"], "scan_outcome": old})
                 item["reason_code"] = _status_reason(item["status"])
         items.append(item)
     return _redacted({"items": items, "total": total, "returned": len(items), "scope": scope,
@@ -145,7 +152,8 @@ def local_task(task_id: int, *, inspect: bool = False) -> dict:
 
 def _preview(task: dict, changes: dict, *, require_source_digest: bool = False) -> dict:
     service = get_local_media_service()
-    inspection = service.inspect_source("admin", task["source_id"], task["content_path"])
+    inspection = (service.inspect_task("admin", task["id"], include_failed=True) if task["qb_hash"]
+                  else service.inspect_source("admin", task["source_id"], task["content_path"]))
     try:
         digest = str(task["snapshot_digest"] or "")
         digest = digest.split(":")[1] if digest.startswith("preview:") else digest
@@ -168,7 +176,7 @@ def preview_local_task(task_id: int, **changes) -> dict:
     if task["status"] != "requires_manual":
         raise LocalMediaServiceError("仅待确认任务可以进入人工复核预览")
     result = _preview(task, changes)
-    return _redacted({"task_id": task_id, **{key: value for key, value in result.items() if not key.startswith("_")}})
+    return _redacted({"task_id": task_id, **public_local_media_preview(result)})
 
 
 def prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool = False, **changes) -> dict:
@@ -179,9 +187,15 @@ def prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool = 
     task = snapshot["task"]
     if task["status"] not in RETRYABLE:
         raise LocalMediaServiceError("只有失败或待人工确认的任务可以重试")
-    interrupted = db.is_interrupted_local_media_write_error(task["error"])
+    review_error = db.local_media_write_review_error(task["error"], task["warning"])
+    interrupted = bool(review_error)
     if type(confirm_interrupted_write) is not bool or (interrupted and not confirm_interrupted_write):
-        raise LocalMediaServiceError("任务曾在本地写入期间中断，请先核验文件及qB状态，再显式confirm_interrupted_write=True")
+        raise LocalMediaServiceError("任务的本地写入结果需要核验，请检查文件及qB状态，再显式confirm_interrupted_write=True")
+    closeout = db.local_media_write_closeout_required(
+        review_error, has_steps=any(step["operation_token"] == task["operation_token"] for step in snapshot["steps"]),
+    )
+    if closeout and changes:
+        raise LocalMediaServiceError("核验写入后只能继续原整理任务的收尾，不能更改媒体识别或编号")
     for key, low, high in (("season", 0, 99), ("episode", 1, 999)):
         value = changes.get(key)
         if value is not None and (type(value) is not int or not low <= value <= high):
@@ -202,9 +216,11 @@ def prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool = 
             "preview": {"ok": True, "status": "confirmation_required", "summary": f"确认后重新排队本地任务 {task_id}",
                 "data": _redacted({"task_id": task_id, "version": task["version"], "current_status": task["status"],
                     "error": task["error"], "interrupted_write": interrupted, "changes": changes,
-                    "effects": ["只重新排队原持久任务，不扩大来源或扫描范围；不直接移动文件",
-                                "使用原识别身份/季集映射、规则和来源模式；重新确认冻结的文件预览",
-                                "中断任务需人工核验文件及qB；本次确认不会回放旧文件步骤"]})}}
+                    "effects": ["重新排队原任务，按已保存的文件步骤核验并继续收尾"] if closeout else [
+                        "只重新排队原持久任务，不扩大来源或扫描范围；不直接移动文件",
+                        "使用原识别身份/季集映射、规则和来源模式；重新确认冻结的文件预览",
+                        "中断任务需人工核验文件及qB；本次确认不会回放旧文件步骤",
+                    ]})}}
 
 
 def retry_local_task(task_id: int, *, expected_fingerprint: str, cancelled=None, confirm_interrupted_write: bool = False, **changes) -> dict:
@@ -243,8 +259,11 @@ def local_task_completion(task_id: int) -> dict:
         if task["file_outcome"] == "preview_only":
             summary = f"本地任务 {task_id} 预览已完成，未移动文件，归档 0 个视频"
         else:
-            ok = task["file_outcome"] in {"archived", "conflict_skipped", "partial"} and task["unknown_video_count"] == 0
-            summary = f"本地任务 {task_id} 已结束：归档 {task['archived_video_count']} 个视频，冲突跳过 {task['skipped_video_count']} 个视频"
+            ok = (
+                task["file_outcome"] in {"archived", "already_in_place", "conflict_skipped", "partial"}
+                and task["unknown_video_count"] == 0
+            )
+            summary = f"本地任务 {task_id} 已结束，{local_media_video_summary(task)}"
     return {"ok": ok, "status": status, "summary": summary,
             "data": {"task": {**task, "items": detail["items"], "steps": detail["steps"], "source_status": state, "status": status}},
             "error": task["error"] if status in {"failed", "manual_review"} else "视频归档结果尚无法核验" if not ok else ""}

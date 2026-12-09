@@ -34,7 +34,16 @@
 
     const categoryLabels = {
         default: '默认', movie: '电影', tv: '剧集', anime: '动漫',
-        documentary: '纪录片', variety: '综艺', concert: '演唱会', kids: '儿童',
+        documentary: '纪录片', variety: '综艺', concert: '演唱会', kids: '儿童节目',
+    };
+    const archiveFolderNames = {
+        movie: ['电影', '電影', 'movie', 'movies'],
+        tv: ['剧集', '劇集', '电视剧', '電視劇', 'tv', 'tv shows'],
+        anime: ['动漫', '動漫', '动画', '動畫', 'anime'],
+        documentary: ['纪录片', '紀錄片', 'documentary', 'documentaries'],
+        variety: ['综艺', '綜藝', 'variety', 'variety shows'],
+        concert: ['演唱会', '演唱會', 'concert', 'concerts'],
+        kids: ['儿童', '兒童', '儿童节目', '兒童節目', 'kids'],
     };
     const states = {
         waiting_stable: ['等待执行', 'paused'], recognizing: ['识别中', 'running'],
@@ -56,6 +65,8 @@
     };
     let mediaBrowseRequestSerial = 0;
     let inspection = null;
+    let inspectScrapeTarget = null;
+    let repreviewSelection = null;
     let lastPreview = null;
     let appliedPreviewContext = null;
     let previewRequestSerial = 0;
@@ -157,12 +168,10 @@
     }
 
     function setPreviewControlsBusy(busy) {
-        document.querySelectorAll('[data-candidate]').forEach((button) => { button.disabled = busy; });
-        setBusy(
-            $('lmAutoPreviewBtn'),
-            busy,
-            busy ? '生成计划中' : (activeNsfwSource() ? '识别番号' : '自动匹配'),
-        );
+        const mustReinspect = Boolean(repreviewSelection);
+        document.querySelectorAll('[data-candidate]').forEach((button) => { button.disabled = busy || mustReinspect; });
+        const label = mustReinspect ? '重新预览' : (busy ? '生成计划中' : (activeNsfwSource() ? '识别番号' : '自动匹配'));
+        setBusy($('lmAutoPreviewBtn'), busy, label);
         if (busy && $('lmExecuteBtn')) $('lmExecuteBtn').disabled = true;
     }
 
@@ -215,13 +224,14 @@
     function sourceCard(source) {
         const targetItems = source.targets || [];
         const automatic = Boolean(source.enabled);
+        const inPlace = savedArchiveMode(source.local_root, targetItems) === 'in-place';
         const recognitionText = source.media_type === 'nsfw'
             ? '成人番号专用'
             : ({movie: '仅电影', tv: '剧集 / 动漫'}[source.media_type] || '自动识别');
         const triggerText = `${automatic ? 'qB 完成自动接管' : '仅手动整理'} · ${recognitionText}`;
-        const targetPaths = targetItems.map((target) => `${categoryLabels[target.category] || target.category}: ${target.path}`).join('\n');
+        const targetPaths = targetItems.map((target) => `${archiveTargetLabel(target.category)}: ${target.path}`).join('\n');
         const chips = targetItems.length
-            ? targetItems.slice(0, 4).map((target) => `<span title="${esc(target.path)}">${esc(categoryLabels[target.category] || target.category)}</span>`).join('')
+            ? targetItems.slice(0, 4).map((target) => `<span title="${esc(target.path).replaceAll('"', '&quot;')}">${esc(`${inPlace ? '原地 · ' : ''}${archiveTargetLabel(target.category)}`)}</span>`).join('')
                 + (targetItems.length > 4 ? `<span>+${targetItems.length - 4}</span>` : '')
             : '<span>未配置目标</span>';
         return `
@@ -238,7 +248,7 @@
                     <div><b>qB 路径</b><span title="${esc(source.qb_path_prefix)}">${esc(source.qb_path_prefix || '与本地路径相同')}</span></div>
                     <div><b>本机路径</b><span title="${esc(source.local_root)}">${esc(source.local_root)}</span></div>
                 </div>
-                <div class="lm-source-targets" title="${esc(targetPaths)}">${chips}</div>
+                <div class="lm-source-targets" title="${esc(targetPaths).replaceAll('"', '&quot;')}">${chips}</div>
                 <div class="lm-source-actions">
                     <button class="jump-btn" type="button" data-edit-source="${source.id}"><i data-lucide="settings-2"></i>编辑</button>
                     <button class="jump-btn danger" type="button" data-delete-source="${source.id}"><i data-lucide="trash-2"></i>删除</button>
@@ -673,7 +683,7 @@
             : `<div class="lm-empty-state">
                 <div class="lm-empty-icon"><i data-lucide="${sources.length ? 'folder-open' : 'folder-plus'}"></i></div>
                 <strong>${query ? '没有匹配的本地媒体条目' : mediaBrowse.sourceId ? '当前目录暂无媒体条目' : sources.length ? '暂无本地媒体条目' : '暂无媒体来源配置'}</strong>
-                <p>${query ? '调整筛选关键词后重试。' : mediaBrowse.sourceId ? '可以返回上一级，或刷新后再次检查。' : sources.length ? '新下载内容会在刷新后显示。' : '先配置媒体来源，并在「媒体库」中设置本地归档映射。'}</p>
+                <p>${query ? '调整筛选关键词后重试。' : mediaBrowse.sourceId ? '可以返回上一级，或刷新后再次检查。' : sources.length ? '新下载内容会在刷新后显示。' : '先在「媒体来源」中添加来源并设置归档目标。'}</p>
             </div>`;
         const failures = mediaItemSources.filter((source) => source.error);
         const errorBox = $('lmMediaSourceErrors');
@@ -827,66 +837,26 @@
         return refreshPromise;
     }
 
-    function openLocalDirectoryPicker(input, {sourceId = 0, rootId = '__roots__', rootName = '容器目录'} = {}) {
+    function openLocalDirectoryPicker(input, trigger, title) {
         if (!window.openGuangYaDirectoryPicker) return;
-
-        // 指定来源时锁定在该来源目录；新建来源时从已允许的容器挂载根开始。
-        const effectiveRootId = sourceId ? rootId : '__roots__';
-        const effectiveRootName = sourceId ? rootName : '容器目录';
-        const isRootsMode = effectiveRootId === '__roots__';
 
         window.openGuangYaDirectoryPicker({
             modalId: 'localMediaDirModal',
-            title: '选择容器目录',
-            rootId: effectiveRootId,
-            rootName: effectiveRootName,
-            allowRoot: !isRootsMode && Boolean(sourceId),
+            title,
+            trigger,
+            rootId: '__roots__',
+            rootName: '容器目录',
+            allowRoot: false,
+            preserveWhileLoading: true,
             fetchDirectory: async (path, {signal} = {}) => {
-                const isRootsPath = !path || path === '__roots__';
                 const query = new URLSearchParams({path});
-                if (sourceId) query.set('source_id', String(sourceId));
-
-                try {
-                    const data = await api(`/api/local-media/directories?${query.toString()}`, {signal});
-                    return (data.directories || []).map((item) => {
-                        const itemId = String(item.id ?? item.path ?? item.file_id ?? '');
-                        return {
-                            id: itemId,
-                            file_id: itemId,
-                            name: item.name || itemId,
-                            path: item.path || itemId,
-                            is_dir: true,
-                        };
-                    });
-                } catch (error) {
-                    if (!isRootsPath && !sourceId) {
-                        try {
-                            const fallbackData = await api('/api/local-media/directories?path=__roots__', {signal});
-                            return (fallbackData.directories || []).map((item) => {
-                                const itemId = String(item.id ?? item.path ?? item.file_id ?? '');
-                                return {
-                                    id: itemId,
-                                    file_id: itemId,
-                                    name: item.name || itemId,
-                                    path: item.path || itemId,
-                                    is_dir: true,
-                                };
-                            });
-                        } catch {
-                            throw error;
-                        }
-                    }
-                    throw error;
-                }
+                const data = await api(`/api/local-media/directories?${query}`, {signal});
+                return data.directories || [];
             },
             onSelect: (directory) => {
-                const rawId = directory?.id ?? directory?.file_id ?? directory?.path ?? '';
-                const safeId = String(rawId).trim();
-                const lower = safeId.toLowerCase();
-                if (!safeId || lower === '__roots__' || lower === '0' || lower === 'undefined' || lower === 'null' || lower === '[object object]') {
-                    return false;
-                }
-                input.value = safeId;
+                const path = directory.id.trim();
+                if (!path.startsWith('/') || path.startsWith('//')) return false;
+                input.value = path;
                 input.dispatchEvent(new Event('input', {bubbles: true}));
                 input.dispatchEvent(new Event('change', {bubbles: true}));
                 return true;
@@ -894,7 +864,16 @@
         });
     }
 
-    const sourceModal = window.createAppModal ? window.createAppModal($('lmSourceModal')) : null;
+    const archiveModes = [...document.querySelectorAll('[name="lmArchiveMode"]')];
+    let originalArchiveTargets = [];
+    let originalArchiveMode = '';
+    let categoryLocation = '';
+    let sourceAutomaticValue = 'true';
+    const sourceModal = window.createAppModal ? window.createAppModal($('lmSourceModal'), {
+        onRequestClose: () => {
+            if (!$('lmSaveSourceBtn').disabled) closeSource();
+        },
+    }) : null;
     const taskDetailModal = window.createAppModal ? window.createAppModal($('lmTaskDetailModal')) : null;
     const scrapeLifecycle = window.createAppModal($('lmScrapeModal'), {
         onRequestClose: closeScrape,
@@ -934,14 +913,17 @@
         return activeSource()?.media_type === 'nsfw';
     }
 
-    function syncNsfwScrapeMode() {
+    function syncScrapeControls() {
         const nsfwOnly = activeNsfwSource();
+        const mustReinspect = Boolean(repreviewSelection);
         if (nsfwOnly) $('lmMediaType').value = 'movie';
-        $('lmMediaType').disabled = nsfwOnly;
-        if ($('lmScrapeExternalBtn')) $('lmScrapeExternalBtn').disabled = nsfwOnly;
-        if ($('lmSearchBtn')) $('lmSearchBtn').disabled = nsfwOnly;
-        const autoLabel = $('lmAutoPreviewBtn')?.querySelector('[data-button-label], span');
-        if (autoLabel) autoLabel.textContent = nsfwOnly ? '识别番号' : '自动匹配';
+        $('lmMediaType').disabled = nsfwOnly || mustReinspect;
+        if ($('lmScrapeExternalBtn')) $('lmScrapeExternalBtn').disabled = nsfwOnly || mustReinspect;
+        setBusy($('lmSearchBtn'), nsfwOnly || mustReinspect, '搜索');
+        for (const id of ['lmSearchQuery', 'lmScrapeSeason', 'lmScrapeEpisode', 'lmScrapeNumbering']) {
+            $(id).disabled = mustReinspect;
+        }
+        setPreviewControlsBusy(false);
         const candidateTitle = $('lmCandidateTitle');
         if (candidateTitle) candidateTitle.textContent = nsfwOnly ? 'MetaTube 精确识别' : '媒体候选';
         const query = $('lmSearchQuery');
@@ -1032,6 +1014,115 @@
         }
     }
 
+    function sourcePathKey(path) {
+        const value = path.trim();
+        if (value.startsWith('//')) return value;
+        return value.replace(/\/+$/, '') || (value ? '/' : '');
+    }
+
+    function archiveTargetLabel(category) {
+        return category === 'default' ? '总库按分类' : (categoryLabels[category] || category);
+    }
+
+    function savedArchiveMode(root, targets) {
+        if (targets.length !== 1) return '';
+        const target = targets[0];
+        if (sourcePathKey(target.path) === sourcePathKey(root)) return 'in-place';
+        return target.category === 'default' ? 'library' : 'category';
+    }
+
+    function inferArchiveCategory(path) {
+        const name = sourcePathKey(path).split('/').pop().toLowerCase().replace(/[-_]+/g, ' ');
+        return Object.keys(archiveFolderNames).find((category) => archiveFolderNames[category].includes(name)) || '';
+    }
+
+    function sourceArchiveDraft() {
+        const mode = archiveModes.find((radio) => radio.checked)?.value || '';
+        const path = $(mode === 'in-place' ? 'lmLocalRoot' : 'lmSourceArchivePath').value.trim();
+        const category = mode === 'library' ? 'default' : $('lmSourceArchiveCategory').value;
+        return {mode, path, category};
+    }
+
+    function sameArchiveTarget(old, draft) {
+        return old.category === draft.category && sourcePathKey(old.path) === sourcePathKey(draft.path);
+    }
+
+    function sourceArchiveChanged(draft) {
+        return Boolean(draft.mode) && (
+            originalArchiveTargets.length !== 1 || !sameArchiveTarget(originalArchiveTargets[0], draft)
+        );
+    }
+
+    function updateSourceArchive() {
+        const {mode, path} = sourceArchiveDraft();
+        const inPlace = mode === 'in-place';
+        const external = mode === 'library' || mode === 'category';
+        const pickCategory = mode === 'category' || inPlace;
+        const pathInput = $('lmSourceArchivePath');
+        const categoryInput = $('lmSourceArchiveCategory');
+        const qbInput = $('lmSourceEnabled');
+        $('lmSourceArchiveFields').hidden = !mode;
+        $('lmSourceArchiveDirectory').hidden = !external;
+        $('lmSourceArchiveCategoryField').hidden = !pickCategory;
+        pathInput.disabled = !external;
+        categoryInput.disabled = !pickCategory;
+        $('lmArchiveAllCategories').hidden = $('lmArchiveAllCategories').disabled = !inPlace;
+        if (qbInput.disabled !== inPlace) {
+            if (inPlace) sourceAutomaticValue = qbInput.value;
+            qbInput.value = inPlace ? 'false' : sourceAutomaticValue;
+            qbInput.disabled = inPlace;
+        }
+
+        const location = `${mode}:${sourcePathKey(path)}`;
+        if (pickCategory && categoryLocation !== location) {
+            const original = originalArchiveMode === mode ? originalArchiveTargets[0] : null;
+            const wasConfiguredHere = original && sourcePathKey(original.path) === sourcePathKey(path);
+            categoryInput.value = wasConfiguredHere ? original.category : inferArchiveCategory(path) || (inPlace ? 'default' : '');
+        }
+        categoryLocation = location;
+        const draft = sourceArchiveDraft();
+        const changed = sourceArchiveChanged(draft);
+        const count = originalArchiveTargets.length;
+        const sameAsSource = external && path && sourcePathKey(path) === sourcePathKey($('lmLocalRoot').value);
+        const pathError = sameAsSource ? '该目录与来源相同，请选择「手动原地」。' : '';
+        pathInput.setCustomValidity(pathError);
+
+        $('lmSourceArchivePreviewTitle').textContent = mode ? '归档路径预览' : '当前归档目标';
+        $('lmSourceArchiveExisting').hidden = Boolean(mode) || count < 2;
+        const preview = $('lmSourceArchivePreviewPath');
+        preview.hidden = !mode && count > 1;
+        if (!mode) preview.textContent = '未配置归档目标';
+        else if (!path) preview.textContent = inPlace ? '请选择来源目录' : '请选择归档目录';
+        else if (!draft.category || pathError) preview.textContent = path;
+        else preview.textContent = `${path.replace(/\/+$/, '')}/${draft.category === 'default' ? '〈分类〉/' : ''}〈作品目录〉`;
+
+        const note = $('lmSourceArchiveNote');
+        note.textContent = pathError || (inPlace
+            ? (draft.category === 'default' ? '同名冲突会保留，需人工核对。' : '仅整理匹配分类的内容。同名冲突会保留，需人工核对。')
+            : (pickCategory && path && !draft.category ? '请确认归档分类。' : ''));
+        note.hidden = !note.textContent;
+
+        const replacement = $('lmSourceArchiveReplaceNotice');
+        replacement.hidden = !changed || !count;
+        replacement.textContent = count ? `保存时将以此目标替换现有 ${count} 条归档映射。` : '';
+        const reset = $('lmRestoreArchiveBtn');
+        reset.hidden = !changed;
+        const originalInPlaceMoved = originalArchiveMode === 'in-place'
+            && sourcePathKey($('lmLocalRoot').value) !== sourcePathKey(originalArchiveTargets[0].path);
+        reset.textContent = originalInPlaceMoved ? '恢复来源与目标' : (count ? '恢复原目标' : '清除待选目标');
+    }
+
+    function restoreSourceArchive() {
+        const original = originalArchiveTargets[0];
+        if (originalArchiveMode === 'in-place' && sourcePathKey($('lmLocalRoot').value) !== sourcePathKey(original.path)) {
+            $('lmLocalRoot').value = original.path;
+        }
+        $('lmSourceArchivePath').value = originalArchiveMode && originalArchiveMode !== 'in-place' ? original.path : '';
+        archiveModes.forEach((radio) => { radio.checked = radio.value === originalArchiveMode; });
+        categoryLocation = '';
+        updateSourceArchive();
+    }
+
     function openSource(source = null, trigger = null) {
         $('lmSourceDialogTitle').textContent = source ? '编辑媒体来源' : '新增媒体来源';
         $('lmSourceId').value = source?.id || '';
@@ -1039,10 +1130,18 @@
         $('lmSourceName').value = source?.name || '';
         $('lmQbPrefix').value = source?.qb_path_prefix || '';
         $('lmLocalRoot').value = source?.local_root || '';
+        $('lmSourceEnabled').disabled = false;
         $('lmSourceEnabled').value = (source?.enabled ?? true) ? 'true' : 'false';
         $('lmSourceMediaType').value = source?.media_type || 'auto';
+        originalArchiveTargets = source?.targets || [];
+        originalArchiveMode = savedArchiveMode($('lmLocalRoot').value, originalArchiveTargets);
+        $('lmSourceArchiveExisting').innerHTML = originalArchiveTargets.map((target) => `
+            <li><span>${esc(archiveTargetLabel(target.category))}</span><code>${esc(target.path)}</code></li>`
+        ).join('');
+        restoreSourceArchive();
         if (sourceModal) sourceModal.open(trigger);
         else $('lmSourceModal').hidden = false;
+        $('lmSourceModal').querySelector('.lm-dialog-body').scrollTop = 0;
         icons($('lmSourceModal'));
     }
 
@@ -1056,15 +1155,25 @@
         const button = $('lmSaveSourceBtn');
         if (button.disabled) return;
         const id = $('lmSourceId').value;
+        const draft = sourceArchiveDraft();
         const payload = {
             name: $('lmSourceName').value.trim(),
-            qb_profile: 'configured:qb',
             qb_path_prefix: $('lmQbPrefix').value.trim(),
             local_root: $('lmLocalRoot').value.trim(),
-            enabled: $('lmSourceEnabled').value === 'true',
+            enabled: draft.mode !== 'in-place' && $('lmSourceEnabled').value === 'true',
             media_type: $('lmSourceMediaType').value,
             mode: $('lmSourceMode').value || 'move',
         };
+        if (sourceArchiveChanged(draft)) {
+            const {category, path} = draft;
+            if (originalArchiveTargets.length && !(await appConfirm({
+                title: '替换归档目标',
+                message: `将用「${archiveTargetLabel(category)} · ${path}」替换现有 ${originalArchiveTargets.length} 条归档映射。`,
+                confirmText: '替换并保存',
+                trigger: button,
+            }))) return;
+            payload.targets = [{category, path}];
+        }
         setBusy(button, true, '保存中');
         try {
             await api(`/api/local-media/sources${id ? `/${id}` : ''}`, {
@@ -1085,6 +1194,8 @@
         externalHintsRequestSerial += 1;
         invalidatePreview();
         inspection = null;
+        inspectScrapeTarget = null;
+        repreviewSelection = null;
         positionControls.reset();
         syncScrapePosition();
         setScrapeMobilePane('candidates');
@@ -1101,33 +1212,44 @@
         $('lmScrapeInspectionSummary').textContent = '等待检查';
         $('lmPlanSummary').textContent = '确认前不会写入媒体库';
         $('lmScrapeTarget').textContent = '目标路径将在识别后显示';
+        $('lmScrapeTarget').removeAttribute('title');
+        syncScrapeControls();
         icons($('lmScrapeModal'));
     }
 
-    function applyInspection(result) {
+    function showScrapeInspection(result) {
         inspection = result;
+        $('lmScrapeInspectionSummary').textContent = `${result.video_count} 个视频 · ${result.file_count} 个扫描文件`;
+    }
+
+    function applyInspection(result) {
+        showScrapeInspection(result);
         lastPreview = null;
         appliedPreviewContext = null;
         $('lmSearchQuery').value = inspection.suggested_query || inspection.selected_name || activeMediaItem?.name || '';
         syncScrapePosition();
-        $('lmScrapeInspectionSummary').textContent = `${inspection.video_count} 个视频 · ${inspection.file_count} 个扫描文件`;
         const nsfwOnly = activeNsfwSource();
         $('lmScrapeStatus').textContent = nsfwOnly ? '等待番号识别' : '等待匹配';
         $('lmCandidates').innerHTML = nsfwOnly
             ? '<div class="lm-scrape-placeholder"><i data-lucide="shield-check"></i><strong>成人番号专用来源</strong><span>只会按文件名或目录番号查询 MetaTube，不会调用 TMDB。</span></div>'
             : '<div class="lm-scrape-placeholder"><i data-lucide="scan-search"></i><strong>检查完成</strong><span>可以搜索 TMDB 候选，或直接使用自动匹配。</span></div>';
         $('lmScrapeDetail').innerHTML = '<div class="lm-scrape-placeholder"><i data-lucide="route"></i><strong>等待生成归档方案</strong><span>确认前不会移动、覆盖或清理任何文件。</span></div>';
-        syncNsfwScrapeMode();
+        syncScrapeControls();
         icons($('lmScrapeModal'));
     }
 
     async function openScrapeForItem(item, {automatic = false, trigger = null} = {}) {
         if (!item?.organize_ready) {
-            return appAlert({type: 'warning', title: '尚未配置归档映射', message: '请先到「媒体库」页面为该来源配置至少一个本地归档映射。'});
+            return appAlert({type: 'warning', title: '尚未配置归档映射', message: '请先在「媒体来源」中为该来源配置归档目标。'});
         }
         activeMediaItem = item;
         resetScrapeWorkspace();
+        inspectScrapeTarget = () => api('/api/local-media/inspect', {
+            method: 'POST',
+            body: JSON.stringify({source_id: item.source_id, path: item.path}),
+        });
         const source = sources.find((entry) => Number(entry.id) === Number(item.source_id));
+        const inPlace = source && savedArchiveMode(source.local_root, source.targets || []) === 'in-place';
         $('lmMediaType').value = source?.media_type === 'nsfw' ? 'movie' : ['auto', 'movie', 'tv'].includes(source?.media_type)
             ? source.media_type : 'auto';
         syncScrapePosition();
@@ -1143,17 +1265,14 @@
         setInspectionControlsBusy(true, trigger);
         $('lmScrapeStatus').textContent = '正在检查';
         try {
-            const result = await api('/api/local-media/inspect', {
-                method: 'POST',
-                body: JSON.stringify({source_id: item.source_id, path: item.path}),
-            });
+            const result = await inspectScrapeTarget();
             if (requestSerial !== inspectionRequestSerial) return;
             applyInspection(result);
             if (activeNsfwSource()) {
                 await preview();
             } else if (automatic) {
                 const planned = await preview();
-                if (!planned) await search();
+                if (!planned && !inPlace && requestSerial === inspectionRequestSerial) await search();
             } else {
                 await search();
             }
@@ -1176,6 +1295,8 @@
         scrapeModal.close();
         activeMediaItem = null;
         inspection = null;
+        inspectScrapeTarget = null;
+        repreviewSelection = null;
     }
 
     $('lmScrapeModal').addEventListener('click', (event) => {
@@ -1188,8 +1309,9 @@
         const requestSerial = ++inspectionRequestSerial;
         setInspectionControlsBusy(true, button);
         setBusy(button, true, '读取中');
+        const inspectTask = () => api(`/api/local-media/tasks/${taskId}/inspect`, {method: 'POST', body: '{}'});
         try {
-            const result = await api(`/api/local-media/tasks/${taskId}/inspect`, {method: 'POST', body: '{}'});
+            const result = await inspectTask();
             if (requestSerial !== inspectionRequestSerial) return;
             activeMediaItem = {
                 source_id: result.source_id,
@@ -1199,6 +1321,7 @@
                 organize_ready: true,
             };
             resetScrapeWorkspace();
+            inspectScrapeTarget = inspectTask;
             $('lmScrapeTitle').textContent = '人工确认';
             $('lmScrapeItemPath').textContent = `${activeMediaItem.name} · ${activeMediaItem.source_name} / 待确认任务 #${taskId}`;
             $('lmScrapeItemPath').title = `${activeMediaItem.source_name} / 待确认任务 #${taskId}`;
@@ -1488,14 +1611,92 @@
             ${cleanupRows ? `<section class="lm-plan-cleanup"><div class="lm-plan-cleanup-head"><i data-lucide="trash-2"></i><strong>整理后清理</strong><span>${cleanup.length} 项</span></div>${cleanupRows}</section>` : ''}`;
     }
 
-    async function preview(candidate = null) {
+    function renderPendingPlanReview(items) {
+        if (!items.length) return '';
+        return `<section class="lm-task-detail-notice lm-scrape-review-note">
+            <i data-lucide="circle-alert"></i>
+            <div><strong>待人工核对</strong>
+                ${items.map((item) => `<span>${esc([item.source_name, item.reason].filter(Boolean).join(' · '))}</span>`).join('')}
+            </div>
+        </section>`;
+    }
+
+    function needsFreshScrapeInspection(message) {
+        return message === '检查记录不存在或已过期'
+            || message.startsWith('预览已失效')
+            || message === '源文件在检查后发生变化，请重新检查';
+    }
+
+    function renderScrapeRepreview(reason) {
+        setScrapeMobilePane('preview');
+        $('lmScrapeStatus').textContent = '需要重新预览';
+        $('lmPlanSummary').textContent = '请重新检查当前条目';
+        $('lmScrapeTarget').textContent = '已保留媒体与季集设置';
+        $('lmScrapeTarget').removeAttribute('title');
+        $('lmScrapeDetail').innerHTML = `<section class="lm-task-detail-notice lm-scrape-review-note">
+            <i data-lucide="circle-alert"></i>
+            <div><strong>需要重新预览</strong><span>${esc(reason)}</span></div>
+        </section>`;
+        icons($('lmScrapeDetail'));
+    }
+
+    function requireScrapeRepreview(context, reason) {
+        const {tmdbId, mediaType, season, episode, numberingMode} = context;
+        repreviewSelection = {tmdbId, mediaType, season, episode, numberingMode};
+        inspection = null;
+        searchRequestSerial += 1;
+        externalHintsRequestSerial += 1;
+        invalidatePreview();
+        syncScrapeControls();
+        renderScrapeRepreview(reason);
+        $('lmAutoPreviewBtn').focus({preventScroll: true});
+    }
+
+    async function repreview() {
+        if (!repreviewSelection || !inspectScrapeTarget || $('lmAutoPreviewBtn').disabled) return;
+        const selection = repreviewSelection;
+        const requestSerial = ++inspectionRequestSerial;
+        setScrapeMobilePane('preview');
+        setPreviewControlsBusy(true);
+        $('lmScrapeStatus').textContent = '正在重新检查';
+        let result;
+        try {
+            result = await inspectScrapeTarget();
+        } catch (error) {
+            if (requestSerial === inspectionRequestSerial) {
+                renderScrapeRepreview(error.message);
+                setPreviewControlsBusy(false);
+            }
+            return;
+        }
+        if (requestSerial !== inspectionRequestSerial) return;
+        showScrapeInspection(result);
+        positionControls.reset({
+            season: selection.season, episode: selection.episode, numbering_mode: selection.numberingMode,
+        });
+        await preview(null, selection);
+        if (requestSerial === inspectionRequestSerial && repreviewSelection === selection) {
+            repreviewSelection = null;
+            syncScrapeControls();
+        }
+    }
+
+    async function preview(candidate = null, selection = null) {
         if (!inspection) return false;
         setScrapeMobilePane('preview');
-        const mediaType = candidate?.media_type || resolvedScrapeMediaType();
+        const mediaType = selection?.mediaType || candidate?.media_type || resolvedScrapeMediaType();
         positionControls.sync(mediaType);
-        let positionPayload;
         try {
-            positionPayload = positionControls.payload(mediaType, {singleFileRequiresDirty: false});
+            if (!selection) {
+                const position = positionControls.payload(mediaType, {singleFileRequiresDirty: false});
+                selection = {
+                    tmdbId: candidate?.tmdb_id || '',
+                    mediaType,
+                    season: position.season ?? null,
+                    episode: position.episode ?? null,
+                    numberingMode: position.numbering_mode || 'auto',
+                };
+            }
         } catch (error) {
             $('lmScrapeStatus').textContent = '预览参数无效';
             appAlert({type: 'warning', title: '季集参数无效', message: error.message});
@@ -1503,12 +1704,8 @@
         }
         const requestSerial = ++previewRequestSerial;
         const context = Object.freeze({
+            ...selection,
             inspectionId: inspection.inspection_id,
-            tmdbId: candidate?.tmdb_id || '',
-            mediaType,
-            season: positionPayload.season ?? null,
-            episode: positionPayload.episode ?? null,
-            numberingMode: positionPayload.numbering_mode || 'auto',
         });
         lastPreview = null;
         appliedPreviewContext = null;
@@ -1528,9 +1725,15 @@
                 }),
             });
             if (requestSerial !== previewRequestSerial || inspection?.inspection_id !== context.inspectionId) return false;
+            const pendingConfirmations = previewResult.pending_confirmations || [];
+            const reviewNotice = renderPendingPlanReview(pendingConfirmations);
             if (previewResult.status !== 'planned') {
                 $('lmScrapeStatus').textContent = '需要人工确认';
-                $('lmScrapeDetail').innerHTML = `<div class="lm-scrape-placeholder"><i data-lucide="circle-alert"></i><strong>自动识别需要确认</strong><span>${esc(previewResult.reason || (activeNsfwSource() ? '请检查文件名是否包含可识别番号。' : '请选择一个 TMDB 候选。'))}</span></div>`;
+                $('lmPlanSummary').textContent = '待人工核对';
+                $('lmScrapeTarget').textContent = '核对后可重新生成方案';
+                $('lmScrapeTarget').removeAttribute('title');
+                $('lmScrapeModal').querySelector('.lm-scrape-dialog')?.classList.remove('has-plan');
+                $('lmScrapeDetail').innerHTML = reviewNotice || `<div class="lm-scrape-placeholder"><i data-lucide="circle-alert"></i><strong>需要人工核对</strong><span>${esc(previewResult.reason || (activeNsfwSource() ? '请检查文件名是否包含可识别番号。' : '请选择一个 TMDB 候选。'))}</span></div>`;
                 icons($('lmScrapeDetail'));
                 return false;
             }
@@ -1540,12 +1743,18 @@
                 ...context,
                 season: effectivePosition.season ?? context.season,
                 episode: effectivePosition.episode ?? context.episode,
+                numberingMode: previewResult.numbering_mode || context.numberingMode,
             });
             const plans = previewResult.plans || [];
-            const pendingConfirmations = previewResult.pending_confirmations || [];
             const cleanup = previewResult.cleanup || [];
             const replacements = plans.filter((item) => item.action === 'replace').length;
             const skipped = plans.filter((item) => item.action === 'skip').length;
+            const moves = plans.length - replacements - skipped;
+            const actions = [
+                moves && `${moves} 项移动`,
+                replacements && `${replacements} 项覆盖`,
+                skipped && `${skipped} 项保留`,
+            ].filter(Boolean);
             const matched = previewResult.matches?.[0];
             const matchedMediaType = matched?.media_type || context.mediaType;
             const matchedMediaTypeLabel = matchedMediaType === 'tv' ? '剧集' : (matchedMediaType === 'movie' ? '电影' : matchedMediaType);
@@ -1556,9 +1765,13 @@
             const positionLabel = Number.isInteger(matched?.episode)
                 ? ` · S${String(matched.season ?? 1).padStart(2, '0')}E${String(matched.episode).padStart(2, '0')}`
                 : (Number.isInteger(appliedPreviewContext.season) ? ` · 第 ${appliedPreviewContext.season} 季` : '');
-            $('lmPlanSummary').textContent = `${plans.length} 项整理 · ${replacements} 项安全覆盖 · ${cleanup.length} 项清理`;
+            $('lmPlanSummary').textContent = [
+                ...actions,
+                cleanup.length && `${cleanup.length} 项清理`,
+                pendingConfirmations.length && `${pendingConfirmations.length} 组待确认`,
+            ].filter(Boolean).join(' · ') || '没有文件操作';
             const primaryTargetPath = plans[0]?.target_path || '';
-            $('lmScrapeTarget').textContent = primaryTargetPath ? `将整理至：${primaryTargetPath}` : '目标路径已校验';
+            $('lmScrapeTarget').textContent = primaryTargetPath ? `目标路径 ${primaryTargetPath}` : '请核对处理方案';
             $('lmScrapeTarget').title = primaryTargetPath;
             $('lmScrapeStatus').textContent = pendingConfirmations.length ? '仍需人工确认' : '计划已就绪';
             $('lmScrapeModal').querySelector('.lm-scrape-dialog')?.classList.add('has-plan');
@@ -1566,26 +1779,27 @@
                 <div class="lm-scrape-summary">
                     <div><strong>${esc(matched?.title || activeMediaItem?.name || '已识别')}</strong><span>${esc(matchedMediaTypeLabel)} · ${esc(identityLabel)}${positionLabel}</span></div>
                     <div><strong>${plans.length}</strong><span>媒体与伴随文件</span></div>
-                    <div><strong>${replacements}</strong><span>同名目标安全覆盖${skipped ? ` · ${skipped} 项保留` : ''}</span></div>
+                    <div><strong>处理动作</strong><span>${actions.join(' · ') || '待核对'}</span></div>
                 </div>
+                ${reviewNotice}
                 <div class="lm-plan-list">${renderPlanTree(plans, cleanup)}</div>`;
-            $('lmExecuteBtn').disabled = pendingConfirmations.length > 0;
-            if (pendingConfirmations.length) {
-                $('lmPlanSummary').textContent += ` · ${pendingConfirmations.length} 组待确认`;
-                appliedPreviewContext = null;
-            }
+            if (pendingConfirmations.length) appliedPreviewContext = null;
             document.querySelectorAll('[data-candidate]').forEach((button) => button.classList.remove('is-selected'));
-            if (candidate) {
+            if (context.tmdbId) {
                 const candidates = $('lmCandidates')._items || [];
-                const index = candidates.indexOf(candidate);
+                const index = candidates.findIndex((item) => item.tmdb_id === context.tmdbId && item.media_type === context.mediaType);
                 document.querySelector(`[data-candidate="${index}"]`)?.classList.add('is-selected');
             }
             icons($('lmScrapeDetail'));
             return true;
         } catch (error) {
             if (requestSerial === previewRequestSerial && inspection?.inspection_id === context.inspectionId) {
-                $('lmScrapeStatus').textContent = '预览失败';
-                appAlert({type: 'error', title: '预览失败', message: error.message});
+                if (needsFreshScrapeInspection(error.message) || repreviewSelection === selection) {
+                    requireScrapeRepreview(context, error.message);
+                } else {
+                    $('lmScrapeStatus').textContent = '预览失败';
+                    appAlert({type: 'error', title: '预览失败', message: error.message});
+                }
             }
             return false;
         } finally {
@@ -1604,10 +1818,12 @@
             && appliedPreviewContext === confirmedContext && lastPreview === confirmedPreview;
         if (!ownsPreview()) return;
         const mediaName = inspection.selected_name || activeMediaItem?.name || '所选媒体';
-        const replacements = (confirmedPreview.plans || []).filter((item) => item.action === 'replace').length;
+        const plans = confirmedPreview.plans || [];
+        const replacements = plans.filter((item) => item.action === 'replace').length;
+        const kept = plans.filter((item) => item.action === 'skip').length;
         const ok = await appConfirm({
             title: '执行本地媒体整理',
-            message: `将整理 ${confirmedPreview.plans?.length || 0} 个媒体或伴随文件${replacements ? `，其中 ${replacements} 个同名目标会安全覆盖` : ''}，并清理 ${confirmedPreview.cleanup?.length || 0} 个明确垃圾文件。`,
+            message: `将按预览整理 ${plans.length - kept} 个文件${replacements ? `，其中 ${replacements} 个将覆盖现有文件` : ''}${kept ? `，保留 ${kept} 个文件` : ''}，并清理 ${confirmedPreview.cleanup?.length || 0} 个明确垃圾文件。`,
             confirmText: '开始整理',
         });
         if (!ok) return;
@@ -1616,6 +1832,7 @@
         }
         setBusy($('lmExecuteBtn'), true, '整理中');
         let result;
+        let repreviewReason;
         try {
             result = await api('/api/local-media/execute', {
                 method: 'POST',
@@ -1624,17 +1841,24 @@
                     preview_digest: confirmedPreview.preview_digest,
                 }),
             });
-            window.showToast?.(`${mediaName}：${result.status === 'completed'
-                ? `整理完成，已移动 ${result.moved?.length || 0} 项，清理 ${result.deleted_junk?.length || 0} 项。`
-                : `任务已进入待确认：${result.preview?.reason || '请在待确认任务中继续处理。'}`}`,
-                result.status === 'completed' ? 'success' : 'warning', 6500);
+            const reason = result.preview?.reason || result.reason || '请重新检查并核对归档方案。';
+            if (result.repreview_required || result.status === 'requires_manual') repreviewReason = reason;
+            if (!repreviewReason || !ownsPreview()) {
+                window.showToast?.(`${mediaName}：${result.status === 'completed'
+                    ? `整理完成，已移动 ${result.moved?.length || 0} 项，清理 ${result.deleted_junk?.length || 0} 项。`
+                    : `任务已进入待确认：${reason}`}`,
+                    result.status === 'completed' ? 'success' : 'warning', 6500);
+            }
         } catch (error) {
-            window.showToast?.(`${mediaName}：整理失败，${error.message}`, 'error', 6500);
+            if (needsFreshScrapeInspection(error.message)) repreviewReason = error.message;
+            if (!repreviewReason || !ownsPreview()) {
+                window.showToast?.(`${mediaName}：整理失败，${error.message}`, 'error', 6500);
+            }
         } finally {
             if (ownsPreview()) {
-                setBusy($('lmExecuteBtn'), false, '确认并开始整理');
                 if (result?.status === 'completed') closeScrape();
-                else if (result?.repreview_required) invalidatePreview();
+                else if (repreviewReason) requireScrapeRepreview(confirmedContext, repreviewReason);
+                else setBusy($('lmExecuteBtn'), false, '确认并开始整理');
             }
         }
         if (result) await loadAll(false, {includeItems: true}).catch(error =>
@@ -1670,7 +1894,7 @@
         const menu = $('lmItemContextMenu');
         menu.querySelectorAll('[data-item-action="search"], [data-item-action="auto"]').forEach((button) => {
             button.disabled = !item.organize_ready;
-            button.title = item.organize_ready ? '' : '请先在媒体库页面配置归档映射';
+            button.title = item.organize_ready ? '' : '请先在媒体来源中配置归档目标';
         });
         const deleteButton = menu.querySelector('[data-item-action="delete"]');
         if (deleteButton) {
@@ -1764,6 +1988,14 @@
         btn.addEventListener('click', () => switchTab(btn.dataset.tabTarget));
     });
     $('lmSourceForm').addEventListener('submit', saveSource);
+    archiveModes.forEach((radio) => radio.addEventListener('change', updateSourceArchive));
+    $('lmLocalRoot').addEventListener('input', updateSourceArchive);
+    $('lmSourceArchivePath').addEventListener('input', updateSourceArchive);
+    $('lmSourceArchiveCategory').addEventListener('change', updateSourceArchive);
+    $('lmRestoreArchiveBtn').addEventListener('click', () => {
+        restoreSourceArchive();
+        (archiveModes.find((radio) => radio.checked) || archiveModes[0]).focus();
+    });
     $('lmRefreshBtn').addEventListener('click', () => loadAll(true, {includeItems: true}));
     $('lmTaskFilter').addEventListener('change', () => { taskDisplayLimit = 60; renderTasks(true, true); });
     $('lmTaskSearch').addEventListener('input', () => { taskDisplayLimit = 60; renderTasks(true, false); });
@@ -1785,14 +2017,18 @@
     });
     $('lmClearTasksBtn').addEventListener('click', clearSelectedTasks);
     $('lmLoadMoreTasksBtn').addEventListener('click', () => { taskDisplayLimit += 60; renderTasks(true, true); });
-    $('lmPickLocalRootBtn').addEventListener('click', () => openLocalDirectoryPicker($('lmLocalRoot')));
+    $('lmPickLocalRootBtn').addEventListener('click', (event) =>
+        openLocalDirectoryPicker($('lmLocalRoot'), event.currentTarget, '选择来源目录'));
+    $('lmPickArchivePathBtn').addEventListener('click', (event) =>
+        openLocalDirectoryPicker($('lmSourceArchivePath'), event.currentTarget, '选择归档目录'));
     $('lmItemFilter').addEventListener('input', () => renderMediaItems(true, false));
     $('lmItemSourceFilter').addEventListener('change', () => renderMediaItems(true, false));
     $('lmRefreshItemsBtn').addEventListener('click', refreshMediaItems);
     $('lmSearchBtn').addEventListener('click', search);
-    $('lmAutoPreviewBtn').addEventListener('click', () => preview());
+    $('lmAutoPreviewBtn').addEventListener('click', () => repreviewSelection ? repreview() : preview());
     $('lmScrapeExternalBtn')?.addEventListener('click', loadExternalHints);
     $('lmScrapeExternalHints')?.addEventListener('click', (event) => {
+        if (repreviewSelection) return;
         const button = event.target.closest('[data-external-hint]');
         if (!button) return;
         const item = $('lmScrapeExternalHints')._items?.[Number(button.dataset.externalHint)];

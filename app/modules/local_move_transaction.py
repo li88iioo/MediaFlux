@@ -112,12 +112,17 @@ class LocalMoveTransaction:
 
     @staticmethod
     def _within_any(path: Path, roots: Sequence[Path]) -> Path:
+        declared = path.expanduser().absolute()
         errors: list[Exception] = []
         for root in roots:
             try:
-                return assert_within(path, root)
+                resolved = assert_within(declared, root)
             except Exception as exc:
                 errors.append(exc)
+                continue
+            if resolved != declared:
+                raise LocalMoveError(f"移动路径包含符号链接: {path.name}")
+            return declared
         raise LocalMoveError("路径不在允许的来源或目标根目录内") from (
             errors[-1] if errors else None
         )
@@ -746,19 +751,30 @@ class LocalMoveTransaction:
         return errors
 
     def _execute_locked(self, plans: Sequence[MovePlanLike]) -> MoveTransactionResult:
+        sources = {self._within_any(plan.source.path, self.source_roots) for plan in plans}
+        if len(sources) != len(plans):
+            raise LocalMoveError("移动计划包含重复源文件")
         targets: set[Path] = set()
         retired_targets: set[Path] = set()
         for plan in plans:
-            normalized = Path(plan.target).expanduser().resolve(strict=False)
-            if normalized in targets:
-                raise LocalMoveError(f"移动计划包含重复目标: {normalized.name}")
-            targets.add(normalized)
+            target = self._within_any(Path(plan.target), self.target_roots)
+            if target in sources:
+                raise LocalMoveError(f"移动计划目标与本批源文件冲突: {target.name}")
+            if target in targets:
+                raise LocalMoveError(f"移动计划包含重复目标: {target.name}")
+            targets.add(target)
             retire_value = getattr(plan, "retire_target", None)
-            if retire_value is not None:
-                retired = Path(retire_value).expanduser().resolve(strict=False)
+            retired = self._within_any(Path(retire_value), self.target_roots) if retire_value is not None else target
+            if plan.action == "replace" and any(
+                target.is_relative_to(root) or retired.is_relative_to(root) for root in self.source_roots
+            ):
+                raise LocalMoveError(f"原地整理禁止替换已有文件: {retired.name}")
+            if retired != target:
                 if retired in retired_targets:
                     raise LocalMoveError(f"移动计划重复替换同一旧版本: {retired.name}")
                 retired_targets.add(retired)
+        if targets & retired_targets:
+            raise LocalMoveError("移动计划的目标与待替换旧版本冲突")
         self._moved = []
         self._moved_steps = {}
         self._replaced_backups = {}

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from app.repositories import local_media as local_media_repo
 from app.modules.local_media_cleanup import delete_cleanup_items
+from app.modules.local_media_models import qb_torrent_identity
 from app.modules.local_media_service import (
     LocalMediaPostMoveError,
     LocalMediaService,
@@ -53,10 +54,11 @@ class LocalMediaSourceCleanupTests(IsolatedDatabaseTestCase):
             clean_empty=True, media_probe_enabled=False, emby_refresh=False,
         )
 
-    def _create_task(self, *, selected_path=None, qb_hash=""):
+    def _create_task(self, *, selected_path=None, qb_client: FakeQB | None = None):
         task_id, _created = local_media_repo.admit_local_media_task(
-            self.source_id, qb_hash, str(selected_path or self.selected), owner="admin",
-            trigger="qb_completed" if qb_hash else "scan",
+            self.source_id, qb_client.torrent.hash if qb_client else "", str(selected_path or self.selected),
+            owner="admin", trigger="qb_completed" if qb_client else "scan",
+            qb_identity=qb_torrent_identity(qb_client.torrent, qb_client.url) if qb_client else "",
         )
         local_media_repo.update_local_media_task(
             task_id, owner="admin",
@@ -177,8 +179,8 @@ class LocalMediaSourceCleanupTests(IsolatedDatabaseTestCase):
         self.assertTrue(skipped.parent.is_dir())
 
     def test_qb_release_failure_does_not_clean_empty_moved_source_directories(self):
-        qb = FakeQB(delete_error=OSError("qB delete failed"))
-        task_id = self._create_task(qb_hash="hash-1")
+        qb = FakeQB(delete_error=OSError("qB delete failed"), content_path=self.selected)
+        task_id = self._create_task(qb_client=qb)
 
         with patch("app.modules.local_media_service.delete_cleanup_items", wraps=delete_cleanup_items) as cleanup:
             result = self.service.execute_task("admin", task_id, qb_client=qb)
@@ -193,8 +195,8 @@ class LocalMediaSourceCleanupTests(IsolatedDatabaseTestCase):
         self.assertEqual(Path(result["moved"][0]).read_bytes(), b"episode-one")
 
     def test_qb_source_directories_are_cleaned_only_after_task_release(self):
-        qb = FakeQB()
-        task_id = self._create_task(qb_hash="hash-1")
+        qb = FakeQB(content_path=self.selected)
+        task_id = self._create_task(qb_client=qb)
 
         def cleanup_after_release(*args, **kwargs):
             self.assertEqual(qb.calls, [("pause", "hash-1"), ("delete", "hash-1", False)])
@@ -213,8 +215,8 @@ class LocalMediaSourceCleanupTests(IsolatedDatabaseTestCase):
         self.assertTrue(self.source.is_dir())
 
     def test_rolled_back_move_never_cleans_sources_or_deletes_qb_task(self):
-        qb = FakeQB()
-        task_id = self._create_task(qb_hash="hash-1")
+        qb = FakeQB(content_path=self.selected)
+        task_id = self._create_task(qb_client=qb)
         original_move = LocalMoveTransaction._move_one
 
         def move_then_fail(transaction, plan, index):
@@ -239,8 +241,8 @@ class LocalMediaSourceCleanupTests(IsolatedDatabaseTestCase):
         self.assertEqual(get_local_media_task_result.status, "failed")
 
     def test_incomplete_rollback_keeps_empty_sources_and_qb_paused(self):
-        qb = FakeQB()
-        task_id = self._create_task(qb_hash="hash-1")
+        qb = FakeQB(content_path=self.selected)
+        task_id = self._create_task(qb_client=qb)
         original_move = LocalMoveTransaction._move_one
 
         def move_then_fail(transaction, plan, index):
