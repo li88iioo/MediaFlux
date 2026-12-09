@@ -1,11 +1,14 @@
 """同一签名 STRM 的云端画质合同：真实路由、客户端与隔离 Provider。"""
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import time
 from typing import Any, cast
 import unittest
@@ -114,6 +117,10 @@ class _Provider:
 
 class PlayGyQualityTests(unittest.TestCase):
     def setUp(self):
+        # 此处只挂载播放路由，不借用其它应用 lifespan 启停的进程池。
+        runtime = media_proxy._SignedMediaProbeExecutorRuntime()
+        self.enterContext(patch.object(media_proxy, "_signed_media_probe_runtime", runtime))
+        self.addCleanup(runtime.shutdown)
         self.provider = _Provider()
         self.client = object.__new__(GuangYaClient)
         self.client._raw = self.provider
@@ -143,17 +150,22 @@ class PlayGyQualityTests(unittest.TestCase):
 
     @contextmanager
     def _proxy_http(
-        self, source_url=None, *, binding=None, enabled=1, forwarded_https=False
+        self, source_url=None, *, binding=None, enabled=1, forwarded_https=False, cdn=None,
+        upstream_session="", playback_info=None,
     ):
         upstream_requests = []
-        payload = {"MediaSources": [
+        payload: dict[str, Any] = {"MediaSources": [
             {"Id": "cloud", "Protocol": "Http", "Path": source_url or build_play_url(
                 _PRIVATE_BASE, _FILE_ID, _ETAG, _SIZE, _FILENAME,
             )},
             {"Id": "local", "Protocol": "File", "Path": "/media/local.mp4"},
         ]}
+        if upstream_session:
+            payload["PlaySessionId"] = upstream_session
 
-        def upstream(request):
+        async def upstream(request):
+            if cdn is not None and request.url.host == "storage.invalid":
+                return cdn(request)
             upstream_requests.append(request)
             # 只允许读取 PlaybackInfo；访问旧内网入口或 JF 转码都会失败。
             self.assertEqual((request.method, request.url.host, request.url.port),
@@ -161,7 +173,12 @@ class PlayGyQualityTests(unittest.TestCase):
             self.assertIn(request.url.path, (
                 "/Items/quality-item/PlaybackInfo", "/emby/Items/quality-item/PlaybackInfo",
             ))
-            return httpx.Response(200, json=deepcopy(payload))
+            current = deepcopy(payload)
+            if callable(source_url):
+                current["MediaSources"][0]["Path"] = source_url()
+            if playback_info is not None:
+                return await playback_info(current)
+            return httpx.Response(200, json=current)
 
         async_client = httpx.AsyncClient
         with ExitStack() as stack:
@@ -172,6 +189,12 @@ class PlayGyQualityTests(unittest.TestCase):
                 side_effect=lambda _instance, _item, sources, **_: binding if "cloud" in sources else None))
             stack.enter_context(patch.object(media_proxy.httpx, "AsyncClient", side_effect=lambda **kwargs:
                 async_client(transport=httpx.MockTransport(upstream), **kwargs)))
+            if cdn is not None:
+                stack.enter_context(patch.object(
+                    media_proxy, "_pin_signed_media_target", side_effect=lambda url: media_proxy._PinnedUpstreamTarget(
+                        url, url, "storage.invalid", "storage.invalid", ("storage.invalid",),
+                    ),
+                ))
             stack.enter_context(patch.object(media_proxy, "GuangYaClient", return_value=self.client))
             stack.enter_context(patch.object(media_proxy, "close_guangya_client"))
             authorized = stack.enter_context(patch.object(media_proxy, "_client_is_authorized",
@@ -376,6 +399,255 @@ class PlayGyQualityTests(unittest.TestCase):
             self.assertEqual(len(upstream), 1)
         self.assertEqual(self._calls(), [_ORIGINAL_URL])
 
+    def test_proxy_original_playback_rekeys_all_routes_on_strm_replacement(self):
+        pointer = self.strm_url
+        original = self.provider.original_url
+        replacement = "https://storage.invalid/replacement.mp4?signature=offline"
+        renewed = "https://storage.invalid/renewed.mp4?signature=offline"
+        new_size = _SIZE + 42
+        reject_replacement = False
+        cdn_paths = []
+
+        def cdn(request):
+            path = request.url.path
+            cdn_paths.append(path)
+            if path == "/replacement.mp4" and reject_replacement:
+                return httpx.Response(403)
+            size, content = (_SIZE, b"a") if path == "/original.mp4" else (new_size, b"b")
+            self.assertEqual(request.method, "GET")
+            end = int(request.headers["Range"].removeprefix("bytes=0-"))
+            return httpx.Response(206, headers={
+                "Content-Range": f"bytes 0-{end}/{size}", "Content-Length": str(end + 1),
+                "Content-Type": "video/mp4", "Accept-Ranges": "bytes",
+            }, stream=httpx.ByteStream(content * (end + 1)))
+
+        def playback_sources(http):
+            result = http.post("/Items/quality-item/PlaybackInfo", params={"api_key": token}, json={})
+            self.assertEqual(result.status_code, 200, result.text)
+            cloud, local = result.json()["MediaSources"]
+            self.assertEqual(local["Path"], "/media/local.mp4")
+            direct = cloud["MediaFluxPlayback"]["source_url"]
+            self.assertEqual(urlsplit(direct).path, urlsplit(pointer).path)
+            self.assertEqual(urlsplit(direct).query, urlsplit(pointer).query)
+            return self._url(base=direct, api_key=token), cloud["DirectStreamUrl"]
+
+        token = "quality-client-token"
+        with self._proxy_http(lambda: pointer, cdn=cdn) as (http, _, authorized):
+            authorized.return_value = True
+            old_direct, old_stream = playback_sources(http)
+            for url in (old_stream, old_direct):
+                response = http.get(url, headers={"X-Emby-Token": token})
+                self.assertEqual((response.status_code, response.headers.get("location")), (302, original))
+            self.assertEqual(self._calls(), [_ORIGINAL_URL])
+
+            pointer = build_play_url("http://testserver", _FILE_ID, "new/版本", new_size, _FILENAME)
+            self.assertIn("enc=b64", pointer)
+            self.provider.original_response["data"]["signedURL"] = replacement
+            new_direct, new_stream = playback_sources(http)
+            stale = http.get(old_stream, headers={"X-Emby-Token": token, "Range": "bytes=0-4"})
+            self.assertEqual(stale.status_code, 409, stale.text)
+            for url in (new_stream, new_direct):
+                with self.subTest(url=urlsplit(url).path):
+                    response = http.get(url, headers={"X-Emby-Token": token})
+                    self.assertEqual((response.status_code, response.headers.get("location")), (302, replacement))
+            self.assertEqual(self._calls(), [_ORIGINAL_URL, _ORIGINAL_URL])
+
+            http_stream = urlunsplit(("http", urlsplit(_PUBLIC_BASE).netloc, *urlsplit(new_stream)[2:]))
+            ranged = http.get(http_stream, headers={
+                "X-Emby-Token": token, "User-Agent": "Media3 fixture", "Range": "bytes=0-4",
+            })
+            self.assertEqual((ranged.status_code, ranged.content, ranged.headers["content-range"]),
+                             (206, b"bbbbb", f"bytes 0-4/{new_size}"))
+            self.assertEqual(self._calls(), [_ORIGINAL_URL, _ORIGINAL_URL])
+            self.assertEqual(self.http.get(pointer).headers["location"], replacement)
+            self.assertEqual(self.http.head(pointer).headers["content-length"], str(new_size))
+
+            reject_replacement = True
+            self.provider.original_response["data"]["signedURL"] = renewed
+            head = http.head(new_direct, headers={"X-Emby-Token": token})
+            self.assertEqual((head.status_code, head.headers["content-length"]), (200, str(new_size)))
+            self.assertEqual(cdn_paths, ["/replacement.mp4", "/replacement.mp4", "/renewed.mp4"])
+            self.assertEqual(http.get(new_stream, headers={"X-Emby-Token": token}).headers["location"], renewed)
+            self.assertEqual(self._calls(), [_ORIGINAL_URL] * 4)
+
+    def test_negotiated_stream_never_switches_to_another_cloud_file(self):
+        pointer = self.strm_url
+        replacement_file = "quality-replacement"
+        replacement_path = "https://storage.invalid/replacement.mp4?signature=offline"
+        requests = []
+
+        def cdn(request):
+            requests.append((request.url.path, request.headers["Range"]))
+            content = b"aaaaa" if request.url.path == "/original.mp4" else b"bbbbb"
+            bounds = request.headers["Range"].removeprefix("bytes=")
+            return httpx.Response(206, headers={
+                "Content-Range": f"bytes {bounds}/{_SIZE}", "Content-Length": "5",
+                "Content-Type": "video/mp4", "Accept-Ranges": "bytes",
+            }, stream=httpx.ByteStream(content))
+
+        token = "quality-client-token"
+        auth = {"X-Emby-Token": token, "User-Agent": "Media3 fixture"}
+        upstream_session = "reused-upstream-session"
+        upstream_url = "http://mf.example:8443/Videos/quality-item/stream?" + urlencode({
+            "MediaSourceId": "cloud", "PlaySessionId": upstream_session,
+        })
+        with self._proxy_http(lambda: pointer, cdn=cdn, upstream_session=upstream_session) as (http, _, authorized):
+            authorized.return_value = True
+
+            def stream_url():
+                response = http.post("/Items/quality-item/PlaybackInfo", params={"api_key": token}, json={})
+                self.assertEqual(response.status_code, 200, response.text)
+                url = urlsplit(response.json()["MediaSources"][0]["DirectStreamUrl"])
+                return urlunsplit(("http", urlsplit(_PUBLIC_BASE).netloc, *url[2:]))
+
+            first_url = stream_url()
+            first = http.get(first_url, headers={**auth, "Range": "bytes=0-4"})
+            self.assertEqual((first.status_code, first.content), (206, b"aaaaa"))
+            alias = http.get(upstream_url, headers={**auth, "Range": "bytes=8-12"})
+            self.assertEqual((alias.status_code, alias.content), (206, b"aaaaa"))
+            pointer = build_play_url("http://testserver", replacement_file, _ETAG, _SIZE, _FILENAME)
+            self.provider.original_response["data"]["signedURL"] = replacement_path
+            second_url = stream_url()
+            self.assertNotEqual(first_url, second_url)
+            old = http.get(first_url, headers={**auth, "Range": "bytes=32-36"})
+            self.assertEqual(old.status_code, 409, old.content)
+            self.assertEqual(old.json().get("error"), "播放源已变化，请重新协商")
+            head = http.head(first_url, headers=auth)
+            self.assertEqual(head.status_code, 409)
+            self.assertEqual(http.get(upstream_url, headers={**auth, "Range": "bytes=32-36"}).status_code, 409)
+            new = http.get(second_url, headers={**auth, "Range": "bytes=32-36"})
+            self.assertEqual((new.status_code, new.content), (206, b"bbbbb"))
+            self.assertEqual(requests, [
+                ("/original.mp4", "bytes=0-4"), ("/original.mp4", "bytes=8-12"),
+                ("/replacement.mp4", "bytes=32-36"),
+            ])
+            self.assertEqual(self._calls(), [_ORIGINAL_URL, _ORIGINAL_URL])
+
+    def test_late_playback_info_keeps_the_already_negotiated_new_source(self):
+        pointer = self.strm_url
+        old_location = self.provider.original_url
+        new_location = "https://storage.invalid/new-source.mp4?signature=offline"
+        entered, release = Event(), Event()
+        calls = 0
+
+        async def playback_info(payload):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                entered.set()
+                self.assertTrue(await asyncio.to_thread(release.wait, 8))
+            return httpx.Response(200, json=payload)
+
+        auth = {"X-Emby-Token": "quality-client-token"}
+        with self._proxy_http(lambda: pointer, playback_info=playback_info) as (http, _, authorized):
+            authorized.return_value = True
+
+            def negotiate():
+                return http.post("/Items/quality-item/PlaybackInfo", headers=auth, json={})
+
+            original = negotiate().json()["MediaSources"][0]["DirectStreamUrl"]
+            self.assertEqual(http.get(original, headers=auth).headers.get("location"), old_location)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(negotiate)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    pointer = build_play_url("http://testserver", "next-quality-file", _ETAG, _SIZE, _FILENAME)
+                    self.provider.original_response["data"]["signedURL"] = new_location
+                    latest = negotiate().json()["MediaSources"][0]["DirectStreamUrl"]
+                    self.assertEqual(http.get(latest, headers=auth).headers.get("location"), new_location)
+                    self.assertEqual(http.get(original, headers=auth).status_code, 409)
+                finally:
+                    release.set()
+                late = pending.result(timeout=5)
+
+            self.assertEqual(http.get(latest, headers=auth).headers.get("location"), new_location)
+            self.assertEqual(http.get(original, headers=auth).status_code, 409)
+            self.assertEqual(late.status_code, 409, late.text)
+            self.assertEqual(self._calls(), [_ORIGINAL_URL, _ORIGINAL_URL])
+
+    def test_known_replacement_rejects_another_viewers_old_version_before_renewal(self):
+        binding = {"id": 1, "source_type": "guangya", "guangya_file_id": _FILE_ID, "media_source_id": "cloud"}
+        for source_binding in (None, binding):
+            with self.subTest(source_binding=bool(source_binding)):
+                pointer = self.strm_url
+                self.provider.calls.clear()
+                self.provider.original_response["data"]["signedURL"] = self.provider.original_url
+                cdn_requests = []
+                expired = False
+
+                def cdn(request):
+                    path = request.url.path
+                    bounds = request.headers["Range"].removeprefix("bytes=")
+                    cdn_requests.append((path, bounds))
+                    if expired and path == "/original.mp4":
+                        return httpx.Response(403)
+                    content = b"aaaaa" if path == "/original.mp4" else b"bbbbb"
+                    return httpx.Response(206, headers={
+                        "Content-Range": f"bytes {bounds}/{_SIZE}", "Content-Length": "5",
+                        "Content-Type": "video/mp4", "Accept-Ranges": "bytes",
+                    }, stream=httpx.ByteStream(content))
+
+                def negotiate(http, token):
+                    reply = http.post("/Items/quality-item/PlaybackInfo", headers={"X-Emby-Token": token}, json={})
+                    self.assertEqual(reply.status_code, 200, reply.text)
+                    url = urlsplit(reply.json()["MediaSources"][0]["DirectStreamUrl"])
+                    return urlunsplit(("http", urlsplit(_PUBLIC_BASE).netloc, *url[2:]))
+
+                def seek(http, url, token, start):
+                    return http.get(url, headers={"X-Emby-Token": token, "User-Agent": "Media3 fixture",
+                                                 "Range": f"bytes={start}-{start + 4}"})
+
+                with self._proxy_http(lambda: pointer, binding=source_binding, cdn=cdn) as (http, _, authorized):
+                    authorized.return_value = True
+                    old = negotiate(http, "viewer-one")
+                    self.assertEqual(seek(http, old, "viewer-one", 0).content, b"aaaaa")
+                    pointer = build_play_url("http://testserver", _FILE_ID, "next-version-etag", _SIZE, _FILENAME)
+                    self.provider.original_response["data"]["signedURL"] = "https://storage.invalid/replacement.mp4?signature=offline"
+                    new = negotiate(http, "viewer-two")
+                    self.assertEqual(seek(http, new, "viewer-two", 8).content, b"bbbbb")
+                    expired = True
+                    stale = seek(http, old, "viewer-one", 16)
+                    self.assertEqual(stale.status_code, 409, stale.content)
+                    self.assertEqual(stale.json()["error"], "播放源已变化，请重新协商")
+                    self.assertEqual(cdn_requests, [("/original.mp4", "0-4"), ("/replacement.mp4", "8-12")])
+                    self.assertEqual(self._calls(), [_ORIGINAL_URL, _ORIGINAL_URL])
+
+    def test_proxy_new_verified_version_also_refreshes_legacy_manual_binding(self):
+        legacy_pointer = self.strm_url.split("?")[0]
+        pointer = legacy_pointer
+        legacy_path = "/playgy/" + pointer.split("/playgy/", 1)[1]
+        token = "quality-client-token"
+        binding = {"id": 1, "source_type": "guangya", "guangya_file_id": _FILE_ID, "media_source_id": "cloud"}
+        original = self.provider.original_url
+        replacement = "https://storage.invalid/changed.mp4?signature=offline"
+        with self._proxy_http(lambda: pointer, binding=binding) as (http, _, authorized):
+            authorized.return_value = True
+            def stream():
+                response = http.post("/Items/quality-item/PlaybackInfo", params={"api_key": token}, json={})
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()["MediaSources"][0]["DirectStreamUrl"]
+
+            auth = {"X-Emby-Token": token}
+            self.assertEqual(http.get(stream(), headers=auth).headers["location"], original)
+            self.assertEqual(http.get(legacy_path, headers=auth).headers["location"], original)
+            self.assertEqual(self._calls(), [_ORIGINAL_URL])
+
+            signed_pointer = build_play_url("http://testserver", _FILE_ID, "next", _SIZE + 1, _FILENAME)
+            pointer = signed_pointer.split("&sig=")[0] + "&sig=" + "0" * 64
+            self.provider.original_response["data"]["signedURL"] = replacement
+            self.assertEqual(http.get(stream(), headers=auth).headers["location"], original)
+            self.assertEqual(self._calls(), [_ORIGINAL_URL])
+
+            pointer = signed_pointer
+            self.assertEqual(http.get(stream(), headers=auth).headers["location"], replacement)
+            self.assertEqual(http.get(legacy_path, headers=auth).headers["location"], replacement)
+            self.assertEqual(self._calls(), [_ORIGINAL_URL] * 2)
+
+            pointer = legacy_pointer
+            self.assertEqual(http.get(stream(), headers=auth).headers["location"], replacement)
+            self.assertEqual(http.get(legacy_path, headers=auth).headers["location"], replacement)
+            self.assertEqual(self._calls(), [_ORIGINAL_URL] * 3)
+
     def test_proxy_quality_entry_is_only_for_the_bound_file_and_signed_http_source(self):
         cases = [
             (self.strm_url, "another-file"),
@@ -565,6 +837,26 @@ class PlayGyQualityTests(unittest.TestCase):
         self.assertEqual(head.content, b"")
         self.assertEqual(self._calls(), [_DETAIL, _VOD_URL, _ORIGINAL_URL])
         self.assertTrue(all(call["json"]["fileId"] == file_id for call in self.provider.calls))
+
+    def test_original_redirect_cache_uses_the_signed_etag_and_size(self):
+        for etag, size, variant in (
+            (_ETAG, _SIZE, "first"),
+            ("etag/replacement", _SIZE, "new-etag"),
+            ("etag/replacement", _SIZE + 1, "new-size"),
+        ):
+            with self.subTest(etag=etag, size=size):
+                url = f"https://storage.invalid/{variant}.mp4?signature=local-fixture"
+                self.provider.original_response["data"]["signedURL"] = url
+                pointer = build_play_url("http://testserver", _FILE_ID, etag, size, _FILENAME)
+
+                head = self.http.head(pointer)
+                self.assertEqual(head.status_code, 200, head.text)
+                self.assertEqual(head.headers["content-length"], str(size))
+                for _repeat in range(2):
+                    redirect = self.http.get(pointer)
+                    self.assertEqual(redirect.status_code, 302, redirect.text)
+                    self.assertEqual(redirect.headers["location"], url)
+        self.assertEqual(self._calls(), [_ORIGINAL_URL] * 3)
 
     def test_provider_failures_are_502_without_diagnostics_credentials_or_empty_success(self):
         valid = deepcopy(self.provider.detail)

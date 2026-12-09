@@ -1004,8 +1004,8 @@ class MediaProxyManagerRecoveryTests(unittest.IsolatedAsyncioTestCase):
             def build_request(self, *_args, **_kwargs):
                 return object()
 
-            async def send(self, _request):
-                return SimpleNamespace(status_code=200)
+            async def send(self, _request, *, stream=False):
+                return httpx.Response(200, json={"Id": "fixture-user"})
 
         async def ticker() -> None:
             await asyncio.sleep(0.005)

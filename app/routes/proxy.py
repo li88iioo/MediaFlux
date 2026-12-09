@@ -39,16 +39,13 @@ def play_gy(
     v: str = "", sig: str = "", enc: str = "",
     view: str = "", quality: str = "",
 ):
-    from app.modules.playgy_signing import decode_playgy_path_token, verify_playgy
+    from app.modules.playgy_signing import decode_playgy_path_value, verify_playgy
 
-    if enc:
-        if enc != "b64":
-            return JSONResponse({"error": "播放地址编码无效"}, status_code=400)
-        try:
-            file_id = decode_playgy_path_token(file_id)
-            etag = decode_playgy_path_token(etag)
-        except ValueError:
-            return JSONResponse({"error": "播放地址编码无效"}, status_code=400)
+    try:
+        file_id = decode_playgy_path_value(file_id, enc)
+        etag = decode_playgy_path_value(etag, enc)
+    except ValueError:
+        return JSONResponse({"error": "播放地址编码无效"}, status_code=400)
 
     if not sig:
         return JSONResponse({"error": "播放地址缺少有效签名"}, status_code=403)
@@ -73,6 +70,7 @@ def play_gy(
             partial(
                 resolve_guangya_playback, file_id, deadline=deadline,
                 cache=None if view else _playgy_signed_urls,
+                file_version=(etag, size),
                 quality=quality if view == "resolve" else None,
                 user_agent=request.headers.get("user-agent", "") if request is not None else "",
             ),

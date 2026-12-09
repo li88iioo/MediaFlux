@@ -71,11 +71,15 @@ class _FakeUpstreamResponse:
         yield self._body
 
 
-class _FakeDecodingErrorResponse(_FakeUpstreamResponse):
+class _BrokenPlaybackResponse(_FakeUpstreamResponse):
+    def __init__(self, error):
+        super().__init__(content_type="application/json", headers={"Access-Control-Allow-Origin": "https://player.example"})
+        self.error = error
+
     async def aiter_bytes(self):
         if TYPE_CHECKING:  # pragma: no cover - 让本函数保持 async iterator 形态
             yield b""
-        raise httpx.DecodingError("invalid compressed body")
+        raise self.error
 
 
 class _FakeAsyncClient:
@@ -138,9 +142,9 @@ class _FakeAuthAsyncClient:
             extensions=kwargs.get("extensions"),
         )
 
-    async def send(self, request: httpx.Request):
+    async def send(self, request: httpx.Request, *, stream=False):
         self.__class__.requests.append(request)
-        return SimpleNamespace(status_code=200)
+        return httpx.Response(200, json={"Id": "fixture-user"})
 
 
 class _FakeGuangYaClient:
@@ -2286,6 +2290,7 @@ class HybridMediaProxyTests(unittest.TestCase):
 
         self.assertTrue(allowed)
         upstream_request = _FakeAuthAsyncClient.requests[0]
+        self.assertEqual(upstream_request.url.path, "/Users/Me")
         self.assertEqual(
             upstream_request.headers["Authorization"],
             'MediaBrowser Token="jellyfin-user-token"',
@@ -2308,6 +2313,48 @@ class HybridMediaProxyTests(unittest.TestCase):
         self.assertEqual(upstream_request.headers["X-Emby-Authorization"], authorization)
         self.assertEqual(upstream_request.headers["X-Emby-Token"], "emby-auth-token")
         self.assertEqual(upstream_request.headers["Host"], "127.0.0.1:8096")
+
+    def test_emby_stream_uses_client_session_auth_and_distinguishes_upstream_failures(self):
+        instance = {**self._instance(), "server_type": "emby",
+                    "upstream_url": "http://127.0.0.1:8096/emby", "api_key": "server-key"}
+        app = media_proxy.create_proxy_app(instance)
+        self._grant_file("viewer", "episode", "source", "episode-file", app=app)
+        with (
+            patch.object(proxy_repo, "get_media_proxy_instance", return_value=instance),
+            patch.object(media_proxy.httpx, "AsyncClient", _FakeAsyncClient),
+            patch.object(media_proxy, "GuangYaClient", _FakeGuangYaClient),
+            TestClient(app) as client,
+        ):
+            for upstream_status, content_type, expected in (
+                (200, "application/json; charset=utf-8", 302),
+                (401, "text/plain", 401), (403, "text/plain", 403),
+                (500, "text/plain", 502), (302, "text/html", 502), (200, "text/html", 502),
+            ):
+                with self.subTest(upstream=upstream_status, content_type=content_type):
+                    _FakeGuangYaClient.calls.clear()
+                    upstream = _FakeUpstreamResponse(status_code=upstream_status, content_type=content_type)
+                    _FakeAsyncClient.responses = [upstream]
+                    response = client.get("/playgy/episode-file/e/1/show.mkv", follow_redirects=False,
+                                          headers={"X-Emby-Token": "viewer", "Range": "bytes=0-99",
+                                                   "If-None-Match": "movie-etag", "Accept": "video/*"})
+                    self.assertEqual(response.status_code, expected)
+                    probe = _FakeAsyncClient.requests[-1]
+                    self.assertEqual(str(probe.url), "http://127.0.0.1:8096/emby/Sessions")
+                    self.assertEqual(probe.headers["X-Emby-Token"], "viewer")
+                    self.assertEqual(probe.headers["Accept"], "application/json")
+                    self.assertNotIn("Range", probe.headers)
+                    self.assertNotIn("If-None-Match", probe.headers)
+                    self.assertTrue(upstream.closed)
+                    if expected == 302:
+                        self.assertEqual(response.headers["location"], "https://signed.invalid/episode-file")
+                    else:
+                        self.assertNotIn("location", response.headers)
+                        self.assertEqual(_FakeGuangYaClient.calls, [])
+            for error, expected in ((httpx.ConnectError("offline"), 502), (httpx.ReadTimeout("timeout"), 504)):
+                with patch.object(_FakeAsyncClient, "send", side_effect=error):
+                    response = client.get("/playgy/episode-file/e/1/show.mkv", headers={"X-Emby-Token": "viewer"})
+                    self.assertEqual(response.status_code, expected)
+                    self.assertEqual(_FakeGuangYaClient.calls, [])
 
     def test_validate_upstream_rejects_metadata_and_unsafe_ip_classes_but_allows_lan(self):
         allowed = [
@@ -3471,38 +3518,241 @@ class HybridMediaProxyTests(unittest.TestCase):
         )
         self.assertTrue(upstream.closed)
 
-    def test_playback_info_decoding_error_fails_closed(self):
-        upstream = _FakeDecodingErrorResponse(
-            body=b"broken-compressed-json",
-            content_type="application/json",
-            headers={"content-encoding": "br"},
+    def test_playback_info_upstream_read_failure_is_reported_and_closed(self):
+        stack, client = self._client()
+        origin = "https://player.example"
+        cases = (
+            (httpx.DecodingError("invalid compressed body"), 502, "上游播放信息无效"),
+            (httpx.RemoteProtocolError("body truncated"), 502, "上游播放信息传输中断"),
+            (httpx.ReadTimeout("read timed out"), 504, "读取上游播放信息超时"),
         )
-        _FakeAsyncClient.responses = [upstream]
-        app = media_proxy.create_proxy_app(self._instance())
-        with (
-            patch(
-                "app.repositories.media_proxy.get_media_proxy_instance",
-                return_value=self._instance(),
-            ),
-            patch(
-                "app.repositories.media_proxy.get_media_proxy_binding",
-                return_value=None,
-            ),
-            patch("app.modules.media_proxy.httpx.AsyncClient", _FakeAsyncClient),
-            TestClient(app, raise_server_exceptions=False) as client,
-        ):
-            response = client.get(
-                "/Items/decoding-error-item/PlaybackInfo",
-                headers={"Accept-Encoding": "br, gzip, deflate"},
-            )
+        with stack, patch("app.modules.media_proxy.httpx.AsyncClient", _FakeAsyncClient), client:
+            for error, status, message in cases:
+                with self.subTest(error=type(error).__name__):
+                    upstream = _BrokenPlaybackResponse(error)
+                    _FakeAsyncClient.responses = [upstream]
+                    response = client.get("/Items/movie/PlaybackInfo", headers={"Origin": origin})
+                    self.assertEqual(response.status_code, status)
+                    self.assertEqual(response.json(), {"error": message})
+                    self.assertEqual(response.headers["Access-Control-Allow-Origin"], origin)
+                    self.assertEqual(_FakeAsyncClient.requests[-1].headers["Accept-Encoding"], "identity")
+                    self.assertTrue(upstream.closed)
 
-        self.assertEqual(response.status_code, 502)
-        self.assertEqual(response.json(), {"error": "上游播放信息无效"})
-        self.assertEqual(
-            _FakeAsyncClient.requests[0].headers["Accept-Encoding"],
-            "identity",
-        )
-        self.assertTrue(upstream.closed)
+    def test_playback_info_preserves_upstream_cors_on_preflight_and_rewrite(self):
+        stack, client = self._client()
+        origin = "https://player.example"
+        policy = {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true",
+                  "Access-Control-Expose-Headers": "Example", "Vary": "Origin, Accept-Encoding"}
+        payload = json.dumps({"MediaSources": [{"Id": "s", "Path": "/playgy/file/e/1/file.mkv", "Protocol": "Http"}]}).encode()
+        path = "/Items/movie/PlaybackInfo"
+        with (
+            stack, patch("app.repositories.media_proxy.get_media_proxy_binding", return_value=None),
+            patch("app.modules.media_proxy.httpx.AsyncClient", _FakeAsyncClient), client,
+        ):
+            for method, status in (("HEAD", 200), ("OPTIONS", 204), ("POST", 204)):
+                with self.subTest(method=method):
+                    upstream = _FakeUpstreamResponse(status_code=status, body=b"", headers=policy)
+                    _FakeAsyncClient.responses = [upstream]
+                    response = client.request(method, path, headers={"Origin": origin})
+                    self.assertEqual((response.status_code, response.content), (status, b""))
+                    self.assertEqual(response.headers["Access-Control-Allow-Origin"], origin)
+                    self.assertTrue(upstream.closed)
+            for allowed in (True, False):
+                with self.subTest(allowed=allowed):
+                    _FakeAsyncClient.responses = [_FakeUpstreamResponse(body=payload, content_type="application/json",
+                        headers={"ETag": "original", **(policy if allowed else {})})]
+                    response = client.get(path, headers={"Origin": origin, "X-Emby-Token": "viewer"})
+                    self.assertIn("_mfps=", response.json()["MediaSources"][0]["DirectStreamUrl"])
+                    for header, value in policy.items():
+                        self.assertEqual(response.headers.get(header), value if allowed else None)
+                    self.assertNotIn("ETag", response.headers)
+
+    def test_signed_range_uses_upstream_preflight_and_capability_origin(self):
+        stack, client = self._client()
+        origin = "https://player.example"
+        other_origin = "https://another-player.example"
+        authorization = 'MediaBrowser Client="Jellyfin Web", Device="Chrome", Token="viewer"'
+        payload = json.dumps({
+            "PlaySessionId": "shared-upstream-session",
+            "MediaSources": [{"Id": "s", "Path": "/playgy/file/e/1/file.mp4",
+                              "Protocol": "File", "Container": "mp4", "SupportsDirectPlay": True}],
+        }).encode()
+        _FakeGuangYaClient.results = {"file": ["https://signed.invalid/media"]}
+
+        def negotiate(player: str, *, allowed_origin: str | None = None) -> str:
+            _FakeAsyncClient.responses = [_FakeUpstreamResponse(body=payload, content_type="application/json", headers={
+                "Access-Control-Allow-Origin": allowed_origin or player,
+                "Access-Control-Allow-Credentials": "true",
+                "Access-Control-Expose-Headers": "Content-Range, X-Upstream-Private",
+            })]
+            result = client.get("/Items/movie/PlaybackInfo", headers={
+                "Origin": player, "X-Emby-Authorization": authorization,
+            })
+            self.assertEqual(result.status_code, 200)
+            url = result.json()["MediaSources"][0]["DirectStreamUrl"]
+            self.assertEqual(set(parse_qs(urlsplit(url).query)), {"MediaSourceId", "_mfps", "_mfss"})
+            return url
+
+        with (
+            isolated_test_database("signed-range-cors.db"), stack,
+            patch("app.repositories.media_proxy.get_media_proxy_binding", return_value=None),
+            patch("app.modules.media_proxy.httpx.AsyncClient", _FakeAsyncClient),
+            patch.object(media_proxy, "_pin_signed_media_target", side_effect=self._signed_target),
+            patch.object(media_proxy, "_client_is_authorized", new=AsyncMock(return_value=True)) as authorize,
+            client,
+        ):
+            stream_url = negotiate(origin)
+            second_url = negotiate(other_origin)
+            self.assertNotEqual(stream_url, second_url)
+            preflight_headers = {
+                "Origin": origin, "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "range,x-emby-token",
+            }
+            _FakeAsyncClient.responses = [_FakeUpstreamResponse(status_code=204, body=b"", headers={
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Headers": "range,x-emby-token",
+                "Access-Control-Allow-Methods": "GET",
+            })]
+            preflight = client.options(stream_url, headers=preflight_headers)
+            self.assertEqual((preflight.status_code, preflight.content), (204, b""))
+            self.assertEqual(preflight.headers.get("Access-Control-Allow-Origin"), origin)
+            upstream_options = _FakeAsyncClient.requests[-1]
+            self.assertEqual(upstream_options.method, "OPTIONS")
+            self.assertEqual(dict(upstream_options.url.params), {"MediaSourceId": "s"})
+            for key, value in preflight_headers.items():
+                self.assertEqual(upstream_options.headers[key], value)
+            authorize.assert_not_awaited()
+            self.assertEqual(_FakeGuangYaClient.calls, [])
+            invalid_preflight = client.options(stream_url, headers={
+                **preflight_headers, "Access-Control-Request-Method": "POST",
+            })
+            self.assertEqual(invalid_preflight.status_code, 401)
+            self.assertIs(_FakeAsyncClient.requests[-1], upstream_options)
+
+            forged = str(httpx.URL(stream_url).copy_set_param("_mfps", "forged"))
+            before = len(_FakeAsyncClient.requests)
+            for url, headers in (
+                (forged, {"Origin": origin}),
+                (stream_url, {"Origin": origin, "X-Emby-Token": "different-user"}),
+            ):
+                with self.subTest(request=headers):
+                    unauthorized = client.get(url, headers=headers)
+                    self.assertEqual(unauthorized.status_code, 401)
+                    self.assertNotIn("Access-Control-Allow-Origin", unauthorized.headers)
+            self.assertEqual(len(_FakeAsyncClient.requests), before)
+            authorize.return_value = False
+            refused = client.get(stream_url, headers={"Origin": origin, "X-Emby-Token": "viewer"})
+            self.assertEqual(refused.status_code, 401)
+            self.assertNotIn("Access-Control-Allow-Origin", refused.headers)
+            authorize.assert_awaited_once()
+            self.assertEqual(_FakeGuangYaClient.calls, [])
+            authorize.return_value = True
+
+            range_headers = {
+                "Range": "bytes=0-3", "Sec-Fetch-Mode": "cors", "User-Agent": "Mozilla/5.0",
+            }
+            for url, player, allow, credentials in (
+                (stream_url, origin, origin, "true"),
+                (stream_url, other_origin, None, None),
+                (stream_url, "", None, None),
+                (second_url, other_origin, other_origin, "true"),
+                (negotiate(origin, allowed_origin="*"), origin, origin, None),
+                (negotiate(origin, allowed_origin=other_origin), origin, None, None),
+            ):
+                with self.subTest(player=player, expected_policy=allow, credentials=credentials):
+                    _FakeAsyncClient.responses = [_FakeUpstreamResponse(
+                        status_code=206, body=b"0123", content_type="video/mp4", headers={
+                            "Content-Range": "bytes 0-3/100", "Access-Control-Allow-Origin": "*",
+                            "Access-Control-Expose-Headers": "*", "X-Upstream-Private": "secret",
+                        },
+                    )]
+                    headers = {**range_headers, **({"Origin": player} if player else {})}
+                    stream = client.get(url, headers=headers)
+                    self.assertEqual((stream.status_code, stream.content), (206, b"0123"))
+                    self.assertEqual(stream.headers["Content-Range"], "bytes 0-3/100")
+                    self.assertEqual(stream.headers.get("Access-Control-Allow-Origin"), allow)
+                    self.assertEqual(stream.headers.get("Access-Control-Allow-Credentials"), credentials)
+                    self.assertEqual(stream.headers.get("Access-Control-Expose-Headers"), "content-range" if allow else None)
+                    self.assertNotIn("X-Upstream-Private", stream.headers)
+                    if allow:
+                        self.assertEqual(stream.headers.get("Vary"), "Origin")
+                    self.assertNotIn("Origin", _FakeAsyncClient.requests[-1].headers)
+
+    def test_signed_range_cors_projects_only_after_media_authorization(self):
+        stack, client = self._client()
+        origin = "https://player.example"
+        viewer_token = 'MediaBrowser Client="Jellyfin Web", Device="Chrome", Token="viewer"'
+        payload = json.dumps({"PlaySessionId": "session", "MediaSources": [{
+            "Id": "s", "Path": "/playgy/file/e/1/file.mp4", "Protocol": "File", "SupportsDirectPlay": True,
+        }]}).encode()
+        _FakeGuangYaClient.results = {"file": ["https://signed.invalid/media"]}
+        _FakeAsyncClient.responses = [_FakeUpstreamResponse(body=payload, content_type="application/json", headers={
+            "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true",
+        })]
+        with (
+            isolated_test_database("signed-range-cors-errors.db"), stack,
+            patch("app.repositories.media_proxy.get_media_proxy_binding", return_value=None),
+            patch("app.modules.media_proxy.httpx.AsyncClient", _FakeAsyncClient),
+            patch.object(media_proxy, "_pin_signed_media_target", side_effect=self._signed_target),
+            patch.object(media_proxy, "_client_is_authorized", new=AsyncMock(return_value=True)) as authorize,
+            client,
+        ):
+            negotiated = client.get("/Items/movie/PlaybackInfo", headers={
+                "Origin": origin, "X-Emby-Authorization": viewer_token,
+            })
+            self.assertEqual(negotiated.status_code, 200)
+            stream_url = negotiated.json()["MediaSources"][0]["DirectStreamUrl"]
+            media_headers = {
+                "Origin": origin, "X-Emby-Token": "viewer", "Range": "bytes=0-3", "Sec-Fetch-Mode": "cors",
+            }
+
+            for method, failure, status, error, player, allowed in (
+                ("GET", httpx.ReadTimeout("media timed out"), 504, "媒体直链探测超时", origin, True),
+                ("GET", httpx.ConnectError("media unreachable"), 502, "媒体直链暂不可用", origin, True),
+                ("HEAD", httpx.ReadTimeout("media timed out"), 504, "媒体直链探测超时", origin, True),
+                ("GET", httpx.ConnectError("media unreachable"), 502, "媒体直链暂不可用", "https://other.example", False),
+            ):
+                with self.subTest(method=method, status=status, player=player), patch.object(
+                    media_proxy, "_send_pinned_request", new=AsyncMock(side_effect=failure),
+                ):
+                    response = client.request(method, stream_url, headers={**media_headers, "Origin": player})
+                    self.assertEqual(response.status_code, status)
+                    if method == "GET":
+                        self.assertEqual(response.json(), {"error": error})
+                    else:
+                        self.assertEqual(response.content, b"")
+                    self.assertEqual(response.headers.get("Access-Control-Allow-Origin"), origin if allowed else None)
+                    self.assertEqual(response.headers.get("Access-Control-Allow-Credentials"), "true" if allowed else None)
+                    if allowed:
+                        self.assertIn("Origin", response.headers["Vary"])
+
+            with patch.object(media_proxy, "resolve_guangya_playback", side_effect=TimeoutError):
+                failure = client.get(stream_url, headers=media_headers)
+                self.assertEqual(failure.status_code, 504)
+                self.assertEqual(failure.json(), {"error": "光鸭播放地址获取超时"})
+                self.assertEqual(failure.headers.get("Access-Control-Allow-Origin"), origin)
+
+            authorize.side_effect = media_proxy._UpstreamAuthorizationError(502, "鉴权服务不可用")
+            unavailable_auth = client.get(stream_url, headers=media_headers)
+            self.assertEqual((unavailable_auth.status_code, unavailable_auth.json()), (502, {"error": "鉴权服务不可用"}))
+            self.assertNotIn("Access-Control-Allow-Origin", unavailable_auth.headers)
+            authorize.side_effect = None
+
+            redirect = client.get(
+                stream_url, headers={**media_headers, "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "video"},
+                follow_redirects=False,
+            )
+            self.assertEqual(redirect.status_code, 302)
+            self.assertEqual(redirect.headers["Location"], "https://signed.invalid/media")
+            self.assertNotIn("Access-Control-Allow-Origin", redirect.headers)
+
+            _FakeAsyncClient.responses = [_FakeUpstreamResponse(status_code=503, body=b"upstream", headers={
+                "Access-Control-Allow-Origin": "https://its-own-policy.example",
+            })]
+            forwarded = client.get("/System/Info/Public", headers={"Origin": origin})
+            self.assertEqual((forwarded.status_code, forwarded.content), (503, b"upstream"))
+            self.assertEqual(forwarded.headers["Access-Control-Allow-Origin"], "https://its-own-policy.example")
+            self.assertNotIn("Access-Control-Allow-Credentials", forwarded.headers)
 
     def test_playback_info_rejects_oversize_streamed_response_and_closes_upstream(self):
         upstream = _FakeUpstreamResponse(
@@ -3591,7 +3841,7 @@ class HybridMediaProxyTests(unittest.TestCase):
 
         self.assertEqual(mappings.get(7, compact, compact), "uuid-file")
         self.assertTrue(
-            grants.matches(
+            grants.resolve(
                 "scope", 7, compact, compact, file_id="uuid-file"
             )
         )
@@ -3620,12 +3870,12 @@ class HybridMediaProxyTests(unittest.TestCase):
         )
         self.assertIsNone(mappings.get(7, compact, compact))
         self.assertTrue(
-            grants.matches(
+            grants.resolve(
                 "scope-a", 7, compact, compact, file_id="uuid-file"
             )
         )
         self.assertFalse(
-            grants.matches(
+            grants.resolve(
                 "scope-b", 7, compact, compact, file_id="uuid-file"
             )
         )
@@ -4971,6 +5221,48 @@ class HybridMediaProxyTests(unittest.TestCase):
         self.assertEqual(probe.headers["If-Range"], '"stale-etag"')
         self.assertEqual(_FakeAsyncClient.init_kwargs[0]["timeout"].read, 10.0)
 
+    def test_native_head_unknown_total_hides_probe_and_verifies_client_range(self):
+        app = self.app
+        app.state.dynamic_mappings.register(7, "item", "source", "file")
+        self._grant_file("client-token", "item", "source", "file", app=app)
+        with (
+            patch("app.repositories.media_proxy.get_media_proxy_instance", return_value=self._instance()),
+            patch("app.repositories.media_proxy.get_media_proxy_binding", return_value=None),
+            patch.object(media_proxy.httpx, "AsyncClient", _FakeAsyncClient),
+            patch.object(media_proxy, "GuangYaClient", _FakeGuangYaClient),
+            patch.object(media_proxy, "_client_is_authorized", new=AsyncMock(return_value=True)),
+            patch.object(media_proxy, "_pin_signed_media_target", side_effect=self._signed_target),
+            TestClient(app) as client,
+        ):
+            for requested, actual, expected in (
+                (None, None, (200, None, None)),
+                ("bytes=8192-9215", "bytes 8192-9215/*", (206, "1024", "bytes 8192-9215/*")),
+                ("bytes=8192-9215", "bytes 0-1023/*", (200, None, None)),
+                ("bytes=0-8191", "bytes 0-1023/*", (200, None, None)),
+                ("bytes=8192-", "bytes 8192-9215/*", (206, "1024", "bytes 8192-9215/*")),
+                ("bytes=-1024", "bytes 3072-4095/*", (206, "1024", "bytes 3072-4095/*")),
+            ):
+                with self.subTest(requested=requested, actual=actual):
+                    replies = [
+                        _FakeUpstreamResponse(status_code=206, headers={
+                            "content-range": interval, "content-length": "1024",
+                        })
+                        for interval in ("bytes 0-1023/*", actual) if interval
+                    ]
+                    _FakeAsyncClient.responses = replies.copy()
+                    before = len(_FakeAsyncClient.requests)
+                    headers = {"User-Agent": "Jellyfin-Android/2.6.3"}
+                    if requested:
+                        headers["Range"] = requested
+                    response = client.head("/Videos/item/stream?MediaSourceId=source&api_key=client-token",
+                                           headers=headers, follow_redirects=False)
+                    self.assertEqual((response.status_code, response.headers.get("content-length"),
+                                      response.headers.get("content-range")), expected)
+                    self.assertEqual(response.content, b"")
+                    self.assertEqual([r.headers["Range"] for r in _FakeAsyncClient.requests[before:]],
+                                     ["bytes=0-1023"] + ([requested] if requested else []))
+                    self.assertTrue(all(r.closed for r in replies))
+
     def test_native_head_if_range_miss_keeps_full_response_semantics(self):
         app = media_proxy.create_proxy_app(self._instance())
         app.state.dynamic_mappings.register(
@@ -5195,24 +5487,13 @@ class HybridMediaProxyTests(unittest.TestCase):
             "invalid-range-file",
             app=app,
         )
-        invalid_ranges = (
-            "bytes=bad-1",
-            "bytes=0-1,4-5",
-            "bytes=1000-",
+        cases = (
+            ("bytes=bad-1", 206, "bytes 0-999/1000", 416, "bytes */1000"),
+            ("bytes=0-1,4-5", 206, "bytes 0-999/1000", 416, "bytes */1000"),
+            ("bytes=1000-", 206, "bytes 0-999/1000", 416, "bytes */1000"),
+            (None, 416, "bytes */0", 200, None),
+            ("bytes=0-1", 416, "bytes */0", 416, "bytes */0"),
         )
-        upstream_responses = [
-            _FakeUpstreamResponse(
-                status_code=206,
-                content_type="video/mp4",
-                headers={
-                    "accept-ranges": "bytes",
-                    "content-length": "1000",
-                    "content-range": "bytes 0-999/1000",
-                },
-            )
-            for _ in invalid_ranges
-        ]
-        _FakeAsyncClient.responses = upstream_responses.copy()
         with (
             patch(
                 "app.repositories.media_proxy.get_media_proxy_instance",
@@ -5234,26 +5515,26 @@ class HybridMediaProxyTests(unittest.TestCase):
             ),
             TestClient(app, raise_server_exceptions=False) as client,
         ):
-            responses = [
-                client.head(
-                    "/Videos/invalid-range-item/stream"
-                    "?MediaSourceId=invalid-range-source&api_key=client-token",
-                    headers={
-                        "Range": value,
-                        "User-Agent": "Jellyfin-Android/2.6.3",
-                    },
-                    follow_redirects=False,
-                )
-                for value in invalid_ranges
-            ]
+            for requested, upstream_status, content_range, expected_status, expected_range in cases:
+                with self.subTest(requested=requested, content_range=content_range):
+                    upstream = _FakeUpstreamResponse(status_code=upstream_status, headers={
+                        "content-range": content_range,
+                        "content-length": "1000" if upstream_status == 206 else "0",
+                        "accept-ranges": "bytes",
+                    })
+                    _FakeAsyncClient.responses = [upstream]
+                    headers = {"User-Agent": "Jellyfin-Android/2.6.3"}
+                    if requested:
+                        headers["Range"] = requested
+                    response = client.head("/Videos/invalid-range-item/stream"
+                                           "?MediaSourceId=invalid-range-source&api_key=client-token",
+                                           headers=headers, follow_redirects=False)
+                    self.assertEqual(response.status_code, expected_status)
+                    self.assertEqual(response.content, b"")
+                    self.assertEqual(response.headers.get("content-range"), expected_range)
+                    self.assertEqual(response.headers.get("content-length"), "0")
+                    self.assertTrue(upstream.closed)
             self.assertTrue(all(client.closed for client in _FakeAsyncClient.instances))
-
-        for response in responses:
-            self.assertEqual(response.status_code, 416)
-            self.assertEqual(response.content, b"")
-            self.assertEqual(response.headers["content-range"], "bytes */1000")
-            self.assertEqual(response.headers.get("content-length"), "0")
-        self.assertTrue(all(response.closed for response in upstream_responses))
         for request in _FakeAsyncClient.requests:
             self.assertEqual(request.method, "GET")
             self.assertEqual(request.headers["Range"], "bytes=0-1023")
@@ -5492,7 +5773,6 @@ class HybridMediaProxyTests(unittest.TestCase):
         self.assertEqual(response.status_code, 504)
         self.assertEqual(response.content, b"")
         self.assertTrue(cancelled.is_set(), "HTTP deadline must cancel authorization before it succeeds")
-        self.assertTrue(captured["raise_timeout"])
         self.assertTrue(callable(captured["blocking_runner"]))
 
     def test_native_head_deadline_includes_signed_url_acquisition(self):
@@ -7568,6 +7848,13 @@ class HybridMediaProxyTests(unittest.TestCase):
         self.assertEqual(_FakeGuangYaClient.calls, ["findroid-file"])
 
     def test_invalid_findroid_token_does_not_mint_capability_path(self):
+        self._check_unverified_findroid(AsyncMock(return_value=False))
+
+    def test_auth_outage_preserves_native_playback_info_without_a_capability(self):
+        refusal = media_proxy._UpstreamAuthorizationError(502, "上游不可用")
+        self._check_unverified_findroid(AsyncMock(side_effect=refusal))
+
+    def _check_unverified_findroid(self, authorize):
         payload = {
             "PlaySessionId": "findroid-invalid-session",
             "MediaSources": [
@@ -7584,7 +7871,6 @@ class HybridMediaProxyTests(unittest.TestCase):
                 content_type="application/json",
             )
         ]
-        authorize = AsyncMock(return_value=False)
         app = media_proxy.create_proxy_app(self._instance())
         with (
             patch(

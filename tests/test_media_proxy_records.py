@@ -848,9 +848,9 @@ class PlaybackAuthorizationLeaseTests(unittest.TestCase):
 
         for timestamp in (9.0, 18.0, 24.0):
             now[0] = timestamp
-            self.assertTrue(grants.allows_file("scope", 7, "file"))
+            self.assertIsNotNone(grants.resolve_file("scope", 7, "file"))
         now[0] = 26.0
-        self.assertFalse(grants.allows_file("scope", 7, "file"))
+        self.assertIsNone(grants.resolve_file("scope", 7, "file"))
 
 
 class SafeMediaNameTests(unittest.TestCase):

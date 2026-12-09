@@ -42,6 +42,14 @@ def decode_playgy_path_token(value: str) -> str:
         raise ValueError("播放路径令牌无效") from exc
 
 
+def decode_playgy_path_value(value: str, encoding: str) -> str:
+    if not encoding:
+        return value
+    if encoding != "b64":
+        raise ValueError("播放地址编码无效")
+    return decode_playgy_path_token(value)
+
+
 def sign_playgy(file_id: str | int, etag: str, size: str | int) -> str:
     return hmac.new(_signing_key(), _canonical(file_id, etag, size), hashlib.sha256).hexdigest()
 

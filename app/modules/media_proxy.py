@@ -58,6 +58,7 @@ from app.modules.media_proxy_forwarding import media_proxy_forwarding_config
 from app.modules.media_proxy_recorder import PlaybackRecordWriter
 from app.modules.media_proxy_safety import safe_media_name as _safe_media_name
 from app.modules.media_server_profiles import media_server_upstream_identity, resolve_proxy_instance, system_info_response
+from app.modules.playgy_signing import decode_playgy_path_value, verify_playgy
 
 logger = get_logger(__name__)
 _MEDIA_MIME_OVERRIDES = {
@@ -532,15 +533,30 @@ def _media_identifier_variants(value: Any) -> tuple[str, ...]:
     )
 
 
+_PlaybackSource = tuple[str, str, str, tuple[str, str] | None]
+_NegotiatedSources = dict[str, _PlaybackSource]
+
+
+class _PlaybackSourceChanged(RuntimeError):
+    pass
+
+
+def _playback_source_changed_response(request: Request) -> JSONResponse:
+    request.state.proxy_failure_stage = "playback_source_changed"
+    return JSONResponse({"error": "播放源已变化，请重新协商"}, status_code=409)
+
+
 @dataclass
-class _DynamicGuangYaMapping:
-    file_id: str
+class _PlaybackSourceObservation:
+    identity: _PlaybackSource
+    trusted_version: tuple[str, str] | None
+    generation: int
     expires_at: float
     max_expires_at: float
 
 
 class DynamicGuangYaMappings:
-    """按代理实例隔离的短时光鸭来源映射。"""
+    """按代理实例隔离的短时来源和版本观察；用户授权仍由 grant 独立核验。"""
 
     def __init__(
         self,
@@ -555,38 +571,52 @@ class DynamicGuangYaMappings:
         )
         self._clock = clock
         self._max_entries = max(1, max_entries)
-        self._entries: OrderedDict[
-            tuple[int, str, str], _DynamicGuangYaMapping
-        ] = OrderedDict()
+        self._entries: OrderedDict[tuple[int, str, str], _PlaybackSourceObservation] = OrderedDict()
+        self._generation = 0
         self._lock = threading.RLock()
 
-    def register(
-        self,
-        instance_id: int,
-        item_id: str,
-        source_id: str,
-        file_id: str,
-    ) -> None:
-        normalized_item = _normalized_media_identifier(item_id)
-        normalized_file = (file_id or "").strip()
-        if not normalized_item or not normalized_file:
-            return
-        key = (
-            instance_id,
-            normalized_item,
-            _normalized_media_identifier(source_id),
-        )
+    def begin_negotiation(self) -> int:
         with self._lock:
+            self._generation += 1
+            return self._generation
+
+    def register(self, instance_id: int, item_id: str, source_id: str, file_id: str) -> None:
+        normalized_file = (file_id or "").strip()
+        if normalized_file:
+            self.publish(instance_id, item_id, {source_id: ("dynamic", normalized_file, "", None)})
+
+    def publish(
+        self, instance_id: int, item_id: str, sources: _NegotiatedSources,
+        *, generation: int | None = None,
+    ) -> bool:
+        item_key = _normalized_media_identifier(item_id)
+        if not item_key or not sources:
+            return True
+        observations = {(instance_id, item_key, _normalized_media_identifier(source_id)): identity
+                        for source_id, identity in sources.items()}
+        with self._lock:
+            if generation is None:
+                generation = self.begin_negotiation()
             now = self._clock()
             self._prune_expired_locked(now)
-            self._entries.pop(key, None)
-            self._entries[key] = _DynamicGuangYaMapping(
-                file_id=normalized_file,
-                expires_at=now + self._ttl_seconds,
-                max_expires_at=now + self._max_ttl_seconds,
-            )
+            for key, identity in observations.items():
+                previous = self._entries.get(key)
+                if previous and previous.generation > generation and previous.identity != identity:
+                    return False
+            for key, identity in observations.items():
+                previous = self._entries.get(key)
+                if previous and previous.generation > generation:
+                    continue
+                version = identity[3]
+                if version is None and previous and previous.identity[1] == identity[1]:
+                    version = previous.trusted_version
+                self._entries[key] = _PlaybackSourceObservation(
+                    identity, version, generation, now + self._ttl_seconds, now + self._max_ttl_seconds,
+                )
+                self._entries.move_to_end(key)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
+            return True
 
     def _prune_expired_locked(self, now: float) -> None:
         expired = [
@@ -599,14 +629,13 @@ class DynamicGuangYaMappings:
     def _touch_locked(
         self,
         key: tuple[int, str, str],
-        entry: _DynamicGuangYaMapping,
+        entry: _PlaybackSourceObservation,
         now: float,
-    ) -> _DynamicGuangYaMapping:
+    ) -> None:
         entry.expires_at = min(
             entry.max_expires_at, now + self._ttl_seconds
         )
         self._entries.move_to_end(key)
-        return entry
 
     def get(self, instance_id: int, item_id: str, source_id: str = "") -> str | None:
         now = self._clock()
@@ -618,14 +647,15 @@ class DynamicGuangYaMappings:
             if source_key:
                 key = (instance_key, item_key, source_key)
                 entry = self._entries.get(key)
-                if entry:
-                    return self._touch_locked(key, entry, now).file_id
+                if entry and entry.identity[0] == "dynamic":
+                    self._touch_locked(key, entry, now)
+                    return entry.identity[1]
                 return None
 
             matching = [
-                (key, entry.file_id)
+                (key, entry.identity[1])
                 for key, entry in self._entries.items()
-                if key[0] == instance_key and key[1] == item_key
+                if key[:2] == (instance_key, item_key) and entry.identity[0] == "dynamic"
             ]
             candidates = {file_id for _, file_id in matching}
             if len(candidates) == 1:
@@ -636,6 +666,19 @@ class DynamicGuangYaMappings:
                 return next(iter(candidates))
             return None
 
+    def is_current(self, instance_id: int, item_id: str, source_id: str, file_id: str,
+                   file_version: tuple[str, str] | None) -> bool:
+        key = (instance_id, _normalized_media_identifier(item_id), _normalized_media_identifier(source_id))
+        with self._lock:
+            now = self._clock()
+            entry = self._entries.get(key)
+            if entry is None or entry.expires_at <= now or entry.max_expires_at <= now:
+                return False
+            if entry.identity[1] != file_id or (file_version is not None and entry.trusted_version != file_version):
+                return False
+            self._touch_locked(key, entry, now)
+            return True
+
     @property
     def entry_count(self) -> int:
         with self._lock:
@@ -645,6 +688,9 @@ class DynamicGuangYaMappings:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+
+
+_SignedUrlCacheKey = tuple[str, str, str, tuple[str, str] | None]
 
 
 class SignedUrlCache:
@@ -664,7 +710,7 @@ class SignedUrlCache:
         self._wall_clock = wall_clock
         self._expiry_margin_seconds = max(0.0, float(expiry_margin_seconds))
         self._max_entries = max(1, max_entries)
-        self._entries: OrderedDict[tuple[str, str, str], tuple[str, float]] = OrderedDict()
+        self._entries: OrderedDict[_SignedUrlCacheKey, tuple[str, float]] = OrderedDict()
         stripe_count = max(1, lock_stripes)
         self._sync_locks = tuple(threading.Lock() for _ in range(stripe_count))
         self._guard = threading.RLock()
@@ -676,11 +722,14 @@ class SignedUrlCache:
         self._evictions = 0
 
     @staticmethod
-    def _key(file_id: str, scope: str, user_agent: str, ua_bound: bool) -> tuple[str, str, str]:
+    def _key(
+        file_id: str, scope: str, user_agent: str, ua_bound: bool, file_version: tuple[str, str] | None,
+    ) -> _SignedUrlCacheKey:
         return (
             (scope or "").strip(),
             (file_id or "").strip(),
             (user_agent or "").strip() if ua_bound else "",
+            file_version,
         )
 
     def _provider_expiry(self, url: str) -> float | None:
@@ -732,7 +781,7 @@ class SignedUrlCache:
             self._entries.pop(key, None)
         self._expired += len(expired)
 
-    def _cached(self, key: tuple[str, str, str]) -> str | None:
+    def _cached(self, key: _SignedUrlCacheKey) -> str | None:
         now = self._clock()
         with self._guard:
             entry = self._entries.get(key)
@@ -744,16 +793,19 @@ class SignedUrlCache:
             self._entries.pop(key, None)
         return None
 
-    def _sync_file_lock(self, key: tuple[str, str, str]) -> threading.Lock:
-        return self._sync_locks[hash(key) % len(self._sync_locks)]
+    def _sync_file_lock(self, key: _SignedUrlCacheKey) -> threading.Lock:
+        # 同一对象不同版本共用取链锁，使在途旧式请求先于版本缓存替换结算。
+        return self._sync_locks[hash(key[:3]) % len(self._sync_locks)]
 
-    def _remember(self, key: tuple[str, str, str], url: str) -> bool:
+    def _remember(self, key: _SignedUrlCacheKey, url: str) -> bool:
         with self._guard:
             now = self._clock()
             self._prune_expired_locked(now)
             expiry = self._cache_expiry(url, now)
             if expiry <= now:
                 return False
+            if key[3] is not None:
+                self._entries.pop((*key[:3], None), None)
             self._entries.pop(key, None)
             self._entries[key] = (url, expiry)
             while len(self._entries) > self._max_entries:
@@ -773,6 +825,7 @@ class SignedUrlCache:
         scope: str = "",
         user_agent: str = "",
         ua_bound: bool = False,
+        file_version: tuple[str, str] | None = None,
         deadline: float | None = None,
     ) -> "SignedUrlCacheResult":
         """worker 共用的单飞入口，等待锁与回源均计入同一预算。"""
@@ -781,7 +834,7 @@ class SignedUrlCache:
         normalized = (file_id or "").strip()
         if not normalized:
             return SignedUrlCacheResult(None, False)
-        key = self._key(normalized, scope, user_agent, ua_bound)
+        key = self._key(normalized, scope, user_agent, ua_bound, file_version)
         cached = self._cached(key)
         if cached:
             with self._guard:
@@ -842,12 +895,13 @@ class SignedUrlCache:
         scope: str = "",
         user_agent: str = "",
         ua_bound: bool = False,
+        file_version: tuple[str, str] | None = None,
     ) -> bool:
         """精确淘汰一条 signed URL，供 relay 收到 CDN 鉴权失败时单次重取。"""
         normalized = (file_id or "").strip()
         if not normalized:
             return False
-        key = self._key(normalized, scope, user_agent, ua_bound)
+        key = self._key(normalized, scope, user_agent, ua_bound, file_version)
         with self._guard:
             return self._entries.pop(key, None) is not None
 
@@ -875,6 +929,8 @@ class SignedUrlCacheResult:
 def resolve_guangya_playback(
     file_id: str, *, deadline: float, cache: SignedUrlCache | None = None,
     user_agent: str = "", refresh: bool = False, quality: str | None = None,
+    file_version: tuple[str, str] | None = None,
+    source_is_current: Callable[[], bool] | None = None,
 ) -> SignedUrlCacheResult | dict | None:
     """池内拥有完整 provider 生命周期；None 表示未登录，cache=None 查询画质。"""
     def remaining() -> float:
@@ -883,7 +939,20 @@ def resolve_guangya_playback(
             raise TimeoutError("光鸭播放地址获取超时")
         return value
 
+    def require_current_source() -> None:
+        if source_is_current is not None and not source_is_current():
+            raise _PlaybackSourceChanged
+
+    def fetch_url() -> str | None:
+        require_current_source()
+        url = client.get_download_url(
+            file_id, timeout=remaining(), raise_timeout=True, refresh_unauthorized=True,
+        )
+        require_current_source()
+        return url
+
     remaining()
+    require_current_source()
     client = GuangYaClient()
     try:
         remaining()
@@ -896,16 +965,17 @@ def resolve_guangya_playback(
             remaining()
             return payload
         scope, ua_bound = client.download_url_cache_context
-        options: dict[str, Any] = {"scope": scope, "user_agent": user_agent, "ua_bound": ua_bound}
+        options: dict[str, Any] = {
+            "scope": scope, "user_agent": user_agent, "ua_bound": ua_bound, "file_version": file_version,
+        }
         if refresh:
             cache.invalidate(file_id, **options)
-        result = cache.get_or_fetch_sync_result(
-            file_id,
-            lambda: client.get_download_url(
-                file_id, timeout=remaining(), raise_timeout=True, refresh_unauthorized=True,
-            ),
-            deadline=deadline, **options,
-        )
+        try:
+            result = cache.get_or_fetch_sync_result(file_id, fetch_url, deadline=deadline, **options)
+            require_current_source()
+        except _PlaybackSourceChanged:
+            cache.invalidate(file_id, **options)
+            raise
         remaining()
         # freshness 可以轮换 token；不把新凭据的直链留在旧身份的缓存域。
         if client.download_url_cache_context != (scope, ua_bound):
@@ -1098,8 +1168,13 @@ class _PlaybackGrant:
     source_type: str
     file_id: str
     binding_signature: str
+    file_version: tuple[str, str] | None
     expires_at: float
     max_expires_at: float
+
+    @property
+    def identity(self) -> _PlaybackSource:
+        return self.source_type, self.file_id, self.binding_signature, self.file_version
 
 
 class PlaybackGrantRegistry:
@@ -1137,7 +1212,8 @@ class PlaybackGrantRegistry:
         self._entries.move_to_end(key)
 
     def register(self, auth_scope: str, instance_id: int, item_id: str, source_id: str,
-                 *, source_type: str, file_id: str = "", binding_signature: str = "") -> None:
+                 *, source_type: str, file_id: str = "", binding_signature: str = "",
+                 file_version: tuple[str, str] | None = None) -> None:
         if not auth_scope:
             return
         key = (
@@ -1152,16 +1228,17 @@ class PlaybackGrantRegistry:
                 source_type,
                 (file_id or ""),
                 (binding_signature or ""),
+                file_version,
                 now + self._ttl_seconds,
                 now + self._max_ttl_seconds,
             )
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
 
-    def matches(self, auth_scope: str, instance_id: int, item_id: str, source_id: str,
-                *, file_id: str = "", binding_signature: str = "") -> bool:
+    def resolve(self, auth_scope: str, instance_id: int, item_id: str, source_id: str,
+                *, file_id: str = "", binding_signature: str = "") -> _PlaybackGrant | None:
         if not auth_scope:
-            return False
+            return None
         with self._lock:
             now = self._clock()
             self._prune_locked(now)
@@ -1179,17 +1256,16 @@ class PlaybackGrantRegistry:
                 if not grant: continue
                 if file_id and grant.file_id != file_id: continue
                 if binding_signature and grant.binding_signature != binding_signature: continue
-                matches.append(key)
+                matches.append((key, grant))
             if len(matches) == 1:
-                key = matches[0]
-                grant = self._entries.get(key)
-                if grant is not None:
-                    self._touch_locked(key, grant, now)
-                return True
-            return False
+                key, grant = matches[0]
+                self._touch_locked(key, grant, now)
+                return grant
+            return None
 
-    def allows_file(self, auth_scope: str, instance_id: int, file_id: str) -> bool:
-        if not auth_scope or not file_id: return False
+    def resolve_file(self, auth_scope: str, instance_id: int, file_id: str) -> _PlaybackGrant | None:
+        if not auth_scope or not file_id:
+            return None
         with self._lock:
             now = self._clock()
             self._prune_locked(now)
@@ -1203,8 +1279,8 @@ class PlaybackGrantRegistry:
             if len(matches) == 1:
                 key, grant = matches[0]
                 self._touch_locked(key, grant, now)
-                return True
-            return False
+                return grant
+            return None
 
     def clear(self) -> None:
         with self._lock: self._entries.clear()
@@ -1306,6 +1382,24 @@ class _PlaybackSessionLink:
     native_signed_media_relay: bool = False
     native_client_fingerprint: str = ""
     native_verified_auth_scope: str = ""
+    negotiated_sources: _NegotiatedSources | None = None
+
+
+@dataclass(frozen=True)
+class _PlaybackCorsPolicy:
+    origin: str
+    allow_credentials: bool
+    expose_headers: tuple[str, ...]
+
+
+@dataclass
+class _PlaybackCapability:
+    key: tuple[str, int, str]
+    expires_at: float
+    max_expires_at: float
+    browser_direct_signatures: tuple[str, ...]
+    negotiated_sources: _NegotiatedSources | None
+    cors_policy: _PlaybackCorsPolicy | None = None
 
 
 class PlaybackSessionRegistry:
@@ -1326,14 +1420,9 @@ class PlaybackSessionRegistry:
         self._max_capabilities = max(4, self._max_entries * 4)
         self._clock = clock
         self._entries: OrderedDict[tuple[str, int, str], _PlaybackSessionLink] = OrderedDict()
-        self._capability_index: OrderedDict[
-            tuple[int, str], tuple[tuple[str, int, str], float, float]
-        ] = OrderedDict()
+        self._capability_index: OrderedDict[tuple[int, str], _PlaybackCapability] = OrderedDict()
         self._entry_capabilities: dict[
             tuple[str, int, str], set[tuple[int, str]]
-        ] = {}
-        self._capability_browser_direct_redirect_signatures: dict[
-            tuple[int, str], tuple[str, ...]
         ] = {}
         self._upstream_session_index: dict[
             tuple[str, int, str], tuple[str, int, str]
@@ -1375,7 +1464,7 @@ class PlaybackSessionRegistry:
             return
         entry.capability_expires_at = max(
             (
-                self._capability_index[capability_key][1]
+                self._capability_index[capability_key].expires_at
                 for capability_key in self._entry_capabilities.get(key, set())
                 if capability_key in self._capability_index
             ),
@@ -1384,12 +1473,9 @@ class PlaybackSessionRegistry:
 
     def _remove_capability_locked(self, capability_key: tuple[int, str]) -> None:
         linked = self._capability_index.pop(capability_key, None)
-        self._capability_browser_direct_redirect_signatures.pop(
-            capability_key, None
-        )
         if linked is None:
             return
-        key, _expires_at, _max_expires_at = linked
+        key = linked.key
         capabilities = self._entry_capabilities.get(key)
         if capabilities is not None:
             capabilities.discard(capability_key)
@@ -1405,16 +1491,12 @@ class PlaybackSessionRegistry:
         expires_at: float,
         max_expires_at: float,
         browser_direct_redirect_signatures: tuple[str, ...] = (),
+        negotiated_sources: _NegotiatedSources | None = None,
+        cors_policy: _PlaybackCorsPolicy | None = None,
     ) -> None:
         capability_key = (entry.instance_id, token)
         if capability_key in self._capability_index:
             self._remove_capability_locked(capability_key)
-        self._capability_index[capability_key] = (
-            key,
-            min(expires_at, max_expires_at),
-            max_expires_at,
-        )
-        self._entry_capabilities.setdefault(key, set()).add(capability_key)
         normalized_signatures = tuple(
             dict.fromkeys(
                 signature
@@ -1425,14 +1507,12 @@ class PlaybackSessionRegistry:
                 if signature
             )
         )
-        if normalized_signatures:
-            self._capability_browser_direct_redirect_signatures[
-                capability_key
-            ] = normalized_signatures
-        else:
-            self._capability_browser_direct_redirect_signatures.pop(
-                capability_key, None
-            )
+        self._capability_index[capability_key] = _PlaybackCapability(
+            key, min(expires_at, max_expires_at), max_expires_at, normalized_signatures,
+            dict(negotiated_sources) if negotiated_sources is not None else None,
+            cors_policy,
+        )
+        self._entry_capabilities.setdefault(key, set()).add(capability_key)
         entry.capability_expires_at = max(entry.capability_expires_at, expires_at)
         while len(self._capability_index) > self._max_capabilities:
             oldest = next(iter(self._capability_index))
@@ -1441,10 +1521,8 @@ class PlaybackSessionRegistry:
     def _prune_capabilities_locked(self, now: float) -> None:
         for capability_key in [
             capability_key
-            for capability_key, (
-                _key, expires_at, max_expires_at
-            ) in self._capability_index.items()
-            if expires_at <= now or max_expires_at <= now
+            for capability_key, linked in self._capability_index.items()
+            if linked.expires_at <= now or linked.max_expires_at <= now
         ]:
             self._remove_capability_locked(capability_key)
 
@@ -1452,9 +1530,6 @@ class PlaybackSessionRegistry:
         entry = self._entries.pop(key, None)
         for capability_key in list(self._entry_capabilities.pop(key, set())):
             self._capability_index.pop(capability_key, None)
-            self._capability_browser_direct_redirect_signatures.pop(
-                capability_key, None
-            )
         if entry and entry.upstream_session_token:
             upstream_key = (
                 entry.auth_scope, entry.instance_id, entry.upstream_session_token
@@ -1699,6 +1774,7 @@ class PlaybackSessionRegistry:
         native_signed_media_relay: bool = False,
         native_client_fingerprint: str = "",
         native_verified_auth_scope: str = "",
+        negotiated_sources: _NegotiatedSources | None = None,
     ) -> _PlaybackSessionLink:
         normalized_token = self._token(token) or secrets.token_urlsafe(24)
         key = ((auth_scope or ""), instance_id, normalized_token)
@@ -1769,6 +1845,8 @@ class PlaybackSessionRegistry:
                     native_client_fingerprint=native_client_fingerprint,
                     native_verified_auth_scope=native_verified_auth_scope,
                 )
+            if negotiated_sources is not None and entry.negotiated_sources is None:
+                entry.negotiated_sources = dict(negotiated_sources)
             if server_capability:
                 self._register_capability_locked(
                     key,
@@ -1776,6 +1854,7 @@ class PlaybackSessionRegistry:
                     normalized_token,
                     now + self._capability_ttl_seconds,
                     now + self._capability_max_ttl_seconds,
+                    negotiated_sources=negotiated_sources,
                 )
             self._enforce_capacity_locked()
             return entry
@@ -1820,6 +1899,8 @@ class PlaybackSessionRegistry:
         native_signed_media_relay: bool = False,
         native_client_fingerprint: str = "",
         native_verified_auth_scope: str = "",
+        negotiated_sources: _NegotiatedSources | None = None,
+        cors_policy: _PlaybackCorsPolicy | None = None,
     ) -> _PlaybackSessionLink:
         """成功重写 PlaybackInfo 后签发 capability，并绑定上游播放会话别名。"""
         normalized_scope = (auth_scope or "")
@@ -1905,6 +1986,9 @@ class PlaybackSessionRegistry:
                     self._set_upstream_session_locked(
                         key, entry, normalized_upstream
                     )
+            # 同上游 PlaySessionId 继续聚合记录，每个新下发的本地 URL 独立冻结来源。
+            if normalized_upstream and negotiated_sources is not None and entry.negotiated_sources is None:
+                entry.negotiated_sources = dict(negotiated_sources)
             self._register_capability_locked(
                 key,
                 entry,
@@ -1912,6 +1996,8 @@ class PlaybackSessionRegistry:
                 now + self._capability_ttl_seconds,
                 now + self._capability_max_ttl_seconds,
                 browser_direct_redirect_signatures,
+                negotiated_sources,
+                cors_policy,
             )
             self._enforce_capacity_locked()
             return entry
@@ -1928,13 +2014,27 @@ class PlaybackSessionRegistry:
             return False
         with self._lock:
             self._prune_capabilities_locked(self._clock())
-            allowed = self._capability_browser_direct_redirect_signatures.get(
-                (instance_id, normalized_token), ()
-            )
-            return any(
+            linked = self._capability_index.get((instance_id, normalized_token))
+            return linked is not None and any(
                 hmac.compare_digest(normalized_signature, signature)
-                for signature in allowed
+                for signature in linked.browser_direct_signatures
             )
+
+    def capability_sources(self, instance_id: int, token: str) -> _NegotiatedSources | None:
+        with self._lock:
+            linked = self._capability_index.get((instance_id, self._token(token)))
+            return linked.negotiated_sources if linked is not None else None
+
+    def capability_cors_policy(
+        self, entry: _PlaybackSessionLink, token: str, origin: str,
+    ) -> _PlaybackCorsPolicy | None:
+        key = (entry.auth_scope, entry.instance_id, entry.token)
+        with self._lock:
+            linked = self._capability_index.get((entry.instance_id, self._token(token)))
+            if linked is None or linked.key != key or linked.expires_at <= self._clock():
+                return None
+            policy = linked.cors_policy
+            return policy if policy is not None and policy.origin == origin else None
 
     def renew(self, entry: _PlaybackSessionLink, source_id: str) -> None:
         """仅为仍存活的精确播放续期；旧 capability 的绝对期限不能被心跳重置。"""
@@ -1945,10 +2045,8 @@ class PlaybackSessionRegistry:
                 return
             self._prune_capabilities_locked(now)
             for capability_key in self._entry_capabilities.get(key, ()):
-                linked_key, _expires_at, maximum = self._capability_index[capability_key]
-                self._capability_index[capability_key] = (
-                    linked_key, min(maximum, now + self._capability_ttl_seconds), maximum,
-                )
+                linked = self._capability_index[capability_key]
+                linked.expires_at = min(linked.max_expires_at, now + self._capability_ttl_seconds)
             self._refresh_capability_expiry_locked(key)
             self._touch_locked(key, entry, source_id=source_id)
 
@@ -1973,7 +2071,7 @@ class PlaybackSessionRegistry:
             linked = self._capability_index.get(capability_key)
             if linked is None:
                 return None
-            key, capability_expires_at, capability_max_expires_at = linked
+            key = linked.key
             entry = self._entries.get(key)
             if entry is None:
                 self._remove_capability_locked(capability_key)
@@ -1983,8 +2081,8 @@ class PlaybackSessionRegistry:
                 return None
             if (
                 not entry.auth_scope
-                or capability_expires_at <= now
-                or capability_max_expires_at <= now
+                or linked.expires_at <= now
+                or linked.max_expires_at <= now
             ):
                 self._remove_capability_locked(capability_key)
                 return None
@@ -2006,15 +2104,7 @@ class PlaybackSessionRegistry:
                 return None
             if not renew:
                 return entry
-            renewed_expires_at = min(
-                capability_max_expires_at,
-                now + self._capability_ttl_seconds,
-            )
-            self._capability_index[capability_key] = (
-                key,
-                renewed_expires_at,
-                capability_max_expires_at,
-            )
+            linked.expires_at = min(linked.max_expires_at, now + self._capability_ttl_seconds)
             self._capability_index.move_to_end(capability_key)
             self._refresh_capability_expiry_locked(key)
             return self._touch_locked(
@@ -2140,7 +2230,6 @@ class PlaybackSessionRegistry:
             self._entries.clear()
             self._capability_index.clear()
             self._entry_capabilities.clear()
-            self._capability_browser_direct_redirect_signatures.clear()
             self._upstream_session_index.clear()
             self._media_name_index.clear()
 
@@ -2210,7 +2299,9 @@ def _request_query_has_conflicting_values(
     return not values[0] or any(value != values[0] for value in values[1:])
 
 
-def _extract_guangya_file_id(value: Any) -> str | None:
+def _guangya_playgy_source(
+    value: Any, *, verify_version: bool = False,
+) -> tuple[str, tuple[str, str] | None] | None:
     raw = str(value or "").strip()
     if not raw:
         return None
@@ -2224,15 +2315,32 @@ def _extract_guangya_file_id(value: Any) -> str | None:
     match = _PLAYGY_RE.match(path)
     if not match:
         return None
-    file_id = unquote(match.group(1)).strip()
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    if query.get("enc") == "b64":
-        try:
-            from app.modules.playgy_signing import decode_playgy_path_token
-            file_id = decode_playgy_path_token(file_id)
-        except ValueError:
-            return None
-    return file_id or None
+    encoding = query.get("enc", "")
+    try:
+        file_id = decode_playgy_path_value(
+            unquote(match.group(1)).strip(), "b64" if encoding == "b64" else "",
+        )
+    except ValueError:
+        return None
+    if not file_id:
+        return None
+    if verify_version and query.get("sig"):
+        parts = path[match.start(1):].split("/", 3)
+        if len(parts) == 4:
+            try:
+                etag = decode_playgy_path_value(unquote(parts[1]), encoding)
+            except ValueError:
+                return file_id, None
+            size = unquote(parts[2])
+            if verify_playgy(file_id, etag, size, query.get("v", ""), query["sig"]):
+                return file_id, (etag, size)
+    return file_id, None
+
+
+def _extract_guangya_file_id(value: Any) -> str | None:
+    source = _guangya_playgy_source(value)
+    return source[0] if source is not None else None
 
 
 def _route_prefix(path: str) -> str:
@@ -2724,6 +2832,41 @@ def _response_headers(headers: httpx.Headers) -> dict[str, str]:
         for key, value in headers.items()
         if key.lower() not in blocked
     }
+
+
+def _playback_cors_headers(headers: dict[str, str]) -> dict[str, str]:
+    # 重建响应仍沿用媒体服务器的跨域策略，不能复制旧实体的长度、编码或 ETag。
+    allowed = {"access-control-allow-origin", "access-control-allow-credentials", "access-control-expose-headers", "vary"}
+    return {key: value for key, value in headers.items() if key.lower() in allowed}
+
+
+def _request_web_origin(request: Request) -> str:
+    values = request.headers.getlist("origin")
+    if len(values) != 1:
+        return ""
+    origin = values[0]
+    try:
+        parsed = urlsplit(origin)
+        if (parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None
+                and origin == f"{parsed.scheme}://{parsed.netloc}" and "," not in origin):
+            return origin
+    except ValueError:
+        pass
+    return ""
+
+
+def _negotiated_playback_cors(request: Request, headers: dict[str, str]) -> _PlaybackCorsPolicy | None:
+    origin = _request_web_origin(request)
+    policy = {key.lower(): value.strip() for key, value in _playback_cors_headers(headers).items()}
+    allowed_origin = policy.get("access-control-allow-origin")
+    if not origin or allowed_origin not in {origin, "*"}:
+        return None
+    exposed = {name.strip().lower() for name in policy.get("access-control-expose-headers", "").split(",")}
+    return _PlaybackCorsPolicy(
+        origin,
+        allowed_origin == origin and policy.get("access-control-allow-credentials") == "true",
+        tuple(sorted(exposed & _SIGNED_MEDIA_RESPONSE_HEADERS)),
+    )
 
 
 def _decoded_response_headers(headers: httpx.Headers) -> dict[str, str]:
@@ -3432,7 +3575,7 @@ def _request_allows_browser_direct_redirect(request: Any) -> bool:
 def _signed_media_request_headers(
     request: Any,
     *,
-    head_probe: bool = False,
+    head_probe: str = "",
 ) -> dict[str, str]:
     headers = {
         key: value
@@ -3455,7 +3598,7 @@ def _signed_media_request_headers(
             ):
                 headers.pop(key, None)
         headers["Accept"] = "*/*"
-        headers["Range"] = "bytes=0-1023"
+        headers["Range"] = head_probe
     return headers
 
 
@@ -3476,66 +3619,63 @@ def _head_probe_response(
     headers: dict[str, str],
     *,
     requested_range: str,
-) -> tuple[int, dict[str, str]]:
-    """把内部 1 KiB GET 探测还原为客户端预期的 HEAD 响应。"""
-    normalized = dict(headers)
-    content_range_key = next(
-        (key for key in normalized if key.casefold() == "content-range"),
-        None,
-    )
-    content_length_key = next(
-        (key for key in normalized if key.casefold() == "content-length"),
-        None,
-    )
-    content_range = normalized.get(content_range_key, "") if content_range_key else ""
-    range_match = re.fullmatch(
-        r"\s*bytes\s+(?:\d+-\d+|\*)/(\d+)\s*",
-        content_range,
-        re.I,
-    )
-    total_size: int | None = int(range_match.group(1)) if range_match else None
-
-    # 上游返回 200 表示它忽略了 Range，或 If-Range 条件未满足；必须保持
-    # 完整表示语义，不能自行伪造成 206。
+    sent_range: str,
+) -> Response | None:
+    """按客户端区间返回 HEAD；缺少总长时可再按原区间读取一次上游响应头。"""
+    headers = {key.lower(): value for key, value in headers.items()}
+    if (status_code == 416 and not requested_range
+            and headers.get("content-range", "").strip().lower() == "bytes */0"):
+        # 上游拒绝的是内部探测范围，此时已知资源长度为零。
+        status_code = 200
+        headers["content-length"] = "0"
     if status_code == 200:
-        if content_length_key:
-            raw_length = (normalized.get(content_length_key) or "").strip()
-            if raw_length.isdigit():
-                total_size = int(raw_length)
-        if content_range_key:
-            normalized.pop(content_range_key, None)
-        if total_size is not None:
-            normalized[content_length_key or "Content-Length"] = str(total_size)
-        return 200, normalized
+        headers.pop("content-range", None)
+    elif status_code == 206:
+        content_range = headers.pop("content-range", "")
+        headers.pop("content-length", None)
+        match = re.fullmatch(r"\s*bytes\s+(\d{1,20})-(\d{1,20})/(\d{1,20}|\*)\s*", content_range, re.I)
+        total = int(match[3]) if match and match[3] != "*" else None
+        if total is None and requested_range and requested_range != sent_range:
+            return None
+        status_code = 200
+        if total is not None:
+            headers["content-length"] = str(total)
+            if requested_range:
+                try:
+                    selected = _parse_range(requested_range, total)
+                except ValueError:
+                    selected = None
+                if selected is None:
+                    headers["content-length"] = "0"
+                    headers["content-range"] = f"bytes */{total}"
+                    status_code = 416
+                else:
+                    first, last = selected
+                    headers["content-length"] = str(last - first + 1)
+                    headers["content-range"] = f"bytes {first}-{last}/{total}"
+                    status_code = 206
+        elif match and requested_range:
+            first, last = int(match[1]), int(match[2])
+            requested = _SINGLE_BYTE_RANGE.fullmatch(requested_range)
+            if requested and first <= last:
+                start, end, suffix = requested.groups()
+                # 总长未知时只采用原区间请求返回的、自洽的范围。
+                if suffix:
+                    matches = str(last - first + 1) == suffix.lstrip("0")
+                else:
+                    matches = str(first) == (start.lstrip("0") or "0") and (
+                        not end or str(last) == (end.lstrip("0") or "0")
+                    )
+                if matches:
+                    headers["content-length"] = str(last - first + 1)
+                    headers["content-range"] = f"bytes {first}-{last}/*"
+                    status_code = 206
 
-    if status_code != 206 or total_size is None:
-        return status_code, normalized
-
-    if content_range_key:
-        normalized.pop(content_range_key, None)
-    requested = (requested_range or "").strip()
-    if not requested:
-        normalized[content_length_key or "Content-Length"] = str(total_size)
-        return 200, normalized
-
-    try:
-        selected = _parse_range(requested, total_size)
-    except (TypeError, ValueError):
-        selected = None
-    if selected is None:
-        if content_length_key:
-            normalized.pop(content_length_key, None)
-        normalized["Content-Range"] = f"bytes */{total_size}"
-        return 416, normalized
-
-    range_start, range_end = selected
-    normalized[content_length_key or "Content-Length"] = str(
-        range_end - range_start + 1
-    )
-    normalized["Content-Range"] = (
-        f"bytes {range_start}-{range_end}/{total_size}"
-    )
-    return 206, normalized
+    result = Response(status_code=status_code, headers=headers)
+    # HEAD 没有正文。框架自动填的 0 不能当作整片长度。
+    if status_code == 200 and "content-length" not in headers:
+        del result.headers["content-length"]
+    return result
 
 
 def _header_values(headers: Any, name: str) -> list[str]:
@@ -4049,6 +4189,8 @@ def rewrite_playback_info(
     native_client_mode: str = "",
     client_base_url: str = "",
     browser_direct_redirect_signatures: set[str] | None = None,
+    negotiated_sources: _NegotiatedSources | None = None,
+    generation: int | None = None,
 ) -> tuple[Any, bool]:
     if not isinstance(payload, dict):
         return payload, False
@@ -4063,6 +4205,8 @@ def rewrite_playback_info(
         )
     )
     changed = False
+    observed_sources: _NegotiatedSources = {}
+    item_level_source_ids: set[str] = set()
     allow_item_level = len(media_sources) == 1
     source_id_counts: dict[str, int] = {}
     for candidate in media_sources:
@@ -4087,7 +4231,8 @@ def rewrite_playback_info(
             allow_item_level=allow_item_level,
             auth_scope=auth_scope,
         )
-        file_id = str(binding["guangya_file_id"] or "") if binding else _extract_guangya_file_id(source.get("Path"))
+        pointer = _guangya_playgy_source(source.get("Path"), verify_version=bool(grant_scopes))
+        file_id = str(binding["guangya_file_id"] or "") if binding else (pointer[0] if pointer else None)
         if file_id is None:
             continue
 
@@ -4117,20 +4262,10 @@ def rewrite_playback_info(
         )
         source_type = str(binding["source_type"] or "") if binding else "dynamic"
         binding_signature = _binding_signature(binding) if binding else ""
-        if not binding:
-            dynamic_mappings.register(instance_id, item_id, source_id, file_id)
-        for grant_scope in grant_scopes:
-            if binding and not str(binding["media_source_id"] or "").strip():
-                item_level_scopes.register(instance_id, item_id, source_id, binding_signature, grant_scope)
-            playback_grants.register(
-                grant_scope,
-                instance_id,
-                item_id,
-                source_id,
-                source_type=source_type,
-                file_id=file_id,
-                binding_signature=binding_signature,
-            )
+        file_version = pointer[1] if pointer and pointer[0] == file_id else None
+        observed_sources[normalized_source_id] = source_type, file_id, binding_signature, file_version
+        if binding and not str(binding["media_source_id"] or "").strip():
+            item_level_source_ids.add(normalized_source_id)
         direct_url = _direct_stream_path(
             item_id,
             source_id,
@@ -4156,6 +4291,19 @@ def rewrite_playback_info(
         ):
             browser_direct_redirect_signatures.add(source_signature)
         changed = True
+    # 同一响应的所有来源先核对协商顺序，再发布授权，避免迟到的混合响应只覆盖一半。
+    if not dynamic_mappings.publish(instance_id, item_id, observed_sources, generation=generation):
+        raise _PlaybackSourceChanged
+    for source_id, (source_type, file_id, binding_signature, file_version) in observed_sources.items():
+        for grant_scope in grant_scopes:
+            if source_id in item_level_source_ids:
+                item_level_scopes.register(instance_id, item_id, source_id, binding_signature, grant_scope)
+            playback_grants.register(
+                grant_scope, instance_id, item_id, source_id, source_type=source_type, file_id=file_id,
+                binding_signature=binding_signature, file_version=file_version,
+            )
+    if negotiated_sources is not None:
+        negotiated_sources.update(observed_sources)
     return payload, changed
 
 
@@ -4168,66 +4316,55 @@ def _authorization_tokens(value: str) -> list[str]:
     return tokens
 
 
+class _UpstreamAuthorizationError(Exception):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 async def _client_is_authorized(
     instance,
     request: Request,
     *,
     blocking_runner: Callable[..., Awaitable[Any]] | None = None,
-    raise_timeout: bool = False,
 ) -> bool:
-    if _request_auth_has_conflict(request):
+    if _request_auth_has_conflict(request) or not _request_auth_credential(request):
         return False
-    token = _request_auth_credential(request)
-    if not token:
-        return False
+    server_type = str(instance.get("server_type") or "").strip().casefold()
+    # Emby 把 Me 当用户 ID；Sessions 同样要求用户登录，且不依赖播放器另传用户 ID。
+    path = "/Sessions" if server_type == "emby" else "/Users/Me"
     try:
-        if blocking_runner is None:
-            pinned = await asyncio.to_thread(
-                _pin_upstream_target, str(instance["upstream_url"]), "/Users/Me"
+        run = blocking_runner or asyncio.to_thread
+        pinned = await run(_pin_upstream_target, str(instance["upstream_url"]), path)
+        # 鉴权是独立的 GET，不能继承媒体请求的 Range、条件缓存或其他登录 Cookie。
+        headers = {
+            key: value for key, value in _upstream_request_headers(request, server_type).items()
+            if key.lower() in {"authorization", "x-emby-authorization", "x-emby-token", "x-mediabrowser-token",
+                               "user-agent", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"}
+        }
+        headers.update({"Accept": "application/json", "Host": pinned.host_header})
+        async with httpx.AsyncClient(follow_redirects=False, timeout=10, trust_env=False) as client:
+            probe = client.build_request(
+                "GET", pinned.connect_url, headers=headers, extensions={"sni_hostname": pinned.sni_hostname},
             )
-        else:
-            pinned = await blocking_runner(
-                _pin_upstream_target, str(instance["upstream_url"]), "/Users/Me"
-            )
-    except _SignedMediaProbeCapacityError:
-        raise
-    except TimeoutError:
-        if raise_timeout:
-            raise
-        return False
-    except ValueError:
-        return False
-    headers = _upstream_request_headers(
-        request,
-        str(instance.get("server_type") or ""),
-    )
-    headers["Host"] = pinned.host_header
-    try:
-        async with httpx.AsyncClient(
-            follow_redirects=False,
-            timeout=10,
-            trust_env=False,
-        ) as client:
-            upstream_request = client.build_request(
-                "GET",
-                pinned.connect_url,
-                headers=headers,
-                extensions={"sni_hostname": pinned.sni_hostname},
-            )
-            response = await _send_pinned_request(client, upstream_request, pinned)
-        return 200 <= response.status_code < 300
+            response = await _send_pinned_request(client, probe, pinned, stream=True)
+            try:
+                if response.status_code == 401:
+                    return False
+                if response.status_code == 403:
+                    raise _UpstreamAuthorizationError(403, "媒体服务器拒绝当前用户访问")
+                # 只消费鉴权响应头。会话列表可能很大，反代无需读取或保存其他会话数据。
+                media_type = response.headers.get("content-type", "").partition(";")[0].strip().casefold()
+                if response.status_code == 200 and media_type == "application/json":
+                    return True
+                logger.warning("媒体反代鉴权响应异常 instance=%s status=%s", instance["id"], response.status_code)
+                raise _UpstreamAuthorizationError(502, "媒体服务器返回了无效的鉴权响应")
+            finally:
+                await response.aclose()
     except (TimeoutError, httpx.TimeoutException) as exc:
-        if raise_timeout:
-            raise TimeoutError("媒体服务器鉴权校验超时") from exc
-        logger.warning(
-            f"媒体反代鉴权校验失败 instance={instance['id']}: {type(exc).__name__}"
-        )
-        return False
-    except Exception as exc:
-        logger.warning(
-            f"媒体反代鉴权校验失败 instance={instance['id']}: {type(exc).__name__}"
-        )
-        return False
+        raise _UpstreamAuthorizationError(504, "媒体服务器鉴权校验超时") from exc
+    except (ValueError, OSError, httpx.HTTPError) as exc:
+        raise _UpstreamAuthorizationError(502, "无法向媒体服务器校验登录状态") from exc
 
 
 def _websocket_upstream_url(upstream: str, websocket: WebSocket, path: str) -> str:
@@ -4277,6 +4414,11 @@ def create_proxy_app(
         redoc_url=None,
         lifespan=lifespan,
     )
+    @app.exception_handler(_UpstreamAuthorizationError)
+    async def upstream_authorization_error(request: Request, exc: _UpstreamAuthorizationError):
+        request.state.proxy_failure_stage = "client_auth" if exc.status_code == 403 else "upstream_auth"
+        return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
+
     app.state.instance_id = instance_id
     app.state.upstream_identity = _proxy_upstream_identity(instance)
     app.state.playback_accepting = True
@@ -4299,9 +4441,11 @@ def create_proxy_app(
         source_id = _normalized_media_identifier(source_id) or entry.source_id
         if not source_id:
             return
-        if not playback_grants.matches(entry.auth_scope, instance_id, entry.item_id, source_id, file_id=file_id):
+        grant = playback_grants.resolve(entry.auth_scope, instance_id, entry.item_id, source_id, file_id=file_id)
+        if grant is None or not dynamic_mappings.is_current(
+            instance_id, entry.item_id, source_id, grant.file_id, grant.file_version,
+        ):
             return
-        dynamic_mappings.get(instance_id, entry.item_id, source_id)
         item_level_scopes.renew(entry.auth_scope, instance_id, entry.item_id, source_id)
         playback_sessions.renew(entry, source_id)
 
@@ -4459,6 +4603,8 @@ def create_proxy_app(
                 request.state.proxy_cache_hit = False
                 request.state.proxy_upstream_latency_ms = 0
                 request.state.proxy_failure_stage = ""
+                if route_class == "playback_info":
+                    request.state.proxy_playback_generation = dynamic_mappings.begin_negotiation()
                 if credential_conflict:
                     request.state.proxy_failure_stage = "client_auth"
                 elif playback_parameters_ambiguous:
@@ -4479,9 +4625,12 @@ def create_proxy_app(
                     retired_capability = isinstance(exc, _ProxyAppRetired) and (capability_token or upstream_session_token)
                     response = JSONResponse({"error": str(exc)}, status_code=401 if retired_capability else 503)
                     return await response(scope, receive, send_response)
-                if route_class == "playback_info":
-                    # 仅在上游 PlaybackInfo 成功且即将返回重写响应时签发 capability；
-                    # 失败/非法响应不得占用 capability 索引或驱逐正在播放的会话。
+                if route_class == "playback_info" or (
+                    stream_match is not None and request.method == "OPTIONS"
+                    and _request_web_origin(request)
+                    and request.headers.getlist("access-control-request-method") in (["GET"], ["HEAD"])
+                ):
+                    # 播放协商和媒体预检均由上游响应。预检不消费短时播放凭据。
                     playback_session = None
                 elif capability_token:
                     playback_session = None
@@ -4636,6 +4785,18 @@ def create_proxy_app(
                 request.state.proxy_auth_scope = auth_scope
                 request.state.proxy_native_stream_resolution = native_stream_resolution
                 request.state.proxy_capability_authorized = capability_authorized
+                if stream_match and playback_session is not None:
+                    if capability_token:
+                        request.state.proxy_negotiated_sources = (
+                            playback_sessions.capability_sources(instance_id, capability_token) or {}
+                        )
+                        origin = _request_web_origin(request)
+                        if origin:
+                            request.state.proxy_playback_cors = playback_sessions.capability_cors_policy(
+                                playback_session, capability_token, origin,
+                            )
+                    elif upstream_session_token:
+                        request.state.proxy_negotiated_sources = playback_session.negotiated_sources
                 _apply_playback_session(request, playback_session, playback_sessions)
                 if stream_match and not source_id:
                     # 请求未指定 MediaSourceId 时不得继承同一 PlaySession 上一次触碰的
@@ -4709,6 +4870,7 @@ def create_proxy_app(
         signed_url: str,
         *,
         refresh_signed_url: Callable[[], Awaitable[str | None]] | None = None,
+        source_is_current: Callable[[], bool] | None = None,
     ) -> Response:
         current_url = (signed_url or "").strip()
         started = time.monotonic()
@@ -4718,6 +4880,7 @@ def create_proxy_app(
         # 会回 Content-Length: 0。统一改用流式 GET 探测响应头，正文不会被读取。
         upstream_method = "GET" if is_head_probe else request.method
         requested_range = (request.headers.get("range") or "").strip()
+        probe_range = "bytes=0-1023"
 
         async def close_relay_client() -> None:
             nonlocal relay_client
@@ -4729,6 +4892,8 @@ def create_proxy_app(
         auth_refresh_attempted = False
         try:
             while True:
+                if source_is_current is not None and not source_is_current():
+                    return _playback_source_changed_response(request)
                 try:
                     pinned = await run_signed_media_probe_blocking(
                         _pin_signed_media_target,
@@ -4763,7 +4928,7 @@ def create_proxy_app(
                     )
                 headers = _signed_media_request_headers(
                     request,
-                    head_probe=is_head_probe,
+                    head_probe=probe_range if is_head_probe else "",
                 )
                 headers["Host"] = pinned.host_header
                 upstream_request = relay_client.build_request(
@@ -4793,6 +4958,9 @@ def create_proxy_app(
                     )
                     return JSONResponse({"error": "媒体直链暂不可用"}, status_code=502)
 
+                if source_is_current is not None and not source_is_current():
+                    await response.aclose()
+                    return _playback_source_changed_response(request)
                 if response.status_code in {301, 302, 303, 307, 308}:
                     location = str(response.headers.get("location") or "").strip()
                     await response.aclose()
@@ -4822,6 +4990,8 @@ def create_proxy_app(
                     await close_relay_client()
                     try:
                         refreshed_url = (await refresh_signed_url() or "").strip()
+                    except _PlaybackSourceChanged:
+                        return _playback_source_changed_response(request)
                     except Exception as exc:
                         request.state.proxy_failure_stage = "signed_url_refresh"
                         logger.warning(
@@ -4841,27 +5011,25 @@ def create_proxy_app(
                     redirect_count = 0
                     continue
 
+                response_headers = _signed_media_response_headers(response.headers)
+                head = None
+                if is_head_probe:
+                    head = _head_probe_response(
+                        response.status_code, response_headers,
+                        requested_range=requested_range, sent_range=probe_range,
+                    )
+                    await response.aclose()
+                    if head is None:
+                        probe_range = requested_range
+                        continue
                 request.state.proxy_route_class = "guangya_direct"
                 request.state.proxy_source = "guangya"
                 request.state.proxy_action = "guangya_relay"
                 request.state.proxy_upstream_latency_ms += round(
                     (time.monotonic() - started) * 1000
                 )
-                response_headers = _signed_media_response_headers(response.headers)
-                if is_head_probe:
-                    status_code, response_headers = _head_probe_response(
-                        response.status_code,
-                        response_headers,
-                        requested_range=requested_range,
-                    )
-                    try:
-                        await response.aclose()
-                    finally:
-                        await close_relay_client()
-                    return Response(
-                        status_code=status_code,
-                        headers=response_headers,
-                    )
+                if head is not None:
+                    return head
                 streaming_client, relay_client = relay_client, None
                 entry = playback_sessions.resolve(
                     getattr(request.state, "proxy_auth_scope", ""), instance_id,
@@ -4882,7 +5050,10 @@ def create_proxy_app(
         finally:
             await close_relay_client()
 
-    async def guangya_redirect(instance, request: Request, file_id: str) -> Response:
+    async def guangya_redirect(
+        instance, request: Request, file_id: str, file_version: tuple[str, str] | None,
+        *, source_is_current: Callable[[], bool] | None = None,
+    ) -> Response:
         auth_scope = getattr(request.state, "proxy_auth_scope", "")
         playback_session = playback_sessions.resolve(
             auth_scope,
@@ -4898,6 +5069,7 @@ def create_proxy_app(
         request.state.proxy_route_class = "guangya_direct"
         request.state.proxy_source = "guangya"
         request.state.proxy_action = "guangya_302"
+        request.state.proxy_signed_media_authorized = getattr(request.state, "proxy_capability_authorized", False)
         is_head_probe = request.method == "HEAD"
         request_deadline = (
             time.monotonic() + max(0.001, _SIGNED_MEDIA_PROBE_TOTAL_TIMEOUT_SECONDS)
@@ -4905,9 +5077,7 @@ def create_proxy_app(
         )
 
         async def resolve_signed_media_response() -> Response:
-            if not getattr(
-                request.state, "proxy_capability_authorized", False
-            ):
+            if not request.state.proxy_signed_media_authorized:
                 try:
                     authorized = await _client_is_authorized(
                         instance,
@@ -4917,7 +5087,6 @@ def create_proxy_app(
                             if is_head_probe
                             else None
                         ),
-                        raise_timeout=is_head_probe,
                     )
                 except _SignedMediaProbeCapacityError:
                     request.state.proxy_failure_stage = (
@@ -4933,6 +5102,7 @@ def create_proxy_app(
                         {"error": "媒体服务器鉴权失败"},
                         status_code=401,
                     )
+                request.state.proxy_signed_media_authorized = True
 
             async def fetch_url(*, refresh: bool = False) -> SignedUrlCacheResult | None:
                 provider_deadline = time.monotonic() + PLAYGY_SIGNED_URL_TIMEOUT_SECONDS
@@ -4944,7 +5114,7 @@ def create_proxy_app(
                         partial(
                             resolve_guangya_playback, file_id, deadline=provider_deadline,
                             cache=signed_urls, user_agent=request.headers.get("user-agent", ""),
-                            refresh=refresh,
+                            refresh=refresh, file_version=file_version, source_is_current=source_is_current,
                         ),
                         deadline=provider_deadline,
                     )
@@ -4955,6 +5125,8 @@ def create_proxy_app(
 
             try:
                 result = await fetch_url()
+            except _PlaybackSourceChanged:
+                return _playback_source_changed_response(request)
             except _SignedMediaProbeCapacityError:
                 request.state.proxy_failure_stage = "signed_url_probe_capacity"
                 return JSONResponse({"error": "媒体直链探测繁忙，请稍后重试"}, status_code=503)
@@ -5031,7 +5203,7 @@ def create_proxy_app(
                 return await _relay_signed_media(
                     request,
                     client_url,
-                    refresh_signed_url=refresh_cached_url,
+                    refresh_signed_url=refresh_cached_url, source_is_current=source_is_current,
                 )
             redirect_url = client_url
             if browser_direct_redirect:
@@ -5082,6 +5254,8 @@ def create_proxy_app(
                 if pinned_redirect is not None:
                     redirect_url = pinned_redirect.logical_url
                 request.state.proxy_action = "guangya_302_web_direct"
+            if source_is_current is not None and not source_is_current():
+                return _playback_source_changed_response(request)
             return RedirectResponse(
                 redirect_url,
                 status_code=302,
@@ -5370,8 +5544,9 @@ def create_proxy_app(
             getattr(request.state, "proxy_auth_scope", "")
             or _auth_scope_fingerprint(credential)
         )
-        playgy_file_id = _extract_guangya_file_id(str(request.url))
-        if playgy_file_id and request.method in {"GET", "HEAD"}:
+        playgy_source = _guangya_playgy_source(str(request.url), verify_version=True)
+        if playgy_source and request.method in {"GET", "HEAD"}:
+            playgy_file_id, file_version = playgy_source
             if "view" in request.query_params or "quality" in request.query_params:
                 from app.routes.proxy import play_gy
 
@@ -5384,9 +5559,12 @@ def create_proxy_app(
                     **{name: request.query_params.get(name, "")
                        for name in ("v", "sig", "enc", "view", "quality")},
                 )
-            if auth_scope and not playback_grants.allows_file(auth_scope, instance_id, playgy_file_id):
+            grant = playback_grants.resolve_file(auth_scope, instance_id, playgy_file_id)
+            if auth_scope and grant is None:
                 return JSONResponse({"error": "当前凭据没有该文件的播放授权"}, status_code=403)
-            return await guangya_redirect(instance, request, playgy_file_id)
+            return await guangya_redirect(
+                instance, request, playgy_file_id, file_version or (grant.file_version if grant else None),
+            )
 
         match = _STREAM_RE.match(request.url.path)
         if match and request.method in {"GET", "HEAD"}:
@@ -5401,35 +5579,51 @@ def create_proxy_app(
                 item_level_scopes=item_level_scopes,
                 auth_scope=auth_scope,
             )
-            binding_allowed = bool(binding and playback_grants.matches(
+            binding_grant = playback_grants.resolve(
                 auth_scope, instance_id, item_id, source_id,
                 binding_signature=_binding_signature(binding),
-            ))
-            if binding_allowed:
-                if binding["source_type"] == "guangya":
-                    return await guangya_redirect(
-                        instance,
-                        request,
-                        str(binding["guangya_file_id"] or ""),
-                    )
+            ) if binding else None
             dynamic_file_id = ""
-            dynamic_allowed = False
-            if not binding_allowed:
+            dynamic_grant = None
+            if binding_grant is None:
                 dynamic_file_id = dynamic_mappings.get(
                     instance_id, item_id, source_id
                 ) or ""
-                dynamic_allowed = bool(
-                    dynamic_file_id
-                    and playback_grants.matches(
-                        auth_scope,
-                        instance_id,
-                        item_id,
-                        source_id,
-                        file_id=dynamic_file_id,
+                dynamic_grant = playback_grants.resolve(
+                    auth_scope, instance_id, item_id, source_id, file_id=dynamic_file_id,
+                ) if dynamic_file_id else None
+            grant = binding_grant or dynamic_grant
+            sources = getattr(request.state, "proxy_negotiated_sources", None)
+            source_is_current = None
+            if sources is not None:
+                source_key = _normalized_media_identifier(source_id)
+                if not source_key and len(sources) == 1:
+                    source_key = next(iter(sources))
+                signed_session = bool(_request_query_value(request, _PLAYBACK_SESSION_QUERY_KEY))
+                if signed_session or source_key in sources or (not source_key and grant is not None):
+                    if grant is None or grant.identity != sources.get(source_key):
+                        return _playback_source_changed_response(request)
+                    source_is_current = partial(
+                        dynamic_mappings.is_current, instance_id, item_id, source_key, grant.file_id, grant.file_version,
                     )
+                    if not source_is_current():
+                        return _playback_source_changed_response(request)
+            if grant is not None and grant.source_type in {"guangya", "dynamic"}:
+                response = await guangya_redirect(
+                    instance, request, grant.file_id, grant.file_version, source_is_current=source_is_current,
                 )
-                if dynamic_allowed:
-                    return await guangya_redirect(instance, request, dynamic_file_id)
+                cors = getattr(request.state, "proxy_playback_cors", None)
+                if (cors is not None and request.state.proxy_signed_media_authorized
+                        and response.status_code not in _UPSTREAM_REDIRECT_STATUS_CODES):
+                    # 同一份已核验的策略覆盖媒体正文和取得播放授权后的本地错误。
+                    response.headers["Access-Control-Allow-Origin"] = cors.origin
+                    response.headers.add_vary_header("Origin")
+                    response.headers.setdefault("Cache-Control", "private, no-store")
+                    if cors.allow_credentials:
+                        response.headers["Access-Control-Allow-Credentials"] = "true"
+                    if cors.expose_headers:
+                        response.headers["Access-Control-Expose-Headers"] = ", ".join(cors.expose_headers)
+                return response
             logger.debug(
                 "media_proxy_stream_fallback_diag instance=%s item=%s "
                 "source=%s auth=%s play_session=%s device=%s capability=%s "
@@ -5444,7 +5638,7 @@ def create_proxy_app(
                 getattr(request.state, "proxy_native_stream_resolution", "unknown"),
                 int(bool(binding)),
                 int(bool(dynamic_file_id)),
-                int(bool(dynamic_allowed)),
+                int(dynamic_grant is not None),
                 ",".join(sorted({key.lower() for key in request.query_params.keys()})),
             )
 
@@ -5458,7 +5652,7 @@ def create_proxy_app(
             request.state.proxy_failure_stage = "upstream_resolution"
             return JSONResponse({"error": str(exc)}, status_code=502)
         target = pinned.connect_url
-        playback_match = _PLAYBACK_INFO_RE.match(request.url.path)
+        playback_match = _PLAYBACK_INFO_RE.match(request.url.path) if request.method in {"GET", "POST"} else None
         try:
             body = await _read_proxy_request_body(request)
         except ClientDisconnect:
@@ -5534,8 +5728,9 @@ def create_proxy_app(
                 and 200 <= response.status_code < 300):
             renew_progress(request, _playback_info_request_payload(body))
 
-        if playback_match and 200 <= response.status_code < 300:
+        if playback_match and 200 <= response.status_code < 300 and response.status_code not in {204, 205}:
             request.state.proxy_source = "playback_info"
+            error_headers = _playback_cors_headers(_response_headers(response.headers))
             try:
                 raw, headers, payload = await _read_playback_info(response)
             except ProxyUpstreamBodyTooLarge:
@@ -5544,7 +5739,13 @@ def create_proxy_app(
                     "媒体反代 PlaybackInfo 响应过大 instance=%s",
                     instance_id,
                 )
-                return JSONResponse({"error": "上游响应过大"}, status_code=502)
+                return JSONResponse({"error": "上游响应过大"}, status_code=502, headers=error_headers)
+            except httpx.TimeoutException:
+                request.state.proxy_failure_stage = "upstream_response_body"
+                return JSONResponse({"error": "读取上游播放信息超时"}, status_code=504, headers=error_headers)
+            except httpx.TransportError:
+                request.state.proxy_failure_stage = "upstream_response_body"
+                return JSONResponse({"error": "上游播放信息传输中断"}, status_code=502, headers=error_headers)
             except (ValueError, httpx.DecodingError) as exc:
                 request.state.proxy_failure_stage = "upstream_playback_info"
                 logger.warning(
@@ -5554,7 +5755,7 @@ def create_proxy_app(
                 )
                 return JSONResponse(
                     {"error": "上游播放信息无效"},
-                    status_code=502,
+                    status_code=502, headers=error_headers,
                 )
             finally:
                 await response.aclose()
@@ -5647,6 +5848,9 @@ def create_proxy_app(
                     verified_native_client = await _client_is_authorized(
                         instance, request
                     )
+                except _UpstreamAuthorizationError:
+                    # 上游已返回原生播放信息。附加鉴权失败时沿用原路径，不签发代理播放凭据。
+                    verified_native_client = False
                 finally:
                     _native_android_auth_capacity.release()
             native_android_session = bool(
@@ -5739,26 +5943,30 @@ def create_proxy_app(
                     names_to_remember,
                 )
             browser_direct_redirect_signatures: set[str] = set()
+            negotiated_sources: _NegotiatedSources = {}
             if rewrite_scope and not direct_fallback_requested:
                 capability_token = secrets.token_urlsafe(24)
-                payload, changed = rewrite_playback_info(
-                    payload,
-                    instance_id,
-                    playback_match.group(1),
-                    upstream_identity=app.state.upstream_identity,
-                    dynamic_mappings=dynamic_mappings,
-                    item_level_scopes=item_level_scopes,
-                    playback_grants=playback_grants,
-                    route_prefix=_route_prefix(request.url.path),
-                    auth_scope=rewrite_scope,
-                    additional_auth_scopes=additional_scopes,
-                    playback_session_token=capability_token,
-                    native_client_mode=native_mode,
-                    client_base_url=str(request.base_url).rstrip("/"),
-                    browser_direct_redirect_signatures=(
-                        browser_direct_redirect_signatures
-                    ),
-                )
+                try:
+                    payload, changed = rewrite_playback_info(
+                        payload,
+                        instance_id,
+                        playback_match.group(1),
+                        upstream_identity=app.state.upstream_identity,
+                        dynamic_mappings=dynamic_mappings,
+                        item_level_scopes=item_level_scopes,
+                        playback_grants=playback_grants,
+                        route_prefix=_route_prefix(request.url.path),
+                        auth_scope=rewrite_scope,
+                        additional_auth_scopes=additional_scopes,
+                        playback_session_token=capability_token,
+                        native_client_mode=native_mode,
+                        client_base_url=str(request.base_url).rstrip("/"),
+                        browser_direct_redirect_signatures=browser_direct_redirect_signatures,
+                        negotiated_sources=negotiated_sources,
+                        generation=request.state.proxy_playback_generation,
+                    )
+                except _PlaybackSourceChanged:
+                    return _playback_source_changed_response(request)
             else:
                 capability_token = ""
                 changed = False
@@ -5801,6 +6009,8 @@ def create_proxy_app(
                         if native_android_session or findroid_signed_media_relay
                         else ""
                     ),
+                    negotiated_sources=negotiated_sources,
+                    cors_policy=_negotiated_playback_cors(request, headers),
                 )
                 for native_session_scope in dict.fromkeys(
                     scope
@@ -5818,6 +6028,7 @@ def create_proxy_app(
                         native_cross_protocol_relay=True,
                         native_client_fingerprint=native_client_fingerprint,
                         native_verified_auth_scope=auth_scope,
+                        negotiated_sources=negotiated_sources,
                     )
                 _apply_playback_session(request, playback_session, playback_sessions)
                 request.state.proxy_action = "playback_rewrite"
@@ -5825,6 +6036,7 @@ def create_proxy_app(
                     payload,
                     status_code=response.status_code,
                     headers={
+                        **_playback_cors_headers(headers),
                         "Cache-Control": "private, no-store, no-cache, max-age=0",
                         "Pragma": "no-cache",
                         "Referrer-Policy": "no-referrer",
