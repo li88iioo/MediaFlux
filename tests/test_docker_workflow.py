@@ -193,7 +193,7 @@ class DockerWorkflowTests(unittest.TestCase):
     def test_type_check_gate_uses_ci_python_and_blocks_before_tests(self) -> None:
         test_job = self.text.split("  test:", 1)[1].split("  smoke:", 1)[0]
         self.assertIn('python -m pip install "pyrefly==1.4.1"', test_job)
-        self.assertIn('"types-PyYAML==6.0.12.20261122" "types-croniter==6.2.4.20261122"', test_job)
+        self.assertIn('"types-PyYAML==6.0.12.20261206" "types-croniter==6.2.4.20261122"', test_job)
         self.assertIn('version("pyrefly") == "1.4.1"', test_job)
         gate = 'pyrefly check --min-severity=warn --python-interpreter-path "$(command -v python)"'
         self.assertIn(gate, test_job)
@@ -241,7 +241,7 @@ class DockerWorkflowTests(unittest.TestCase):
         self.assertIn('PYTHONUNBUFFERED: "1"', test_job)
         self.assertNotIn("| tail", test_job)
         self.assertIn("actions/setup-node@v7", test_job)
-        self.assertIn('node-version: "24.22.3"', test_job)
+        self.assertIn('node-version: "24.24.0"', test_job)
         self.assertIn("npm install --global npm@12.2.3 --ignore-scripts", test_job)
 
     def test_candidate_manifest_and_arm64_runtime_are_verified_before_promotion(

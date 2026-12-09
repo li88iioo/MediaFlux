@@ -83,7 +83,7 @@ class StaticAssetBuildTests(unittest.TestCase):
         self.assertEqual(package["packageManager"], "npm@12.2.3")
         self.assertEqual(package["devDependencies"]["terser"], "5.51.4")
         self.assertEqual(package["devDependencies"]["lightningcss"], "1.33.0")
-        self.assertEqual(package["devDependencies"]["lucide"], "1.83.0")
+        self.assertEqual(package["devDependencies"]["lucide"], "1.89.0")
         self.assertEqual(package["devDependencies"]["gsap"], "3.15.1")
         lock = json.loads((self.ROOT / "package-lock.json").read_text(encoding="utf-8"))
         for name, entry in lock["packages"].items():
@@ -197,12 +197,12 @@ class StaticAssetDockerContractTests(unittest.TestCase):
         dockerfile = (self.ROOT / "Dockerfile").read_text(encoding="utf-8")
         builder = (
             "FROM --platform=$BUILDPLATFORM "
-            "node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 "
+            "node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 "
             "AS static-builder"
         )
         runtime = (
             "FROM python:3.13-slim@sha256:"
-            "7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50"
+            "168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
         )
         self.assertIn(builder, dockerfile)
         self.assertIn("COPY package.json package-lock.json .npmrc ./", dockerfile)
