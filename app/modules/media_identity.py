@@ -108,8 +108,8 @@ def tmdb_alias_values(candidate: dict) -> list[object]:
     return values
 
 
-def normalize_audit_date(value: object = None) -> str:
-    today = datetime.now().astimezone().date()
+def normalize_audit_date(value: object = None, *, reference_date: date | None = None) -> str:
+    today = reference_date if reference_date is not None else datetime.now().astimezone().date()
     if value is None:
         return today.isoformat()
     if not isinstance(value, str):

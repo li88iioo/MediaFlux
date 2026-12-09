@@ -43,6 +43,8 @@ from .ranking import (
     match_priority,
     published_timestamp,
     rank_item,
+    rank_subscription_item,
+    subscription_auto_match,
 )
 from .registry import IndexerRegistry
 from .release import parse_indexer_release_position
@@ -291,7 +293,7 @@ class IndexerService:
             view = result.clone()
             view.items = []
             for item in result.items:
-                identity = self._result_identity(item)
+                identity = self.result_identity(item)
                 current = self._with_frozen_target(item, pinned.get(identity, item))
                 pinned[identity] = current
                 view.items.append(current)
@@ -425,7 +427,7 @@ class IndexerService:
             previous = outcomes.get(site_id)
             if previous is not None and previous.page is not None:
                 result_page = replace(result_page, items=self._merge_plan_items(previous.page.items, result_page.items))
-            outcomes[site_id] = _ProviderOutcome(site_id, page=result_page, query=plans[site_id][0])
+            outcomes[site_id] = _ProviderOutcome(site_id, page=replace(result_page, complete=False), query=plans[site_id][0])
             progress.set()
 
         def finish(outcome: _ProviderOutcome) -> None:
@@ -510,7 +512,8 @@ class IndexerService:
         return replace(candidate, **values)
 
     @staticmethod
-    def _result_identity(item: IndexerItem) -> tuple:
+    def result_identity(item: IndexerItem) -> tuple:
+        """识别同一索引资源；下载仍使用独立的短期结果 ID。"""
         infohash = magnet_infohash(item.magnet)
         return ("hash", infohash) if infohash else (item.site_id, item.detail_url, item.title)
 
@@ -556,6 +559,7 @@ class IndexerService:
                     requested_page=page,
                     has_more=None,
                     next_page=None,
+                    coverage_complete=False,
                 )
                 continue
             if outcome.query:
@@ -569,6 +573,7 @@ class IndexerService:
                     requested_page=page,
                     has_more=None,
                     next_page=None,
+                    coverage_complete=False,
                 )
                 logger.warning(
                     "indexer.site_search site_id=%s outcome=%s duration_ms=%d attempts=%d item_count=0",
@@ -596,6 +601,10 @@ class IndexerService:
                 requested_page=page,
                 has_more=page_has_more,
                 next_page=page + 1 if page_has_more else None,
+                coverage_complete=(
+                    page_result.complete and outcome.error is None and not page_result.errors
+                    and all(row.status in {"success", "empty"} for row in page_result.source_statuses)
+                ),
             )
             provider_items = [rank_item(item, media=ranking_context, fallback_query=display_query, now=self._clock()) for item in page_result.items]
             if not complete:
@@ -638,7 +647,7 @@ class IndexerService:
         ranked_items = annotate_clusters([entry[2] for entry in candidates])
         items: list[IndexerItem] = []
         for candidate in ranked_items:
-            identity = self._result_identity(candidate)
+            identity = self.result_identity(candidate)
             frozen = published_items.get(identity) if not complete else None
             if frozen is None:
                 frozen = candidate.with_result_id(self.result_store.put(candidate))
@@ -1172,6 +1181,8 @@ class IndexerService:
             return False
         if media is None:
             return True
+        if media.auto_download:
+            return any(subscription_auto_match(rank_subscription_item(item, media), media) for item in items)
         ranked = [
             rank_item(item, media=media, fallback_query=fallback_query)
             for item in items
@@ -1448,7 +1459,7 @@ def search_item(item, service=None) -> dict[str, Any]:
     payload["source_url"] = _public_source_url(service, item)
     payload["match_priority"] = match_priority(item)
     # 稳定身份只供展示/勾选迁移；下载仍必须使用当前result_id并经过确认。
-    payload["resource_key"] = hashlib.sha256(repr(IndexerService._result_identity(item)).encode("utf-8")).hexdigest()
+    payload["resource_key"] = hashlib.sha256(repr(IndexerService.result_identity(item)).encode("utf-8")).hexdigest()
     payload.update(parse_indexer_release_position(item.title))
     return payload
 

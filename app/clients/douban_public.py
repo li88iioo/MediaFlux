@@ -297,6 +297,17 @@ class _ListHTMLParser(HTMLParser):
             self._finish_frame(frame)
 
 
+def douban_suggest_media_type(raw: Mapping[str, Any]) -> str:
+    """豆瓣 suggest 的 movie 也包括剧集，明确集数优先于标签。"""
+    kind = str(raw.get("type") or "").strip().lower()
+    episode = str(raw.get("episode") or "").strip()
+    if kind in {"tv", "series", "电视剧"} or (
+        kind == "movie" and re.fullmatch(r"[1-9][0-9]{0,3}", episode)
+    ):
+        return "tv"
+    return "movie" if kind == "movie" and episode in {"", "0"} else ""
+
+
 class _DetailHTMLParser(HTMLParser):
     """采集 JSON-LD、OpenGraph 与少量固定语义字段。"""
 
@@ -388,6 +399,8 @@ class _DetailHTMLParser(HTMLParser):
         key = self._semantic_key()
         if key:
             self._append(self.semantic, key, data)
+        if any(frame["attrs"].get("id") == "info" for frame in self.stack):
+            self._append(self.semantic, "info", data)
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
@@ -576,6 +589,8 @@ def _json_ld_detail(parser: _DetailHTMLParser) -> dict[str, Any]:
             release_date = _plain_text(candidate.get("datePublished"))
             return {
                 "title": title,
+                "media_type": ("tv" if normalized_types & {"tvseries", "tvshow"}
+                               else "movie" if "movie" in normalized_types else ""),
                 "original_title": _plain_text(candidate.get("alternateName")),
                 "overview": _plain_text(candidate.get("description")),
                 "poster_url": _safe_poster_url(candidate.get("image")),
@@ -777,6 +792,8 @@ class DoubanPublicClient:
                         if redirect_count >= _MAX_REDIRECTS:
                             raise ProviderUnavailable("豆瓣公共服务重定向过多")
                         url = self._redirect_target(url, header_value(response.headers, "Location"))
+                        if path.startswith("/subject/") and urlsplit(url).path.rstrip("/") != path.rstrip("/"):
+                            raise ProviderInvalidResponse("豆瓣详情重定向到不同条目")
                         continue
                     if status == 429:
                         retry_after_raw = header_value(response.headers, "Retry-After")
@@ -1004,12 +1021,20 @@ class DoubanPublicClient:
         )
 
     def get_detail(self, external_id: str, media_type: str) -> dict[str, Any]:
-        subject_id = (external_id or "").strip()
         normalized_type = (media_type or "").strip().lower()
-        if not subject_id.isdigit():
-            raise _pre_network_invalid_response("豆瓣公共条目 ID 无效")
         if normalized_type not in {"movie", "tv"}:
             raise _pre_network_invalid_response("豆瓣公共媒体类型无效")
+        detail = self._subject_detail(external_id)
+        return {**detail, "media_type": detail["media_type"] or normalized_type}
+
+    def subject_media_type(self, external_id: str) -> str:
+        """返回同一条目详情中可确认的类型，缺证据时保留为空。"""
+        return self._subject_detail(external_id)["media_type"]
+
+    def _subject_detail(self, external_id: str) -> dict[str, Any]:
+        subject_id = (external_id or "").strip()
+        if not re.fullmatch(r"[0-9]{1,20}", subject_id):
+            raise _pre_network_invalid_response("豆瓣公共条目 ID 无效")
         body, content_type = self._request(
             f"/subject/{subject_id}/", params=None, expected="html"
         )
@@ -1022,9 +1047,10 @@ class DoubanPublicClient:
         detail = _json_ld_detail(parser) or _html_detail(parser)
         if not detail.get("title"):
             raise ProviderInvalidResponse("豆瓣公共详情结构无效")
+        has_episodes = re.search(r"(?:^|\s)集数\s*[:：]\s*[1-9][0-9]{0,3}(?![0-9])", parser.semantic.get("info", ""))
         return {
             "id": subject_id,
-            "media_type": normalized_type,
+            "media_type": "tv" if has_episodes else detail.get("media_type", ""),
             "title": _normalize_title(detail.get("title")),
             "original_title": _plain_text(detail.get("original_title")),
             "year": _year(detail.get("year"), detail.get("release_date")),

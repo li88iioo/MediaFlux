@@ -44,6 +44,7 @@ from app.repositories.discovery import count_media_watchlist, media_watchlist_sn
 _DISCOVERY_CLOSED_MESSAGE = "探索服务已关闭，请重试"
 _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _MAX_REFRESH_COOLDOWNS = 512
+_CATALOG_BACKOFF_KEY = "discovery:catalog-backoff:"
 _YEAR_RE = re.compile(r"\d{4}")
 logger = get_logger(__name__)
 
@@ -92,12 +93,15 @@ def confirmed_tmdb_mappings(items: tuple[MediaCard, ...]) -> dict[tuple[str, str
             if row["confirmed"] and row["tmdb_id"]}
 
 
-def project_watchlist_state(items: tuple[MediaCard, ...]) -> tuple[MediaCard, ...]:
+def project_watchlist_state(
+    items: tuple[MediaCard, ...], *, mappings: dict[tuple[str, str, str], str] | None = None,
+) -> tuple[MediaCard, ...]:
     """列表与搜索共用读取时的批量收藏投影，不污染来源卡片或缓存。"""
     watched = discovery_repo.list_media_watchlist_keys([
         (item.provider, item.external_id, item.media_type) for item in items
     ])
-    mappings = confirmed_tmdb_mappings(items)
+    if mappings is None:
+        mappings = confirmed_tmdb_mappings(items)
     return tuple(replace(
         item, state="watchlisted" if item.stable_id in watched else item.state,
         tmdb_id=mappings.get((item.provider, item.external_id, item.media_type), item.tmdb_id),
@@ -303,12 +307,12 @@ class DiscoveryService:
         lookup = self.cache.get(cache_key)
         if lookup.status == "fresh" and lookup.payload:
             return self._decorate(DiscoveryPage.from_dict(lookup.payload), cached=True, stale=False)
-        if lookup.status == "error":
-            raise self._cached_error(lookup)
         if lookup.status == "stale" and lookup.payload:
-            old_page = self._decorate(DiscoveryPage.from_dict(lookup.payload), cached=True, stale=True)
-            self._schedule_refresh(cache_key, provider, category, media_type, page, normalized)
-            return old_page
+            backoff = self._catalog_backoff(provider)
+            if backoff is None:
+                self._schedule_refresh(cache_key, provider, category, media_type, page, normalized)
+            return self._decorate(DiscoveryPage.from_dict(lookup.payload), cached=True, stale=True,
+                                  backoff=backoff)
         return self._load_current(cache_key, provider, category, media_type, page, normalized)
 
     def _load_current(self, cache_key: str, provider: str, category: str,
@@ -317,6 +321,12 @@ class DiscoveryService:
             lookup = self.cache.get(cache_key)
             if lookup.status == "fresh" and lookup.payload:
                 return self._decorate(DiscoveryPage.from_dict(lookup.payload), cached=True, stale=False)
+            backoff = self._catalog_backoff(provider)
+            if backoff is not None:
+                if lookup.status == "stale" and lookup.payload:
+                    return self._decorate(DiscoveryPage.from_dict(lookup.payload), cached=True, stale=True,
+                                          backoff=backoff)
+                raise self._cached_error(backoff)
             if lookup.status == "error":
                 raise self._cached_error(lookup)
             try:
@@ -325,7 +335,8 @@ class DiscoveryService:
             except ProviderError:
                 fallback = self.cache.get(cache_key)
                 if fallback.status == "stale" and fallback.payload:
-                    return self._decorate(DiscoveryPage.from_dict(fallback.payload), cached=True, stale=True)
+                    return self._decorate(DiscoveryPage.from_dict(fallback.payload), cached=True, stale=True,
+                                          backoff=self._catalog_backoff(provider))
                 raise
 
     def _fetch_and_store(self, cache_key: str, provider: str, category: str,
@@ -335,13 +346,12 @@ class DiscoveryService:
             try:
                 result = adapter.list_items(category, media_type, page, filters)
             except ProviderError as exc:
-                error_values = (
-                    exc.safe_message, exc.code, exc.status_code, exc.retry_after,
-                )
+                message, code, status_code, retry_after = exc.safe_message, exc.code, exc.status_code, exc.retry_after
                 self._write_cache_if_open(lambda: self.cache.set_error(
-                    cache_key, provider, error_values[0], ttl_seconds=30,
-                    code=error_values[1], status_code=error_values[2],
-                    retry_after=error_values[3],
+                    _CATALOG_BACKOFF_KEY + provider if retry_after else cache_key,
+                    provider, message, ttl_seconds=retry_after or 30, code=code,
+                    status_code=status_code, retry_after=retry_after,
+                    preserve_stale=not retry_after, extend_only=bool(retry_after),
                 ))
                 raise
             if not isinstance(result, DiscoveryPage):
@@ -362,6 +372,10 @@ class DiscoveryService:
         return error_type(
             lookup.last_error or "数据源暂不可用", retry_after=lookup.retry_after
         )
+
+    def _catalog_backoff(self, provider: str) -> CacheLookup | None:
+        lookup = self.cache.get(_CATALOG_BACKOFF_KEY + provider)
+        return lookup if lookup.retry_after else None
 
     def _remember_refresh_failure_locked(self, cache_key: str) -> None:
         """记录短期退避，并限制高基数失败请求占用的常驻内存。"""
@@ -416,11 +430,13 @@ class DiscoveryService:
         try:
             with self.cache.singleflight(cache_key):
                 lookup = self.cache.get(cache_key)
-                if lookup.status in {"fresh", "error"}:
+                if lookup.status in {"fresh", "error"} or self._catalog_backoff(provider):
                     return True
                 self._fetch_and_store(cache_key, provider, category, media_type, page, filters)
                 return True
-        except (ProviderError, TypeError, ValueError):
+        except ProviderError as exc:
+            return bool(exc.retry_after)
+        except (TypeError, ValueError):
             return False
 
     def _provider_ttl(self, provider: str) -> int:
@@ -430,7 +446,8 @@ class DiscoveryService:
             return max(300, config.get_int("BANGUMI_CACHE_TTL_SECONDS", 21600))
         return self.cache_ttl_seconds
 
-    def _decorate(self, page: DiscoveryPage, *, cached: bool, stale: bool) -> DiscoveryPage:
+    def _decorate(self, page: DiscoveryPage, *, cached: bool, stale: bool,
+                  backoff: CacheLookup | None = None) -> DiscoveryPage:
         missing = [
             (item.provider, item.media_type, item.external_id)
             for item in page.items
@@ -449,7 +466,10 @@ class DiscoveryService:
             items.append(replace(
                 item, year=year, release_date=release_date,
             ))
-        return replace(page, items=tuple(items), cached=cached, stale=stale)
+        provider_health = page.provider if backoff is None else replace(
+            page.provider, status="degraded", message=backoff.last_error, retry_after=backoff.retry_after,
+        )
+        return replace(page, items=tuple(items), cached=cached, stale=stale, provider=provider_health)
 
     @staticmethod
     def _valid_year(value: str) -> bool:
@@ -499,12 +519,20 @@ class DiscoveryService:
         return closed
 
     def get_detail(self, provider: str, media_type: str, external_id: str) -> MediaCard | None:
+        detail = self._read_source_detail(provider, media_type, external_id)
+        return project_watchlist_state((detail,))[0] if isinstance(detail, MediaCard) else detail
+
+    def _read_source_detail(self, provider: str, media_type: str, external_id: str) -> MediaCard | None:
         if media_type not in {"movie", "tv"}:
             raise ValueError("媒体类型无效")
         with self._network_operation():
             detail = self.registry.get(provider).get_detail(external_id, media_type)
             provider_key = (provider or "").strip().lower()
             external_key = (external_id or "").strip()
+            if (isinstance(detail, MediaCard) and (provider_key, media_type) == ("douban", "movie")
+                    and (detail.provider, detail.media_type, detail.external_id) == ("douban", "tv", external_key)):
+                discovery_repo.repair_douban_series_watchlist([external_key])
+                media_type = detail.media_type
             if (
                 isinstance(detail, MediaCard)
                 and (detail.provider, detail.media_type, detail.external_id)
@@ -537,11 +565,13 @@ class DiscoveryService:
     def describe_media(self, provider: str, media_type: str, external_id: str) -> dict[str, Any] | None:
         """来源详情与本地映射确认事实；读取不保存或猜选映射。"""
         provider, media_type, external_id = watchlist_identity(provider, media_type, external_id)
-        card = self.get_detail(provider, media_type, external_id)
+        card = self._read_source_detail(provider, media_type, external_id)
         if card is None:
             return None
-        mapping = confirmed_tmdb_mappings((card,)).get((provider, external_id, media_type))
-        return {**card.to_dict(), "tmdb_id": mapping or card.tmdb_id,
+        mappings = confirmed_tmdb_mappings((card,))
+        mapping = mappings.get((provider, external_id, card.media_type))
+        card = project_watchlist_state((card,), mappings=mappings)[0]
+        return {**card.to_dict(),
                 "mapping_confirmed": provider == "tmdb" or bool(mapping),
                 "credits_state": "not_queried"}
 
@@ -555,6 +585,9 @@ class DiscoveryService:
         """核对来源并冻结待添加内容；已有收藏不查询来源，也不写入收藏。"""
         identity = watchlist_identity(provider, media_type, external_id)
         provider, media_type, external_id = identity
+        if (provider, media_type) == ("douban", "movie"):
+            if current := discovery_repo.get_media_watchlist(provider, external_id, "tv"):
+                raise discovery_repo.WatchlistIdentityChanged(current)
         if discovery_repo.get_media_watchlist(provider, external_id, media_type) is not None:
             return {"operation": "add", "expected_absent": False}
         try:

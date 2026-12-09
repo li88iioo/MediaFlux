@@ -10,8 +10,17 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any
 
+from app.defaults import DEFAULT_STRM_VIDEO_EXTS
 from app.modules.episode_mapping import classify_episode_position
 from app.modules.media_probe import infer_dynamic_ranges, infer_media_profile
+from app.modules.recognition.cleaner import _CLASSIFIED_ANIMATION_KINDS, normalize_release_brackets
+from app.modules.scraper import (
+    _RELEASE_GROUP_BRACKET,
+    _RELEASE_SOURCE_BRACKET,
+    _RELEASE_TECHNICAL_EVIDENCE,
+    _ROMAN_SEASON_NUMBERS,
+    _is_bracket_noise,
+)
 
 from .models import IndexerItem, IndexerMediaSearchRequest
 from .release import parse_indexer_release_position
@@ -75,7 +84,7 @@ _TECHNICAL_YEAR_VALUE = re.compile(
 _BRACKET_GROUP = re.compile(r"[\[【(（]([^\]】)）]{1,80})[\]】)）]")
 _RELEASE_POSITION = re.compile(
     r"(?ix)(?:"
-    r"(?<![a-z0-9])s(?:eason)?[ ._\-]*0*\d{1,3}(?:[ ._\-]*e[ ._\-]*0*\d{1,4}(?:\s*(?:-|~|～|to|至)\s*e?[ ._\-]*0*\d{1,4})?)?"
+    r"(?<![a-z0-9])s(?:eason)?[ ._\-]*0*\d{1,3}(?:[ ._\-]*e[ ._\-]*0*\d{1,4}(?:v\d+)?(?:\s*(?:-|~|～|to|至)\s*e?[ ._\-]*0*\d{1,4})?)?"
     r"|(?<!\d)0*\d{1,3}\s*x\s*0*\d{1,4}(?:\s*(?:-|~|～|to|至)\s*0*\d{1,4})?"
     r"|第\s*0*\d{1,3}\s*季"
     r"|第\s*0*\d{1,4}\s*(?:-|~|～|至)\s*(?:第\s*)?0*\d{1,4}\s*[集話话]"
@@ -94,6 +103,23 @@ _CLUSTER_NOISE = re.compile(
     r"60帧率版本|国漫|动漫|动画|complete|batch|fin(?:ished)?|gb|chs|cht|aac|dts)"
 )
 _LEADING_GROUP = re.compile(r"^\s*[\[【(（]([^\]】)）]{1,80})[\]】)）]")
+_TITLE_EPISODE_TAG = re.compile(
+    r"(?ix)(?<![a-z0-9])(?:episode|ep?)[ ._-]*0*\d{1,4}(?:v\d+)?(?![a-z0-9])"
+    r"|第\s*[零〇一二两兩三四五六七八九十]{1,3}\s*季"
+)
+_TITLE_TECHNICAL_TAG = re.compile(
+    r"(?ix)\b(?:h[ ._-]26[45]|ddp?[ ._-]?[257][ ._-]?[01]|eac3|ac3|opus|"
+    r"chs|cht|jpn|jpchs|jpcht|big5|sdr|dovi)\b"
+    r"|(?:简繁字幕|简体字幕|繁体字幕|简中字幕|繁中字幕|简日双语|繁日雙語)"
+)
+_RELEASE_FILE_EXTENSIONS = frozenset((*DEFAULT_STRM_VIDEO_EXTS, "m4v", "webm", "torrent"))
+_SCENE_GROUP_SUFFIX = re.compile(r"-[a-z][a-z0-9]{1,39}$", re.IGNORECASE)
+_CLASSIFIED_RELEASE_TEAM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,38}-Team", re.IGNORECASE)
+_BRACKET_EPISODE = re.compile(r"(\d{1,3})(?:v\d{1,3})?", re.IGNORECASE)
+_BARE_EPISODE_SUFFIX = re.compile(r"\s+[-—–]\s*(\d{1,3})(?:v\d{1,3})?\s*$", re.IGNORECASE)
+_EMPTY_RELEASE_BRACKET = re.compile(r"\[\s*\]|\(\s*\)")
+_RELEASE_TAIL_LABEL = re.compile(r"baha|multiple\s+subtitles?", re.IGNORECASE)
+_AUTO_SUBSCRIPTION_SCORE = 90
 
 
 def _normalize(value: str) -> str:
@@ -112,6 +138,90 @@ def _evidence_values(media: IndexerMediaSearchRequest | None, fallback_query: st
         if normalized and normalized not in output:
             output.append(normalized)
     return tuple(output)
+
+
+def _complete_title_key(value: str) -> str:
+    text = unicodedata.normalize("NFKC", value).casefold()
+    return " ".join("".join(char if char.isalnum() else " " for char in text).split())
+
+
+def _classified_release_matches(release: str, names: set[str], media: IndexerMediaSearchRequest) -> bool:
+    parts = [match.group(1).strip() for match in _BRACKET_GROUP.finditer(release)]
+    if len(parts) < 5 or parts[1] not in _CLASSIFIED_ANIMATION_KINDS or _BRACKET_GROUP.sub("", release).strip():
+        return False
+    group, _, primary, *fields = parts
+    if not (_CLASSIFIED_RELEASE_TEAM.fullmatch(group) or _RELEASE_GROUP_BRACKET.fullmatch(group)):
+        return False
+    alias = ""
+    if not (_YEAR.fullmatch(fields[0]) or _BRACKET_EPISODE.fullmatch(fields[0])):
+        alias = fields.pop(0)
+    if fields and _YEAR.fullmatch(fields[0]):
+        fields.pop(0)
+    if len(fields) < 2 or (episode := _BRACKET_EPISODE.fullmatch(fields[0])) is None:
+        return False
+    if media.episode != int(episode.group(1)):
+        return False
+    tags = fields[1:]
+    if not (all(_is_bracket_noise(tag) for tag in tags) and any(_RELEASE_TECHNICAL_EVIDENCE.search(tag) for tag in tags)):
+        return False
+    explicit_season = parse_indexer_release_position(primary).get("season")
+    if _complete_title_key(_TITLE_EPISODE_TAG.sub(" ", _RELEASE_POSITION.sub(" ", primary))) not in names:
+        return False
+    if not alias or _complete_title_key(alias) in names:
+        return True
+    # 双语栏须归属同一作品。只有主标题的明确季号能解释英文栏末尾的罗马数字。
+    base_alias, _, roman = _complete_title_key(alias).rpartition(" ")
+    return (explicit_season is not None and explicit_season == media.season == _ROMAN_SEASON_NUMBERS.get(roman.upper())
+            and base_alias in names)
+
+
+def release_title_matches_media(title: str, media: IndexerMediaSearchRequest) -> bool:
+    """自动准入使用完整作品名。相似度、包含匹配和未识别的标题后缀只供人工核对。"""
+    names = {_complete_title_key(value) for value in (media.title, media.original_title, media.english_title, *media.aliases)} - {""}
+    release = unicodedata.normalize("NFKC", title).strip()
+    if _complete_title_key(release) in names:
+        return True
+    stem, _, extension = release.rpartition(".")
+    if extension.casefold() in _RELEASE_FILE_EXTENSIONS:
+        release = stem
+    release = normalize_release_brackets(release)
+    if media.media_type == "tv" and _classified_release_matches(release, names, media):
+        return True
+    positioned = release
+    while group := _LEADING_GROUP.match(release):
+        label = group.group(1).strip()
+        if not (_RELEASE_GROUP_BRACKET.fullmatch(label) or _RELEASE_SOURCE_BRACKET.fullmatch(label)
+                or (group.group().lstrip().startswith("[") and label.casefold() == "ani")):
+            break
+        release = release[group.end():]
+    if group_suffix := _SCENE_GROUP_SUFFIX.search(release):
+        prefix = release[:group_suffix.start()]
+        if any(match.end() == len(prefix) for match in _RELEASE_NOISE.finditer(prefix)):
+            release = prefix
+    tech = _RELEASE_TECHNICAL_EVIDENCE.search(release)
+    if tech:
+        # 发布平台和字幕标签须出现在技术尾段的独立括号中。
+        suffix = _BRACKET_GROUP.sub(
+            lambda match: " " if _RELEASE_TAIL_LABEL.fullmatch(match.group(1).strip()) else match.group(),
+            release[tech.start():],
+        )
+        release = release[:tech.start()] + suffix
+    release = _TECHNICAL_YEAR_VALUE.sub(" ", release)
+    if media.media_type == "tv":
+        release = _TITLE_EPISODE_TAG.sub(" ", _RELEASE_POSITION.sub(" ", release))
+    release = _TITLE_TECHNICAL_TAG.sub(" ", _RELEASE_NOISE.sub(" ", release))
+    release = _EMPTY_RELEASE_BRACKET.sub(" ", release)
+    if media.episode is not None and (bare := _BARE_EPISODE_SUFFIX.search(release)):
+        position = parse_indexer_release_position(positioned, media_title=media.title)
+        if int(bare.group(1)) == media.episode == position["episode"] and position["episode_end"] in {None, media.episode}:
+            release = release[:bare.start()]
+    cleaned = _complete_title_key(release)
+    name, _, year = cleaned.rpartition(" ")
+    titles = (cleaned, name) if _YEAR.fullmatch(year) else (cleaned,)
+    # 并列发布名只有在全部文本正好由两个可信名称组成时才成立。
+    return any(title in names or any(
+        title.startswith(alias + " ") and title[len(alias) + 1:] in names for alias in names
+    ) for title in titles)
 
 
 def _contains_evidence(raw_candidate: str, normalized_candidate: str, evidence: str) -> bool:
@@ -137,8 +247,7 @@ def release_title_years(title: str, *, media: IndexerMediaSearchRequest | None =
     """提取发布名中的年份，排除技术数字和已知作品名内的数字。"""
     year_text = _TECHNICAL_YEAR_VALUE.sub(" ", title)
     if media is not None:
-        names = sorted((_normalize(name) for name in (media.title, media.original_title, media.english_title)),
-                       key=len, reverse=True)
+        names = sorted(_evidence_values(media, ""), key=len, reverse=True)
         for name in names:
             if _YEAR.search(name):
                 normalized_title = f" {_normalize(year_text)} "
@@ -213,6 +322,7 @@ def rank_item(
             source_season=position.get("season"),
             source_episode=position.get("episode"),
             source_episode_end=position.get("episode_end"),
+            source_season_end=position.get("season_end"),
             target_season=media.season,
             target_episode=media.episode,
         ).relation
@@ -255,6 +365,31 @@ def rank_item(
         relevance_score=max(0, min(100, round(score))),
         match_reasons=tuple(dict.fromkeys(reasons)),
     )
+
+
+def rank_subscription_item(item: IndexerItem, media: IndexerMediaSearchRequest) -> IndexerItem:
+    """只有 TMDB 对目标季的明确年份证据可以替代剧集首播年。"""
+    if media.season_year is not None and media.season_year != media.year:
+        if release_title_years(item.title, media=media) == {media.season_year}:
+            return rank_item(item, media=replace(media, year=media.season_year), fallback_query=media.title)
+    return item
+
+
+def subscription_auto_match(item: IndexerItem, media: IndexerMediaSearchRequest) -> bool:
+    """订阅和自动搜索早停共用同一作品、年份、季集和入口门槛。"""
+    if (item.download_state not in {"ready", "resolvable"}
+            or (item.relevance_score or 0) < _AUTO_SUBSCRIPTION_SCORE
+            or "year_conflict" in item.match_reasons):
+        return False
+    if media.episode is not None:
+        position = parse_indexer_release_position(item.title, media_title=media.title)
+        if classify_episode_position(
+            source_season=position["season"], source_episode=position["episode"],
+            source_episode_end=position["episode_end"], source_season_end=position.get("season_end"), target_season=media.season,
+            target_episode=media.episode,
+        ).relation != "exact":
+            return False
+    return release_title_matches_media(item.title, media)
 
 
 def match_priority(item: IndexerItem) -> int:

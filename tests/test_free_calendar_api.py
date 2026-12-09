@@ -117,6 +117,7 @@ class FreeCalendarAPITests(_BaseClientTests):
                                  self.client.post("/api/discovery/calendar/refresh", json={}, headers=headers)):
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.json()["refreshing"], refreshing or metadata_pending)
+                    self.assertEqual(response.json()["platform_refreshing"], refreshing)
                     self.assertEqual(response.json()["metadata_pending"], metadata_pending)
                     self.assertEqual(response.json()["items_count"], 1)
                 self.assertEqual(data["refreshing"], refreshing)

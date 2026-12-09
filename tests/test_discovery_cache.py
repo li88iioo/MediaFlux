@@ -379,6 +379,8 @@ class DiscoveryCacheTests(unittest.TestCase):
         self.assertIsNone(lookup.payload)
         self.assertNotIn("secret-value", lookup.last_error)
         self.now += timedelta(seconds=31)
+        self.assertEqual(self.cache.get(key).retry_after, 11)
+        self.now += timedelta(seconds=11)
         self.assertEqual(self.cache.get(key).status, "expired")
 
     def test_malformed_payload_is_a_cache_miss(self):

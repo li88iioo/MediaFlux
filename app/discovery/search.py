@@ -7,15 +7,16 @@ import time
 import unicodedata
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from typing import Any, Mapping
 
 import requests
 
 from app import config as app_config
 from app.clients.douban_authenticated import normalize_dbcl2
+from app.clients.douban_public import DoubanPublicClient, douban_suggest_media_type
 from app.clients.tmdb import TMDBClient
-from app.discovery.models import MediaCard, ProviderError, ProviderInvalidResponse
+from app.discovery.models import MediaCard, ProviderError, ProviderInvalidResponse, ProviderRateLimited
 from app.discovery.providers.bangumi import BangumiProvider
 from app.discovery.providers.base import (
     DEFAULT_TIMEOUT,
@@ -25,6 +26,7 @@ from app.discovery.providers.base import (
 from app.discovery.providers.douban import DoubanProvider
 from app.discovery.providers.tmdb import TMDBProvider
 from app.logger import get_logger
+from app.repositories.discovery import repair_douban_series_watchlist
 from app.discovery.models import DISCOVERY_PROVIDERS
 from app.discovery.models import normalize_search_query
 
@@ -50,14 +52,15 @@ class DiscoverySearchResult:
     providers_succeeded: tuple[str, ...]
     errors: tuple[dict[str, Any], ...]
 
-    def to_dict(self) -> dict[str, Any]:
-        from app.discovery.service import confirmed_tmdb_mappings
+    def projected_items(self) -> tuple[MediaCard, ...]:
+        from app.discovery.service import project_watchlist_state
 
-        mappings = confirmed_tmdb_mappings(self.items)
+        return project_watchlist_state(self.items)
+
+    def to_dict(self) -> dict[str, Any]:
         partial = bool(self.errors and self.providers_succeeded)
         status = ("partial" if partial else "success" if self.items else "empty") if self.providers_succeeded else "unavailable"
-        return {**asdict(self), "items": [replace(card, tmdb_id=mappings.get(
-                    (card.provider, card.external_id, card.media_type), card.tmdb_id)).to_dict() for card in self.items],
+        return {**asdict(self), "items": [card.to_dict() for card in self.projected_items()],
                 "ok": bool(self.providers_succeeded), "status": status, "partial": partial}
 
 
@@ -98,13 +101,25 @@ class TMDBSearchProvider:
             close()
 
 
+class _IncompleteSubjectSearch(Exception):
+    """保留已核实的结果及未完成的豆瓣详情核验。"""
+
+    def __init__(self, cards: list[MediaCard], affected_items: int, cause: ProviderError | None):
+        super().__init__("豆瓣搜索条目的媒体类型尚未核实")
+        self.cards = cards
+        self.affected_items = affected_items
+        self.cause = cause
+
+
 class DoubanSearchProvider:
     name = "douban"
     base_url = "https://movie.douban.com"
 
-    def __init__(self, *, session: requests.Session | Any | None = None, timeout=DEFAULT_TIMEOUT):
+    def __init__(self, *, session: requests.Session | Any | None = None, timeout=DEFAULT_TIMEOUT,
+                 detail_client: DoubanPublicClient | None = None):
         self.session = session or requests.Session()
         self.timeout = timeout
+        self.detail_client = detail_client or DoubanPublicClient(timeout=timeout)
         if hasattr(self.session, "trust_env"):
             self.session.trust_env = False
 
@@ -140,24 +155,45 @@ class DoubanSearchProvider:
         except (requests.Timeout, requests.RequestException) as exc:
             raise map_request_error(exc) from exc
         cards: list[MediaCard] = []
+        detail_types: dict[str, str] = {}
+        detail_error: ProviderError | None = None
+        unverified: set[str] = set()
         for raw in payload[:20]:
             if not isinstance(raw, Mapping):
                 continue
-            raw_type = str(raw.get("type") or "movie").strip().lower()
-            media_type = "tv" if raw_type in {"tv", "series", "电视剧"} else "movie"
+            media_type = douban_suggest_media_type(raw)
+            if not media_type:
+                raw_type = str(raw.get("type") or "").strip().lower()
+                external_id = str(raw.get("id") or "")
+                if raw_type not in {"", "movie"} or not re.fullmatch(r"[0-9]{1,20}", external_id):
+                    continue
+                if (external_id not in detail_types and len(detail_types) < 2
+                        and not isinstance(detail_error, ProviderRateLimited)):
+                    try:
+                        detail_types[external_id] = self.detail_client.subject_media_type(external_id)
+                    except ProviderError as exc:
+                        detail_types[external_id] = ""
+                        detail_error = exc
+                media_type = detail_types.get(external_id, "")
+                if not media_type:
+                    unverified.add(external_id)
+                    continue
             normalized = dict(raw)
             normalized["media_type"] = media_type
             normalized["poster_url"] = raw.get("img") or raw.get("cover_url") or raw.get("cover")
             card = DoubanProvider._card(normalized, media_type)
             if card is not None:
                 cards.append(card)
+        if unverified:
+            raise _IncompleteSubjectSearch(cards, len(unverified), detail_error)
         return cards, False
 
 
     def close(self) -> None:
-        close = getattr(self.session, "close", None)
-        if callable(close):
-            close()
+        for session in {id(session): session for session in (self.session, self.detail_client.session)}.values():
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
 
 
 class BangumiSearchProvider:
@@ -401,6 +437,17 @@ class DiscoverySearchService:
                 items_by_name[name] = [card for card in cards if isinstance(card, MediaCard)]
                 more_by_name[name] = bool(has_more)
                 succeeded.append(name)
+            except _IncompleteSubjectSearch as exc:
+                if exc.cards:
+                    items_by_name[name] = exc.cards
+                    succeeded.append(name)
+                errors_by_name[name] = {
+                    "provider": name,
+                    "code": exc.cause.code if exc.cause is not None else "unverified_type",
+                    "message": str(exc),
+                    "retry_after": exc.cause.retry_after if exc.cause is not None else 0,
+                    "affected_items": exc.affected_items,
+                }
             except ProviderError as exc:
                 errors_by_name[name] = {
                     "provider": name,
@@ -418,6 +465,10 @@ class DiscoverySearchService:
                 }
 
         ordered_succeeded = tuple(name for name in selected if name in succeeded)
+        repair_douban_series_watchlist([
+            card.external_id for card in items_by_name.get("douban", ())
+            if card.provider == "douban" and card.media_type == "tv"
+        ])
         seen: set[str] = set()
         items: list[MediaCard] = []
         for name in selected:

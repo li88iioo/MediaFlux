@@ -9,9 +9,24 @@ from copy import deepcopy
 from datetime import date, datetime
 from typing import Any, NamedTuple
 
-from app.indexers.models import IndexerItem
+from app.indexers.models import IndexerItem, IndexerMediaSearchRequest, public_media_search_arguments
 
 CANDIDATE_PREFERENCE_FIELDS = ("minimum_resolution", "excluded_keywords")
+
+
+def public_resource_search_arguments(query: Mapping[str, Any]) -> dict[str, Any]:
+    """在公开索引参数外，保留资源 SDK 自身的站点、规格和临时偏好。"""
+    extras = ("sites", "resolution", "dynamic_range", "exclude_hdr", "preference_overrides")
+    return {**public_media_search_arguments(query), **{key: query[key] for key in extras if key in query}}
+
+
+def _candidate_query(query: Mapping[str, Any]) -> dict[str, Any]:
+    # 批量缺集查询的根条件由 search_missing 提供，与逐条媒体检索参数不同。
+    public = dict(query) if "items" in query else public_resource_search_arguments(query)
+    public.pop("page", None)
+    if "aliases" in public:
+        public["aliases"] = list(public["aliases"] or [])
+    return public
 
 
 def _observed_sites(result: dict, page: int) -> dict[str, bool | None]:
@@ -79,9 +94,7 @@ def capture_candidates(result: dict, arguments: dict, service, search_id: str) -
             source["quality"] = qualities[identity]
         display.append(candidate_item(source, position))
         private.append(_serialize_private_item(identity, item))
-    query = {key: deepcopy(value) for key, value in (result.get("request") or arguments).items() if key != "page"}
-    if "aliases" in query:
-        query["aliases"] = list(query["aliases"] or [])
+    query = _candidate_query(deepcopy(result.get("request") or arguments))
     page = {"page": result.get("page", arguments.get("page", 1)),
             **{key: result[key] for key in ("partial", "truncated", "complete", "has_more") if key in result}}
     source = {"query": query, "result_ids": [item["result_id"] for item in candidates], "_display_items": display,
@@ -114,23 +127,22 @@ def _candidate_facts(snapshot: Mapping[str, Any]) -> dict[str, dict]:
 def candidate_sources(snapshot: Mapping[str, Any]) -> list[dict]:
     """历史快照读取时归一；查询来源与真实ID一起保留，不重建或猜测结果。"""
     coverage = snapshot.get("coverage") or {}
-    sources = deepcopy(snapshot.get("_sources", [{"query": {key: value for key, value in snapshot.get("_query_arguments", {}).items() if key != "page"},
+    sources = deepcopy(snapshot.get("_sources", [{"query": snapshot.get("_query_arguments", {}),
              "result_ids": [item["result_id"] for item in snapshot["candidates"]],
              "pages": coverage.get("pages", [coverage] if coverage else [])}]))
     for source in sources:
-        if "aliases" in source["query"]:
-            source["query"]["aliases"] = list(source["query"]["aliases"] or [])
+        query = source["query"] = _candidate_query(source["query"])
+        for page in source["pages"]:
+            if "_coverage_query" in page:
+                page["_coverage_query"] = _candidate_query(page["_coverage_query"])
         if "_display_items" not in source:
             source["_display_items"] = [deepcopy(item) for item in snapshot.get("_display_items", [])
                                         if item["result_id"] in source["result_ids"]]
-        query = source["query"]
         if "matching_ids" not in source and query.get("season") is not None and query.get("episode") is not None:
             from app.agent.domains.resources.selection import candidate_item
-            from app.indexers.models import IndexerMediaSearchRequest
             from app.modules.episode_resource_ranking import matched_episode_items, rank_episode_search
 
-            media = IndexerMediaSearchRequest.create(**{key: value for key, value in query.items()
-                                                       if key in IndexerMediaSearchRequest.__dataclass_fields__})
+            media = IndexerMediaSearchRequest.create(**public_media_search_arguments(query))
             ranked = rank_episode_search({"items": [item for item in _candidate_facts(snapshot).values() if item["result_id"] in source["result_ids"]]},
                                          season=query["season"], episode=query["episode"], media=media)
             source["matching_ids"] = [item["result_id"] for item in matched_episode_items(ranked)]
@@ -195,9 +207,7 @@ def reranked_candidates(snapshot: dict | None, result: dict, preferences: dict |
 
     if snapshot is None:
         return None
-    query = {key: value for key, value in result["request"].items() if key != "page"}
-    if "aliases" in query:
-        query["aliases"] = list(query["aliases"] or [])
+    query = _candidate_query(result["request"])
     known = _candidate_facts(snapshot)
     source = next((source for source in candidate_sources(snapshot)
                    if source["query"] == query), None)

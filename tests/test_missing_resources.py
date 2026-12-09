@@ -197,8 +197,10 @@ def test_native_unified_method_refreshes_once_and_reuses_shared_search(backend):
     identities = {item["result_id"] for item in result["items"]}
     page = group["searches"][0]
     assert "items" not in page and set(page["result_ids"]) == identities
+    assert {"auto_download", "season_year"}.isdisjoint(page["request"])
     for episode in group["episodes"]:
         search = episode["search"]
+        assert search["request"] == page["request"]
         selected = search["recommendation"]["selected"]
         assert "items" not in search
         assert set(search["result_ids"]) == set(search["quality"]) == identities
@@ -805,7 +807,7 @@ class MissingResourceInventoryFreshnessTests(unittest.TestCase):
         for patcher in (
             patch(
                 "app.services._configured_media_sources",
-                side_effect=lambda: list(self.sources),
+                side_effect=lambda *, settings=None: list(self.sources),
             ),
             patch("app.modules.episode_audit.TMDBClient", return_value=tmdb),
             patch(

@@ -27,6 +27,7 @@ from app.indexers.result_store import IndexerResultStore
 from app.indexers.service import IndexerService, search_payload
 from app.routes import indexers_api
 from tests import test_indexer_api
+from tests.test_indexer_service import FakeAdapter
 
 
 class ProgressiveSource(DirectResultAdapter):
@@ -265,6 +266,35 @@ class SearchProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["diagnostics"][1]["status"], "error")
         self.assertEqual(status["diagnostics"][1]["site_name"], "Source B")
         await service.aclose()
+
+    async def test_healthy_empty_site_finishes_while_another_site_is_partial(self):
+        source = ProgressiveSource(delayed=True, failure=True)
+        service = IndexerService(
+            registry=IndexerRegistry({"nyaa": FakeAdapter("nyaa"), "btbtla": source}),
+            result_store=IndexerResultStore(),
+        )
+        self.addAsyncCleanup(service.aclose)
+        ready = asyncio.Event()
+
+        def progress(snapshot):
+            nyaa = snapshot.site_page_states.get("nyaa")
+            btbtla = snapshot.site_page_states.get("btbtla")
+            if nyaa and nyaa.coverage_complete is True and btbtla:
+                self.assertFalse(snapshot.complete)
+                self.assertIs(btbtla.coverage_complete, False)
+                ready.set()
+
+        search = asyncio.create_task(service.search("Demo", on_progress=progress))
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+        finally:
+            source.release.set()
+        result = await search
+        self.assertIn("nyaa", result.sites_succeeded)
+        self.assertEqual(result.site_item_counts["nyaa"], 0)
+        self.assertIs(result.site_page_states["nyaa"].coverage_complete, True)
+        self.assertIs(result.site_page_states["btbtla"].coverage_complete, False)
+        self.assertEqual(result.source_statuses["btbtla"][1].status, "error")
 
     async def test_in_progress_does_not_invent_queries_for_unselected_sites(self):
         from app.indexers.registry import build_default_registry

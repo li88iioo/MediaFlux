@@ -240,4 +240,5 @@ class TencentCalendarProvider:
                             status="ok" if covered == set(week) and not ignored and not failed else "partial",
                             sampled=len(sampled), ignored=ignored,
                             covered_dates=tuple(day.isoformat() for day in sorted(covered)),
+                            week_start=monday.isoformat(),
                             message=f"腾讯官方追漫周历已读取本周{len(covered)}/7天，范围限该官方周历，不代表全站片库或全部排期。{failure_note}未纳入排期记录{ignored}条。会员/免费排期独立，未核验的免费进度留空。")

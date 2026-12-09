@@ -5,7 +5,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 
 from app.indexers.models import IndexerItem, IndexerMediaSearchRequest
-from app.indexers.ranking import annotate_clusters, match_priority, rank_item
+from app.indexers.ranking import annotate_clusters, match_priority, rank_item, release_title_matches_media
 
 
 class TechnicalFilterTests(unittest.TestCase):
@@ -291,6 +291,42 @@ class IndexerRankingTests(unittest.TestCase):
         assert (clustered[0].cluster_id) is not None
         self.assertEqual(clustered[0].cluster_id, clustered[1].cluster_id)
         self.assertEqual([item.cluster_size for item in clustered], [2, 2])
+
+    def test_classified_release_titles_keep_both_names_and_strip_episode_and_extension(self):
+        jade = IndexerMediaSearchRequest.create(title="诛仙", aliases=["Jade Dynasty"], media_type="tv", season=4, episode=12)
+        qin = IndexerMediaSearchRequest.create(title="牧神记", media_type="tv", season=1, episode=112)
+        cases = (
+            (jade, "[GM-Team][国漫][诛仙 第4季][Jade Dynasty Ⅳ][2026][12][HEVC][GB][4K]", True),
+            (jade, "[GM-Team][国漫][诛仙 第4季][Jade Dynasty Ⅲ][2026][12][HEVC][GB][4K]", False),
+            (jade, "[GM-Team][国漫][诛仙：番外 第4季][Jade Dynasty Ⅳ][2026][12][HEVC][GB][4K]", False),
+            (jade, "[GM-Team][国漫][诛仙 第4季][Jade Dynasty Part Ⅳ][2026][12][HEVC][GB][4K]", False),
+            (qin, "[GM-Team][国漫][牧神记][2024][112][AVC][GB][1080P]", True),
+            (qin, "[GM-Team][国漫][牧神记][112v2][AVC][GB][1080P]", True),
+            (qin, "[GM-Team][国漫][牧神记][2024][112][AVC][GB][1080P][番外]", False),
+            (qin, "[GM-Team][国漫][牧神记 2][2024][112][AVC][GB][1080P]", False),
+        )
+        for media, name, matches in cases:
+            for extension in ("", ".mkv", ".MP4", ".torrent", ".m2ts", ".ts"):
+                with self.subTest(name=name, extension=extension):
+                    self.assertEqual(release_title_matches_media(name + extension, media), matches)
+
+    def test_full_release_title_preserves_qualifiers_and_numbers_in_work_name(self):
+        media = IndexerMediaSearchRequest.create(title="Star Echo", original_title="星轨回声", media_type="tv", season=1, episode=2)
+        for name, matches in (
+            ("Star Echo (2024) S01E02 1080p WEB-DL", True),
+            ("[Demo-Raws] Star.Echo.S01E02v2.1080p.WEB-DL.x264-GRP.mkv", True),
+            ("星轨回声 第一季 第2集 1080p.mp4", True),
+            ("Star Echo: Aftermath (2024) S01E02 1080p WEB-DL", False),
+            ("Star Echo [Aftermath] S01E02 1080p", False),
+            ("[Star Echo][Aftermath][S01E02][1080p]", False),
+            ("Star Echo Part 2 S01E02 1080p", False),
+            ("Star Echo S01E02 Aftermath 1080p", False),
+            ("Star Echo S01E02 1080p Ж", False),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(release_title_matches_media(name, media), matches)
+        numbered = IndexerMediaSearchRequest.create(title="1883", media_type="tv", season=1, episode=2)
+        self.assertTrue(release_title_matches_media("1883 (2021) S01E02 1080p", numbered))
 
 
 if __name__ == "__main__":

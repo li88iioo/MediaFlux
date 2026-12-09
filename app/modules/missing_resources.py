@@ -15,7 +15,7 @@ from typing import Any
 
 from app import database as db
 from app.database import media_owner_digest
-from app.indexers.models import IndexerMediaSearchRequest
+from app.indexers.models import IndexerMediaSearchRequest, public_media_search_arguments
 from app.indexers.ranking import filter_technical_candidates, release_title_years, technical_filter_arguments
 from app.indexers.runtime import get_indexer_service, run_indexer_awaitable_sync
 from app.indexers.service import search_payload
@@ -263,7 +263,7 @@ def _season(
         group["verification"]["resource_search_attempted"] = True
         current = replace(request, episode=episode)
         raw = {
-            "request": {**asdict(current), **quality},
+            "request": {**public_media_search_arguments(current), **quality},
             "items": [],
             "ok": False,
             "status": "unavailable",

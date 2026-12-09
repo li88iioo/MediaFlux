@@ -412,9 +412,12 @@
         setText(byId('calendar-sync'), updated ? `最近同步 ${updated} · 上海时间` : '最近同步：尚无成功同步');
         const unavailable = unavailableSources(data.sources);
         const availability = unavailable.length ? `${unavailable.map((id) => names[id]).join('、')}暂不可用 · ${unavailable.length === Object.keys(names).length ? '请稍后重试' : '可切换其他来源'}` : '';
-        setStatus(data.refreshing ? '同步中 · 已保留当前内容' : availability || '以平台排期为准 · 不代表已播出', !data.refreshing && availability ? 'warning' : 'normal');
+        const platformBusy = data.platform_refreshing ?? data.refreshing;
+        const status = platformBusy ? '同步中 · 已保留当前内容'
+            : data.metadata_pending ? '正在补全海报和媒体资料' : availability || '以平台排期为准 · 不代表已播出';
+        setStatus(status, !data.refreshing && availability ? 'warning' : 'normal');
     }
-    function isCalendarBusy() { return inFlight || Boolean(snapshot?.refreshing); }
+    function isCalendarBusy() { return inFlight || Boolean(snapshot?.platform_refreshing ?? snapshot?.refreshing); }
     function setButtonBusy(button, busy) {
         button.setAttribute('aria-disabled', String(busy)); button.setAttribute('aria-busy', String(busy));
     }
@@ -422,7 +425,7 @@
         const busy = isCalendarBusy();
         setButtonBusy(refresh, busy);
         refresh.title = busy ? '同步中，保留当前内容' : '刷新日历'; refresh.setAttribute('aria-label', refresh.title);
-        byId('calendar-stage').setAttribute('aria-busy', String(busy));
+        byId('calendar-stage').setAttribute('aria-busy', String(inFlight || Boolean(snapshot?.refreshing)));
         for (const r of days.values()) setButtonBusy(r.retry, busy);
     }
     function stopTimer() { clearTimeout(timer); timer = null; }
@@ -456,7 +459,7 @@
             if (!snapshot) renderSources([]);
             sourceToggle.dataset.tone = 'error'; sourceToggle.title = '日历请求失败，点击查看来源状态';
             sourceToggle.setAttribute('aria-label', sourceToggle.title);
-            if (snapshot) snapshot = {...snapshot, refreshing: false};
+            if (snapshot) snapshot = {...snapshot, refreshing: false, platform_refreshing: false};
             applyFilters();
         } finally {
             clearTimeout(timeout);

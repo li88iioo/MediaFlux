@@ -13,7 +13,7 @@ from .douban_http import CalendarDoubanClient
 from .http import _install_bounded_dns
 from .models import CalendarEntry
 from .tmdb_http import CalendarTMDBClient
-from app.clients.douban_public import DOUBAN_IMAGE_HOSTS
+from app.clients.douban_public import DOUBAN_IMAGE_HOSTS, douban_suggest_media_type
 
 # 与 discovery_image 的 provider key 白名单保持一致，不导入 routes 或签名配置。
 _SAFE_PATH = re.compile(r"^[A-Za-z0-9._~!$&'()+,;=:@/-]+$")
@@ -307,7 +307,7 @@ class CalendarMetadata:
         # 先审视所有同名/同年候选（包括错误类型和无图候选），不能先过滤再挑第一张图。
         matches = [row for row in payload if _title_key(entry.title) in
                    {_title_key(row["title"]), _title_key(row.get("sub_title", ""))} and row["year"] == year]
-        if len(matches) != 1 or not self._douban_is_series(matches[0]):
+        if len(matches) != 1 or douban_suggest_media_type(matches[0]) != "tv":
             return {**_empty(), "_douban_year": year}
         row = matches[0]
         poster = _douban_poster_key(row.get("img", ""))
@@ -338,12 +338,3 @@ class CalendarMetadata:
             except ValueError:
                 return False
         return True
-
-    @staticmethod
-    def _douban_is_series(raw):
-        kind = raw["type"].strip().lower()
-        if kind in {"tv", "series", "电视剧"}:
-            return True
-        # 匿名真实样本：电视剧/动画都标为 movie，正整数 episode 才是剧集证据。
-        # 空值和 unknow 不能证明是剧集，拒绝据此把电影/人物误认成追剧作品。
-        return kind == "movie" and bool(re.fullmatch(r"[1-9][0-9]{0,3}", raw.get("episode", "")))

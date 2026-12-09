@@ -1943,6 +1943,40 @@ class DiscoveryResourceSiteFilterBrowserTests(unittest.TestCase):
         self.assertEqual(button.get_attribute("aria-pressed"), "false")
         self.assertEqual(errors, [])
 
+    def test_stale_douban_watchlist_button_retries_only_after_user_clicks_corrected_identity(self):
+        card = {"provider": "douban", "media_type": "movie", "external_id": "25754848",
+                "title": "琅琊榜", "state": "watchlisted"}
+        page, errors = self.open_catalogue(width=390, search_response=lambda _: self.search_payload(items=[card]))
+        mutations = []
+
+        def mutate(route):
+            path = urlsplit(route.request.url).path
+            mutations.append((route.request.method, path))
+            if path.endswith("/movie/25754848"):
+                route.fulfill(status=409, json={
+                    "code": "watchlist_identity_changed", "error": "请核对剧集收藏",
+                    "current": {"provider": "douban", "media_type": "tv", "external_id": "25754848",
+                                "stable_id": "douban:tv:25754848", "in_watchlist": True},
+                })
+            else:
+                route.fulfill(json={"success": True, "removed": True})
+
+        page.route("**/api/discovery/watchlist/**", mutate)
+        page.evaluate("window.appAlert = () => {}")
+        self.submit_catalogue_search(page)
+        page.locator('#discovery-grid [data-watchlist-key="douban:movie:25754848"]').click()
+        button = page.locator('#discovery-grid [data-watchlist-key="douban:tv:25754848"]')
+        button.wait_for()
+        self.assertEqual(button.get_attribute("aria-pressed"), "true")
+        self.assertIn("请核对剧集收藏", page.locator("#discovery-live").inner_text())
+        self.assertEqual(mutations, [("DELETE", "/api/discovery/watchlist/douban/movie/25754848")])
+        button.click()
+        page.wait_for_function("document.getElementById('discovery-live').textContent.includes('已移出')")
+        self.assertEqual(button.get_attribute("aria-pressed"), "false")
+        self.assertEqual(mutations[-1], ("DELETE", "/api/discovery/watchlist/douban/tv/25754848"))
+        self.assertEqual(len(mutations), 2)
+        self.assertEqual(errors, [])
+
     def test_watchlist_updates_all_matching_cards_without_replacing_nodes(self):
         for width in (390, 1440):
             with self.subTest(width=width):
@@ -2162,6 +2196,25 @@ class DiscoveryResourceSiteFilterBrowserTests(unittest.TestCase):
         buttons.first.click()
         page.wait_for_function("document.getElementById('discovery-live').textContent.includes('已收藏')")
         self.assertEqual([method for method, _path in mutations], ["POST"])
+        self.assertEqual(errors, [])
+
+    def test_legacy_douban_watchlist_detail_uses_the_verified_series_for_mapping(self):
+        card = {"provider": "douban", "media_type": "movie", "external_id": "25754848", "title": "琅琊榜",
+                "state": "watchlisted", "mapped_tmdb_id": "19"}
+        detail = {"provider": "douban", "media_type": "tv", "external_id": "25754848", "title": "琅琊榜",
+                  "state": "watchlisted", "tmdb_id": ""}
+        requests = []
+        page, errors = self.open_catalogue(width=390, cards=[card], details=detail)
+
+        def mapping(route):
+            requests.append(route.request.post_data_json)
+            route.fulfill(json={"candidates": []})
+
+        page.route("**/api/discovery/map", mapping)
+        page.locator(".discovery-card-open").first.click()
+        page.locator(".discovery-detail-fields").wait_for()
+        self.assertIn("剧集", page.locator(".discovery-detail-source").inner_text())
+        self.assertEqual([(body["external_id"], body["media_type"]) for body in requests], [("25754848", "tv")])
         self.assertEqual(errors, [])
 
     def test_watchlist_detail_entry_keeps_cards_and_subscription_list_intact(self):
@@ -2561,6 +2614,20 @@ class DiscoveryResourceSiteFilterBrowserTests(unittest.TestCase):
                 if not items:
                     self.assertIn("不完整", page.locator(".discovery-state-empty").inner_text())
                 self.assertEqual(errors, [])
+
+    def test_search_keeps_douban_result_while_its_other_candidate_is_rate_limited(self):
+        card = {"provider": "douban", "media_type": "tv", "external_id": "25754848", "title": "琅琊榜"}
+        payload = self.search_payload(items=[card])
+        payload.update(providers_attempted=["douban"], providers_succeeded=["douban"], errors=[{
+            "provider": "douban", "code": "rate_limited", "retry_after": 120, "affected_items": 1,
+        }])
+        page, errors = self.open_catalogue(search_response=lambda _: payload)
+        self.submit_catalogue_search(page)
+        label = page.locator("#discovery-provider-status").get_attribute("aria-label") or ""
+        self.assertIn("豆瓣 1 项待核验", label)
+        self.assertIn("120 秒后重试", label)
+        self.assertEqual(page.locator("#discovery-grid .discovery-card-title").all_text_contents(), ["琅琊榜"])
+        self.assertEqual(errors, [])
 
     def test_search_successful_zero_results_remain_normal_empty_state(self):
         page, errors = self.open_catalogue(search_response=lambda _params: self.search_payload())

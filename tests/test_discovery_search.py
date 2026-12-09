@@ -17,7 +17,7 @@ from app.repositories import discovery as discovery_repo
 from app.clients.tmdb import TMDBClient
 from app.discovery.models import MediaCard, ProviderUnavailable
 from app.main import create_app
-from tests.support import FakeHttpSession, FakeJsonResponse, InitializedWebTestCase
+from tests.support import FakeHttpSession, FakeJsonResponse, InitializedWebTestCase, isolated_test_database
 
 
 class FakeSearchProvider:
@@ -235,6 +235,28 @@ class DiscoverySearchUnitTests(unittest.TestCase):
         _method, _url, kwargs = session.calls[0]
         self.assertEqual(kwargs["headers"]["Cookie"], "dbcl2=123456789:test-value")
 
+    def test_douban_suggestion_uses_public_detail_only_for_unresolved_type(self):
+        from app.clients.douban_public import DoubanPublicClient
+        from app.discovery.search import DoubanSearchProvider
+        from tests.test_douban_public_client import FakeResponse, FakeSession
+
+        suggestions = FakeHttpSession([FakeJsonResponse([
+            {"id": "101", "title": "明确剧集", "type": "movie", "episode": "12"},
+            {"id": "102", "title": "待核对剧集", "type": "movie", "episode": "unknow"},
+            {"id": "103", "title": "普通电影", "type": "movie"},
+        ])])
+        detail = FakeSession(FakeResponse(
+            '<script type="application/ld+json">{"@type":"Movie","name":"待核对剧集"}</script>'
+            '<div id="info"><span class="pl">集数:</span>8集</div>', content_type="text/html",
+        ))
+        adapter = DoubanSearchProvider(session=suggestions, detail_client=DoubanPublicClient(session=detail, min_interval=0))
+        self.addCleanup(adapter.close)
+
+        cards, _ = adapter.search("作品", 1)
+
+        self.assertEqual([item.stable_id for item in cards], ["douban:tv:101", "douban:tv:102", "douban:movie:103"])
+        self.assertEqual([call[0] for call in detail.calls], ["https://movie.douban.com/subject/102/"])
+
     def test_bangumi_search_posts_bounded_query(self):
         from app.discovery.search import BangumiSearchProvider
 
@@ -322,10 +344,10 @@ class DiscoverySearchUnitTests(unittest.TestCase):
             "app.discovery.ratings.get_discovery_search_service",
         )
         try:
-            with patch.dict(os.environ, {"DISCOVERY_ENABLED": "1", "DISCOVERY_DOUBAN_ENABLED": "0"}), \
+            with isolated_test_database(), \
+                    patch.dict(os.environ, {"DISCOVERY_ENABLED": "1", "DISCOVERY_DOUBAN_ENABLED": "0"}), \
                     patch(targets[0], return_value=service), patch(targets[1], return_value=service), \
-                    patch(targets[2], return_value=service), \
-                    patch("app.discovery.service.discovery_repo.list_media_external_ids", return_value={}):
+                    patch(targets[2], return_value=service):
                 self.assertEqual(list(sdk.media.search("电影")["providers_attempted"]), ["tmdb", "douban", "bangumi"])
                 direct = sdk.media.search("电影", providers=["Douban"])
                 self.assertEqual([item["external_id"] for item in direct["items"]], ["1"])
@@ -506,6 +528,7 @@ class DiscoverySearchAPITests(InitializedWebTestCase):
         self.assertEqual(response.status_code, 400)
 
     def test_search_api_projects_watchlist_once_for_all_media_identities(self):
+        from app import sdk
         from app.discovery.search import DiscoverySearchService
 
         self.authenticate()
@@ -536,10 +559,52 @@ class DiscoverySearchAPITests(InitializedWebTestCase):
             lookup.assert_called_once_with([
                 (card.provider, card.external_id, card.media_type) for card in cards
             ])
+            with patch("app.discovery.search.get_discovery_search_service", return_value=service):
+                native = sdk.media.search("电影", providers=["tmdb", "douban"])
+            self.assertEqual([item["state"] for item in native["items"]], ["watchlisted", "none", "none", "watchlisted"])
             discovery_repo.delete_media_watchlist("tmdb", "550", "movie")
             refreshed = self.client.get("/api/discovery/search?q=电影&providers=tmdb,douban")
             self.assertEqual(refreshed.json()["items"][0]["state"], "none")
             self.assertTrue(all(card.state == "none" for card in cards))
+
+    def test_recorded_douban_series_repairs_existing_watchlist_without_duplicate(self):
+        import json
+
+        from app.discovery.search import DiscoverySearchService, DoubanSearchProvider
+        from app.discovery.watchlist_reads import read_watchlist_updates
+
+        self.authenticate()
+        records = json.loads((Path(__file__).parent / "fixtures/calendar/metadata/douban-suggest-langyabang.json").read_text())
+        records.append({"type": "movie", "title": "电影对照", "year": "2005", "id": "200500"})
+        session = FakeHttpSession([FakeJsonResponse(records)])
+        with isolated_test_database(), patch(
+            "app.clients.douban_public.DoubanPublicClient.subject_media_type", return_value="",
+        ) as subject_type:
+            original = discovery_repo.add_media_watchlist("douban", "25754848", "movie", "旧收藏", "2015")
+            discovery_repo.add_media_watchlist("douban", "26665065", "movie", "旧重复收藏", "2017")
+            canonical = discovery_repo.add_media_watchlist("douban", "26665065", "tv", "剧集收藏", "2017")
+            movie = discovery_repo.add_media_watchlist("douban", "200500", "movie", "电影对照", "2005")
+            assert original is not None and canonical is not None and movie is not None
+            service = DiscoverySearchService(providers={"douban": DoubanSearchProvider(session=session)})
+            try:
+                with patch("app.routes.discovery_api.get_discovery_search_service", return_value=service):
+                    response = self.client.get("/api/discovery/search", params={"q": "琅琊榜", "providers": "douban"})
+                self.assertEqual(response.status_code, 200, response.text)
+                items = response.json()["items"]
+                self.assertEqual([(item["external_id"], item["media_type"], item["state"]) for item in items], [
+                    ("25754848", "tv", "watchlisted"), ("26665065", "tv", "watchlisted"),
+                    ("200500", "movie", "watchlisted"),
+                ])
+                self.assertEqual(discovery_repo.count_media_watchlist(), 3)
+                subject_type.assert_called_once_with("35627583")
+                with patch("app.discovery.watchlist_reads.TMDBClient", side_effect=AssertionError("未经映射不得请求 TMDB")):
+                    followups = read_watchlist_updates("airing", [original, canonical, movie], limit=16,
+                                                       before_number=None, as_of="2026-12-08", library_name="")["data"]
+                self.assertEqual([(row["id"], row["status"]) for row in followups["items"]], [
+                    (original, "mapping_required"), (canonical, "mapping_required"), (movie, "outside_scope"),
+                ])
+            finally:
+                service.shutdown()
 
     def test_search_api_keeps_source_outcomes_for_failure_partial_and_zero_results(self):
         from app.discovery.search import DiscoverySearchService
@@ -567,6 +632,57 @@ class DiscoverySearchAPITests(InitializedWebTestCase):
                 ])
                 self.assertEqual([error["provider"] for error in payload["errors"]], list(failing))
                 self.assertNotIn("partial", payload)
+
+    def test_douban_detail_rate_limit_preserves_verified_cards_and_a_partial_receipt(self):
+        import json
+
+        from app import sdk
+        from app.clients.douban_public import DoubanPublicClient
+        from app.discovery.search import DiscoverySearchService, DoubanSearchProvider
+        from tests.test_douban_public_client import FakeResponse, FakeSession
+
+        self.authenticate()
+        samples = json.loads((Path(__file__).parent / "fixtures/calendar/metadata/douban-suggest-langyabang.json").read_text())
+        for limited in (False, True):
+            with self.subTest(limited=limited), isolated_test_database():
+                detail_responses = [
+                    FakeResponse(status_code=429, headers={"Retry-After": "120"})
+                    if limited else FakeResponse(
+                        '<script type="application/ld+json">{"@type":"TVSeries","name":"剧集"}</script>',
+                        content_type="text/html",
+                    )
+                    for _ in range(2)
+                ]
+                details = FakeSession(*detail_responses)
+                provider = DoubanSearchProvider(
+                    session=FakeHttpSession([FakeJsonResponse(samples), FakeJsonResponse(samples)]),
+                    detail_client=DoubanPublicClient(session=details, min_interval=0),
+                )
+                service = DiscoverySearchService(providers={"douban": provider})
+                try:
+                    with patch("app.routes.discovery_api.get_discovery_search_service", return_value=service), \
+                            patch("app.discovery.search.get_discovery_search_service", return_value=service):
+                        response = self.client.get("/api/discovery/search?q=琅琊榜&providers=douban")
+                        native = sdk.media.search("琅琊榜", providers=["douban"])
+                    self.assertEqual(response.status_code, 200, response.text)
+                    expected_ids = [row["id"] for row in (samples[:-1] if limited else samples)]
+                    for result in (response.json(), native):
+                        self.assertEqual([item["external_id"] for item in result["items"]], expected_ids)
+                        self.assertEqual(list(result["providers_succeeded"]), ["douban"])
+                        errors = list(result["errors"])
+                        if limited:
+                            self.assertEqual(len(errors), 1)
+                            self.assertEqual({key: errors[0][key] for key in ("provider", "code", "retry_after", "affected_items")},
+                                             {"provider": "douban", "code": "rate_limited", "retry_after": 120, "affected_items": 1})
+                        else:
+                            self.assertEqual(errors, [])
+                        self.assertFalse(result["has_more"])
+                    self.assertIs(native["partial"], limited)
+                    self.assertEqual(native["status"], "partial" if limited else "success")
+                    detail_url = f"https://movie.douban.com/subject/{samples[-1]['id']}/"
+                    self.assertEqual([url for url, _ in details.calls], [detail_url] * 2)
+                finally:
+                    service.shutdown()
 
     def test_search_api_rejects_unknown_query_parameters(self):
         self.authenticate()

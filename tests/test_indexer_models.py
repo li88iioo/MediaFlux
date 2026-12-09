@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
@@ -82,18 +83,15 @@ class IndexerModelTests(unittest.TestCase):
         self.assertEqual(request.page, 2)
         self.assertEqual(
             request.cache_identity(),
-            (
-                "奇招百出的维多利亚",
-                "手札が多めのビクトリア",
-                "Victoria of Many Faces",
-                ("Tefuda ga Oome no Victoria",),
-                2026,
-                "tv",
-                "published_desc",
-                2,
-                11,
-            ),
+            IndexerMediaSearchRequest.create(
+                title="奇招百出的维多利亚", original_title="手札が多めのビクトリア",
+                english_title="Victoria of Many Faces", aliases=["Tefuda ga Oome no Victoria"],
+                year="2026", media_type="tv", sort_mode="published_desc", season="2", episode="11", page=2,
+            ).cache_identity(),
         )
+        automatic = replace(request, auto_download=True)
+        self.assertNotEqual(automatic.cache_identity(), request.cache_identity())
+        self.assertNotEqual(replace(automatic, season_year=2027).cache_identity(), automatic.cache_identity())
 
     def test_media_search_request_rejects_unbounded_or_invalid_metadata(self):
         invalid_cases: tuple[dict[str, Any], ...] = (

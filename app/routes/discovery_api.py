@@ -11,7 +11,8 @@ from app.discovery.calendar.service import get_calendar_service
 from app.discovery.models import MediaCard, ProviderError
 from app.discovery.registry import FILTER_QUERY_KEYS
 from app.discovery.search import discovery_provider_names, get_discovery_search_service
-from app.discovery.service import get_discovery_service, project_watchlist_state
+from app.discovery.service import get_discovery_service
+from app.repositories.discovery import WatchlistIdentityChanged
 from app.routes.discovery_image import decode_poster_token, encode_poster_token, require_discovery_page_enabled
 from app.web import api_error, api_response, require_api_login
 from app.discovery.models import DISCOVERY_PROVIDERS
@@ -31,7 +32,14 @@ _TMDB_ID_RE = re.compile(r"^\d{1,20}$")
 
 
 def _provider_error(exc: ProviderError):
-    return api_response({"error": exc.safe_message, "code": exc.code, "retry_after": exc.retry_after}, exc.status_code)
+    response = api_response({"error": exc.safe_message, "code": exc.code, "retry_after": exc.retry_after}, exc.status_code)
+    if exc.retry_after:
+        response.headers["Retry-After"] = str(exc.retry_after)
+    return response
+
+
+def _watchlist_identity_changed(exc: WatchlistIdentityChanged):
+    return api_response({"error": str(exc), "code": "watchlist_identity_changed", "current": exc.current}, 409)
 
 
 def _scalar(data: dict[str, Any], key: str, *, required: bool = False, max_length: int = 300) -> str:
@@ -126,7 +134,7 @@ def search(
     payload = {
         "query": result.query,
         "page": result.page,
-        "items": [_card_payload(card) for card in project_watchlist_state(result.items)],
+        "items": [_card_payload(card) for card in result.projected_items()],
         "has_more": result.has_more,
         "providers_attempted": list(result.providers_attempted),
         "providers_succeeded": list(result.providers_succeeded),
@@ -259,6 +267,8 @@ def add_watchlist(request: Request, data: Any = Body(default=None)):
         )
         get_discovery_service().add_watchlist(card)
         return api_response({"success": True, "stable_id": card.stable_id})
+    except WatchlistIdentityChanged as exc:
+        return _watchlist_identity_changed(exc)
     except (TypeError, ValueError) as exc:
         return api_error(str(exc), 400)
     except HTTPException as exc:
@@ -272,6 +282,8 @@ def remove_watchlist(request: Request, provider: str, media_type: str, external_
         provider, media_type, external_id = _identity(provider, media_type, external_id)
         removed = get_discovery_service().remove_watchlist(provider, media_type, external_id)
         return api_response({"success": True, "removed": removed})
+    except WatchlistIdentityChanged as exc:
+        return _watchlist_identity_changed(exc)
     except (TypeError, ValueError) as exc:
         return api_error(str(exc), 400)
 
@@ -347,7 +359,8 @@ def _calendar_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
         return card
     return {
         **snapshot,
-        # Web 继续轮询可选补全；SDK 使用公共服务独立的排期刷新状态。
+        # Web 继续轮询可选补全，手动刷新按钮只跟踪平台采集的状态。
+        "platform_refreshing": snapshot["refreshing"],
         "refreshing": snapshot["refreshing"] or snapshot.get("metadata_pending", False),
         "days": [{**day, "items": [card_payload(card) for card in day["items"]
                                   if card.get("category") == "animation"]} for day in snapshot["days"]],

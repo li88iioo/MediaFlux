@@ -133,12 +133,15 @@ def _episode_match(
         source_season=source_season,
         source_episode=source_episode,
         source_episode_end=source_end,
+        source_season_end=position.get("season_end"),
         target_season=season,
         target_episode=episode,
         mapping=mapping,
         end_mapping=end_mapping,
     )
     label = f"S{season:02d}E{episode:02d}"
+    if match.reason == "cross_season_pack":
+        return "unknown", 20, [], [f"跨季合集，需核对文件清单是否包含 {label}"]
     is_season_pack = match.relation == "season" and _looks_like_season_pack(title, season)
     if isinstance(mapping_context, dict) and (match.relation == "range" or is_season_pack):
         start = mapping.target_episode if mapping and mapping.confidence >= 0.9 else source_episode

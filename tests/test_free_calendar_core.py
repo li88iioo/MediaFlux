@@ -277,14 +277,26 @@ class CalendarCoreTests(unittest.TestCase):
 
     def test_last_week_failed_cache_does_not_become_this_week_confirmed_schedule(self):
         self.now = datetime(2026, 9, 13, 23)
-        self.service.get_week()
+        self.source.entries = (entry(), entry(source_id="dated-last-week", events=(
+            CalendarEvent("2026-09-13", "10:00", "周日更新", "free"),
+        )))
+        previous = self.service.get_week()
+        self.assertEqual(previous["items_count"], 2)
+        self.assertEqual([card["source_id"] for card in previous["days"][6]["items"]], ["dated-last-week"])
         self.now += timedelta(hours=2)
         self.tick += 7200
         self.source.failure = True
         data = self.service.get_week()
         self.assertEqual(data["week_start"], "2026-09-14")
         self.assertTrue(all(not day["items"] for day in data["days"]))
-        self.assertEqual(len(data["unscheduled"]), 1)
+        self.assertEqual(data["sources"][0]["status"], "stale")
+        self.assertEqual(data["sources"][0]["fetched_at"], previous["sources"][0]["fetched_at"])
+        self.assertEqual({card["source_id"] for card in data["unscheduled"]}, {"show_1", "dated-last-week"})
+        for card in data["unscheduled"]:
+            self.assertEqual(card["free_progress"], entry().free_progress)
+            self.assertTrue(card["stale"] and card["schedule_note"])
+            self.assertFalse(card["events"] or card["free_weekdays"] or card["free_update_time"] or card["free_schedule"])
+        self.assertEqual(self.source.calls, 2)
 
     def test_singleflight_and_cancelled_queued_work_drain_on_shutdown(self):
         future = Future()
@@ -539,7 +551,7 @@ class CalendarSourceWaitTests(unittest.TestCase):
         source.entries = (entry(source_id="new-week", events=(CalendarEvent("2026-09-14", "10:00", "周一更新"),)),)
         page = service.get_week()
         self.assertEqual((page["sources"][0]["status"], page["items_count"]), ("stale", 0))
-        self.assertEqual(page["unscheduled"][0]["free_progress"], entry().free_progress)
+        self.assertEqual(len(page["unscheduled"]), 1)
         self.assertTrue(source.entered.wait(2))
         entered = self.observe_waiters(service)
         waiting = self.readers.submit(service.get_week, wait_sources=("tencent",))
@@ -678,7 +690,15 @@ class CalendarSourceWaitTests(unittest.TestCase):
         scoped = service.get_week(source="youku")
         self.assertEqual([state["id"] for state in scoped["sources"]], ["youku"])
         self.assertFalse(scoped["metadata_pending"])
-        self.assertFalse(service.shutdown(), "运行中的可选补全仍须纳入关闭回收")
+        self.assertFalse(service.get_week(source="tencent", force=True)["refreshing"], "尊重本周采集冷却")
+        with patch.object(service, "monotonic", return_value=service.monotonic() + service.cooldown + 1):
+            self.assertTrue(service.get_week(source="tencent", force=True)["refreshing"])
+            self.assertFalse(service.shutdown(), "运行中的可选补全仍须纳入关闭回收")
+            metadata_release.set()
+            with service._guard:
+                self.assertTrue(service._guard.wait_for(lambda: not (service._pending or service._metadata_pending), timeout=3))
+            self.assertEqual(source.calls, 1, "关闭时放弃尚未执行的刷新")
+            self.assertTrue(service.shutdown())
 
     def test_concurrent_readers_and_web_refresh_share_one_real_source_fetch(self):
         source = GatedSource()

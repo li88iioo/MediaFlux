@@ -39,6 +39,13 @@ def _section(key: str, title: str, target_url: str, items: list[dict], error: st
     }
 
 
+def _media_search_warning(failed_sources: list[str], *, partial: bool) -> str:
+    if not failed_sources:
+        return ""
+    label = "部分媒体源暂未完成" if partial else "该来源暂时不可用"
+    return f"{label}（{'、'.join(dict.fromkeys(failed_sources))}）"
+
+
 _MEDIA_SECTION_LIMIT = 16
 _LOCAL_MEDIA_SOURCE_FETCH_LIMIT = _MEDIA_SECTION_LIMIT * 2
 _SUBSCRIPTION_RESULT_LIMIT = 8
@@ -125,10 +132,10 @@ def _present_value(row, key: str, default=""):
 def _local_section(query: str) -> dict:
     sources = search_media_servers(query, limit=_LOCAL_MEDIA_SOURCE_FETCH_LIMIT)
     items: list[dict] = []
-    errors = 0
+    failed_sources = []
     for source in sources:
         if source.get("error"):
-            errors += 1
+            failed_sources.append(str(source.get("server_name") or source.get("server_type") or "媒体服务器"))
         raw_items = list(source.get("items", []))
         real_series_ids = {
             _series_id(item) for item in raw_items
@@ -166,7 +173,7 @@ def _local_section(query: str) -> dict:
             seen_series.add(identity)
             source_items.append(payload)
         items.extend(source_items)
-    error = "该来源暂时不可用" if sources and errors == len(sources) and not items else ""
+    error = _media_search_warning(failed_sources, partial=bool(items) or len(failed_sources) < len(sources))
     return _section(
         "local", "本地媒体", f"/media/recent?q={quote_plus(query)}", items[:_MEDIA_SECTION_LIMIT], error
     )
@@ -210,7 +217,9 @@ def _discovery_section(query: str) -> dict:
             "rating": card.rating,
             "rating_source": (card.rating_source or ""),
         })
-    error = "该来源暂时不可用" if not items and result.errors else ""
+    source_labels = {"douban": "豆瓣", "tmdb": "TMDB", "bangumi": "Bangumi"}
+    failed_sources = [source_labels.get(str(error.get("provider") or ""), "探索来源") for error in result.errors]
+    error = _media_search_warning(failed_sources, partial=bool(result.providers_succeeded)) if failed_sources else ""
     return _section(
         "discovery", "影视探索", f"/discovery?q={quote_plus(query)}", items, error
     )

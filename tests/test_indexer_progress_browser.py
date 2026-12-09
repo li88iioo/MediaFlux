@@ -441,6 +441,8 @@ class IndexerProgressBrowserTests(unittest.TestCase):
         ]))
         progress = page.locator(".discovery-resource-site-status[aria-live='polite']")
         page.wait_for_function("el => el?.getAttribute('aria-label')?.includes('正在搜索站点')", arg=progress.element_handle())
+        self.assertIn("正在搜索站点", progress.inner_text())
+        self.assertTrue(progress.evaluate("el => el.classList.contains('is-pending')"))
         skeletons = page.locator("[data-discovery-resource-list] .discovery-resource-row.is-skeleton")
         self.assertEqual(skeletons.count(), 4)
         self.assertEqual(page.locator("[data-resource-search-empty]").count(), 0)
@@ -593,7 +595,7 @@ class IndexerProgressBrowserTests(unittest.TestCase):
         cases = (
             (
                 [{"site_id": "alpha", "site_name": "Alpha", "status": "searching"}],
-                "正在搜索站点",
+                "搜索结束 · 部分站点未成功或未完成",
                 "is-pending",
             ),
             (

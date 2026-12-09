@@ -1365,8 +1365,16 @@ class IndexerAPITests(unittest.TestCase):
                 "review_required": True,
                 "error": "private timeout magnet:?xt=urn:btih:secret",
             },
-        ):
+        ) as dispatcher:
             response = self.client.post(
+                "/api/indexers/download/batch",
+                json={"result_ids": ["opaque-result"], "target": "guangya"},
+                headers=headers,
+            )
+            dispatcher.return_value["results"] = {
+                "guangya": {"ok": False, "outcome_unknown": True, "task_ids": ["private-task"]},
+            }
+            with_evidence = self.client.post(
                 "/api/indexers/download/batch",
                 json={"result_ids": ["opaque-result"], "target": "guangya"},
                 headers=headers,
@@ -1376,6 +1384,7 @@ class IndexerAPITests(unittest.TestCase):
         payload = response.json()
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["items"][0]["status"], "manual_review")
+        self.assertNotIn("unknown_targets", payload["items"][0])
         self.assertEqual(payload["summary"], {
             "total": 1,
             "succeeded": 0,
@@ -1390,6 +1399,119 @@ class IndexerAPITests(unittest.TestCase):
         )
         self.assertNotIn("private timeout", response.text)
         self.assertNotIn("magnet:", response.text)
+        self.assertEqual(with_evidence.status_code, 200)
+        self.assertEqual(with_evidence.json(), {**payload, "items": [{**payload["items"][0], "unknown_targets": ["guangya"]}]})
+        self.assertNotIn("private-task", with_evidence.text)
+
+    def test_batch_preserves_request_and_peer_when_submission_receipt_write_fails(self):
+        import json
+        from sqlite3 import OperationalError
+
+        from app import database as db
+        from app.modules import download_dispatcher as dispatcher
+        from app.repositories import download_requests as requests_repo
+        from tests.support import assert_present
+
+        # 其余 API 用例隔离重复查询，此处保留真实请求查重、目标认领与回执事务。
+        self.request_lookup_patch.stop()
+        self.request_alias_lookup_patch.stop()
+        headers = self.authenticate()
+        finalize = requests_repo._finalize_download_request_submission_conn
+        commit_receipt = requests_repo.finalize_download_request_submission
+        task_ids = ["9101", "9102"]
+
+        def submit(target):
+            response = self.client.post(
+                "/api/indexers/download/batch", headers=headers,
+                json={"result_ids": ["opaque-result"], "target": target},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        cases = (
+            ("", 1, False),
+            ("submitted", 0, False),
+            ("submitted", 1, False),
+            ("submitted", 0, True),
+            ("submitting", 1, False),
+            ("submitting", 2, False),
+        )
+        for digit, (qb_status, write_failures, lost_commit_ack) in enumerate(cases, 1):
+            with self.subTest(qb_status=qb_status, write_failures=write_failures, lost_commit_ack=lost_commit_ack):
+                torrent_id = str(digit) * 40
+                magnet = "magnet:?xt=urn:btih:" + torrent_id
+                service = FakeIndexerService(ResolvedDownload(kind="magnet", value=magnet))
+                write_attempts = []
+
+                def interrupt_receipt(conn, request_id, targets, **updates):
+                    status = finalize(conn, request_id, targets, **updates)
+                    if targets == ("guangya",) and updates.get("gy_status") == "submitted":
+                        write_attempts.append(request_id)
+                        if len(write_attempts) <= write_failures:
+                            raise OperationalError("fixture receipt transaction interrupted before commit")
+                    return status
+
+                def acknowledge_receipt(request_id, targets, *args, **updates):
+                    status = commit_receipt(request_id, targets, *args, **updates)
+                    if (lost_commit_ack and targets == ("guangya",)
+                            and updates.get("gy_status") == "submitted" and len(write_attempts) == 1):
+                        raise OperationalError("fixture receipt committed without acknowledgement")
+                    return status
+
+                with (
+                    patch.object(indexers_api, "get_indexer_service", return_value=service),
+                    patch.object(indexer_download, "download_target_readiness", return_value={"qb": True, "guangya": True}),
+                    patch.object(indexer_download, "guangya_download_credential_generation", return_value=1),
+                    patch.object(dispatcher, "_submit_qb", return_value={"ok": True, "task_id": torrent_id}) as qb,
+                    patch.object(dispatcher, "_submit_guangya", return_value={
+                        "ok": True, "task_id": task_ids[0], "task_ids": task_ids, "batch_count": len(task_ids),
+                    }) as cloud,
+                    patch.object(requests_repo, "_finalize_download_request_submission_conn", side_effect=interrupt_receipt),
+                    patch.object(requests_repo, "finalize_download_request_submission", side_effect=acknowledge_receipt),
+                ):
+                    request_id = None
+                    if qb_status == "submitted":
+                        request_id = submit("qb")["items"][0]["request_id"]
+                        qb.assert_called_once()
+                    elif qb_status == "submitting":
+                        source = dispatcher.normalize_download_url(magnet)
+                        request_id = dispatcher.create_request(source, "", "", origin="indexer:nyaa")["id"]
+                        self.assertTrue(requests_repo.claim_download_request(request_id, "qb"))
+
+                    target = "both" if qb_status == "submitting" else "guangya"
+                    payload = submit(target)
+                    cloud.assert_called_once()
+                    claimed_request_id = cloud.call_args.args[0]["id"]
+                    if request_id is not None:
+                        self.assertEqual(claimed_request_id, request_id)
+                    row = assert_present(requests_repo.get_download_request(claimed_request_id))
+                    self.assertEqual((row["qb_status"], row["qb_task_id"]),
+                                     (qb_status, torrent_id if qb_status == "submitted" else ""))
+                    item = payload["items"][0]
+                    self.assertEqual(item["request_id"], claimed_request_id)
+                    self.assertEqual(item["created"], request_id is None)
+                    self.assertEqual(payload["summary"]["failed"], 0)
+                    self.assertEqual(write_attempts, [claimed_request_id] * (2 if write_failures or lost_commit_ack else 1))
+                    self.assertEqual((row["gy_task_id"], json.loads(row["gy_task_ids"]), row["gy_batch_count"]),
+                                     (task_ids[0], task_ids, len(task_ids)))
+                    if write_failures == 2:
+                        self.assertEqual(payload["summary"]["review_required"], 1)
+                        self.assertNotIn("unknown_targets", item)
+                        self.assertEqual((item["status"], row["status"], row["gy_status"]),
+                                         ("manual_review", "manual_review", "manual_review"))
+                    else:
+                        self.assertEqual(payload["summary"]["succeeded"], 1)
+                        self.assertEqual((item["status"], row["gy_status"]), ("submitted", "submitted"))
+                        with db.get_conn() as conn:
+                            cloud_logs = conn.execute(
+                                "SELECT backend_task_id FROM download_log WHERE request_id=? AND source='guangya'",
+                                (claimed_request_id,),
+                            ).fetchall()
+                        self.assertEqual([log["backend_task_id"] for log in cloud_logs], [task_ids[0]])
+                    repeat = submit(target)["items"][0]
+                    self.assertEqual((repeat["status"], repeat["request_id"]), ("duplicate", claimed_request_id))
+                    cloud.assert_called_once()
+                    self.assertEqual(qb.call_count, int(qb_status == "submitted"))
 
     def test_batch_download_limits_concurrency_to_three(self):
         headers = self.authenticate()

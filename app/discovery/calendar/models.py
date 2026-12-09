@@ -112,12 +112,17 @@ class SourceResult:
     ignored: int = 0
     # 已实际读取的日期；与来源是否覆盖平台全部节目是两回事。
     covered_dates: tuple[str, ...] = ()
+    week_start: str = ""
 
     def __post_init__(self):
         if self.status not in {"ok", "partial", "unavailable"}:
             raise ValueError("日历来源状态无效")
         if len(self.entries) > 100:
             raise ValueError("来源节目数量超过上限")
+        if self.week_start:
+            monday = calendar_date.fromisoformat(self.week_start)
+            if monday.isoformat() != self.week_start or monday.weekday() != 0:
+                raise ValueError("日历采集周起点无效")
         if len(self.covered_dates) > 7 or any(
             not isinstance(day, str) or calendar_date.fromisoformat(day).isoformat() != day
             for day in self.covered_dates

@@ -358,6 +358,82 @@ class DiscoveryAPITests(_BaseClientTests):
         self.assertEqual(public.list_items.call_count, 1)
         public.get_detail.assert_called_once_with("37560173", "tv")
 
+    def test_legacy_douban_watchlist_detail_corrects_identity_in_place(self):
+        from app import sdk
+        from app.repositories import discovery as discovery_repo
+        from tests.support import isolated_test_database, seed_external_mapping
+
+        headers = self.authenticate()
+        public = Mock()
+        public.get_detail.return_value = {"id": "25754848", "media_type": "tv", "title": "琅琊榜"}
+        service = DiscoveryService(registry=ProviderRegistry({"douban": DoubanProvider(public_client=public)}))
+        self.addCleanup(service.shutdown)
+        with isolated_test_database(), patch("app.routes.discovery_api.get_discovery_service", return_value=service), \
+                patch("app.discovery.service.get_discovery_service", return_value=service):
+            original = discovery_repo.add_media_watchlist("douban", "25754848", "movie", "琅琊榜")
+            assert original is not None
+            old_snapshot = service.get_watchlist_snapshot(original)
+            seed_external_mapping("douban", "25754848", "movie", "19", confirmed=True)
+            saved = self.client.get("/api/discovery/watchlist").json()["items"][0]
+            self.assertEqual(saved["media_type"], "movie")
+            detail = self.client.get("/api/discovery/detail/douban/movie/25754848")
+            self.assertEqual(detail.status_code, 200, detail.text)
+            self.assertEqual((detail.json()["stable_id"], detail.json()["state"], detail.json()["tmdb_id"]),
+                             ("douban:tv:25754848", "watchlisted", ""))
+            self.assertEqual(service.get_watchlist_snapshot(original)["media_type"], "tv")
+            self.assertEqual(discovery_repo.count_media_watchlist(), 1)
+
+            # 另一份已打开的列表仍会提交旧键。两种变更都应保留原已纠正收藏。
+            old_path = "/api/discovery/watchlist/douban/movie/25754848"
+            stale = {key: saved[key] for key in ("provider", "media_type", "external_id", "title", "year")}
+            conflicts = (
+                self.client.delete(old_path, headers=headers),
+                self.client.post("/api/discovery/watchlist", headers=headers, json=stale),
+            )
+            for response in conflicts:
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["code"], "watchlist_identity_changed")
+                self.assertEqual(response.json()["current"]["stable_id"], "douban:tv:25754848")
+                self.assertTrue(response.json()["current"]["in_watchlist"])
+            native = sdk.watchlist.add("douban", "movie", "25754848")
+            self.assertEqual(native["status"], "conflict")
+            self.assertEqual(native["current"]["stable_id"], "douban:tv:25754848")
+            self.assertIsNone(service.add_watchlist(MediaCard(**stale), expected_absent=True))
+            self.assertFalse(service.remove_watchlist("douban", "movie", "25754848", expected_snapshot=old_snapshot))
+            self.assertEqual(discovery_repo.count_media_watchlist(), 1)
+            self.assertEqual(service.get_watchlist_snapshot(original)["media_type"], "tv")
+            removed = self.client.delete("/api/discovery/watchlist/douban/tv/25754848", headers=headers)
+            self.assertEqual(removed.json(), {"success": True, "removed": True})
+            self.assertEqual(discovery_repo.count_media_watchlist(), 0)
+        public.get_detail.assert_called_once_with("25754848", "movie")
+
+    def test_detail_projects_current_watchlist_state_for_web_and_sdk(self):
+        from app import sdk
+        from app.repositories import discovery as discovery_repo
+        from tests.support import isolated_test_database
+        from tests.test_discovery_service import FakeProvider
+
+        self.authenticate()
+        provider = FakeProvider()
+        provider.detail_card = MediaCard("tmdb", "550", "movie", "影片")
+        service = DiscoveryService(registry=ProviderRegistry({"tmdb": provider}))
+        self.addCleanup(service.shutdown)
+        with isolated_test_database(), patch("app.routes.discovery_api.get_discovery_service", return_value=service), \
+                patch("app.discovery.service.get_discovery_service", return_value=service):
+            discovery_repo.add_media_watchlist("tmdb", "550", "tv", "同编号剧集")
+            for expected in ("none", "watchlisted", "none"):
+                if expected == "watchlisted":
+                    discovery_repo.add_media_watchlist("tmdb", "550", "movie", "影片")
+                response = self.client.get("/api/discovery/detail/tmdb/movie/550")
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["state"], expected)
+                item = sdk.media.detail("tmdb", "movie", "550")["item"]
+                self.assertEqual((item["stable_id"], item["state"], item["mapping_confirmed"]),
+                                 ("tmdb:movie:550", expected, True))
+                if expected == "watchlisted":
+                    self.assertTrue(discovery_repo.delete_media_watchlist("tmdb", "550", "movie"))
+            self.assertEqual(provider.detail_card.state, "none")
+
     def test_sections_items_filters_and_detail_use_safe_contract(self):
         self.authenticate()
         service = FakeDiscoveryService()
@@ -552,6 +628,14 @@ class DiscoveryAPITests(_BaseClientTests):
         self.assertEqual(invalid_provider.status_code, 400)
         self.assertEqual(unavailable.status_code, 503)
         self.assertEqual(unavailable.json()["code"], "unavailable")
+
+        with patch("app.routes.discovery_api.get_discovery_service", return_value=service), patch.object(
+            service, "list_items", side_effect=ProviderRateLimited("数据源暂时受限", retry_after=95),
+        ):
+            limited = self.client.get("/api/discovery/items?provider=tmdb&category=popular&media_type=movie&page=1")
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.headers["Retry-After"], "95")
+        self.assertEqual(limited.json()["retry_after"], 95)
 
     def test_anonymous_mutations_return_401_before_csrf(self):
         self.assertEqual(self.client.post("/api/discovery/map", json={}).status_code, 401)

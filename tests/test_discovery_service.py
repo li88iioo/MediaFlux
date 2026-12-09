@@ -492,6 +492,35 @@ class DiscoveryServiceTests(unittest.TestCase):
             self.service.list_items("tmdb", "popular", "movie", 1, {})
         self.assertEqual(self.provider.calls, 2)
 
+    def test_retry_after_blocks_cold_and_stale_catalog_pages_until_the_deadline(self):
+        from app.discovery.models import ProviderRateLimited
+
+        self.service.list_items("tmdb", "popular", "movie", 1, {})
+        self.now += timedelta(seconds=61)
+        deadline = self.now + timedelta(seconds=120)
+        self.provider.error = ProviderRateLimited("上游请求受限", retry_after=120)
+        with self.assertRaises(ProviderRateLimited):
+            self.service.list_items("tmdb", "popular", "movie", 2, {})
+
+        restarted = DiscoveryService(registry=self.registry, cache=DiscoveryCache(clock=lambda: self.now),
+                                     refresh_submit=lambda work: work())
+        self.addCleanup(restarted.shutdown)
+        for remaining in (95, 89, 1):
+            with self.subTest(remaining=remaining):
+                self.now = deadline - timedelta(seconds=remaining)
+                with self.assertRaises(ProviderRateLimited) as limited:
+                    restarted.list_items("tmdb", "popular", "movie", 2, {})
+                self.assertEqual(limited.exception.retry_after, remaining)
+                stale = restarted.list_items("tmdb", "popular", "movie", 1, {})
+                self.assertTrue(stale.stale)
+                self.assertEqual(stale.provider.retry_after, remaining)
+                self.assertEqual(self.provider.calls, 2)
+
+        self.now = deadline
+        self.provider.error = None
+        self.assertEqual(restarted.list_items("tmdb", "popular", "movie", 2, {}).items[0].title, "Page 2")
+        self.assertEqual(self.provider.calls, 3)
+
     def test_concurrent_provider_failure_is_loaded_once_and_shared_from_error_cache(self):
         started = threading.Event()
         release = threading.Event()

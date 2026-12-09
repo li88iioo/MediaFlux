@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -237,12 +238,11 @@ class YoukuCalendarProvider:
                 raise SourceUnavailable("优酷动态周历未提供有效的本周排期")
         except Exception:  # noqa: BLE001 -- 不泄露动态请求签名/匿名状态；取消信号仍向上传递。
             return SourceResult(status="unavailable", message=(result.message + "动态来源本次也未取得有效排期。")[:400])
-        return SourceResult(entries=dynamic.entries, status=dynamic.status,
-                            message=dynamic.message.replace("优酷官方追漫日历", "优酷官方动态追漫日历", 1),
-                            sampled=dynamic.sampled, ignored=dynamic.ignored)
+        return replace(dynamic, message=dynamic.message.replace("优酷官方追漫日历", "优酷官方动态追漫日历", 1))
 
 
 def _parse_calendar_data(data, today):
+    monday = today - timedelta(days=today.weekday())
     programmes = {}
     sampled = set()
     conflicts = set()
@@ -293,7 +293,6 @@ def _parse_calendar_data(data, today):
     unknown = sum(not event.update_time for entry in entries for event in entry.events)
     message = f"优酷官方追漫日历：本周{len(entries)}部动漫、{count}条排期，{unknown}条时刻未注明；平台排期与免费进度独立。"
     if not valid_calendars:
-        monday = today - timedelta(days=today.weekday())
         current = f"{monday:%m.%d}–{monday + timedelta(days=6):%m.%d}"
         dates = [tab.get("date") for component in _calendars(data)
                  for tab in _list(component.get("tabList")) if isinstance(tab, dict)]
@@ -308,4 +307,4 @@ def _parse_calendar_data(data, today):
     if bounded:
         message += "已达到节目或单节目事件上限，保留有限结果。"
     return SourceResult(entries=entries, status="partial", message=message,
-                        sampled=len(sampled), ignored=len(sampled) - len(entries))
+                        sampled=len(sampled), ignored=len(sampled) - len(entries), week_start=monday.isoformat())

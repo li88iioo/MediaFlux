@@ -1,9 +1,12 @@
 """三站脱敏真实结构 → HTTP/缓存/TMDB/鉴权API 全链路离线回放。"""
 from __future__ import annotations
 
+import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -13,12 +16,14 @@ from app import database, sdk
 from app.discovery.cache import DiscoveryCache
 from app.discovery.calendar.http import CalendarHttp
 from app.discovery.calendar.metadata import CalendarMetadata
+from app.discovery.calendar.models import SourceResult
 from app.discovery.calendar.providers.iqiyi import IqiyiCalendarProvider
 from app.discovery.calendar.providers.tencent import TencentCalendarProvider
 from app.discovery.calendar.providers.youku import YoukuCalendarProvider
-from app.discovery.calendar.service import CalendarService
+from app.discovery.calendar.service import CalendarService, calendar_dates
 from app.routes.discovery_image import decode_poster_token
 from tests.test_discovery_api import _BaseClientTests
+from tests.test_free_calendar_core import NoNetwork, RawMetadata, Source, entry
 
 FIXTURES = Path(__file__).parent / "fixtures" / "calendar"
 
@@ -251,6 +256,44 @@ class CurrentAnimeCalendarIntegrationTests(FreeCalendarIntegrationTests):
     expected_programmes = 119
     iqiyi_covers_sunday = True
 
+    def test_tencent_fetch_finishing_next_week_cannot_freshen_old_schedule(self):
+        self.authenticate()
+        self.now = datetime(2026, 9, 13, 23, 59, 55)
+        replay = self.handle
+        first_response = True
+
+        def cross_midnight(request):
+            nonlocal first_response
+            params = json.loads(request.read())["page_params"]
+            if not first_response and "week" not in params:
+                self.calls.append((request.headers["host"], request.url.path))
+                return httpx.Response(503)
+            response = replay(request)
+            if first_response:
+                first_response = False
+                self.now += timedelta(seconds=10)
+            return response
+
+        with patch.object(self, "handle", side_effect=cross_midnight), \
+                patch.dict(self.service.providers, {"tencent": self.service.providers["tencent"]}, clear=True), \
+                patch("app.discovery.calendar.service.get_calendar_service", return_value=self.service):
+            sunday = self.client.get("/api/discovery/calendar").json()
+            self.assertEqual(sunday["week_start"], "2026-09-07")
+            self.assertGreater(sunday["items_count"], 0)
+            self.assertEqual(len(self.calls), 7)
+            cached = self.cache.get(self.service.key("tencent")).payload
+            assert cached is not None
+            self.assertEqual(cached["week_start"], "2026-09-07")
+            self.assertTrue(cached["fetched_at"].startswith("2026-09-14"))
+
+            # 不推进冷却时钟，新周仍应尝试重新抓取。
+            for monday in (sdk.media.calendar(source="tencent"), self.client.get("/api/discovery/calendar").json()):
+                self.assertEqual((monday["week_start"], monday["items_count"]), ("2026-09-14", 0))
+                self.assertEqual(monday["sources"][0]["status"], "stale")
+                self.assertTrue(monday["unscheduled"])
+                self.assertTrue(all(row["stale"] and not row["events"] for row in monday["unscheduled"]))
+            self.assertEqual(len(self.calls), 8)
+
     def test_stale_upstream_week_does_not_replace_verified_current_week_anime(self):
         headers = self.authenticate()
         original = self.client.get("/api/discovery/calendar").json()
@@ -317,6 +360,164 @@ class CurrentAnimeCalendarIntegrationTests(FreeCalendarIntegrationTests):
         count = len(self.calls)
         again = self.client.get("/api/discovery/calendar").json()
         self.assertEqual((again["days"], len(self.calls), self.unexpected), (data["days"], count, []))
+
+
+class CalendarRefreshIntegrationTests(_BaseClientTests):
+    def test_new_week_refresh_waits_for_new_platform_facts_after_previous_week_fetch(self):
+        headers = self.authenticate()
+        now = datetime(2026, 9, 13, 23, 59, 58)
+        old_week, new_week = "2026-09-07", "2026-09-14"
+        previous_started, current_started = Event(), Event()
+        release_previous, release_current, sdk_requested = Event(), Event(), Event()
+        calls = []
+
+        async def fetch(_http):
+            week = calendar_dates(now)[1]
+            calls.append(week)
+            previous = week == old_week
+            (previous_started if previous else current_started).set()
+            release = release_previous if previous else release_current
+            while not release.is_set():
+                await asyncio.sleep(0.005)
+            progress = "免费更新至第3集" if previous else "免费更新至第4集"
+            return SourceResult((entry(free_progress=progress),), week_start=week)
+
+        source = SimpleNamespace(source="tencent", allowed_hosts=frozenset({"v.qq.com"}), fetch=fetch)
+        cache = DiscoveryCache(clock=lambda: now)
+        service = CalendarService(providers={source.source: source}, cache=cache, clock=lambda: now,
+                                  monotonic=lambda: 100.0, http_factory=NoNetwork,
+                                  metadata=RawMetadata(), source_timeout=5)
+        schedule = service._schedule
+
+        def track_schedule(*args, **kwargs):
+            try:
+                return schedule(*args, **kwargs)
+            finally:
+                if kwargs.get("metadata_only") is not True and now.weekday() == 0:
+                    sdk_requested.set()
+
+        with ThreadPoolExecutor(max_workers=1) as reader, \
+                patch("app.routes.discovery_api.get_calendar_service", return_value=service), \
+                patch("app.discovery.calendar.service.get_calendar_service", return_value=service):
+            try:
+                sunday = self.client.get("/api/discovery/calendar")
+                self.assertEqual(sunday.status_code, 200, sunday.text)
+                self.assertTrue(previous_started.wait(2))
+                now += timedelta(seconds=5)
+                for _ in range(2):
+                    requested = self.client.post("/api/discovery/calendar/refresh", headers=headers)
+                    self.assertEqual(requested.status_code, 200, requested.text)
+                    self.assertTrue(requested.json()["platform_refreshing"])
+                self.assertEqual(calls, [old_week])
+
+                with patch.object(service, "_schedule", side_effect=track_schedule):
+                    waiting = reader.submit(sdk.media.calendar, refresh=True, source="tencent")
+                    self.assertTrue(sdk_requested.wait(2))
+                release_previous.set()
+                self.assertTrue(current_started.wait(2), "原排期结束后未采集已请求的新周")
+                self.assertEqual(calls, [old_week, new_week])
+                with self.assertRaises(TimeoutError, msg="SDK 在新周平台事实发布前返回"):
+                    waiting.result(timeout=0.1)
+                old_payload = cache.get(service.key("tencent")).payload
+                assert old_payload is not None
+                self.assertEqual(old_payload["week_start"], old_week)
+                release_current.set()
+
+                result = waiting.result(timeout=4)
+                self.assertEqual((result["week_start"], result["items_count"]), (new_week, 1))
+                self.assertEqual(result["sources"][0]["status"], "ok")
+                settled = self.client.get("/api/discovery/calendar").json()
+                for view in (result, settled):
+                    self.assertEqual({item["free_progress"] for day in view["days"] for item in day["items"]},
+                                     {"免费更新至第4集"})
+                self.assertEqual(calls, [old_week, new_week])
+                payload = cache.get(service.key("tencent")).payload
+                assert payload is not None
+                self.assertEqual((payload["week_start"], payload["entries"][0]["free_progress"]),
+                                 (new_week, "免费更新至第4集"))
+            finally:
+                release_previous.set()
+                release_current.set()
+                service.shutdown()
+                if service._executor is not None:
+                    service._executor.shutdown(wait=True, cancel_futures=True)
+
+    def test_explicit_refresh_survives_optional_metadata_on_web_and_sdk(self):
+        headers = self.authenticate()
+        now = datetime(2026, 9, 9, 12)
+        tick = 100.0
+        source = Source()
+        entered, release = Event(), Event()
+        rounds = 0
+
+        def enrich(entries):
+            nonlocal rounds
+            rounds += 1
+            if rounds == 2:
+                entered.set()
+                if not release.wait(8):
+                    raise RuntimeError("测试未释放元资料补全")
+            return [dict(item.to_dict(), mapping_status="pending" if rounds == 1 else "unmatched") for item in entries]
+
+        service = CalendarService(
+            providers={source.source: source}, cache=DiscoveryCache(clock=lambda: now),
+            http_factory=NoNetwork, metadata=SimpleNamespace(enrich=enrich),
+            clock=lambda: now, monotonic=lambda: tick, source_timeout=3,
+        )
+
+        def wait_idle():
+            with service._guard:
+                self.assertTrue(service._guard.wait_for(lambda: not (service._pending or service._metadata_pending), timeout=4))
+
+        def progress(snapshot):
+            return {item["free_progress"] for day in snapshot["days"] for item in day["items"]}
+
+        def fetch_web(path="/api/discovery/calendar", *, refresh=False):
+            response = self.client.post(path, headers=headers) if refresh else self.client.get(path)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        with ThreadPoolExecutor(max_workers=1) as reader, \
+                patch("app.routes.discovery_api.get_calendar_service", return_value=service), \
+                patch("app.discovery.calendar.service.get_calendar_service", return_value=service):
+            try:
+                original = sdk.media.calendar(source="tencent")
+                self.assertEqual(progress(original), {"免费更新至第3集"})
+                wait_idle()
+                now += timedelta(seconds=301)
+                tick += 301
+                source.entries = (entry(free_progress="免费更新至第4集"),)
+                metadata_only = fetch_web()
+                self.assertTrue(entered.wait(3))
+                self.assertTrue(metadata_only["metadata_pending"])
+                self.assertFalse(metadata_only.get("platform_refreshing", False))
+
+                refresh_path = "/api/discovery/calendar/refresh"
+                for _ in range(2):
+                    queued = fetch_web(refresh_path, refresh=True)
+                    self.assertEqual(queued["updated_at"], original["updated_at"])
+                self.assertEqual(source.calls, 1)
+                waiting = reader.submit(sdk.media.calendar, refresh=True, source="tencent")
+                with self.assertRaises(TimeoutError):
+                    waiting.result(timeout=0.1)
+                self.assertTrue(queued["platform_refreshing"])
+                release.set()
+                published = waiting.result(timeout=4)
+                wait_idle()
+                settled = fetch_web()
+                self.assertEqual(source.calls, 2)
+                self.assertFalse(settled["platform_refreshing"])
+                self.assertEqual(progress(published), {"免费更新至第4集"})
+                self.assertEqual(progress(settled), progress(published))
+                persisted = DiscoveryCache(clock=lambda: now).get(service.key(source.source)).payload
+                assert persisted is not None
+                self.assertGreater(persisted["fetched_at"], original["updated_at"])
+                self.assertEqual(persisted["entries"][0]["free_progress"], "免费更新至第4集")
+            finally:
+                release.set()
+                service.shutdown()
+                if service._executor is not None:
+                    service._executor.shutdown(wait=True, cancel_futures=True)
 
 
 class PlatformPosterCaptureIntegrationTests(_BaseClientTests):

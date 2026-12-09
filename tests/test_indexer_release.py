@@ -7,6 +7,26 @@ from app.modules.episode_mapping import classify_episode_position
 
 
 class IndexerReleasePositionTests(unittest.TestCase):
+    def test_cross_season_ranges_keep_the_end_season_and_are_not_exact(self):
+        for title, first_episode, last_episode in (
+            ("Demo S01E02-S02E02", 2, 2),
+            ("Demo S01E02-S02E01", 2, 1),
+            ("Demo 1x02-2x01", 2, 1),
+            ("Demo S01E02-S01E04 + S02E01", 2, 1),
+            ("Demo S01-S02 Complete", None, None),
+        ):
+            with self.subTest(title=title):
+                position = parse_indexer_release_position(title)
+                self.assertEqual(position, {
+                    "season": 1, "episode": first_episode, "season_end": 2, "episode_end": last_episode,
+                })
+                match = classify_episode_position(
+                    source_season=position["season"], source_episode=position["episode"],
+                    source_season_end=position["season_end"], source_episode_end=position["episode_end"],
+                    target_season=1, target_episode=2,
+                )
+                self.assertEqual(match.relation, "unknown")
+
     def test_special_position_cannot_be_combined_with_regular_season_or_invent_episode_one(self):
         cases = (
             ("黑镜 第一季 / Black.Mirror.S02.Special.White.Christmas.1080p.WEBRip", None, None),

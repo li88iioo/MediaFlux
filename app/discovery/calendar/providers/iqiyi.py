@@ -213,7 +213,7 @@ class IqiyiCalendarProvider:
         count = sum(len(entry.events) for entry in entries)
         reference_note = (f"源今天为{reference_day.isoformat()}，相对时刻按源日期解释。"
                           if reference_day is not None and reference_day != today else "")
-        return SourceResult(entries=tuple(entries), status="partial", sampled=len(sampled_ids),
+        return SourceResult(entries=tuple(entries), status="partial", sampled=len(sampled_ids), week_start=monday.isoformat(),
             ignored=len(sampled_ids) - len(entries), message=(
                 f"爱奇艺官方追番表：本周{len(entries)}个动漫节目、{count}条日期排期；"
                 f"仅覆盖源已列明的动漫日期。{reference_note}未知时刻留空；平台排期不等于免费进度。"))

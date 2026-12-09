@@ -19,16 +19,20 @@ _SEASON = re.compile(
     r"|第\s*0*(\d{1,3})\s*季"
     r")"
 )
+_SEASON_RANGE = re.compile(
+    r"(?ix)(?<![a-z0-9])s(?:eason)?[ ._\-]*0*(\d{1,3})(?!\d)"
+    r"\s*(?:-|~|～|to|至)\s*s(?:eason)?[ ._\-]*0*(\d{1,3})(?!\d)"
+)
 _SEASON_EPISODE_RANGE = re.compile(
     r"(?ix)(?<![a-z0-9])s[ ._\-]*0*(\d{1,3})[ ._\-]*e[ ._\-]*0*(\d{1,4})"
-    r"\s*(?:-|~|～|to|至)\s*(?:s[ ._\-]*0*\d{1,3}[ ._\-]*)?e?[ ._\-]*0*(\d{1,4})(?!\d)"
+    r"\s*(?:-|~|～|to|至)\s*(?:s[ ._\-]*0*(\d{1,3})[ ._\-]*)?e?[ ._\-]*0*(\d{1,4})(?!\d)"
 )
 _SEASON_EPISODE = re.compile(
     r"(?ix)(?<![a-z0-9])s[ ._\-]*0*(\d{1,3})[ ._\-]*e[ ._\-]*0*(\d{1,4})(?!\d)"
 )
 _X_EPISODE_RANGE = re.compile(
     r"(?ix)(?<!\d)0*(\d{1,3})\s*x\s*0*(\d{1,4})"
-    r"\s*(?:-|~|～|to|至)\s*0*(\d{1,4})(?!\d)"
+    r"\s*(?:-|~|～|to|至)\s*(?:0*(\d{1,3})\s*x\s*)?0*(\d{1,4})(?!\d)"
 )
 _CHINESE_EPISODE_RANGE = re.compile(
     r"第\s*0*(\d{1,4})\s*(?:-|~|～|至)\s*(?:第\s*)?0*(\d{1,4})\s*[集話话]",
@@ -74,25 +78,33 @@ def parse_indexer_release_position(value: str, *, media_title: str = "") -> dict
     season = _valid_season(base.get("season"))
     episode = _valid_episode(base.get("episode"))
     episode_end = _valid_episode(base.get("episode_end"))
+    explicit_positions = [(int(s), int(e)) for s, e in _SEASON_EPISODE.findall(text)]
+    if explicit_positions:
+        first_season, first_episode = explicit_positions[0]
+        for other_season, other_episode in explicit_positions[1:]:
+            if other_season != first_season:
+                return {"season": first_season, "episode": first_episode,
+                        "episode_end": other_episode, "season_end": other_season}
+    if season_range := _SEASON_RANGE.search(text):
+        start_season, end_season = map(int, season_range.groups())
+        if start_season != end_season:
+            return {"season": start_season, "episode": None, "episode_end": None, "season_end": end_season}
+    for pattern in (_SEASON_EPISODE_RANGE, _X_EPISODE_RANGE):
+        if match := pattern.search(text):
+            parsed_season, start, end_season, end = (int(raw) if raw is not None else None for raw in match.groups())
+            if (_valid_season(parsed_season) is not None and _valid_episode(start) is not None
+                    and _valid_episode(end) is not None):
+                if end_season is not None and end_season != parsed_season:
+                    return {"season": parsed_season, "episode": start, "episode_end": end, "season_end": end_season}
+                if season != 0 and start is not None and end is not None and start <= end:
+                    return {"season": parsed_season, "episode": start, "episode_end": end}
+
     # 特别篇/小数集是一组位置事实，不能用另一处普通季号替换其中一半。
     if season == 0:
         return {"season": season, "episode": episode, "episode_end": episode_end}
 
-    match = _SEASON_EPISODE_RANGE.search(text)
-    if match is not None:
-        parsed_season, start, end = (int(raw) for raw in match.groups())
-        if _valid_season(parsed_season) is not None and 1 <= start <= end <= 1000:
-            return {"season": parsed_season, "episode": start, "episode_end": end}
-
-    match = _X_EPISODE_RANGE.search(text)
-    if match is not None:
-        parsed_season, start, end = (int(raw) for raw in match.groups())
-        if _valid_season(parsed_season) is not None and 1 <= start <= end <= 1000:
-            return {"season": parsed_season, "episode": start, "episode_end": end}
-
-    direct = _SEASON_EPISODE.search(text)
-    if direct is not None:
-        parsed_season, parsed_episode = (int(raw) for raw in direct.groups())
+    if explicit_positions:
+        parsed_season, parsed_episode = explicit_positions[0]
         if _valid_season(parsed_season) is not None and _valid_episode(parsed_episode) is not None:
             season, episode = parsed_season, parsed_episode
 

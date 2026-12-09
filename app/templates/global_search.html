@@ -60,8 +60,10 @@
 
     <section class="global-media-panel" data-global-search-section="media">
         <header class="global-module-head"><div><i data-lucide="film"></i><strong>相关媒体</strong><span>{{ secondary_media_items|length }}</span></div><a href="{{ url_for('pages.discovery') if discovery_enabled else url_for('pages.media_recent') }}?q={{ result.query|urlencode }}">{{ '打开媒体探索' if discovery_enabled else '打开媒体库' }}<i data-lucide="chevron-right"></i></a></header>
-        {% if section_map.get('local', {}).get('error') %}<div class="media-hub-inline-warning"><i data-lucide="server-off"></i><span>本地媒体：{{ section_map.get('local', {}).get('error') }}</span></div>{% endif %}
-        {% if section_map.get('discovery', {}).get('error') %}<div class="media-hub-inline-warning"><i data-lucide="radio-tower"></i><span>探索来源：{{ section_map.get('discovery', {}).get('error') }}</span></div>{% endif %}
+        {% set local_error = section_map.get('local', {}).get('error') %}
+        {% set discovery_error = section_map.get('discovery', {}).get('error') %}
+        {% if local_error %}<div class="media-hub-inline-warning"><i data-lucide="server-off"></i><span>本地媒体：{{ local_error }}</span></div>{% endif %}
+        {% if discovery_error %}<div class="media-hub-inline-warning"><i data-lucide="radio-tower"></i><span>探索来源：{{ discovery_error }}</span></div>{% endif %}
         {% if secondary_media_items %}
         <div class="global-media-grid">
             {% for item in secondary_media_items %}
@@ -72,7 +74,7 @@
             </a>
             {% endfor %}
         </div>
-        {% else %}<div class="media-hub-section-state"><span class="media-hub-state-icon"><i data-lucide="film"></i></span><span><strong>相关媒体已全部呈现</strong><small>可以继续前往媒体探索检索更多来源。</small></span></div>{% endif %}
+        {% elif not local_error and not discovery_error %}<div class="media-hub-section-state"><span class="media-hub-state-icon"><i data-lucide="film"></i></span><span><strong>相关媒体已全部呈现</strong><small>可以继续前往媒体探索检索更多来源。</small></span></div>{% endif %}
     </section>
 
     <div class="global-automation-grid">

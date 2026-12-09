@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from inspect import signature
 from typing import Any, Iterable
 
 from .errors import IndexerValidationError
@@ -74,6 +76,8 @@ class IndexerMediaSearchRequest:
     sort_mode: str = "relevance_desc"
     season: int | None = None
     episode: int | None = None
+    auto_download: bool = False
+    season_year: int | None = None
 
     @classmethod
     def create(
@@ -141,6 +145,8 @@ class IndexerMediaSearchRequest:
         str,
         int | None,
         int | None,
+        bool,
+        int | None,
     ]:
         return (
             self.title,
@@ -152,7 +158,19 @@ class IndexerMediaSearchRequest:
             self.sort_mode,
             self.season,
             self.episode,
+            self.auto_download,
+            self.season_year,
         )
+
+
+_PUBLIC_MEDIA_SEARCH_ARGUMENTS = tuple(signature(IndexerMediaSearchRequest.create).parameters)
+
+
+def public_media_search_arguments(request: IndexerMediaSearchRequest | Mapping[str, Any]) -> dict[str, Any]:
+    """查询回执和旧快照只传递公开工厂接受的检索条件。"""
+    if isinstance(request, Mapping):
+        return {key: request[key] for key in _PUBLIC_MEDIA_SEARCH_ARGUMENTS if key in request}
+    return {key: getattr(request, key) for key in _PUBLIC_MEDIA_SEARCH_ARGUMENTS}
 
 
 def _normalize_search_text(value: object, *, required: bool = False) -> str:
@@ -325,6 +343,7 @@ class IndexerSitePageState:
     requested_page: int
     has_more: bool | None
     next_page: int | None
+    coverage_complete: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,6 +1,7 @@
 """媒体探索缓存、跨来源映射与收藏的数据访问。"""
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import TYPE_CHECKING, Any
 from app import database as db
@@ -43,6 +44,7 @@ def upsert_discovery_cache(
     stale_until: str,
     last_error: str = "",
     status: str = "success",
+    *, extend_only: bool = False,
 ) -> None:
     normalized_status = "error" if status == "error" else "success"
     with db.get_conn() as conn:
@@ -51,10 +53,13 @@ def upsert_discovery_cache(
             "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET "
             "provider=excluded.provider,payload=excluded.payload,fetched_at=excluded.fetched_at,"
             "expires_at=excluded.expires_at,stale_until=excluded.stale_until,"
-            "last_error=excluded.last_error,status=excluded.status",
+            "last_error=excluded.last_error,status=excluded.status "
+            "WHERE CASE WHEN NOT ? OR NOT json_valid(discovery_cache.payload) THEN 1 "
+            "ELSE COALESCE(json_extract(discovery_cache.payload,'$.retry_until'),'') "
+            "<= json_extract(excluded.payload,'$.retry_until') END",
             (
                 cache_key, provider, payload, fetched_at, expires_at,
-                stale_until, (last_error or "")[:500], normalized_status,
+                stale_until, (last_error or "")[:500], normalized_status, extend_only,
             ),
         )
 
@@ -193,8 +198,44 @@ def confirm_media_external_id_if_unchanged(
         return cur.rowcount == 1
 
 
+def repair_douban_series_watchlist(external_ids: list[str]) -> None:
+    """把有来源证据的旧电影收藏转为剧集，保留现有正确收藏或旧记录编号。"""
+    ids = sorted({value for value in external_ids if value.isascii() and value.isdecimal()})
+    if not ids:
+        return
+    selected = "provider='douban' AND media_type='movie' AND external_id IN (SELECT value FROM json_each(?))"
+    parameters = (json.dumps(ids),)
+    with db.get_conn() as conn:
+        if not conn.execute(f"SELECT 1 FROM media_watchlist WHERE {selected} LIMIT 1", parameters).fetchone():
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            f"DELETE FROM media_watchlist AS old WHERE {selected} AND EXISTS ("
+            "SELECT 1 FROM media_watchlist AS tv WHERE tv.provider='douban' AND tv.media_type='tv' "
+            "AND tv.external_id=old.external_id)", parameters,
+        )
+        conn.execute(f"UPDATE media_watchlist SET media_type='tv' WHERE {selected}", parameters)
+
+
 def _watchlist_key(provider: str, external_id: str, media_type: str) -> str:
     return f"{provider.lower()}:{media_type.lower()}:{external_id}"
+
+
+class WatchlistIdentityChanged(ValueError):
+    def __init__(self, row: sqlite3.Row):
+        super().__init__("该豆瓣条目已按剧集收藏，请核对后再操作。")
+        self.current = {
+            "provider": row["provider"], "external_id": row["external_id"], "media_type": row["media_type"],
+            "stable_id": _watchlist_key(row["provider"], row["external_id"], row["media_type"]),
+            "in_watchlist": True,
+        }
+
+
+def _get_media_watchlist(conn: sqlite3.Connection, provider: str, external_id: str, media_type: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM media_watchlist WHERE provider=? AND external_id=? AND media_type=?",
+        (provider, external_id, media_type),
+    ).fetchone()
 
 
 def list_media_watchlist_keys(identities: list[tuple[str, str, str]]) -> set[str]:
@@ -237,6 +278,12 @@ def add_media_watchlist(
         "DO UPDATE SET title=excluded.title,year=excluded.year,poster_key=excluded.poster_key"
     )
     with db.get_conn() as conn:
+        if (provider, media_type) == ("douban", "movie"):
+            conn.execute("BEGIN IMMEDIATE")
+            if current := _get_media_watchlist(conn, provider, external_id, "tv"):
+                if expected_absent:
+                    return None
+                raise WatchlistIdentityChanged(current)
         row = conn.execute(
             "INSERT INTO media_watchlist(provider,external_id,media_type,title,year,poster_key,created_at) "
             f"VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider,external_id,media_type) {conflict} RETURNING id",
@@ -252,10 +299,7 @@ def get_media_watchlist(
     provider: str, external_id: str, media_type: str
 ) -> sqlite3.Row | None:
     with db.get_conn() as conn:
-        return conn.execute(
-            "SELECT * FROM media_watchlist WHERE provider=? AND external_id=? AND media_type=?",
-            (provider, external_id, media_type),
-        ).fetchone()
+        return _get_media_watchlist(conn, provider, external_id, media_type)
 
 
 def get_media_watchlist_by_id(watchlist_id: int) -> sqlite3.Row | None:
@@ -295,21 +339,39 @@ def delete_media_watchlist(
         parameters += tuple(expected_snapshot.get(key) for key in (
             "watchlist_number", "title", "year", "poster_key", "created_at",
         ))
+    check_identity_change = expected_snapshot is None and (provider, media_type) == ("douban", "movie")
     with db.get_conn() as conn:
+        if check_identity_change:
+            conn.execute("BEGIN IMMEDIATE")
         cur = conn.execute(
             f"DELETE FROM media_watchlist WHERE {where}", parameters,
         )
+        if check_identity_change and not cur.rowcount:
+            if current := _get_media_watchlist(conn, provider, external_id, "tv"):
+                raise WatchlistIdentityChanged(current)
         return bool(cur.rowcount)
 
 
 def list_media_watchlist(
     limit: int = 500, *, before_number: int | None = None,
+    media_type: str = "", watchlist_ids: list[int] | None = None,
 ) -> list[sqlite3.Row]:
     """按编号倒序读取共享收藏；续页不受新收藏插入或前页删除影响。"""
-    where = " WHERE id < ?" if before_number is not None else ""
-    parameters = (() if before_number is None else (before_number,)) + (
-        max(1, min(limit, 1000)),
-    )
+    clauses = []
+    parameters: list[int | str] = []
+    if before_number is not None:
+        clauses.append("id < ?")
+        parameters.append(before_number)
+    if media_type:
+        clauses.append("media_type = ?")
+        parameters.append(media_type)
+    if watchlist_ids is not None:
+        if not watchlist_ids:
+            return []
+        clauses.append("id IN (" + ",".join("?" for _ in watchlist_ids) + ")")
+        parameters.extend(watchlist_ids)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    parameters.append(max(1, min(limit, 1000)))
     with db.get_conn() as conn:
         return conn.execute(
             f"SELECT * FROM media_watchlist{where} ORDER BY id DESC LIMIT ?",

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,6 +17,13 @@ from app.discovery.models import redact_provider_message
 _TIMESTAMP = "%Y-%m-%d %H:%M:%S"
 _CACHE_MAINTENANCE_INTERVAL = timedelta(hours=1)
 logger = logging.getLogger(__name__)
+
+
+def _retry_deadline(start: datetime, seconds: int) -> datetime:
+    try:
+        return start + timedelta(seconds=seconds)
+    except OverflowError:
+        return datetime.max
 
 
 @dataclass(frozen=True)
@@ -91,12 +99,18 @@ class DiscoveryCache:
                     metadata = parsed
             except (TypeError, ValueError):
                 metadata = {}
-            if expires_at > now:
-                try:
-                    status_code = int(metadata.get("status_code") or 503)
-                    retry_after = max(0, int(metadata.get("retry_after") or 0))
-                except (TypeError, ValueError):
-                    status_code, retry_after = 503, 0
+            try:
+                if deadline := metadata.get("retry_until"):
+                    retry_until = datetime.fromisoformat(deadline)
+                elif seconds := max(0, int(metadata.get("retry_after") or 0)):
+                    retry_until = _retry_deadline(datetime.strptime(row["fetched_at"], _TIMESTAMP), seconds)
+                else:
+                    retry_until = now
+                retry_after = max(0, math.ceil((retry_until - now).total_seconds()))
+                status_code = int(metadata.get("status_code") or 503)
+            except (TypeError, ValueError):
+                status_code, retry_after = 503, 0
+            if expires_at > now or retry_after:
                 return CacheLookup(
                     "error", None, row["last_error"] or "",
                     str(metadata.get("code") or "unavailable"),
@@ -230,7 +244,7 @@ class DiscoveryCache:
     def set_error(
         self, key: str, provider: str, error: str, *, ttl_seconds: int = 30,
         code: str = "unavailable", status_code: int = 503, retry_after: int = 0,
-        preserve_stale: bool = True,
+        preserve_stale: bool = True, extend_only: bool = False,
     ) -> None:
         """默认保留旧数据；调用方确认旧内容不可用时可改用短期错误缓存。"""
         now = self._clock()
@@ -244,20 +258,22 @@ class DiscoveryCache:
                 discovery_repo.update_discovery_cache_error(key, redact_provider_message(error))
                 self._maybe_maintain(now)
                 return
-        ttl = max(1, ttl_seconds)
+        retry_until = _retry_deadline(now, max(0, retry_after))
+        expires_at = max(_retry_deadline(now, max(1, ttl_seconds)), retry_until).strftime(_TIMESTAMP)
         discovery_repo.upsert_discovery_cache(
             key,
             provider,
             json.dumps({
                 "code": (code or "unavailable"),
                 "status_code": (status_code or 503),
-                "retry_after": max(0, (retry_after or 0)),
+                "retry_until": retry_until.isoformat(),
             }, separators=(",", ":")),
             now.strftime(_TIMESTAMP),
-            (now + timedelta(seconds=ttl)).strftime(_TIMESTAMP),
-            (now + timedelta(seconds=ttl)).strftime(_TIMESTAMP),
+            expires_at,
+            expires_at,
             redact_provider_message(error),
             status="error",
+            extend_only=extend_only,
         )
         self._maybe_maintain(now)
 

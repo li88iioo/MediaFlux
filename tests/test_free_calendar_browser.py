@@ -797,6 +797,30 @@ class FreeCalendarBrowserTests(unittest.TestCase):
         self.assertEqual(page.locator('.discovery-rating').last.inner_text(),'★ 10.0')
         self.assertTrue(page.locator('.wc-card a[href]').evaluate_all('(links)=>links.every(a=>a.hasAttribute("data-media-profile-link") && new URL(a.href).origin===location.origin && a.target!=="_blank")'))
 
+    def test_manual_refresh_can_start_during_optional_metadata(self):
+        from playwright.sync_api import expect
+
+        data = synthetic_payload()
+        data.update(refreshing=True, platform_refreshing=False, metadata_pending=True)
+        page, network = self.make_page(data, width=390)
+        page.clock.install()
+        button = page.locator('#calendar-refresh')
+        expect(page.locator('#calendar-status')).to_have_text('正在补全海报和媒体资料')
+        expect(button).to_have_attribute('aria-disabled', 'false')
+
+        network.data['platform_refreshing'] = True
+        with page.expect_response(f'**{PATH}/refresh') as response:
+            button.click()
+        self.assertEqual(response.value.request.method, 'POST')
+        expect(button).to_have_attribute('aria-disabled', 'true')
+        button.evaluate('(control) => control.click()')
+
+        network.data.update(refreshing=False, platform_refreshing=False, metadata_pending=False)
+        with page.expect_response(lambda response: response.url == ORIGIN + PATH):
+            page.clock.run_for(5100)
+        expect(button).to_have_attribute('aria-disabled', 'false')
+        self.assertEqual([call[0] for call in network.api_calls()], ['GET', 'POST', 'GET'])
+
     def test_hidden_poll_minimum_and_bfcache_resume(self):
         data=synthetic_payload(); data['refreshing']=True; data['retry_after']=0
         page,network=self.make_page(data,width=390)

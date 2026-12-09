@@ -560,7 +560,14 @@
 
     function searchProviderHealth(payload) {
         const errors = asArray(payload.errors);
-        const failedProviders = [...new Set(errors.map((error) => providerLabel(error.provider)))].join('、');
+        const failedProviders = [...new Set(errors.map((error) => {
+            const label = providerLabel(error.provider);
+            if (error.affected_items > 0) {
+                const wait = error.retry_after > 0 ? `，请在 ${error.retry_after} 秒后重试` : '';
+                return `${label} ${error.affected_items} 项待核验${wait}`;
+            }
+            return label;
+        }))].join('、');
         if (errors.length && !asArray(payload.providers_succeeded).length) {
             throw new Error(`资料源暂不可用（${failedProviders}），请重试。`);
         }
@@ -730,14 +737,14 @@
     }
 
     function watchlistButton(item) {
-        const key = itemKey(item);
         const button = node('button', 'discovery-card-action discovery-watchlist-action');
         button.type = 'button';
-        button.dataset.watchlistKey = key;
+        button.dataset.watchlistKey = itemKey(item);
 
         paintWatchlistButton(button, isWatchlisted(item));
         button.addEventListener('click', async (event) => {
             event.stopPropagation();
+            const key = itemKey(item);
             if (button.disabled || state.watchlistPendingKeys.has(key)) return;
             const active = button.getAttribute('aria-pressed') === 'true';
             setWatchlistPending(key, true);
@@ -764,6 +771,12 @@
                 rememberWatchlistState(item, !active);
                 announce(!active ? `已收藏《${item.title || '未命名媒体'}》` : `已移出《${item.title || '未命名媒体'}》`);
             } catch (error) {
+                const current = error.payload?.current;
+                if (error.status === 409 && error.payload?.code === 'watchlist_identity_changed' && current) {
+                    item = {...item, ...current, tmdb_id: '', mapped_tmdb_id: ''};
+                    button.dataset.watchlistKey = itemKey(item);
+                    rememberWatchlistState(item, isWatchlisted(item));
+                }
                 announce(error.message || '收藏操作失败');
                 window.appAlert?.({type: 'error', title: '收藏操作失败', message: error.message || '请稍后重试。'});
             } finally {
@@ -3417,11 +3430,14 @@
             if (detailRequestId !== state.detailRequestId) return;
             const detail = payload.detail || payload.item || payload;
             rememberDetailDates(item, detail);
+            const correctedType = item.provider === 'douban' && item.media_type === 'movie'
+                && detail.provider === 'douban' && detail.media_type === 'tv'
+                && String(detail.external_id) === String(item.external_id || item.id || '');
             const resolvedItem = {
-                ...item,
+                ...(correctedType ? {} : item),
                 ...detail,
                 provider: item.provider || detail.provider || '',
-                media_type: item.media_type || detail.media_type || '',
+                media_type: correctedType ? detail.media_type : item.media_type || detail.media_type || '',
                 external_id: item.external_id || item.id || detail.external_id || detail.id || '',
                 year: detail.year || item.year || '',
                 release_date: detail.release_date || item.release_date || '',

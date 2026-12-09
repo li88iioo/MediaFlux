@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import fields, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import threading
 import time
 from zoneinfo import ZoneInfo
@@ -25,6 +25,19 @@ def calendar_dates(now: datetime | None = None) -> tuple[str, str]:
     now = now.replace(tzinfo=TIMEZONE) if now.tzinfo is None else now.astimezone(TIMEZONE)
     today = now.date()
     return today.isoformat(), (today - timedelta(days=today.weekday())).isoformat()
+
+
+def _payload_week(payload: dict) -> str:
+    if week := payload.get("week_start"):
+        return str(week)
+    # 旧腾讯缓存的日期覆盖比完成时间更能说明抓到的是哪一周。
+    covered = payload.get("covered_dates")
+    last_day = max((item for item in covered if isinstance(item, str)), default="") if isinstance(covered, list) else ""
+    try:
+        day = date.fromisoformat(last_day or str(payload.get("fetched_at", ""))[:10])
+    except ValueError:
+        return ""
+    return (day - timedelta(days=day.weekday())).isoformat()
 
 
 def default_providers():
@@ -54,8 +67,9 @@ class CalendarService:
         self._guard = threading.Condition(threading.RLock())
         self._pending: dict[str, Future | None] = {}
         self._metadata_pending: dict[str, Future | None] = {}
-        self._last_attempt: dict[str, float] = {}
-        self._last_metadata_attempt: dict[str, float] = {}
+        self._queued_platform_weeks: dict[str, str] = {}
+        self._last_attempt: dict[str, tuple[str, float]] = {}
+        self._last_metadata_attempt: dict[str, tuple[str, float]] = {}
         self._executor: ThreadPoolExecutor | None = None
         self._closed = False
 
@@ -81,28 +95,25 @@ class CalendarService:
         enabled_sources = tuple(source_id for source_id in self.providers if source_id in source_names)
         today, week_start = calendar_dates(self._now())
 
-        def previous_week(payload):
-            return str(payload.get("fetched_at", ""))[:10] < week_start
-
         def current_facts(payload):
-            return payload is not None and not previous_week(payload) and not self._empty_partial(payload)
+            return payload is not None and _payload_week(payload) == week_start and not self._empty_partial(payload)
 
         for source_id in enabled_sources:
             cached = self.cache.get(self.key(source_id))
             if (cached.status == "fresh" and not force and not cached.last_error and current_facts(cached.payload)
                     and not self._needs_platform_posters(cached.payload)):
                 if self._needs_metadata(cached.payload):
-                    self._schedule(source_id, metadata_only=True)
+                    self._schedule(source_id, week_start=week_start, metadata_only=True)
             elif force or cached.status != "error":
-                self._schedule(source_id)
-        # 对话等待平台事实发布，页面仍立即返回。共享同一采集任务，不等待可选的海报/TMDB补全。
+                self._schedule(source_id, week_start=week_start)
+        # 页面立即返回。对话复用平台采集；有当前事实的普通读取不等待可选补全。
         deadline = time.monotonic() + self.source_timeout + 1
         with self._guard:
             waiting = set(wait_sources).intersection(enabled_sources)
             while waiting:
                 if self._closed or (cancelled is not None and cancelled()):
                     raise SourceUnavailable("日历查询已停止")
-                waiting = {source_id for source_id in waiting if source_id in self._pending
+                waiting = {source_id for source_id in waiting if self._platform_pending(source_id, week_start)
                            and (force or not current_facts(self.cache.get(self.key(source_id)).payload))}
                 remaining = deadline - time.monotonic()
                 if not waiting or remaining <= 0:
@@ -113,18 +124,20 @@ class CalendarService:
         days = [{"date": (start + timedelta(days=i)).isoformat(), "weekday": i + 1,
                  "label": labels[i], "is_today": (start + timedelta(days=i)).isoformat() == today,
                  "items": []} for i in range(7)]
+        days_by_date = {day["date"]: day for day in days}
         sources, unscheduled, updated, identities = [], [], [], set()
-        metadata_pending = False
+        refreshing = metadata_pending = False
         for source_id, name in source_names.items():
             with self._guard:
                 cached = self.cache.get(self.key(source_id))
-                pending = source_id in self._pending
+                pending = self._platform_pending(source_id, week_start)
+                refreshing |= pending
                 metadata_pending |= source_id in self._metadata_pending
             state = {"id": source_id, "name": name, "status": "unavailable", "message": "尚未获取到平台节目排期",
                      "fetched_at": "", "sampled": 0, "ignored": 0, "covered_dates": []}
             payload = cached.payload if cached.status in {"fresh", "stale"} else None
             if payload and payload.get("version") == 1 and payload.get("source") == source_id:
-                old_week = previous_week(payload)
+                old_week = _payload_week(payload) != week_start
                 stale = old_week or cached.status == "stale" or bool(cached.last_error)
                 metadata_pending |= not stale and self._needs_metadata(payload)
                 state.update(status="stale" if stale else payload.get("status", "partial"),
@@ -157,11 +170,10 @@ class CalendarService:
                         # 只使用源给出的真实日期，不把上周事件自动改成这周，也不由进度猜排期。
                         by_date = {}
                         for event in entry.events:
-                            by_date.setdefault(event.date, []).append(event)
-                        for day in days:
-                            events = by_date.get(day["date"], [])
-                            if not events:
-                                continue
+                            if event.date in days_by_date:
+                                by_date.setdefault(event.date, []).append(event)
+                        for date, events in by_date.items():
+                            day = days_by_date[date]
                             # 同日既有会员也有非会员时，卡片主时刻优先非会员，完整分支仍保留。
                             displayed = [event for event in events if event.audience == "free"] or events
                             times = sorted({event.update_time for event in displayed if event.update_time})
@@ -170,14 +182,17 @@ class CalendarService:
                                                  "update_time": times[0] if times else "", "update_times": times,
                                                  "schedule": "；".join(dict.fromkeys(event.schedule for event in displayed)),
                                                  "schedule_audience": next(iter(audiences)) if len(audiences) == 1 else "unknown"})
+                        if by_date or not old_week:
+                            continue
                     elif entry.free_weekdays and not old_week:
                         for day in entry.free_weekdays:
                             days[day - 1]["items"].append({**card, "update_time": entry.free_update_time,
                                                          "schedule": entry.free_schedule, "schedule_audience": "free"})
-                    else:
-                        if old_week:
-                            card = {**card, "free_weekdays": [], "schedule_note": "旧缓存，仅保留最后核验的免费进度"}
-                        unscheduled.append(card)
+                        continue
+                    if old_week:
+                        card.update(events=[], free_weekdays=[], free_update_time="", free_schedule="",
+                                    schedule_note="旧缓存，仅保留最后核验的免费进度")
+                    unscheduled.append(card)
             elif pending:
                 state.update(status="loading", message="正在获取平台更新日历")
             elif cached.last_error:
@@ -189,8 +204,6 @@ class CalendarService:
         for day in days:
             day["items"].sort(key=sort_key)
         unscheduled.sort(key=sort_key)
-        with self._guard:
-            refreshing = any(source_id in self._pending for source_id in source_names)
         return {"timezone": "Asia/Shanghai", "today": today, "week_start": week_start,
                 "days": days, "unscheduled": unscheduled, "sources": sources,
                 "refreshing": refreshing or any(s["status"] == "loading" for s in sources),
@@ -234,26 +247,49 @@ class CalendarService:
                 and any(isinstance(row, dict) and row.get("category") == "animation"
                         and ("metadata_rounds" not in payload or row.get("mapping_status") == "pending") for row in rows))
 
-    def _schedule(self, source, *, metadata_only=False):
+    def _platform_pending(self, source: str, week_start: str) -> bool:
+        return (self._queued_platform_weeks.get(source) == week_start
+                or (source in self._pending and self._last_attempt[source][0] == week_start))
+
+    def _schedule(self, source, *, week_start: str, metadata_only=False):
         with self._guard:
             now = self.monotonic()
             attempts = self._last_metadata_attempt if metadata_only else self._last_attempt
             previous = attempts.get(source)
             cooldown = 5 if metadata_only else self.cooldown
-            if (self._closed or source in self._pending or source in self._metadata_pending
-                    or (previous is not None and now - previous < cooldown)):
+            if self._closed or (previous is not None and (
+                previous[0] > week_start or (previous[0] == week_start and now - previous[1] < cooldown)
+            )):
                 return False
-            attempts[source] = now
-            job = self._refresh_metadata if metadata_only else self._refresh
+            if metadata_only:
+                if source in self._pending or source in self._metadata_pending:
+                    return False
+                payload = self.cache.get(self.key(source)).payload
+                if not payload or _payload_week(payload) != week_start:
+                    return False
+            elif source in self._pending or source in self._metadata_pending:
+                # 同源串行写缓存；跨周请求在上一轮结束后续跑，同周平台采集继续共享。
+                if ((source in self._pending and self._last_attempt[source][0] >= week_start)
+                        or self._queued_platform_weeks.get(source, "") >= week_start):
+                    return False
+                self._queued_platform_weeks[source] = week_start
+                return True
+            attempts[source] = week_start, now
+            def job():
+                if metadata_only:
+                    self._refresh_metadata(source)
+                else:
+                    self._refresh(source, week_start)
+
             pending = self._metadata_pending if metadata_only else self._pending
             pending[source] = None
             try:
                 if self._submit is None:
                     if self._executor is None:
                         self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="anime-calendar")
-                    future = self._executor.submit(job, source)
+                    future = self._executor.submit(job)
                 else:
-                    future = self._submit(lambda: job(source))
+                    future = self._submit(job)
                 if future is None:
                     self._finished(source, None)
                 else:
@@ -267,12 +303,15 @@ class CalendarService:
 
     def _finished(self, source, future):
         with self._guard:
-            metadata_only = source in self._metadata_pending
+            metadata_only = source in self._metadata_pending and self._metadata_pending[source] is future
             pending = self._metadata_pending if metadata_only else self._pending
-            if pending.get(source) is future:
+            if source in pending and pending[source] is future:
                 pending.pop(source, None)
-                if not metadata_only:
-                    self._schedule(source, metadata_only=True)
+                queued_week = self._queued_platform_weeks.pop(source, None)
+                if queued_week is not None:
+                    self._schedule(source, week_start=queued_week)
+                elif not metadata_only:
+                    self._schedule(source, week_start=calendar_dates(self._now())[1], metadata_only=True)
             self._guard.notify_all()
             release = self._closed and not (self._pending or self._metadata_pending)
         if release:
@@ -364,7 +403,7 @@ class CalendarService:
             finally:
                 loop.close()
 
-    def _refresh(self, source):
+    def _refresh(self, source, requested_week: str):
         try:
             result = self._fetch_sync(source)
             if result.status == "unavailable":
@@ -375,6 +414,7 @@ class CalendarService:
             fetched_at = self._now().isoformat(timespec="seconds")
             payload = {"version": 1, "source": source,
                        "entries": [self._cached_card(entry) for entry in result.entries],
+                       "week_start": result.week_start or requested_week,
                        "fetched_at": fetched_at, "status": result.status, "message": result.message,
                        "sampled": result.sampled, "ignored": result.ignored,
                        "covered_dates": list(result.covered_dates)}
@@ -398,6 +438,7 @@ class CalendarService:
         """回收业务任务；已取消请求的有界 OS DNS 可能仍待系统返回，但不能再发 HTTP/写缓存。"""
         with self._guard:
             self._closed = True
+            self._queued_platform_weeks.clear()
             self._guard.notify_all()
             futures = tuple(f for jobs in (self._pending, self._metadata_pending)
                             for f in jobs.values() if f is not None)
