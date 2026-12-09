@@ -49,7 +49,9 @@ class MediaRuntimeTests(unittest.TestCase):
                     }.items():
                         stack.enter_context(patch.object(client_type, method, return_value=value))
                     if client_type is JellyfinClient:
-                        stack.enter_context(patch.object(client_type, "_media_counts", return_value={}))
+                        stack.enter_context(patch.object(client_type, "_media_counts", return_value={
+                            "movie_count": 7, "series_count": 0, "episode_count": 0,
+                        }))
                     fetch_recent = stack.enter_context(patch.object(
                         client_type, "_recent_added", side_effect=AssertionError("不得重复查询最近入库"),
                     ))
@@ -217,6 +219,19 @@ class DashboardMediaCountTests(unittest.TestCase):
         with patch("app.services.list_configured_profiles", return_value=[disabled]):
             self.assertEqual(services.get_library_counts()["data"]["sources"], [])
 
+    def test_library_counts_isolate_failed_and_unreported_partitions(self):
+        views = [{"Id": name, "Name": name, "CollectionType": "movies"}
+                 for name in ("empty", "offline", "missing", "updated")]
+        for client_type in (EmbyClient, JellyfinClient):
+            with self.subTest(client=client_type.__name__), client_type("http://fixture", "token") as client:
+                client._cached_user_id = "viewer"
+                with patch.object(client, "_request", side_effect=[
+                    {"Items": views}, {"TotalRecordCount": 0}, requests.HTTPError(),
+                    {"Items": []}, {"TotalRecordCount": 12},
+                ]):
+                    self.assertEqual([(lib.id, lib.count) for lib in client._libraries()],
+                                     [("empty", 0), ("offline", None), ("missing", None), ("updated", 12)])
+
     def test_total_items_counts_only_user_visible_playable_media(self):
         playable = ("Movie", "Episode", "Audio", "MusicVideo", "Book", "Video")
         per_type = {"Movie": 5, "Episode": 11}
@@ -357,6 +372,24 @@ class DashboardMediaCountTests(unittest.TestCase):
                     self.assertEqual(params["Recursive"], "true")
                     self.assertEqual(params["Limit"], 0)
                     self.assertEqual(params["EnableImages"], "false")
+
+    def test_scoped_counts_keep_missing_episode_count_unknown(self):
+        for kind, factory in (("jellyfin", JellyfinClient), ("emby", EmbyClient)):
+            profile = MediaServerProfile("configured:" + kind, kind, "demo", "http://test.local", "fixture", True)
+            with (
+                self.subTest(server=kind),
+                patch("app.services.list_configured_profiles", return_value=[profile]),
+                patch.object(factory, "_user_id", return_value="test"),
+                patch.object(factory, "list_virtual_folders", return_value=[{"id": "anime"}]),
+                patch.object(factory, "_request", side_effect=lambda _, params: (
+                    {"Items": []} if params["IncludeItemTypes"] == "Episode" else {"TotalRecordCount": 0}
+                )),
+            ):
+                result = services.get_library_counts(kind, "anime")
+                self.assertEqual(result["status"], "partial")
+                expected = {"total_items": None, "movie_count": 0, "series_count": 0, "episode_count": None}
+                self.assertEqual(result["data"]["counts"], expected)
+                self.assertEqual(result["data"]["known_counts"], expected)
 
     def test_library_media_counts_reject_invalid_library_id(self):
         client = JellyfinClient("http://jellyfin.local", "key")

@@ -16,6 +16,7 @@ import unicodedata
 from itertools import islice
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Optional
 
 import requests
@@ -40,6 +41,15 @@ _MAX_MEDIA_ITEMS_FOR_PRECISE_REFRESH = 100_000
 _TV_TYPES = frozenset({"season", "series"})
 _LEAF_TYPES = frozenset({"movie", "episode"})
 _NON_LIBRARY_VIEWS = frozenset({"playlists", "boxsets", "folders", "livetv"})
+
+
+def _sum_known_counts(counts: Iterable[int | None]) -> int | None:
+    total = 0
+    for count in counts:
+        if count is None:
+            return None
+        total += count
+    return total
 
 
 def _item_type(item: Mapping[str, Any]) -> str:
@@ -174,7 +184,7 @@ def normalize_playback_progress(value: Any) -> float:
 class Library:
     name: str
     item_type: str
-    count: int = 0
+    count: int | None = 0
     primary_image: str = ""
     id: str = ""
     web_url: str = ""
@@ -390,6 +400,14 @@ class MediaServerClient:
     """媒体服务器客户端基类。"""
 
     display_name = "MediaServer"
+    _LIBRARY_TYPES = {
+        "tvshows": "Series",
+        "movies": "Movie",
+        "music": "Audio",
+        "musicvideos": "MusicVideo",
+        "books": "Book",
+        "homevideos": "Video",
+    }
     _REFRESH_SERVER = ""
     _RECENT_EXTRA_FIELDS = ""
     _PLAYABLE_ITEM_TYPES = "Movie,Episode,Audio,MusicVideo,Book,Video"
@@ -475,13 +493,13 @@ class MediaServerClient:
     def get_media_counts(self) -> Mapping[str, int | None]:
         """读取最小媒体计数；未提供的分类计数保持未知。"""
         return {
-            "total_items": max(0, (self._total_items() or 0)),
+            "total_items": self._total_items(),
             "movie_count": None,
             "series_count": None,
             "episode_count": None,
         }
 
-    def get_library_media_counts(self, library_id: str) -> dict[str, int]:
+    def get_library_media_counts(self, library_id: str) -> dict[str, int | None]:
         """按媒体库读取用户可见的电影、剧集、单集与可播放项数量。"""
         normalized_library_id = (library_id or "").strip()
         if (
@@ -499,7 +517,7 @@ class MediaServerClient:
             for item_type in dict.fromkeys((*playable, "Series"))
         }
         return {
-            "total_items": sum(counts[item_type] for item_type in playable),
+            "total_items": _sum_known_counts(counts[item_type] for item_type in playable),
             "movie_count": counts["Movie"],
             "series_count": counts["Series"],
             "episode_count": counts["Episode"],
@@ -525,7 +543,10 @@ class MediaServerClient:
         failure_types: list[str] = []
         for name, func, default in parts:
             try:
-                setattr(data, name, func())
+                result = func()
+                if result is None:
+                    raise ValueError("媒体服务器未报告该项统计")
+                setattr(data, name, result)
             except Exception as exc:
                 setattr(data, name, default)
                 data.partial_errors.append(name)
@@ -570,6 +591,20 @@ class MediaServerClient:
 
     def _web_url(self, item_id: str) -> str:
         raise NotImplementedError
+
+    def _library_count(self, user_id: str, item: dict) -> int | None:
+        """单个分区统计缺失时仍返回其余媒体库。"""
+        if not item.get("Id"):
+            return None
+        params = {"ParentId": item["Id"], "Recursive": "true", "Limit": 0, "EnableImages": "false"}
+        include_type = self._LIBRARY_TYPES.get(str(item.get("CollectionType") or "").lower())
+        if include_type:
+            params["IncludeItemTypes"] = include_type
+
+        def read_count() -> int | None:
+            return self._record_count(self._request(f"/Users/{user_id}/Items", params=params))
+
+        return self._safe(read_count, None)
 
     def _library_views(self, user_id: str) -> list[dict[str, Any]]:
         """看板只展示媒体库分区，排除直播等系统导航入口。"""
@@ -624,9 +659,9 @@ class MediaServerClient:
         return items
 
     @staticmethod
-    def _search_record_count(data: Any, *, minimum: int = 0) -> int | None:
+    def _record_count(data: Any, field: str = "TotalRecordCount", *, minimum: int = 0) -> int | None:
         """只接受服务器明确给出的、与当前页不矛盾的记录总数。"""
-        value = data.get("TotalRecordCount") if isinstance(data, dict) else None
+        value = data.get(field) if isinstance(data, dict) else None
         if isinstance(value, str) and value.isascii() and value.isdecimal():
             value = int(value)
         if type(value) is not int or value < minimum:
@@ -699,7 +734,7 @@ class MediaServerClient:
                 },
             )
             people, _ = self._items_payload(people_data)
-            people_total = self._search_record_count(people_data, minimum=len(people))
+            people_total = self._record_count(people_data, minimum=len(people))
             def normalize_name(name: Any) -> str:
                 return unicodedata.normalize("NFKC", str(name or "")).strip().casefold()
 
@@ -727,7 +762,7 @@ class MediaServerClient:
         data = self._request(f"/Users/{user_id}/Items", params=params)
         raw_items, _ = self._items_payload(data)
         page_size = len(data.get("Items", [])) if isinstance(data, dict) else len(data)
-        result.total = self._search_record_count(data, minimum=offset + page_size if page_size else 0)
+        result.total = self._record_count(data, minimum=offset + page_size if page_size else 0)
         if result.total is not None:
             result.total_source = "TotalRecordCount"
             result.has_more = offset + page_size < result.total
@@ -776,7 +811,7 @@ class MediaServerClient:
         if not isinstance(raw_items, list):
             raise ValueError("媒体服务器响应结构无效")
         items = [item for item in raw_items if isinstance(item, dict)]
-        return items, MediaServerClient._search_record_count(data, minimum=len(items))
+        return items, MediaServerClient._record_count(data, minimum=len(items))
 
     def _inventory_items(
         self, user_id: str, *, params: dict[str, Any], cap: int, page_size: int,
@@ -1202,8 +1237,12 @@ class MediaServerClient:
         if (parent_id or "").strip():
             params["ParentId"] = parent_id.strip()
 
-        def created(row: dict[str, Any]) -> str:
-            return str(row.get("DateCreated") or "")
+        def created(row: dict[str, Any]) -> datetime:
+            try:
+                instant = datetime.fromisoformat(str(row.get("DateCreated") or ""))
+            except ValueError:
+                return datetime.min.replace(tzinfo=UTC)
+            return instant if instant.tzinfo else instant.replace(tzinfo=UTC)
 
         def newest(item_type: str) -> Iterator[dict[str, Any]]:
             offset, page_size = 0, max(30, normalized_limit * 3)
@@ -1236,7 +1275,7 @@ class MediaServerClient:
     def _recent_played(self, limit: int = 12) -> list[MediaItem]:
         return []
 
-    def _count_items(self, user_id: str, item_type: str, *, parent_id: str = "") -> int:
+    def _count_items(self, user_id: str, item_type: str, *, parent_id: str = "") -> int | None:
         """单类型计数。Jellyfin 12 对多类型合并计数要数秒，单类型只需百毫秒级；类型互斥，逐类型相加即总数。"""
         params = {"Recursive": "true", "Limit": 0, "EnableImages": "false", "IncludeItemTypes": item_type}
         if parent_id:
@@ -1244,11 +1283,11 @@ class MediaServerClient:
         data = self._request(f"/Users/{user_id}/Items", params=params)
         if not isinstance(data, dict):
             raise TypeError("媒体服务器统计响应无效")
-        return max(0, int(data.get("TotalRecordCount", 0) or 0))
+        return self._record_count(data)
 
-    def _total_items(self) -> int:
+    def _total_items(self) -> int | None:
         user_id = self._user_id()
-        return sum(self._count_items(user_id, item_type) for item_type in self._PLAYABLE_ITEM_TYPES.split(","))
+        return _sum_known_counts(self._count_items(user_id, item_type) for item_type in self._PLAYABLE_ITEM_TYPES.split(","))
 
     def _total_plays(self) -> int:
         raise NotImplementedError
@@ -1320,7 +1359,7 @@ class MediaServerClient:
                 raise RuntimeError("媒体库条目响应格式异常，已停止精准刷新")
             if len(rows) > limit:
                 raise RuntimeError("媒体库条目分页超过请求上限，已停止精准刷新")
-            total = self._search_record_count(data)
+            total = self._record_count(data)
             # 已定位全部物理根时无需枚举余页；只有继续查找或报告缺失才需要核对完整性。
             yield rows
             if total is None:

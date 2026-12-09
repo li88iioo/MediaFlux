@@ -33,14 +33,6 @@ class JellyfinClient(MediaServerClient):
     display_name = "Jellyfin"
     _REFRESH_SERVER = "jellyfin"
     _RECENT_EXTRA_FIELDS = "SeriesPrimaryImageTag,"
-    _LIBRARY_TYPES = {
-        "tvshows": "Series",
-        "movies": "Movie",
-        "music": "Audio",
-        "musicvideos": "MusicVideo",
-        "books": "Book",
-        "homevideos": "Video",
-    }
     _LIBRARY_WEB_ROUTES = {
         "tvshows": "tv",
         "movies": "movies",
@@ -107,10 +99,15 @@ class JellyfinClient(MediaServerClient):
             for name, (method_name, default) in parts.items():
                 try:
                     result = futures[name].result()
+                    if result is None:
+                        raise ValueError("媒体服务器未报告该项统计")
                     if name == "media_counts":
-                        data.movie_count = int(result.get("movie_count", 0) or 0)
-                        data.series_count = int(result.get("series_count", 0) or 0)
-                        data.episode_count = int(result.get("episode_count", 0) or 0)
+                        for key in ("movie_count", "series_count", "episode_count"):
+                            count = result.get(key)
+                            if count is None:
+                                data.partial_errors.append(key)
+                            else:
+                                setattr(data, key, count)
                     else:
                         setattr(data, name, result)
                 except Exception as exc:
@@ -197,19 +194,6 @@ class JellyfinClient(MediaServerClient):
         if normalized_type != "homevideos":
             url += f"&collectionType={normalized_type}"
         return url
-
-    def _library_count(self, user_id: str, item: dict) -> int:
-        include_type = self._LIBRARY_TYPES.get(item.get("CollectionType", ""))
-        params = {
-            "ParentId": item.get("Id", ""),
-            "Recursive": "true",
-            "Limit": 0,
-            "EnableImages": "false",
-        }
-        if include_type:
-            params["IncludeItemTypes"] = include_type
-        data = self._request(f"/Users/{user_id}/Items", params=params)
-        return data.get("TotalRecordCount", 0)
 
     def _libraries(self) -> list[Library]:
         user_id = self._user_id()
@@ -469,24 +453,15 @@ class JellyfinClient(MediaServerClient):
     def _recent_played(self, limit: int = 12) -> list[MediaItem]:
         return self.recently_played(self._user_id(), limit=limit)
 
-    def get_media_counts(self) -> dict[str, int]:
+    def get_media_counts(self) -> dict[str, int | None]:
         """只读取 Jellyfin 统计接口，避免为一个总数加载整张看板。"""
-        counts = self._media_counts()
-        return {
-            "total_items": max(0, (self._total_items() or 0)),
-            "movie_count": max(0, (counts.get("movie_count", 0) or 0)),
-            "series_count": max(0, (counts.get("series_count", 0) or 0)),
-            "episode_count": max(0, (counts.get("episode_count", 0) or 0)),
-        }
+        return {**self._media_counts(), "total_items": self._total_items()}
 
-    def _media_counts(self) -> dict[str, int]:
+    def _media_counts(self) -> dict[str, int | None]:
         data = self._request("/Items/Counts", params={"userId": self._user_id()})
-        return {
-            "movie_count": int(data.get("MovieCount", 0) or 0),
-            "series_count": int(data.get("SeriesCount", 0) or 0),
-            "episode_count": int(data.get("EpisodeCount", 0) or 0),
-        }
-
+        return {key: self._record_count(data, field) for key, field in (
+            ("movie_count", "MovieCount"), ("series_count", "SeriesCount"), ("episode_count", "EpisodeCount"),
+        )}
 
     def _total_plays(self) -> int:
         user_id = self._user_id()

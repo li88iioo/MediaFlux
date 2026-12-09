@@ -1,22 +1,30 @@
 """剧集完整性审计：只比较可靠映射后的本地集号与 TMDB 已播集号。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import re
 import time
 import unicodedata
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, closing
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from datetime import date, datetime
 from typing import Any
 
 from app import config
-from app.clients.tmdb import TMDBClient, close_tmdb_client
-from app.discovery.models import ProviderError, ProviderNotConfigured
+from app.clients.tmdb import (
+    TMDBClient, TMDBReadBudgetExceeded, bounded_tmdb_reads, close_tmdb_client,
+)
+from app.discovery.models import ProviderError, ProviderInvalidResponse, ProviderNotConfigured, ProviderRateLimited
 from app.logger import get_logger
 from app.modules.media_identity import normalize_audit_date, normalize_episode_verification
+from app.modules.media_server_profiles import MEDIA_SERVER_CONFIG_KEYS
 from app.services import (
     SERIES_ABSENT_SOURCE_STATUSES,
     inspect_library_series_sources, inspect_series_episode_sources, media_server_config_key, search_media_servers,
@@ -27,6 +35,8 @@ logger = get_logger(__name__)
 
 _CACHE_TTL_SECONDS = 120
 _CACHE_MAX_ENTRIES = 64
+_TMDB_CONFIG_KEYS = ("TMDB_API_KEY", "TMDB_API_URL", "PROXY_URL")
+_AUDIT_CONFIG_KEYS = MEDIA_SERVER_CONFIG_KEYS + _TMDB_CONFIG_KEYS
 _MAX_TMDB_SEASONS = 24
 _MAX_TMDB_EPISODES = 2000
 _DEADLINE_SECONDS = 30.0
@@ -39,7 +49,9 @@ def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def normalize_episode_audit_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+def normalize_episode_audit_arguments(
+    arguments: dict[str, Any], *, reference_date: date | None = None,
+) -> dict[str, Any]:
     """供页面、脚本和 Agent 共用的业务输入；默认按本地日期审计已播进度。"""
     extra = set(arguments) - {"query", "tmdb_id", "season", "target_episode", "as_of", "library_name"}
     if extra:
@@ -80,7 +92,7 @@ def normalize_episode_audit_arguments(arguments: dict[str, Any]) -> dict[str, An
         "query": query,
         "tmdb_id": tmdb_id,
         "season": season,
-        "as_of": normalize_audit_date(arguments.get("as_of")),
+        "as_of": normalize_audit_date(arguments.get("as_of"), reference_date=reference_date),
     }
     if library_name:
         normalized["library_name"] = library_name
@@ -201,6 +213,71 @@ def _parse_air_date(value: object) -> date | None:
         return None
 
 
+def _tmdb_number(value: object) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    return None
+
+
+def _tmdb_season_manifest(details: dict[str, Any], tmdb_id: str) -> dict[int, int | None]:
+    # 请求路径已经绑定身份；响应带有身份时须与请求一致。
+    if "id" in details and _tmdb_number(details["id"]) != _tmdb_number(tmdb_id):
+        raise ProviderInvalidResponse("TMDB 返回的作品标识与请求不符")
+    seasons = details.get("seasons")
+    if not isinstance(seasons, list):
+        raise ProviderInvalidResponse("TMDB 缺少有效的季度清单")
+    manifest = {}
+    for item in seasons:
+        number = _tmdb_number(item.get("season_number")) if isinstance(item, dict) else None
+        if number is None or number < 0:
+            raise ProviderInvalidResponse("TMDB 季度清单包含无效季号")
+        if number > 0:
+            if number in manifest:
+                raise ProviderInvalidResponse("TMDB 季度清单含重复季号")
+            manifest[number] = _tmdb_number(item.get("episode_count"))
+    if not manifest:
+        raise ProviderInvalidResponse("TMDB 缺少普通季度清单")
+    return dict(sorted(manifest.items()))
+
+
+def _tmdb_season_episodes(
+    payload: dict[str, Any], season: int, advertised_count: int | None,
+) -> list[dict[str, Any]]:
+    if "season_number" in payload and _tmdb_number(payload["season_number"]) != season:
+        raise ProviderInvalidResponse("TMDB 返回的季号与请求不符")
+    episodes = payload.get("episodes")
+    if not isinstance(episodes, list) or (not episodes and advertised_count != 0):
+        raise ProviderInvalidResponse("TMDB 缺少有效的分集清单")
+    positions: set[int] = set()
+    for item in episodes:
+        number = _tmdb_number(item.get("episode_number")) if isinstance(item, dict) else None
+        if number is None or number <= 0 or number in positions:
+            raise ProviderInvalidResponse("TMDB 分集清单含无效或重复集号")
+        if "season_number" in item and _tmdb_number(item["season_number"]) != season:
+            raise ProviderInvalidResponse("TMDB 分集所属季号与请求不符")
+        positions.add(number)
+    if advertised_count is not None and len(positions) < advertised_count:
+        raise ProviderInvalidResponse("TMDB 分集清单少于季度概览所列集数")
+    return episodes
+
+
+def _require_listed_latest_aired(
+    details: dict[str, Any], expected: set[tuple[int, int]], as_of: date, season: int | None,
+) -> None:
+    latest = details.get("last_episode_to_air")
+    if not isinstance(latest, dict):
+        return
+    latest_season = _tmdb_number(latest.get("season_number"))
+    latest_episode = _tmdb_number(latest.get("episode_number"))
+    aired = _parse_air_date(latest.get("air_date"))
+    if (latest_season and latest_season > 0 and latest_episode and latest_episode > 0
+            and (season is None or season == latest_season) and aired and aired <= as_of
+            and (latest_season, latest_episode) not in expected):
+        raise ProviderInvalidResponse("TMDB 分集清单未覆盖截止日前已播的最近一集")
+
+
 def _normalize_identity_title(value: object) -> str:
     normalized = unicodedata.normalize("NFKC", str(value or "")).casefold()
     return "".join(char for char in normalized if char.isalnum())
@@ -272,12 +349,15 @@ def _resolve_unmapped_tmdb_id(
     return tmdb_id, "title_year_fallback", client.detail(tmdb_id, "tv")
 
 
-def _audit_uncached(arguments: dict[str, Any]) -> EpisodeAuditResult:
+def _audit_steps(
+    arguments: dict[str, Any], settings: dict[str, str], season_reads: dict[str, Any] | None = None,
+) -> Generator[None, None, EpisodeAuditResult]:
     sources = inspect_series_episode_sources(
         arguments["query"],
         tmdb_id=arguments.get("tmdb_id", ""),
         max_episodes=2000,
         library_name=str(arguments.get("library_name") or ""),
+        settings=settings,
     )
     data = _base_data(arguments, sources)
     if not sources:
@@ -369,7 +449,7 @@ def _audit_uncached(arguments: dict[str, Any]) -> EpisodeAuditResult:
             suggestions=["请先在各媒体服务器中核对该剧的 TMDB Provider ID。"],
         )
 
-    client = TMDBClient()
+    client = TMDBClient(config=settings)
     try:
         mapping_status = "provider_id"
         details: dict[str, Any]
@@ -402,6 +482,7 @@ def _audit_uncached(arguments: dict[str, Any]) -> EpisodeAuditResult:
                 )
             details = resolved_details
 
+        season_manifest = _tmdb_season_manifest(details, tmdb_id)
         _bind_unmapped_sources(sources, tmdb_id, details)
         ready = [source for source in sources if source.get("status") == "ready"]
         if not ready:
@@ -422,17 +503,8 @@ def _audit_uncached(arguments: dict[str, Any]) -> EpisodeAuditResult:
         data["mapping_status"] = mapping_status
         first_air = _parse_air_date(details.get("first_air_date"))
         data["first_air_year"] = first_air.year if first_air and 1800 <= first_air.year <= 2200 else None
-        raw_seasons = details.get("seasons", [])
-        if not isinstance(raw_seasons, list):
-            raise TypeError("invalid seasons")
-        season_numbers = sorted({
-            int(item.get("season_number"))
-            for item in raw_seasons
-            if isinstance(item, dict)
-            and not isinstance(item.get("season_number"), bool)
-            and str(item.get("season_number", "")).lstrip("-").isdigit()
-            and int(item.get("season_number")) > 0
-        })
+        raw_seasons = details["seasons"]
+        season_numbers = list(season_manifest)
         requested_season = arguments.get("season")
         if requested_season is not None:
             if requested_season not in season_numbers:
@@ -447,6 +519,22 @@ def _audit_uncached(arguments: dict[str, Any]) -> EpisodeAuditResult:
         seasons_truncated = len(season_numbers) > _MAX_TMDB_SEASONS
         season_numbers = season_numbers[:_MAX_TMDB_SEASONS]
 
+        saved_seasons = {}
+        if season_reads is not None:
+            latest = details.get("last_episode_to_air")
+            latest = latest if isinstance(latest, dict) else {}
+            latest_date = _parse_air_date(latest.get("air_date"))
+            signature = {
+                "tmdb": _tmdb_config_digest(settings),
+                "manifest": [list(item) for item in season_manifest.items()],
+                "last_aired": [_tmdb_number(latest.get("season_number")), _tmdb_number(latest.get("episode_number")),
+                               latest_date.isoformat() if latest_date else None],
+            }
+            if season_reads.get("signature") != signature:
+                season_reads.clear()
+                season_reads["signature"] = signature
+            saved_seasons = season_reads.setdefault("seasons", {})
+
         as_of = date.fromisoformat(arguments["as_of"])
         expected: set[tuple[int, int]] = set()
         aired_years: set[int] = set()
@@ -456,51 +544,50 @@ def _audit_uncached(arguments: dict[str, Any]) -> EpisodeAuditResult:
         remote_count = 0
         remote_truncated = False
         mapping_context: dict[str, Any] = {}
-        for season_number in season_numbers:
-            payload = client.tv_season_detail(tmdb_id, season_number)
-            episodes = payload.get("episodes", [])
-            if not isinstance(episodes, list):
-                raise TypeError("invalid episodes")
-            if requested_season == season_number:
-                mapping_context = {
-                    "detail": {
-                        "name": str(details.get("name") or ""),
-                        "original_name": str(details.get("original_name") or ""),
-                        "seasons": [
-                            {
-                                "season_number": item.get("season_number"),
-                                "episode_count": item.get("episode_count"),
-                            }
-                            for item in raw_seasons
-                            if isinstance(item, dict)
-                        ]
-                    },
-                    "season_detail": {
-                        "season_number": payload.get("season_number", season_number),
-                        "episodes": [
-                            {
-                                "episode_number": item.get("episode_number"),
-                                "air_date": item.get("air_date"),
-                            }
-                            for item in episodes
-                            if isinstance(item, dict)
-                        ],
-                    },
-                }
+        for index, season_number in enumerate(season_numbers):
+            season_key = str(season_number)
+            fresh = season_key not in saved_seasons
+            if fresh:
+                payload = client.tv_season_detail(tmdb_id, season_number)
+                episodes = _tmdb_season_episodes(payload, season_number, season_manifest[season_number])
+                if requested_season == season_number:
+                    mapping_context = {
+                        "detail": {
+                            "name": str(details.get("name") or ""),
+                            "original_name": str(details.get("original_name") or ""),
+                            "seasons": [
+                                {
+                                    "season_number": item.get("season_number"),
+                                    "episode_count": item.get("episode_count"),
+                                }
+                                for item in raw_seasons
+                                if isinstance(item, dict)
+                            ]
+                        },
+                        "season_detail": {
+                            "season_number": payload.get("season_number", season_number),
+                            "episodes": [
+                                {
+                                    "episode_number": item.get("episode_number"),
+                                    "air_date": item.get("air_date"),
+                                }
+                                for item in episodes
+                                if isinstance(item, dict)
+                            ],
+                        },
+                    }
+            else:
+                episodes = saved_seasons[season_key]
+            retained = []
             for item in episodes:
-                if not isinstance(item, dict):
-                    continue
                 if remote_count >= _MAX_TMDB_EPISODES:
                     remote_truncated = True
                     break
                 remote_count += 1
-                try:
-                    episode_number = int(item.get("episode_number") or 0)
-                except (TypeError, ValueError):
-                    continue
-                if episode_number <= 0:
-                    continue
+                episode_number = int(item["episode_number"])
                 aired = _parse_air_date(item.get("air_date"))
+                if season_reads is not None and fresh:
+                    retained.append({"episode_number": episode_number, "air_date": aired.isoformat() if aired else None})
                 episode_airing[(season_number, episode_number)] = None if aired is None else aired <= as_of
                 if aired is None:
                     unknown_air_date += 1
@@ -511,6 +598,12 @@ def _audit_uncached(arguments: dict[str, Any]) -> EpisodeAuditResult:
                     future_count += 1
             if remote_truncated:
                 break
+            if season_reads is not None and fresh:
+                saved_seasons[season_key] = retained
+                if index + 1 < len(season_numbers):
+                    yield
+        if not (seasons_truncated or remote_truncated):
+            _require_listed_latest_aired(details, expected, as_of, requested_season)
     except ProviderNotConfigured as exc:
         data["metadata_error"] = {"provider": "tmdb", "code": exc.code}
         return EpisodeAuditResult(
@@ -520,6 +613,14 @@ def _audit_uncached(arguments: dict[str, Any]) -> EpisodeAuditResult:
             data=data,
             suggestions=["请先在设置中配置 TMDB API Key。"],
         )
+    except TMDBReadBudgetExceeded:
+        return EpisodeAuditResult(False, "request_budget", "已到本轮 TMDB 读取上限", data=data)
+    except ProviderRateLimited as exc:
+        data["retry_after_seconds"] = exc.retry_after or None
+        return EpisodeAuditResult(False, "rate_limited", "TMDB 请求受限，待续查剧集清单", data=data)
+    except ProviderInvalidResponse as exc:
+        data["metadata_error"] = {"provider": "tmdb", "code": exc.code}
+        return EpisodeAuditResult(False, "inconclusive", exc.safe_message, data=data)
     except (ProviderError, TypeError, ValueError) as exc:
         data["metadata_error"] = {"provider": "tmdb", "code": exc.code if isinstance(exc, ProviderError) else "invalid_data"}
         logger.warning("TMDB 剧集审计失败 type=%s", type(exc).__name__)
@@ -612,10 +713,15 @@ def _audit_uncached(arguments: dict[str, Any]) -> EpisodeAuditResult:
     )
 
 
-def _audit_cache_key(arguments: dict[str, Any]) -> tuple[Any, ...]:
+def _tmdb_config_digest(settings: dict[str, str]) -> str:
+    values = [settings[key] for key in _TMDB_CONFIG_KEYS]
+    return hashlib.sha256(json.dumps(values).encode("utf-8")).hexdigest()
+
+
+def _audit_cache_key(arguments: dict[str, Any], settings: dict[str, str]) -> tuple[Any, ...]:
     return (
-        media_server_config_key(),
-        tuple(config.get_many(("TMDB_API_KEY", "TMDB_API_URL", "PROXY_URL")).values()),
+        media_server_config_key(settings),
+        _tmdb_config_digest(settings),
         str(arguments.get("query") or "").casefold(),
         str(arguments.get("tmdb_id") or ""),
         str(arguments.get("library_name") or "").casefold(),
@@ -625,14 +731,13 @@ def _audit_cache_key(arguments: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
-def audit_series_episodes(arguments: dict[str, Any], *, refresh: bool = False) -> EpisodeAuditResult:
-    """默认复用短期审计；显式刷新撤销旧查询发布权，不承诺并发刷新合并。"""
-    arguments = normalize_episode_audit_arguments(arguments)
-    if not isinstance(refresh, bool):
-        raise ValueError("refresh 必须是布尔值")
+def _cached_audit_steps(
+    arguments: dict[str, Any], *, refresh: bool, season_reads: dict[str, Any] | None = None,
+) -> Generator[None, None, EpisodeAuditResult]:
+    settings = config.get_many(_AUDIT_CONFIG_KEYS)
+    key = _audit_cache_key(arguments, settings)
     if refresh:
-        invalidate_episode_audit_cache(arguments)
-    key = _audit_cache_key(arguments)
+        _invalidate_episode_audit_key(key)
     while True:
         now = time.monotonic()
         with _cache_lock:
@@ -657,10 +762,10 @@ def audit_series_episodes(arguments: dict[str, Any], *, refresh: bool = False) -
             )
 
     try:
-        result = _audit_uncached(arguments)
+        result = yield from _audit_steps(arguments, settings, season_reads)
         with _cache_lock:
             # 强制刷新可撤销旧在途查询的缓存发布权；旧查询仅返回给原调用者。
-            if _inflight.get(key) is event:
+            if _inflight.get(key) is event and result.status not in {"rate_limited", "request_budget"}:
                 _cache[key] = (time.monotonic() + _CACHE_TTL_SECONDS, deepcopy(result))
             if len(_cache) > _CACHE_MAX_ENTRIES:
                 oldest = min(_cache, key=lambda item: _cache[item][0])
@@ -673,10 +778,28 @@ def audit_series_episodes(arguments: dict[str, Any], *, refresh: bool = False) -
             event.set()
 
 
+def audit_series_episodes(
+    arguments: dict[str, Any], *, refresh: bool = False, reference_date: date | None = None,
+) -> EpisodeAuditResult:
+    """默认复用短期审计；显式刷新撤销旧查询发布权，不承诺并发刷新合并。"""
+    arguments = normalize_episode_audit_arguments(arguments, reference_date=reference_date)
+    if not isinstance(refresh, bool):
+        raise ValueError("refresh 必须是布尔值")
+    steps = _cached_audit_steps(arguments, refresh=refresh)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as finished:
+            return finished.value
+
+
 def invalidate_episode_audit_cache(arguments: dict[str, Any]) -> None:
     """仅失效目标审计缓存并撤销旧查询发布权，供实时库存核对复用。"""
     arguments = normalize_episode_audit_arguments(arguments)
-    key = _audit_cache_key(arguments)
+    _invalidate_episode_audit_key(_audit_cache_key(arguments, config.get_many(_AUDIT_CONFIG_KEYS)))
+
+
+def _invalidate_episode_audit_key(key: tuple[Any, ...]) -> None:
     with _cache_lock:
         _cache.pop(key, None)
         previous = _inflight.pop(key, None)
@@ -953,21 +1076,8 @@ def _tmdb_snapshot(
             deadline_at=deadline_at,
             retries=0,
         )
-    if "seasons" not in details:
-        raise ValueError("missing seasons")
-    raw_seasons = details["seasons"]
-    if not isinstance(raw_seasons, list) or not raw_seasons:
-        raise ValueError("invalid seasons")
-    season_numbers = sorted({
-        int(item.get("season_number"))
-        for item in raw_seasons
-        if isinstance(item, dict)
-        and not isinstance(item.get("season_number"), bool)
-        and str(item.get("season_number", "")).lstrip("-").isdigit()
-        and int(item.get("season_number")) > 0
-    })
-    if not season_numbers:
-        raise ValueError("missing regular seasons")
+    season_manifest = _tmdb_season_manifest(details, tmdb_id)
+    season_numbers = list(season_manifest)
     truncated = len(season_numbers) > _MAX_TMDB_SEASONS
     expected: set[tuple[int, int]] = set()
     future_count = 0
@@ -987,24 +1097,13 @@ def _tmdb_snapshot(
             deadline_at=deadline_at,
             retries=0,
         )
-        if "episodes" not in payload:
-            raise ValueError("missing episodes")
-        episodes = payload["episodes"]
-        if not isinstance(episodes, list) or not episodes:
-            raise ValueError("invalid episodes")
+        episodes = _tmdb_season_episodes(payload, season_number, season_manifest[season_number])
         for item in episodes:
-            if not isinstance(item, dict):
-                continue
             if remote_count >= _MAX_TMDB_EPISODES:
                 truncated = True
                 break
             remote_count += 1
-            try:
-                episode_number = int(item.get("episode_number") or 0)
-            except (TypeError, ValueError):
-                continue
-            if episode_number <= 0:
-                continue
+            episode_number = int(item["episode_number"])
             aired = _parse_air_date(item.get("air_date"))
             if aired is None:
                 unknown_air_date_count += 1
@@ -1012,6 +1111,8 @@ def _tmdb_snapshot(
                 expected.add((season_number, episode_number))
             else:
                 future_count += 1
+    if not truncated:
+        _require_listed_latest_aired(details, expected, as_of, None)
     return {
         "title": str(details.get("name") or "").strip()[:120],
         "expected": expected,
@@ -1632,7 +1733,9 @@ def normalize_library_update_arguments(arguments: dict[str, Any]) -> dict[str, A
     return {**normalized, "media_type": media_type, "refresh": refresh}
 
 
-def _check_library_update(arguments: dict[str, Any], cancelled: Callable[[], bool] | None) -> dict[str, Any]:
+def _check_library_update(
+    arguments: dict[str, Any], cancelled: Callable[[], bool] | None, *, reference_date: date | None = None,
+) -> dict[str, Any]:
     media_type = arguments["media_type"]
     if cancelled is not None and cancelled():
         return dict(ok=False, status="cancelled", summary="本项已停止，未读取库存", checked_at=_now(),
@@ -1640,7 +1743,8 @@ def _check_library_update(arguments: dict[str, Any], cancelled: Callable[[], boo
     if media_type == "movie":
         return _check_movie_updates(arguments, cancelled=cancelled)
     audit_arguments = {key: value for key, value in arguments.items() if key not in {"media_type", "refresh"}}
-    result = asdict(audit_series_episodes(audit_arguments, refresh=arguments["refresh"]))
+    reference = {"reference_date": reference_date} if reference_date is not None else {}
+    result = asdict(audit_series_episodes(audit_arguments, refresh=arguments["refresh"], **reference))
     result["data"].update(media_type=media_type,
                           check_definition="aired_normal_episodes_missing_from_enabled_media_servers")
     if media_type == "auto" and result["status"] == "not_found":
@@ -1649,12 +1753,22 @@ def _check_library_update(arguments: dict[str, Any], cancelled: Callable[[], boo
     return result
 
 
-def _batch_update_item(arguments: dict[str, Any], cancelled: Callable[[], bool] | None) -> dict[str, Any]:
+def _batch_update_item(
+    arguments: dict[str, Any], cancelled: Callable[[], bool] | None,
+) -> dict[str, Any]:
     try:
-        result: dict[str, Any] = _check_library_update(arguments, cancelled)
-    except Exception as exc:  # 单项读取失败不丢弃同批已核实的作品。
-        logger.warning("批量更新核对单项失败 type=%s", type(exc).__name__)
-        result = dict(ok=False, status="unavailable", summary="本部查询失败，暂时无法判断更新", data={}, checked_at=_now())
+        result = _check_library_update(arguments, cancelled)
+    except Exception as exc:
+        result = _failed_batch_update(exc)
+    return _batch_update_row(arguments, result)
+
+
+def _failed_batch_update(exc: Exception) -> dict[str, Any]:
+    logger.warning("批量更新核对单项失败 type=%s", type(exc).__name__)
+    return dict(ok=False, status="unavailable", summary="本部查询失败，暂时无法判断更新", data={}, checked_at=_now())
+
+
+def _batch_update_row(arguments: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     data = result["data"]
     row = {**data, "query": arguments["query"], "title": str(data.get("title") or arguments["query"]),
            **{key: value for key, value in result.items() if key != "data"}}
@@ -1668,7 +1782,9 @@ def _batch_update_item(arguments: dict[str, Any], cancelled: Callable[[], bool] 
     return row
 
 
-def _library_updates_result(arguments: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _library_updates_result(
+    arguments: dict[str, Any], rows: list[dict[str, Any]], *, pause: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     updates = sum(row["status"] == "updates_available" for row in rows)
     current = sum(row["status"] == "up_to_date" for row in rows)
     uncertain = len(rows) - updates - current
@@ -1681,7 +1797,7 @@ def _library_updates_result(arguments: dict[str, Any], rows: list[dict[str, Any]
         data={"as_of": arguments["as_of"], "checked_at": checked_at, "refresh": arguments["refresh"], "resource_search_status": "not_checked",
               "check_definition": "library_inventory_vs_tmdb_not_resource_release_availability",
               "counts": {"requested": len(rows), "updates_available": updates, "up_to_date": current, "uncertain": uncertain},
-              "items": list(rows)},
+              "items": list(rows), **({"pause": pause} if pause else {})},
         suggestions=["保留未知日期、未编号与来源失败事实，不能宣称全部最新或全集齐全；本次没有检索资源站，也不证明官方平台实时进度。"],
     )
 
@@ -1696,11 +1812,76 @@ def check_library_updates(
         return _check_library_update(arguments, cancelled)
     shared = {key: value for key, value in arguments.items() if key != "queries"}
     items = [{**shared, "query": query} for query in arguments["queries"]]
+    return _run_library_update_batch(shared, items, cancelled=cancelled, checkpoint=checkpoint)
+
+
+def check_identified_series_updates(
+    items: list[dict[str, str]], *, as_of: str, reference_date: date, library_name: str = "",
+    season_reads: dict[str, dict[str, Any]],
+    cancelled: Callable[[], bool] | None = None,
+    checkpoint: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """按已确认 TMDB 身份轮流读取一季；限流停止整个批次，预算到点保留已核实季。"""
+    shared = {"media_type": "tv", "as_of": as_of, "refresh": True}
+    arguments = [normalize_episode_audit_arguments({
+        "as_of": as_of, "query": item["title"], "tmdb_id": item["tmdb_id"], "library_name": library_name,
+    }, reference_date=reference_date) for item in items]
+    rows = [{"query": item["query"], "requested_tmdb_id": item["tmdb_id"], "ok": False, "status": "pending"}
+            for item in arguments]
+    pause = None
+    with bounded_tmdb_reads(
+        deadline_at=time.monotonic() + _DEADLINE_SECONDS,
+        max_requests=max(2 * len(arguments), 1 + _MAX_TMDB_SEASONS),
+    ) as budget, ExitStack() as stack:
+        queue = deque()
+        for index, item in enumerate(arguments):
+            steps = _cached_audit_steps(item, refresh=True, season_reads=season_reads.setdefault(item["tmdb_id"], {}))
+            queue.append((index, item, stack.enter_context(closing(steps))))
+        while queue:
+            if cancelled and cancelled():
+                pause = {"reason": "cancelled"}
+                break
+            if budget.requests >= budget.max_requests or time.monotonic() >= budget.deadline_at:
+                pause = {"reason": "request_budget"}
+                break
+            index, item, steps = queue.popleft()
+            try:
+                next(steps)
+            except StopIteration as finished:
+                result = asdict(finished.value)
+            except Exception as exc:
+                result = _failed_batch_update(exc)
+            else:
+                queue.append((index, item, steps))
+                continue
+            row = _batch_update_row(item, result)
+            row["requested_tmdb_id"] = item["tmdb_id"]
+            rows[index] = row
+            if row["status"] == "rate_limited":
+                pause = {"reason": "provider_rate_limit", "provider": "tmdb",
+                         "retry_after_seconds": row.get("retry_after_seconds")}
+            elif row["status"] == "request_budget":
+                pause = {"reason": "request_budget"}
+            if checkpoint is not None and not (cancelled and cancelled()):
+                checkpoint(_library_updates_result(shared, rows, pause=pause))
+            if pause is not None:
+                break
+    retry_order = [item["tmdb_id"] for _, item, _ in queue] if pause and pause["reason"] == "request_budget" else []
+    return _library_updates_result(shared, rows, pause=pause), retry_order
+
+
+def _run_library_update_batch(
+    arguments: dict[str, Any], items: list[dict[str, Any]], *,
+    cancelled: Callable[[], bool] | None,
+    checkpoint: Callable[[dict[str, Any]], None] | None,
+) -> dict[str, Any]:
     rows = [{"query": item["query"], "ok": False, "status": "pending"} for item in items]
-    with ThreadPoolExecutor(max_workers=min(3, len(items)), thread_name_prefix="library-updates") as pool:
-        futures = {pool.submit(_batch_update_item, item, cancelled): index for index, item in enumerate(items)}
-        for future in as_completed(futures):
-            rows[futures[future]] = future.result()
-            if checkpoint is not None and not (cancelled is not None and cancelled()):
-                checkpoint(_library_updates_result(arguments, rows))
+    if items:
+        with ThreadPoolExecutor(max_workers=min(3, len(items)), thread_name_prefix="library-updates") as pool:
+            futures = {pool.submit(copy_context().run, _batch_update_item, item, cancelled): index
+                       for index, item in enumerate(items)}
+            for future in as_completed(futures):
+                rows[futures[future]] = future.result()
+                if checkpoint is not None and not (cancelled and cancelled()):
+                    checkpoint(_library_updates_result(arguments, rows))
     return _library_updates_result(arguments, rows)

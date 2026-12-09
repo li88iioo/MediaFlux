@@ -162,11 +162,11 @@
                 {% if b.web_url %}<a class="dashboard-text-link" href="{{ b.web_url }}" target="_blank" rel="noopener">打开媒体库<i data-lucide="external-link"></i></a>{% endif %}
             </header>
             <div class="dashboard-library-body"{% if not b.libraries %} hidden{% endif %}>
-                {% set library_total = b.libraries|sum(attribute='count') %}
+                {% set library_total = b.libraries|rejectattr('count', 'none')|sum(attribute='count') %}
                 {% for lib in b.libraries %}
-                {% set share = ((lib.count / library_total * 100) if library_total else 0) %}
+                {% set share = ((lib.count / library_total * 100) if library_total and lib.count is not none else 0) %}
                 <a class="dashboard-library-row" href="{{ lib.web_url or '#' }}" target="_blank" rel="noopener" data-render-key="{{ [lib.name, lib.count, lib.web_url or '#']|tojson|forceescape }}">
-                    <div class="dashboard-library-row-head"><span><i data-lucide="folder"></i>{{ lib.name }}</span><strong>{{ "{:,}".format(lib.count) }} 项</strong></div>
+                    <div class="dashboard-library-row-head"><span><i data-lucide="folder"></i>{{ lib.name }}</span><strong>{{ "{:,} 项".format(lib.count) if lib.count is not none else "数量未知" }}</strong></div>
                     <div class="dashboard-library-track"><i data-progress-width="{{ [share, 100]|min|round }}"></i></div>
                 </a>
                 {% endfor %}
@@ -174,7 +174,7 @@
             {% if not b.libraries %}
             <div class="dashboard-panel-empty"><i data-lucide="library"></i><span>{{ '暂无媒体库信息' if has_snapshot else '媒体库加载中' }}</span></div>
             {% endif %}
-            <footer class="dashboard-library-foot"><span data-library-footer-count>{{ b.libraries|length if has_snapshot else '—' }} 个媒体库</span><span data-library-footer-total>{{ "{:,}".format(b.total_items) if has_snapshot else '—' }} 个可播放项</span><span class="{{ 'is-orange' if b.stale or b.refresh_error or b.error else 'is-status' if has_snapshot and b.online else '' }}" data-library-footer-health><i data-lucide="{{ 'circle-alert' if b.stale or b.refresh_error or b.error else 'check' if has_snapshot else 'clock' }}"></i>{{ b.server_product or b.server_type|upper }} {{ '缓存' if b.stale else '异常' if b.refresh_error or b.error else '正常' if has_snapshot and b.online else '加载中' }}</span></footer>
+            <footer class="dashboard-library-foot"><span data-library-footer-count>{{ b.libraries|length if has_snapshot else '—' }} 个媒体库</span><span data-library-footer-total>{{ "{:,}".format(b.total_items) if has_snapshot else '—' }} 个可播放项</span><span class="{{ 'is-orange' if b.stale or b.refresh_error or b.error or b.partial_errors else 'is-status' if has_snapshot and b.online else '' }}" data-library-footer-health><i data-lucide="{{ 'circle-alert' if b.stale or b.refresh_error or b.error or b.partial_errors else 'check' if has_snapshot else 'clock' }}"></i>{{ b.server_product or b.server_type|upper }} {{ '缓存' if b.stale else '异常' if b.refresh_error or b.error else '部分异常' if b.partial_errors else '正常' if has_snapshot and b.online else '加载中' }}</span></footer>
         </aside>
     </section>
 
@@ -361,9 +361,9 @@
         }
         const health=panel.querySelector('[data-library-footer-health]');
         if(health){
-            health.className=stale||error?'is-orange':hasSnapshot&&online?'is-status':'';
-            const label=stale?'缓存':error?'异常':hasSnapshot?(online?'正常':'异常'):'加载中';
-            const icon=stale||error||(!online&&hasSnapshot)?'circle-alert':hasSnapshot?'check':'clock';
+            health.className=stale||error||partialErrors?'is-orange':hasSnapshot&&online?'is-status':'';
+            const label=stale?'缓存':error?'异常':partialErrors?'部分异常':hasSnapshot?(online?'正常':'异常'):'加载中';
+            const icon=stale||error||partialErrors||(!online&&hasSnapshot)?'circle-alert':hasSnapshot?'check':'clock';
             const key=`${icon}:${panel.dataset.product}:${label}`;
             if(health.dataset.statusKey!==key){
                 health.dataset.statusKey=key;
@@ -482,8 +482,8 @@
             updateDashboardList(libBody,libraries.map(library=>{
                 const share=libraryTotal?Math.min(100,Math.round((Number(library.count)||0)/libraryTotal*100)):0;
                 return `
-                    <a class="dashboard-library-row" href="${esc(library.web_url||'#')}" target="_blank" rel="noopener" data-render-key="${esc(JSON.stringify([library.name,Number(library.count)||0,library.web_url||'#']))}">
-                        <div class="dashboard-library-row-head"><span><i data-lucide="folder"></i>${esc(library.name)}</span><strong>${Number(library.count||0).toLocaleString('zh-CN')} 项</strong></div>
+                    <a class="dashboard-library-row" href="${esc(library.web_url||'#')}" target="_blank" rel="noopener" data-render-key="${esc(JSON.stringify([library.name,library.count,library.web_url||'#']))}">
+                        <div class="dashboard-library-row-head"><span><i data-lucide="folder"></i>${esc(library.name)}</span><strong>${library.count == null ? '数量未知' : Number(library.count).toLocaleString('zh-CN') + ' 项'}</strong></div>
                         <div class="dashboard-library-track"><i data-progress-width="${share}"></i></div>
                     </a>
                 `;

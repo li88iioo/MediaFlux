@@ -4,6 +4,9 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
+from uuid import UUID
+
+from requests import HTTPError
 
 from app.modules.media_library import (
     MediaLibraryError,
@@ -114,6 +117,30 @@ def _members(rows):
     return members
 
 
+def _same_user_id(value: object, user_id: str) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    if value == user_id:
+        return True
+    try:
+        return UUID(value) == UUID(user_id)
+    except ValueError:
+        return False
+
+
+def _require_private_playlist_user(client: _BoundedMediaClient, user_id: str) -> None:
+    """Jellyfin 的隐私回读使用凭据自身用户，无法通过查询参数指定用户。"""
+    message = "创建私有播放列表需要与观看用户一致的 Jellyfin 用户 Token"
+    try:
+        account = client._request("/Users/Me")
+    except HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in {400, 401, 403, 404}:
+            raise MediaLibraryError(message, code="provider_user_required") from exc
+        raise
+    if not isinstance(account, dict) or not _same_user_id(account.get("Id"), user_id):
+        raise MediaLibraryError(message, code="provider_user_required")
+
+
 def _playlist_snapshot(client, user_id, playlist_id, *, start=0, limit=_PLAYLIST_LIMIT + 1, allow_partial=False) -> dict[str, Any]:
     item = _item(client, user_id, playlist_id)
     if item.get("Type") != "Playlist":
@@ -185,6 +212,7 @@ def _check_change(client, user_id, operation, arguments, server_type) -> dict[st
     if operation == "create_playlist":
         if server_type != "jellyfin":
             raise MediaLibraryError("当前Emby API凭据不能可靠绑定新播放列表所有者；暂不开放创建，可修改已有列表", code="provider_version_unsupported")
+        _require_private_playlist_user(client, user_id)
         items = _videos(client, user_id, arguments["item_ids"])
         existing = client._request("/Items", params={"UserId": user_id, "IncludeItemTypes": "Playlist",
             "Recursive": "true", "SearchTerm": arguments["name"], "Limit": 100,
@@ -296,13 +324,22 @@ def execute_change(snapshot: dict, *, check_cancelled=None) -> dict:
                     playlist_id = _id(response.get("Id") if isinstance(response, dict) else None)
                     privacy = client._request(f"/Playlists/{playlist_id}")
                     if (not isinstance(privacy, dict) or privacy.get("OpenAccess") is not False
-                            or privacy.get("OwnerUserId", user_id) != user_id):
+                            or privacy.get("Shares") not in (None, [])
+                            or not _same_user_id(privacy.get("OwnerUserId", user_id), user_id)):
                         raise ValueError("new playlist privacy verification failed")
+                    # Jellyfin 的 PlaylistDto 不提供所有者；Users 只允许实际所有者读取。
+                    if client._request(f"/Playlists/{playlist_id}/Users") != []:
+                        raise ValueError("new playlist owner or shares verification failed")
                 elif operation == "add_to_playlist" and checked["ids"]:
                     client.write("POST", f"/Playlists/{playlist_id}/Items", params={"UserId": user_id, "Ids": ",".join(checked["ids"])})
                 elif operation == "remove_from_playlist" and checked["entries"]:
                     client.write("DELETE", f"/Playlists/{playlist_id}/Items", params={"EntryIds": ",".join(checked["entries"])})
                 after = _playlist_snapshot(client, user_id, playlist_id)
+                if operation == "create_playlist" and (
+                    after["is_public"] is True or (after["owner_user_id"] is not None
+                                                   and not _same_user_id(after["owner_user_id"], user_id))
+                ):
+                    raise ValueError("new playlist ownership verification failed")
                 removed = set(checked.get("entries", []))
                 retained = [row for row in checked.get("members", []) if row["entry_id"] not in removed]
                 expected_ids = [row["item_id"] for row in retained] + checked.get("ids", [])
@@ -321,7 +358,9 @@ def execute_change(snapshot: dict, *, check_cancelled=None) -> dict:
         except (Exception, asyncio.CancelledError):
             if not client.execution_started:
                 raise
-            return {"ok": False, "status": "outcome_unknown", "summary": "媒体写请求已发出，结果待核对",
+            accepted_creation = operation == "create_playlist" and bool(playlist_id)
+            return {"ok": False, "status": "outcome_unknown",
+                    "summary": "Jellyfin 已返回新片单 ID，隐私或成员待核对" if accepted_creation else "媒体写请求已发出，结果待核对",
                     "data": {**scope, "item_id": arguments.get("item_id"), "playlist_id": playlist_id or None,
                              "execution_started": True, "delete_media_files": False},
-                    "error": "写后核验未完成，请先读取真实状态，勿重复提交。"}
+                    "error": "请按返回的片单 ID 核对，勿重复创建。" if accepted_creation else "写后核验未完成，请先读取真实状态，勿重复提交。"}

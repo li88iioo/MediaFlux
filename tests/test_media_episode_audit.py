@@ -593,7 +593,7 @@ class EpisodeAuditTests(unittest.TestCase):
         with patch(
             "app.modules.episode_audit.inspect_series_episode_sources",
             return_value=[source],
-        ) as inspect, patch("app.modules.episode_audit.TMDBClient", return_value=fake):
+        ) as inspect, patch("app.modules.episode_audit.TMDBClient", return_value=fake) as metadata:
             result = audit_series_episodes(arguments)
 
         self.assertEqual(result.status, "updates_available")
@@ -602,7 +602,8 @@ class EpisodeAuditTests(unittest.TestCase):
         self.assertTrue(result.data["target_local"] is False)
         self.assertTrue(result.data["target_missing"] is True)
         inspect.assert_called_once_with(
-            "The Show", tmdb_id="", max_episodes=2000, library_name="美女库"
+            "The Show", tmdb_id="", max_episodes=2000, library_name="美女库",
+            settings=metadata.call_args.kwargs["config"],
         )
 
     def test_native_audit_keeps_full_large_missing_list(self):
@@ -905,17 +906,18 @@ class EpisodeAuditTests(unittest.TestCase):
 
     def test_explicit_refresh_replaces_only_target_cache_and_preserves_default_reuse(self):
         other = {**self.arguments, "query": "Other Show"}
-        with patch("app.modules.episode_audit._audit_uncached", side_effect=[
-            EpisodeAuditResult(True, "updates_available", "old"),
-            EpisodeAuditResult(True, "up_to_date", "other"),
-            EpisodeAuditResult(True, "up_to_date", "fresh"),
-        ]) as read:
+        with (
+            patch("app.modules.episode_audit.TMDBClient", return_value=_FakeTMDB()),
+            patch("app.modules.episode_audit.inspect_series_episode_sources", side_effect=[
+                [_ready([(1, 1)])], [_ready([(1, 1), (2, 1)])], [_ready([(1, 1), (1, 2), (2, 1)])],
+            ]) as read,
+        ):
             audit_series_episodes(self.arguments)
             audit_series_episodes(other)
-            self.assertEqual(audit_series_episodes(self.arguments).summary, "old")
-            self.assertEqual(audit_series_episodes(self.arguments, refresh=True).summary, "fresh")
-            self.assertEqual(audit_series_episodes(self.arguments).summary, "fresh")
-            self.assertEqual(audit_series_episodes(other).summary, "other")
+            self.assertEqual(audit_series_episodes(self.arguments).data["local_episode_count"], 1)
+            self.assertEqual(audit_series_episodes(self.arguments, refresh=True).data["local_episode_count"], 3)
+            self.assertEqual(audit_series_episodes(self.arguments).data["local_episode_count"], 3)
+            self.assertEqual(audit_series_episodes(other).data["local_episode_count"], 2)
             self.assertEqual(read.call_count, 3)
 
     def test_explicit_refresh_fences_old_flight_and_keeps_new_readers_singleflight(self):
@@ -932,14 +934,18 @@ class EpisodeAuditTests(unittest.TestCase):
                 joined = threading.Event()
                 calls = []
 
-                def read(_arguments, *, calls=calls, started=started, release=release):
+                def read(_query, *, calls=calls, started=started, release=release, **_kwargs):
                     number = len(calls)
                     calls.append(number)
                     started[number].set()
                     self.assertTrue(release[number].wait(3))
-                    return EpisodeAuditResult(True, "up_to_date", str(number))
+                    return [_ready([(1, 1)] if number else [])]
 
-                with patch.object(module, "_audit_uncached", side_effect=read), ThreadPoolExecutor(max_workers=3) as pool:
+                with (
+                    patch.object(module, "TMDBClient", return_value=_FakeTMDB()),
+                    patch.object(module, "inspect_series_episode_sources", side_effect=read),
+                    ThreadPoolExecutor(max_workers=3) as pool,
+                ):
                     try:
                         old = pool.submit(audit_series_episodes, self.arguments, refresh=old_refresh)
                         self.assertTrue(started[0].wait(3))
@@ -957,14 +963,14 @@ class EpisodeAuditTests(unittest.TestCase):
                             self.assertTrue(joined.wait(3))
                             if old_first:
                                 release[0].set()
-                                self.assertEqual(old.result(3).summary, "0")
+                                self.assertEqual(old.result(3).data["local_episode_count"], 0)
                                 self.assertEqual(list(module._inflight.values()), [flight])
                             release[1].set()
-                            self.assertEqual(fresh.result(3).summary, "1")
-                            self.assertEqual(reader.result(3).summary, "1")
+                            self.assertEqual(fresh.result(3).data["local_episode_count"], 1)
+                            self.assertEqual(reader.result(3).data["local_episode_count"], 1)
                             release[0].set()
-                            self.assertEqual(old.result(3).summary, "0")
-                        self.assertEqual(audit_series_episodes(self.arguments).summary, "1")
+                            self.assertEqual(old.result(3).data["local_episode_count"], 0)
+                        self.assertEqual(audit_series_episodes(self.arguments).data["local_episode_count"], 1)
                         self.assertEqual(calls, [0, 1])
                         self.assertFalse(module._inflight)
                     finally:
@@ -1035,13 +1041,17 @@ class EpisodeAuditTests(unittest.TestCase):
         from app.modules import episode_audit as module
         old_started, new_started, old_release, new_release = (threading.Event() for _ in range(4))
         calls = []
-        def audit(_arguments):
+        def inventory(_query, **_kwargs):
             calls.append(len(calls) + 1)
             number = calls[-1]
             (old_started if number == 1 else new_started).set()
             self.assertTrue((old_release if number == 1 else new_release).wait(3))
-            return EpisodeAuditResult(True, "up_to_date", "模拟库存", data={"local_episode_count": number})
-        with patch("app.modules.episode_audit._audit_uncached", side_effect=audit), ThreadPoolExecutor(max_workers=2) as pool:
+            return [_ready([(1, episode) for episode in range(1, number + 1)])]
+        with (
+            patch.object(module, "TMDBClient", return_value=_FakeTMDB()),
+            patch.object(module, "inspect_series_episode_sources", side_effect=inventory),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
             try:
                 old = pool.submit(audit_series_episodes, dict(self.arguments))
                 self.assertTrue(old_started.wait(3))

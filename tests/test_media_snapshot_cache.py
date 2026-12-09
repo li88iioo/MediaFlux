@@ -86,8 +86,8 @@ class MediaSnapshotCacheTests(unittest.TestCase):
 import json
 from app.clients.base import DashboardData
 from app.services import _merge_dashboards, _merge_recent_media
-boards, _, _ = _merge_dashboards([DashboardData(server_name='Test', server_type='jellyfin', online=True)], [])
-sources, _, _ = _merge_recent_media([{'server_type': 'jellyfin', 'error': ''}], [])
+boards, _, _ = _merge_dashboards([DashboardData(server_name='Test', server_type='jellyfin', online=True)], None, 0)
+sources, _, _ = _merge_recent_media([{'server_type': 'jellyfin', 'error': ''}], None, 0)
 print(json.dumps([boards[0].updated_at, sources[0]['updated_at']]))
 """
         for zone in ("Asia/Shanghai", "Asia/Kolkata", "America/New_York", "UTC"):
@@ -153,6 +153,53 @@ print(json.dumps([boards[0].updated_at, sources[0]['updated_at']]))
         self.assertEqual(board.updated_at, old.updated_at)
         self.assertTrue(board.online and board.stale)
         self.assertEqual(board.partial_errors, ["media_counts"])
+
+    def test_alternating_part_failures_keep_only_each_fields_fresh_result(self):
+        services.build_dashboards()
+        self.now = 399
+        self.dashboard.side_effect = lambda **kw: [self.board(total_items=90, recent_added=[], partial_errors=["recent_added"])]
+        self.assertEqual(services.build_dashboards(force=True)[0].recent_added[0].id, "first")
+        self.now = 401
+        cached = services.get_cached_dashboards_or_stubs()[0][0]
+        self.assertEqual((cached.total_items, cached.recent_added), (90, []))
+        self.dashboard.side_effect = lambda **kw: [self.board(total_items=0, partial_errors=["total_items"])]
+        self.assertEqual(services.build_dashboards(force=True)[0].total_items, 90)
+        self.now = 420
+        self.dashboard.side_effect = lambda **kw: [self.board(total_items=0)]
+        self.assertEqual(services.build_dashboards(force=True)[0].total_items, 0)
+
+    def test_sources_keep_their_own_retention_when_failures_alternate(self):
+        self.dashboard.side_effect = lambda **_: [self.board(), self.board(server_type="emby", total_items=40)]
+        self.recent.side_effect = lambda **_: [self.source(), self.source(server_type="emby")]
+        services.build_dashboards()
+        services.build_recent_media()
+
+        self.now = 397
+        emby_items = [MediaItem(id="new-emby", name="New Emby film", type="Movie")]
+        self.dashboard.side_effect = lambda **_: [
+            self.board(online=False, error="unavailable", total_items=0), self.board(server_type="emby", total_items=41),
+        ]
+        self.recent.side_effect = lambda **_: [self.source(error="unavailable", items=[]),
+                                             self.source(server_type="emby", items=emby_items)]
+        self.assertTrue(services.build_dashboards()[0].stale)
+        self.assertTrue(services.build_recent_media()[0]["stale"])
+
+        self.now = 403
+        boards, loaded = services.get_cached_dashboards_or_stubs()
+        recent, recent_loaded = services.get_cached_recent_media_or_stubs()
+        self.assertTrue(loaded and recent_loaded)
+        self.assertEqual([board.total_items for board in boards], [0, 41])
+        self.assertEqual([item["items"] for item in recent], [[], emby_items])
+        self.dashboard.side_effect = lambda **_: [self.board(total_items=22),
+            self.board(server_type="emby", online=False, error="unavailable", total_items=0)]
+        self.recent.side_effect = lambda **_: [self.source(), self.source(server_type="emby", error="unavailable", items=[])]
+        emby = services.build_dashboards(force=True)[1]
+        self.assertEqual((emby.total_items, emby.stale), (41, True))
+        self.assertEqual(services.build_recent_media()[1]["items"], emby_items)
+
+        self.now = 697
+        self.assertEqual(services.build_dashboards()[1].total_items, 0)
+        self.assertEqual(services.build_recent_media()[1]["items"], [])
 
     def test_aggregate_exception_retains_snapshot_but_not_after_expiry(self):
         services.build_dashboards()

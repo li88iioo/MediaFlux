@@ -323,6 +323,20 @@ class MediaSnapshotBrowserTests(unittest.TestCase):
         self.assertEqual(page.evaluate("window.__snapshotRequests.length"), 0)
         self.assertEqual(page.locator(".dashboard-status-value").inner_text(), "正常")
 
+    def test_dashboard_library_count_recovers_from_unknown_to_zero(self):
+        lib = replace(self.board().libraries[0], count=None)
+        board = self.board(stale=True, libraries=[lib], partial_errors=["library_counts"])
+        page = self.open_page(self.dashboard_html(board), width=390)
+        count = page.locator(".dashboard-library-row strong")
+        self.assertEqual(count.inner_text(), "数量未知")
+        self.finish(page, payload=self.dashboard_payload(replace(board, stale=False)))
+        self.wait_dashboard(page)
+        self.assertIn("部分异常", page.locator("[data-library-footer-health]").inner_text())
+        page.locator("[data-dashboard-refresh]").click()
+        self.finish(page, index=1, payload=self.dashboard_payload(self.board(libraries=[replace(lib, count=0)])))
+        self.wait_dashboard(page)
+        self.assertEqual(count.inner_text(), "0 项")
+
     def test_dashboard_config_load_error_follows_active_tab_and_clears_on_reopen(self):
         from playwright.sync_api import expect
 

@@ -6,7 +6,7 @@ import re
 import threading
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -30,7 +30,7 @@ from app.config import get, get_bool, get_int
 from app.discovery.models import MediaCard, ProviderError
 from app.discovery.registry import COLLECTION_CATEGORIES, list_filter_definitions, validate_filters
 from app.logger import get_logger, log_throttled
-from app.modules.media_server_profiles import list_configured_profiles
+from app.modules.media_server_profiles import MEDIA_SERVER_CONFIG_KEYS, list_configured_profiles
 from app.sensitive_data import contains_sensitive_credential
 from app.modules.media_library import visible_text
 
@@ -94,6 +94,7 @@ class _MediaSnapshot:
     expires_at: float
     retain_until: float
     data: list
+    deadlines: dict[str, dict[str, float]]
     forced: bool = False
 
 
@@ -124,7 +125,7 @@ class _MediaSnapshotCache:
 
     def load(
         self, key: tuple[str, ...], loader: Callable[[], list],
-        merge: Callable[[list | None, list], tuple[list, bool, bool]],
+        merge: Callable[[list | None, _MediaSnapshot | None, float], tuple[list, dict[str, dict[str, float]], bool]],
         *, force: bool = False,
     ) -> list:
         with self._lock:
@@ -135,24 +136,23 @@ class _MediaSnapshotCache:
             # 排队中的强刷也复用同一轮刚完成的读取，不串行重复访问上游。
             if cached and (not force or (cached is not observed and cached.forced)):
                 return cached.data
-            previous = self.peek(key, stale=True)
             try:
                 data = loader()
             except Exception as exc:
-                if previous is None:
+                if self.peek(key, stale=True) is None:
                     raise
                 logger.warning("媒体概览刷新失败，保留限龄快照 type=%s", type(exc).__name__)
                 data = None
             # 读取期间旧快照可能过期，失败不能无限续期旧内容。
             previous = self.peek(key, stale=True)
-            data, retained, failed = merge(data, previous.data if previous else [])
             now = time.monotonic()
+            data, deadlines, failed = merge(data, previous, now)
             ttl = max(1, min(get_int("DASHBOARD_CACHE_TTL_SECONDS", 30), 300))
+            expires_at = now + (min(ttl, 5) if failed else ttl)
+            valid_until = [until for parts in deadlines.values() for until in parts.values() if until > now]
             entry = _MediaSnapshot(
-                key=key,
-                expires_at=now + (min(ttl, 5) if failed else ttl),
-                retain_until=previous.retain_until if retained and previous else now + 300,
-                data=data,
+                key=key, expires_at=min(expires_at, min(valid_until, default=expires_at)), retain_until=max(valid_until, default=expires_at),
+                data=data, deadlines=deadlines,
                 forced=force,
             )
             with self._lock:
@@ -166,18 +166,9 @@ _dashboard_cache = _MediaSnapshotCache()
 _recent_media_cache = _MediaSnapshotCache()
 
 
-def media_server_config_key() -> tuple[str, ...]:
+def media_server_config_key(settings: Mapping[str, str] | None = None) -> tuple[str, ...]:
     """配置变化自动生成新缓存键，避免返回旧服务器数据。"""
-    return (
-        get("EMBY_ENABLED"),
-        get("EMBY_URL"),
-        get("EMBY_TOKEN"),
-        get("JELLYFIN_ENABLED"),
-        get("JELLYFIN_URL"),
-        get("JELLYFIN_API_KEY"),
-        get("EMBY_USER_ID"),
-        get("JELLYFIN_USER_ID"),
-    )
+    return tuple(get(key) if settings is None else settings[key] for key in MEDIA_SERVER_CONFIG_KEYS)
 
 
 def clear_dashboard_cache(*, keep_stale: bool = False) -> None:
@@ -258,37 +249,69 @@ def _fetch_dashboards(*, reuse_recent: bool = True) -> list[DashboardData]:
         return [future.result() for future in futures]
 
 
+_DASHBOARD_FIELDS = {
+    "libraries": ("libraries",), "recent_added": ("recent_added",), "recent_played": ("recent_played",),
+    "media_counts": ("movie_count", "series_count", "episode_count"),
+    "total_items": ("total_items",), "total_plays": ("total_plays",),
+}
+
+
+def _dashboard_at(board: DashboardData, deadlines: dict[str, float], now: float) -> DashboardData:
+    empty = DashboardData(server_name=board.server_name, server_type=board.server_type,
+                          web_url=board.web_url, server_product=board.server_product, stale=True)
+    if now >= deadlines["server"]:
+        return empty
+    expired = {field: getattr(empty, field) for part, fields in _DASHBOARD_FIELDS.items()
+               if deadlines.get(part, 0) <= now for field in fields}
+    return replace(board, **expired) if expired else board
+
+
 def _merge_dashboards(
-    boards: list[DashboardData] | None, previous: list[DashboardData],
-) -> tuple[list[DashboardData], bool, bool]:
-    """返回结果、是否保留旧值、是否读取失败；成功空值不会被旧数据覆盖。"""
+    boards: list[DashboardData] | None, previous: _MediaSnapshot | None, now: float,
+) -> tuple[list[DashboardData], dict[str, dict[str, float]], bool]:
+    old_by_type = {
+        board.server_type: board for board in previous.data
+        if now < previous.deadlines[board.server_type]["server"]
+    } if previous else {}
+    aggregate_failure = boards is None
     if boards is None:
-        if not previous:
+        if not old_by_type:
             raise RuntimeError("媒体服务器暂时不可用")
-        return [replace(board, online=False, stale=True, refresh_error="读取失败，显示上次数据") for board in previous], True, True
-    old_by_type = {board.server_type: board for board in previous if board.updated_at}
-    retained = failed = False
+        boards = [replace(board, online=False) for board in old_by_type.values()]
+
+    deadlines: dict[str, dict[str, float]] = {}
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    failed = False
     for index, board in enumerate(boards):
-        old = old_by_type.get(board.server_type)
-        unavailable = bool(board.error or not board.online)
-        failed = failed or unavailable or bool(board.partial_errors)
-        if unavailable and old:
-            boards[index] = replace(old, online=False, stale=True, refresh_error="读取失败，显示上次数据")
-            retained = True
+        source = board.server_type
+        old = old_by_type.get(source)
+        prior = previous.deadlines.get(source, {}) if previous else {}
+        if board.error or not board.online:
+            failed = True
+            if old and (old.updated_at or aggregate_failure):
+                boards[index] = replace(_dashboard_at(old, prior, now), online=False, stale=True,
+                                        refresh_error="读取失败，显示上次数据")
+                deadlines[source] = prior
+            else:
+                deadlines[source] = {"server": now + 300}
             continue
-        board.updated_at = stamp if board.online else ""
-        if board.partial_errors and old:
-            for part in board.partial_errors:
-                fields = ("movie_count", "series_count", "episode_count") if part == "media_counts" else (part,)
+
+        parts = deadlines[source] = {"server": now + 300}
+        board.updated_at = stamp
+        for part, fields in _DASHBOARD_FIELDS.items():
+            if part not in board.partial_errors:
+                parts[part] = now + 300
+            elif old and prior.get(part, 0) > now:
                 for field in fields:
-                    if field in {"libraries", "recent_added", "recent_played", "total_items", "total_plays", "movie_count", "series_count", "episode_count"}:
-                        setattr(board, field, getattr(old, field))
-            board.stale = True
-            board.updated_at = old.updated_at
-            board.refresh_error = "部分数据读取失败，保留上次结果"
-            retained = True
-    return boards, retained, failed
+                    setattr(board, field, getattr(old, field))
+                parts[part] = prior[part]
+                board.stale = True
+                board.updated_at = old.updated_at
+                board.refresh_error = "部分数据读取失败，保留上次结果"
+        if any(lib.count is None for lib in board.libraries):
+            board.partial_errors.append("library_counts")
+        failed = failed or bool(board.partial_errors)
+    return boards, deadlines, failed
 
 
 def build_dashboards(*, force: bool = False) -> list[DashboardData]:
@@ -304,8 +327,12 @@ def get_cached_dashboards_or_stubs() -> tuple[list[DashboardData], bool]:
     """页面只读取快照，不访问上游；第二值表示有快照而非仍然新鲜。"""
     cached = _dashboard_cache.peek(media_server_config_key(), stale=True)
     if cached:
-        expired = cached.expires_at <= time.monotonic()
-        return [replace(board, stale=board.stale or expired) for board in cached.data], True
+        now = time.monotonic()
+        return [
+            replace(_dashboard_at(board, cached.deadlines[board.server_type], now),
+                    stale=board.stale or cached.expires_at <= now)
+            for board in cached.data
+        ], True
 
     stubs: list[DashboardData] = []
     if get_bool("JELLYFIN_ENABLED"):
@@ -337,11 +364,12 @@ def get_media_server_urls() -> dict[str, str]:
     return urls
 
 
-def _configured_media_sources() -> list[tuple[str, str, str, MediaServerClient]]:
+def _configured_media_sources(*, settings: Mapping[str, str] | None = None) -> list[tuple[str, str, str, MediaServerClient]]:
     """构造已完整配置的媒体服务器客户端，不返回凭证。"""
     sources: list[tuple[str, str, str, MediaServerClient]] = []
     try:
-        for profile in sorted(list_configured_profiles(), key=lambda item: item.server_type):
+        profiles = list_configured_profiles() if settings is None else list_configured_profiles(settings=settings)
+        for profile in sorted(profiles, key=lambda item: item.server_type):
             if profile.enabled and profile.configured:
                 sources.append((profile.server_type, profile.label, profile.url, profile.create_client()))
         return sources
@@ -467,35 +495,34 @@ def _fetch_recent_media(*, limit: int = 72) -> list[dict]:
                 ),
             )
         )
-    results = _run_media_source_jobs(jobs)
-    for source in results:
-        source["items"] = sorted(
-            source["items"],
-            key=lambda item: str(getattr(item, "date_added", "") or ""),
-            reverse=True,
-        )
-    return results
+    return _run_media_source_jobs(jobs)
 
 
-def _merge_recent_media(sources: list[dict] | None, previous: list[dict]) -> tuple[list[dict], bool, bool]:
+def _merge_recent_media(
+    sources: list[dict] | None, previous: _MediaSnapshot | None, now: float,
+) -> tuple[list[dict], dict[str, dict[str, float]], bool]:
+    old_by_type = {
+        row["server_type"]: row for row in previous.data if now < previous.deadlines[row["server_type"]]["server"]
+    } if previous else {}
+    aggregate_failure = sources is None
     if sources is None:
-        if not previous:
+        if not old_by_type:
             raise RuntimeError("媒体服务器暂时不可用")
-        return [{**source, "stale": True, "error": "读取失败，显示上次数据"} for source in previous], True, True
-    old_by_type = {source["server_type"]: source for source in previous if source.get("updated_at")}
+        sources = [{**row, "error": "读取失败，显示上次数据"} for row in old_by_type.values()]
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    retained = failed = False
+    deadlines = {}
     results = []
     for source in sources:
-        old = old_by_type.get(source["server_type"])
+        key = source["server_type"]
+        old = old_by_type.get(key)
         error = source.get("error", "")
-        failed = failed or bool(error)
-        if error and old:
+        if error and old and previous and (old.get("updated_at") or aggregate_failure):
             results.append({**old, "error": error, "stale": True})
-            retained = True
+            deadlines[key] = previous.deadlines[key]
         else:
             results.append({**source, "updated_at": "" if error else stamp, "stale": False})
-    return results, retained, failed
+            deadlines[key] = {"server": now + 300}
+    return results, deadlines, any(source.get("error") for source in sources)
 
 
 def build_recent_media(*, limit: int = 72) -> list[dict]:
@@ -511,8 +538,13 @@ def get_cached_recent_media_or_stubs(*, limit: int = 72) -> tuple[list[dict], bo
     normalized_limit = max(1, min((limit or 72), 200))
     cached = _recent_media_cache.peek((*media_server_config_key(), str(normalized_limit)), stale=True)
     if cached:
-        expired = cached.expires_at <= time.monotonic()
-        return [{**source, "stale": source.get("stale", False) or expired} for source in cached.data], True
+        now = time.monotonic()
+        return [
+            {**source, "stale": source.get("stale", False) or cached.expires_at <= now}
+            if now < cached.deadlines[source["server_type"]]["server"]
+            else {**source, "items": [], "updated_at": "", "stale": True}
+            for source in cached.data
+        ], True
     return [
         {"server_type": server_type, "server_name": name, "web_url": get(url_key),
          "items": [], "error": "", "updated_at": "", "stale": False}
@@ -1305,10 +1337,11 @@ def inspect_series_episode_sources(
     include_specials: bool = False,
     library_name: str = "",
     identity_batch: MediaIdentityBatch | None = None,
+    settings: Mapping[str, str] | None = None,
 ) -> list[dict]:
     """并发核对各媒体服务器的剧集候选和本地季集集合。"""
     jobs: list[Callable[[], dict]] = []
-    for server_type, server_name, _web_url, client in _configured_media_sources():
+    for server_type, server_name, _web_url, client in _configured_media_sources(**({"settings": settings} if settings is not None else {})):
         jobs.append(
             lambda server_type=server_type, server_name=server_name, client=client: _run_owned_media_source_job(
                 client,

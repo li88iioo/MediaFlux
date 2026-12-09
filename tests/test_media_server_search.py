@@ -326,9 +326,9 @@ class MediaServerSearchTests(unittest.TestCase):
         rows = [
             {"Id": movie_id, "Name": "同名电影", "Type": "Movie", "DateCreated": date}
             for movie_id, date in (
-                ("movie-a", "2026-10-16T12:00:06Z"),
+                ("movie-a", "2026-10-16T12:00:05.500Z"),
                 ("movie-a", "2026-10-16T12:00:05Z"),
-                ("movie-b", "2026-10-16T12:00:04Z"),
+                ("movie-b", "2026-10-16T20:00:04+08:00"),
             )
         ]
         for client_type in (JellyfinClient, EmbyClient):

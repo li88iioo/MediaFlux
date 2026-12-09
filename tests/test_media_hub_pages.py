@@ -525,6 +525,29 @@ class MediaHubPageContractTests(InitializedWebTestCase):
             re.compile(r'<div class="global-top-primary">.*<div class="global-top-context">', re.S),
         )
 
+    def test_global_search_distinguishes_failed_media_sources_from_empty_results(self):
+        self._login()
+        ready = {"server_type": "jellyfin", "server_name": "家庭库", "items": [], "error": ""}
+        failed = {"server_type": "emby", "server_name": "备用库", "items": [], "error": "请求超时"}
+        match = MediaItem(id="matched", name="仍可用的结果", type="Movie", web_url="https://media.invalid/matched")
+        scenarios = (
+            ([ready, {**failed, "error": ""}], False, False),
+            ([ready, failed], True, False),
+            ([{**ready, "items": [match]}, failed], True, True),
+            ([{**ready, "error": "请求超时"}, failed], True, False),
+        )
+        with patch("app.modules.global_search.app_config.get_bool", return_value=False):
+            for sources, incomplete, has_match in scenarios:
+                with self.subTest(incomplete=incomplete, has_match=has_match, sources=sources):
+                    with patch("app.modules.global_search.search_media_servers", return_value=sources):
+                        response = self.client.get("/search", params={"q": "样本"})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual("本地媒体：" in response.text, incomplete)
+                    self.assertEqual("相关媒体已全部呈现" in response.text, not incomplete and not has_match)
+                    self.assertEqual("仍可用的结果" in response.text, has_match)
+                    if incomplete:
+                        self.assertIn("备用库", response.text)
+
     def test_global_search_nonlocal_media_opens_discovery_archive_directly(self):
         self._login()
         detail_url = (

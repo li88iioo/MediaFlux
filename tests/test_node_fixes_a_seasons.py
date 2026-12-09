@@ -27,6 +27,8 @@ class SeasonCompletenessTests(unittest.IsolatedAsyncioTestCase):
         class TMDB:
             def detail(self, *args):
                 return {"name": "Long Show", "seasons": [{"season_number": i} for i in range(1, owner.season_count + 1)]}
+            detail_with_alternative_titles = detail
+
             def tv_season_detail(self, tmdb_id, season):
                 owner.calls.append(season)
                 return {"episodes": [{"episode_number": 1, "air_date": "2020-01-01"}]}

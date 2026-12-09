@@ -27,14 +27,6 @@ logger = get_logger(__name__)
 class EmbyClient(MediaServerClient):
     display_name = "Emby / Jellyfin 10.x"
     _REFRESH_SERVER = "emby"
-    _LIBRARY_TYPES = {
-        "tvshows": "Series",
-        "movies": "Movie",
-        "music": "Audio",
-        "musicvideos": "MusicVideo",
-        "books": "Book",
-        "homevideos": "Video",
-    }
 
     def __init__(
         self,
@@ -149,20 +141,6 @@ class EmbyClient(MediaServerClient):
             data = self._request("/Library/VirtualFolders")
         return self._normalize_virtual_folders(data)
 
-    def _library_count(self, user_id: str, item: dict) -> int:
-        collection_type = str(item.get("CollectionType") or "").lower()
-        params = {
-            "ParentId": item.get("Id", ""),
-            "Recursive": "true",
-            "Limit": 0,
-            "EnableImages": "false",
-        }
-        include_type = self._LIBRARY_TYPES.get(collection_type)
-        if include_type:
-            params["IncludeItemTypes"] = include_type
-        data = self._request(f"/Users/{user_id}/Items", params=params)
-        return int(data.get("TotalRecordCount", 0) or 0)
-
     def _libraries(self) -> list[Library]:
         uid = self._user_id()
         libs: list[Library] = []
@@ -232,7 +210,7 @@ class EmbyClient(MediaServerClient):
 
     def get_media_counts(self) -> dict[str, int | None]:
         """读取计数；旧服务未提供端点时保留总项数，分类未知。"""
-        total_items = max(0, (self._total_items() or 0))
+        total_items = self._total_items()
         try:
             counts = self._request(
                 "/Items/Counts", params={"userId": self._user_id()}
@@ -248,7 +226,7 @@ class EmbyClient(MediaServerClient):
             raise TypeError("媒体服务器计数响应无效")
         return {
             "total_items": total_items,
-            **{key: max(0, int(counts[field])) if counts.get(field) is not None else None
+            **{key: self._record_count(counts, field)
                for key, field in (("movie_count", "MovieCount"), ("series_count", "SeriesCount"),
                                   ("episode_count", "EpisodeCount"))},
         }

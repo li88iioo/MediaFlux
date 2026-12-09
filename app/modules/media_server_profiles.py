@@ -44,6 +44,7 @@ _PROFILE_KEYS = {
         "EMBY_USER_ID",
     ),
 }
+MEDIA_SERVER_CONFIG_KEYS = tuple(key for profile in _PROFILE_KEYS.values() for key in profile[2:])
 
 
 @dataclass(frozen=True)
@@ -121,9 +122,10 @@ def _profile(source: str, settings: Mapping[str, str] | None = None) -> MediaSer
     )
 
 
-def list_configured_profiles() -> list[MediaServerProfile]:
+def list_configured_profiles(*, settings: Mapping[str, str] | None = None) -> list[MediaServerProfile]:
     """返回看板中可供反代选择的 Jellyfin / Emby 配置。"""
-    return [_profile(source) for source in _PROFILE_KEYS]
+    values = config.get_many(MEDIA_SERVER_CONFIG_KEYS) if settings is None else settings
+    return [_profile(source, values) for source in _PROFILE_KEYS]
 
 
 def media_server_upstream_identity(server_type: str, url: str) -> str:
@@ -158,7 +160,7 @@ class MediaRefreshTarget:
 def configured_media_refresh_targets() -> dict[str, MediaRefreshTarget]:
     from app.modules.media_server_path_mapping import MAPPING_CONFIG, configured_media_server_refresh_options
 
-    keys = [key for profile in _PROFILE_KEYS.values() for key in profile[2:]]
+    keys = list(MEDIA_SERVER_CONFIG_KEYS)
     keys.extend(key for mapping in MAPPING_CONFIG.values() for key in mapping)
     snapshot = config.get_many(keys)
     profiles = [_profile(source, snapshot) for source in _PROFILE_KEYS]
