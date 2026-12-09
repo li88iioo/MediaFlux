@@ -114,13 +114,13 @@ public sealed class StrmFastStartTests
         var id = Guid.NewGuid();
         var file = Path.Combine(h.F.Root, "config", "MediaFlux.Jellyfin.strm-probe.tsv");
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        File.WriteAllLines(file, Enumerable.Range(0, 1500).Select(i => $"2\t{id:N}\tOLD{i}")
-            .Append("2\tnot-a-guid\tX").Append("broken line").Append($"2\t{id:N}\tNEW")
-            .Append($"{id:N}\tLEGACY").Append($"{id:N}\t"));
+        File.WriteAllLines(file, Enumerable.Range(0, 1500).Select(i => $"3\t{id:N}\tOLD{i}")
+            .Append("3\tnot-a-guid\tX").Append("broken line").Append($"3\t{id:N}\tNEW")
+            .Append($"2\t{id:N}\tLEGACY").Append($"{id:N}\t"));
 
         var ledger = h.NewLedger();
         Assert.True(ledger.Matches(id, "NEW"));
-        Assert.Equal([$"2\t{id:N}\tNEW"], File.ReadAllLines(file));
+        Assert.Equal([$"3\t{id:N}\tNEW"], File.ReadAllLines(file));
     }
 
     [Fact]
@@ -143,7 +143,7 @@ public sealed class StrmFastStartTests
         using var h = new Harness();
         var item = h.Strm();
         var file = Path.Combine(h.F.Root, "config", "MediaFlux.Jellyfin.strm-probe.tsv");
-        var line = $"2\t{item.Id:N}\t{StrmProbeLedger.Fingerprint(item.Path)}";
+        var line = $"3\t{item.Id:N}\t{StrmProbeLedger.Fingerprint(item.Path)}";
         File.WriteAllLines(file, [line]);
         h.Streams = PlayableStreams;
 
@@ -158,8 +158,10 @@ public sealed class StrmFastStartTests
         Assert.Equal([line], File.ReadAllLines(file));
     }
 
-    [Fact]
-    public async Task LegacyUnverifiedRecordsRequireASuccessfulProbeAndThenSurviveReload()
+    [Theory]
+    [InlineData("")]
+    [InlineData("2\t")]
+    public async Task LegacyUnverifiedRecordsRequireASuccessfulProbeAndThenSurviveReload(string versionPrefix)
     {
         using var h = new Harness();
         var item = h.Strm();
@@ -167,7 +169,7 @@ public sealed class StrmFastStartTests
         var file = Path.Combine(h.F.Root, "config", "MediaFlux.Jellyfin.strm-probe.tsv");
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         File.WriteAllLines(file, new[] { item, untouched }
-            .Select(i => $"{i.Id:N}\t{StrmProbeLedger.Fingerprint(i.Path)}"));
+            .Select(i => $"{versionPrefix}{i.Id:N}\t{StrmProbeLedger.Fingerprint(i.Path)}"));
         h.Streams = PlayableStreams;
         h.ProbeFails = true;
         await h.Play(item);
@@ -368,6 +370,90 @@ public sealed class StrmFastStartTests
         }
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task OverlappingProbesNeverRecordAnotherAttemptsStreams(bool firstInBackground, bool secondInBackground)
+    {
+        using var p = new PreProbeHarness();
+        var item = p.Add(p.H.Strm());
+        var entered = new[] { NewGate(), NewGate() };
+        var release = new[] { NewGate(), NewGate() };
+        var timeout = TimeSpan.FromSeconds(10);
+        var attempts = 0;
+        var successes = 0;
+
+        static TaskCompletionSource NewGate() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task NativeProbe()
+        {
+            var attempt = Interlocked.Increment(ref attempts);
+            if (attempt <= 2)
+            {
+                entered[attempt - 1].SetResult();
+                await release[attempt - 1].Task.WaitAsync(timeout);
+            }
+            if (attempt == 2) return; // Jellyfin 有旧轨道和别的刷新时间，当前远程探测失败。
+            p.H.Completed(item);
+            p.H.Streams = [new() { Type = MediaStreamType.Video, Codec = attempt == 1 ? "h264" : "av1" },
+                           new() { Type = MediaStreamType.Audio, Codec = "aac" }];
+            successes++;
+        }
+
+        p.Providers.Setup(m => m.RefreshSingleItem(It.IsAny<BaseItem>(), It.IsAny<MetadataRefreshOptions>(), It.IsAny<CancellationToken>()))
+            .Returns(async (BaseItem refreshed, MetadataRefreshOptions options, CancellationToken _) =>
+            {
+                Assert.Same(item, refreshed);
+                Assert.True(options.EnableRemoteContentProbe);
+                await NativeProbe();
+                return ItemUpdateType.MetadataImport;
+            });
+        p.H.Inner.Setup(m => m.GetPlaybackMediaSources(item, It.IsAny<User>(), It.IsAny<bool>(), true, It.IsAny<CancellationToken>()))
+            .Returns(async (BaseItem _, User _, bool probe, bool _, CancellationToken _) =>
+            {
+                p.H.Probes.Add(probe);
+                if (probe) await NativeProbe();
+                return (IReadOnlyList<MediaSourceInfo>)[new() { MediaStreams = p.H.Streams.ToList() }];
+            });
+
+        Task<IReadOnlyList<MediaSourceInfo>> Play() => p.H.Manager.GetPlaybackMediaSources(item, null!, true, true, CancellationToken.None);
+        Task Start(bool background) => background ? p.Service.ProbeAsync(item.Id, CancellationToken.None) : Play();
+
+        var first = Start(firstInBackground);
+        Task? second = null;
+        try
+        {
+            await entered[0].Task.WaitAsync(timeout);
+            p.H.WriteStrm("S01E01.strm", "http://mf.invalid/playgy/av1");
+            second = Start(secondInBackground);
+            await entered[1].Task.WaitAsync(timeout);
+            release[0].SetResult();
+            await first.WaitAsync(timeout);
+            release[1].SetResult();
+            await second.WaitAsync(timeout);
+        }
+        finally
+        {
+            foreach (var gate in release) gate.TrySetResult();
+            await first.WaitAsync(timeout);
+            if (second is not null) await second.WaitAsync(timeout);
+        }
+
+        var fingerprint = StrmProbeLedger.Fingerprint(item.Path)!;
+        Assert.Equal(1, successes);
+        Assert.False(p.H.NewLedger().Matches(item.Id, fingerprint));
+        p.H.Probes.Clear();
+        foreach (var result in new[] { await Play(), await Play() })
+        {
+            var video = Assert.Single(Assert.Single(result).MediaStreams, stream => stream.Type == MediaStreamType.Video);
+            Assert.Equal("av1", video.Codec);
+        }
+        Assert.Equal([true, false], p.H.Probes);
+        Assert.Equal(2, successes);
+        Assert.True(p.H.NewLedger().Matches(item.Id, fingerprint));
+    }
+
     [Fact]
     public async Task ItemLookupFailureLeavesTheWorkerAvailableForLaterAdditions()
     {
@@ -561,6 +647,66 @@ public sealed class StrmFastStartTests
 
         await p.H.Play(stale);
         Assert.Equal([true], p.H.Probes);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task ChangedTargetGetsOneBackgroundProbeBeforeFirstPlayback(bool overlap, bool previouslyProbed)
+    {
+        using var p = new PreProbeHarness();
+        var item = p.Add(p.H.Strm("episode.strm"));
+        var firstBarrier = p.Add(p.H.Strm("one.strm"));
+        var lastBarrier = p.Add(p.H.Strm("two.strm"));
+        if (previouslyProbed) await p.H.Play(item);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lastDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+        p.Providers.Setup(m => m.RefreshSingleItem(It.IsAny<BaseItem>(), It.IsAny<MetadataRefreshOptions>(), It.IsAny<CancellationToken>()))
+            .Returns(async (BaseItem refreshed, MetadataRefreshOptions _, CancellationToken ct) =>
+            {
+                if (refreshed.Id == item.Id && Interlocked.Increment(ref attempts) == 1)
+                {
+                    entered.TrySetResult();
+                    await release.Task.WaitAsync(ct);
+                }
+                p.H.Completed(refreshed);
+                if (refreshed.Id == firstBarrier.Id) firstDrained.TrySetResult();
+                if (refreshed.Id == lastBarrier.Id) lastDrained.TrySetResult();
+                return ItemUpdateType.MetadataImport;
+            });
+        void Change(string version)
+        {
+            p.H.WriteStrm("episode.strm", "http://mf.invalid/playgy/" + version);
+            p.Raise("updated", item);
+        }
+        if (previouslyProbed)
+            Change("b");
+        else
+            p.Raise("added", item);
+        var wait = TimeSpan.FromSeconds(5);
+        await entered.Task.WaitAsync(wait);
+        if (overlap)
+        {
+            Change("c");
+            Change("d");
+            p.Raise("updated", item);
+        }
+        p.Raise("added", firstBarrier);
+        release.TrySetResult();
+        await firstDrained.Task.WaitAsync(wait);
+        if (!overlap) Change("c");
+        p.Raise("added", lastBarrier);
+        await lastDrained.Task.WaitAsync(wait);
+        var recorded = p.H.NewLedger().Matches(item.Id, StrmProbeLedger.Fingerprint(item.Path)!);
+        p.H.Probes.Clear();
+        await p.H.Play(item);
+        Assert.Equal(2, attempts);
+        Assert.True(recorded);
+        Assert.False(p.H.Probes.Single());
     }
 
     [Fact]

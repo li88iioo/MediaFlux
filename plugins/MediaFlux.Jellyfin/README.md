@@ -71,10 +71,10 @@ Jellyfin 在所选电影／单集中明确记录的 `AdditionalParts` 可一并�
 Jellyfin 12.2–12.4 的 `MediaSourceManager.GetPlaybackMediaSources` 对 `.strm` 无条件执行带远程探测的 `FullRefresh`，`MediaInfoHelper` 总以 `allowMediaProbe=true` 调用。插件服务注册晚于核心服务：`StrmProbeMediaSourceManager.Decorate` 取出按类型注册的官方单例，改由包装层提供 `IMediaSourceManager`，其余成员全部委托官方实现。宿主改为工厂 / 实例注册时不接管；新版宿主若改动 `IMediaSourceManager` 导致包装类型加载失败，`PluginServiceRegistrator.TryWrap` 只放弃起播加速，不让 Jellyfin 因注册异常把整个插件标记为故障。两种情况设置接口都返回 `strm_fast_start_available=false`（按类型名判断，不加载包装类型）。
 
 - 开关 `StrmFastStart` 默认关闭，在调用时读取（`IMediaSourceManager` 在插件实例创建前已被解析）。
-- 仅当条目是视频 `.strm`、`StrmProbeLedger` 中的指纹与当前 `.strm` 原始字节 SHA256 一致、且库内同时有音视频流时，以 `allowMediaProbe=false` 调用官方实现；否则照常探测，成功取得音视频流后记录指纹。
+- 仅当条目是视频 `.strm`、`StrmProbeLedger` 中的指纹与当前 `.strm` 原始字节 SHA256 一致、且库内同时有音视频流时，以 `allowMediaProbe=false` 调用官方实现。播放探测与后台预探测共用同一条目的在途状态。一轮探测独立完成且文件仍为同一内容时才记录指纹。重叠的调用各自继续原生探测，随后独立成功的探测可以恢复加速。
 - `StrmPreProbeService` 处理 `ItemAdded` 的视频 `.strm`，以及已记录但内容变化的 `ItemUpdated`；等待入库扫描结束后串行执行与播放前相同的 `RefreshMetadata(FullRefresh, EnableRemoteContentProbe)`。待预探测最多 200 个，超出部分留到首次播放；`ItemRemoved` 删除记录，不批量补探存量。
 - 后台预探测遇到单个条目的媒体库查询、媒体流读取或刷新失败时，记录警告并继续处理队列。
-- 指纹记录为插件配置目录下的追加式 TSV，当前每行格式为 `2<TAB>条目ID<TAB>指纹`（空指纹表示删除）。旧版无版本的两列记录不可信，不再导入；下次播放成功探测后重建，不批量补探。重复和墓碑行过多时加载时重写。账本读失败时从空的进程内记录开始，使用 Jellyfin 原生探测。探测完整成功并取得音视频流后，进程内即可缓存新指纹，持久化取决于写盘是否成功。
+- 指纹记录为插件配置目录下的追加式 TSV，当前每行格式为 `3<TAB>条目ID<TAB>指纹`。空指纹表示删除，`-` 表示曾探测过、当前需要重新核对。无版本和第 2 版的旧证据会在下次播放成功探测后按需重建。重复和墓碑行过多时加载时重写。账本读失败时从空的进程内记录开始，使用 Jellyfin 原生探测。探测完整成功并取得音视频流后，进程内即可缓存新指纹，持久化取决于写盘是否成功。
 
 ## 本地构建与官方 TestServer 测试
 

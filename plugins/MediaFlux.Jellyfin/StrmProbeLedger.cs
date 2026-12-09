@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using MediaBrowser.Common.Configuration;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Model.Entities;
 
 namespace MediaFlux.Jellyfin;
 
@@ -9,12 +11,20 @@ namespace MediaFlux.Jellyfin;
 /// </summary>
 public sealed class StrmProbeLedger(IApplicationPaths paths)
 {
-    // 旧版两列记录可能来自失败探测；只信任通过刷新完成校验的新版记录。
-    private const string Version = "2";
+    // 旧记录可能把别次探测的媒体流算给当前指纹，升级后按需重新探测。
+    private const string Version = "3";
+    private const string Unverified = "-";
     private readonly string _path = Path.Combine(paths.PluginConfigurationsPath, "MediaFlux.Jellyfin.strm-probe.tsv");
     private readonly object _gate = new();
+    private readonly Dictionary<Guid, ActiveProbes> _active = [];
     private Dictionary<Guid, string>? _entries;
     private int _lines;
+
+    private sealed class ActiveProbes
+    {
+        public int Count;
+        public bool Ambiguous;
+    }
 
     public static bool IsStrm(string? path) => path?.EndsWith(".strm", StringComparison.OrdinalIgnoreCase) == true;
 
@@ -24,7 +34,7 @@ public sealed class StrmProbeLedger(IApplicationPaths paths)
 
     public bool Matches(Guid id, string fingerprint)
     {
-        lock (_gate) return Entries().TryGetValue(id, out var known) && known == fingerprint;
+        lock (_gate) return Entries().TryGetValue(id, out var known) && known != Unverified && known == fingerprint;
     }
 
     public bool Contains(Guid id)
@@ -47,7 +57,61 @@ public sealed class StrmProbeLedger(IApplicationPaths paths)
     {
         lock (_gate)
         {
+            if (_active.TryGetValue(id, out var active)) active.Ambiguous = true;
             if (Entries().Remove(id)) Append($"{Version}\t{id:N}\t");
+        }
+    }
+
+    // 播放和后台共享每个条目的在途探测。重叠时保留原生调用，但两轮都失去登记资格。
+    internal ProbeAttempt? BeginProbe(BaseItem item, string path, string? fingerprint, Func<Guid, IReadOnlyList<MediaStream>> readStreams)
+    {
+        var id = item.Id;
+        var reusable = fingerprint is not null && Matches(id, fingerprint) && HasVideoAndAudio(readStreams(id));
+        lock (_gate)
+        {
+            if (_active.TryGetValue(id, out var active)) active.Ambiguous = true;
+            else
+            {
+                if (reusable && item.Path == path && Matches(id, fingerprint!)) return null;
+                _active.Add(id, active = new ActiveProbes());
+            }
+            active.Count++;
+            // 原生刷新可能改写媒体流。先撤下旧证据，同时保留此条目可响应后续更新。
+            if (Entries().ContainsKey(id)) Record(id, Unverified);
+            return new ProbeAttempt(this, id, item, path, fingerprint, item.DateLastRefreshed);
+        }
+    }
+
+    private static bool HasVideoAndAudio(IReadOnlyList<MediaStream> streams) =>
+        streams.Any(s => s.Type == MediaStreamType.Video) && streams.Any(s => s.Type == MediaStreamType.Audio);
+
+    internal sealed class ProbeAttempt(StrmProbeLedger ledger, Guid id, BaseItem item, string path,
+        string? fingerprint, DateTime refreshedBefore) : IDisposable
+    {
+        public bool RecordCompletion(Func<Guid, IReadOnlyList<MediaStream>> readStreams, CancellationToken token)
+        {
+            // 刷新失败时 Jellyfin 保留旧轨道，刷新成功的时间与当前文件指纹都须吻合。
+            var refreshed = item.DateLastRefreshed;
+            if (fingerprint is null || token.IsCancellationRequested || refreshed <= refreshedBefore
+                || item.Path != path || !HasVideoAndAudio(readStreams(id)) || Fingerprint(path) != fingerprint)
+                return false;
+
+            lock (ledger._gate)
+            {
+                if (ledger._active[id].Ambiguous || token.IsCancellationRequested || item.Id != id
+                    || item.Path != path || item.DateLastRefreshed != refreshed)
+                    return false;
+                ledger.Record(id, fingerprint);
+                return true;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (ledger._gate)
+            {
+                if (--ledger._active[id].Count == 0) ledger._active.Remove(id);
+            }
         }
     }
 

@@ -39,33 +39,17 @@ public sealed class StrmProbeMediaSourceManager(
     // IMediaSourceManager 在插件实例创建前就会被解析，开关只能在调用时读取。
     public static bool Enabled => Plugin.Instance?.StrmFastStart == true;
 
-    public static bool HasVideoAndAudio(IReadOnlyList<MediaStream> streams) =>
-        streams.Any(s => s.Type == MediaStreamType.Video) && streams.Any(s => s.Type == MediaStreamType.Audio);
-
-    /// <summary>
-    /// 远程探测失败时库内仍保留旧片源的媒体流，不能据此登记新指纹。Jellyfin 只在本次刷新的
-    /// 全部提供方都成功时才更新 DateLastRefreshed，以此确认探测确实完成。
-    /// </summary>
-    public static bool ProbeCompleted(BaseItem item, DateTime refreshedBefore, IReadOnlyList<MediaStream> streams) =>
-        item.DateLastRefreshed > refreshedBefore && HasVideoAndAudio(streams);
-
     public async Task<IReadOnlyList<MediaSourceInfo>> GetPlaybackMediaSources(
         BaseItem item, User user, bool allowMediaProbe, bool enablePathSubstitution, CancellationToken cancellationToken)
     {
-        if (!allowMediaProbe || !Enabled || item is not Video || !StrmProbeLedger.IsStrm(item.Path))
+        if (!allowMediaProbe || item is not Video { Path: { } path } || !StrmProbeLedger.IsStrm(path))
             return await inner.GetPlaybackMediaSources(item, user, allowMediaProbe, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
 
-        var fingerprint = StrmProbeLedger.Fingerprint(item.Path);
-        if (fingerprint is not null && ledger.Matches(item.Id, fingerprint) && HasVideoAndAudio(inner.GetMediaStreams(item.Id)))
-            return await inner.GetPlaybackMediaSources(item, user, false, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
-
-        var refreshedBefore = item.DateLastRefreshed;
-        var sources = await inner.GetPlaybackMediaSources(item, user, true, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
-        if (fingerprint is not null && ProbeCompleted(item, refreshedBefore, inner.GetMediaStreams(item.Id)))
-        {
-            ledger.Record(item.Id, fingerprint);
+        var fingerprint = Enabled ? StrmProbeLedger.Fingerprint(path) : null;
+        using var probe = ledger.BeginProbe(item, path, fingerprint, inner.GetMediaStreams);
+        var sources = await inner.GetPlaybackMediaSources(item, user, probe is not null, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
+        if (probe?.RecordCompletion(inner.GetMediaStreams, cancellationToken) == true)
             logger.LogDebug("STRM 起播加速：已记录探测结果 {Item}", item.Id);
-        }
         return sources;
     }
 

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Threading.Channels;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -18,7 +17,7 @@ public sealed class StrmPreProbeService(
     StrmProbeLedger ledger, ILogger<StrmPreProbeService> logger) : IHostedService, IDisposable
 {
     private readonly Channel<Guid> _queue = Channel.CreateUnbounded<Guid>();
-    private readonly ConcurrentDictionary<Guid, byte> _pending = new();
+    private readonly Dictionary<Guid, (string? Fingerprint, long Revision)> _pending = new();
     private readonly CancellationTokenSource _stop = new();
     private Task _worker = Task.CompletedTask;
 
@@ -51,24 +50,38 @@ public sealed class StrmPreProbeService(
 
     private static bool IsStrmVideo(BaseItem item) => item is Video && StrmProbeLedger.IsStrm(item.Path);
 
-    private void OnItemAdded(object? sender, ItemChangeEventArgs e)
-    {
-        if (StrmProbeMediaSourceManager.Enabled && IsStrmVideo(e.Item)) Enqueue(e.Item.Id);
-    }
+    private void OnItemAdded(object? sender, ItemChangeEventArgs e) => RequestProbe(e.Item, added: true);
 
-    // 只处理已探测过且内容已变的条目（洗版原地改写）；从未探测的存量条目不在这里补探。
-    private void OnItemUpdated(object? sender, ItemChangeEventArgs e)
-    {
-        if (!StrmProbeMediaSourceManager.Enabled || !IsStrmVideo(e.Item) || !ledger.Contains(e.Item.Id)) return;
-        var fingerprint = StrmProbeLedger.Fingerprint(e.Item.Path);
-        if (fingerprint is not null && !ledger.Matches(e.Item.Id, fingerprint)) Enqueue(e.Item.Id);
-    }
+    private void OnItemUpdated(object? sender, ItemChangeEventArgs e) => RequestProbe(e.Item, added: false);
 
     private void OnItemRemoved(object? sender, ItemChangeEventArgs e) => ledger.Forget(e.Item.Id);
 
-    private void Enqueue(Guid id)
+    private void RequestProbe(BaseItem item, bool added)
     {
-        if (_pending.Count < MaxPending && _pending.TryAdd(id, 0)) _queue.Writer.TryWrite(id);
+        if (!StrmProbeMediaSourceManager.Enabled || !IsStrmVideo(item)) return;
+        bool alreadyPending;
+        lock (_pending)
+        {
+            alreadyPending = _pending.ContainsKey(item.Id);
+            if (!alreadyPending && _pending.Count >= MaxPending) return;
+        }
+        // 未探测的存量条目不补探；新入库条目在第一次完成前也能接收后续换源。
+        if (!added && !alreadyPending && !ledger.Contains(item.Id)) return;
+        var fingerprint = StrmProbeLedger.Fingerprint(item.Path);
+        if (!added && (fingerprint is null || ledger.Matches(item.Id, fingerprint))) return;
+        lock (_pending)
+        {
+            if (_pending.TryGetValue(item.Id, out var pending))
+            {
+                if (fingerprint is not null && fingerprint != pending.Fingerprint)
+                    _pending[item.Id] = (fingerprint, pending.Revision + 1);
+            }
+            else if (_pending.Count < MaxPending)
+            {
+                _pending.Add(item.Id, (fingerprint, 0));
+                _queue.Writer.TryWrite(item.Id);
+            }
+        }
     }
 
     private async Task WorkAsync(CancellationToken token)
@@ -79,6 +92,8 @@ public sealed class StrmPreProbeService(
             {
                 await Task.Delay(SettleDelay, token).ConfigureAwait(false);
                 while (library.IsScanRunning) await Task.Delay(SettleDelay, token).ConfigureAwait(false);
+                long revision;
+                lock (_pending) revision = _pending[id].Revision;
                 try
                 {
                     // 自身刷新也会触发 ItemUpdated，探测结束前保持占位，避免失败后循环入队。
@@ -86,7 +101,14 @@ public sealed class StrmPreProbeService(
                 }
                 finally
                 {
-                    _pending.TryRemove(id, out _);
+                    lock (_pending)
+                    {
+                        // 在途发生过换源时保留名额，只排一次，下一轮从文件读取最终目标。
+                        if (!token.IsCancellationRequested && _pending[id].Revision != revision)
+                            _queue.Writer.TryWrite(id);
+                        else
+                            _pending.Remove(id);
+                    }
                 }
                 await Task.Delay(Gap, token).ConfigureAwait(false);
             }
@@ -101,12 +123,11 @@ public sealed class StrmPreProbeService(
     {
         try
         {
-            if (library.GetItemById(id) is not Video item || !StrmProbeLedger.IsStrm(item.Path)
-                || StrmProbeLedger.Fingerprint(item.Path) is not { } fingerprint)
+            if (library.GetItemById(id) is not Video { Path: { } path } item || !StrmProbeLedger.IsStrm(path)
+                || StrmProbeLedger.Fingerprint(path) is not { } fingerprint)
                 return false;
-            if (ledger.Matches(id, fingerprint) && StrmProbeMediaSourceManager.HasVideoAndAudio(mediaSources.GetMediaStreams(id)))
-                return false;
-            var refreshedBefore = item.DateLastRefreshed;
+            using var probe = ledger.BeginProbe(item, path, fingerprint, mediaSources.GetMediaStreams);
+            if (probe is null) return false;
             await item.RefreshMetadata(
                 new MetadataRefreshOptions(new DirectoryService(fileSystem))
                 {
@@ -114,8 +135,8 @@ public sealed class StrmPreProbeService(
                     MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
                 },
                 token).ConfigureAwait(false);
-            if (StrmProbeMediaSourceManager.ProbeCompleted(item, refreshedBefore, mediaSources.GetMediaStreams(id))) ledger.Record(id, fingerprint);
-            else logger.LogWarning("STRM 起播加速：预探测未完成（刷新报告失败或未取得音视频流）{Item}", id);
+            if (!probe.RecordCompletion(mediaSources.GetMediaStreams, token))
+                logger.LogWarning("STRM 起播加速：未能确认本轮预探测与当前片源一致 {Item}", id);
         }
         catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested)
         {
