@@ -9,6 +9,7 @@ import re
 import secrets
 import threading
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from pathlib import Path
 from urllib.parse import parse_qs
 
 import uvicorn
@@ -269,60 +270,52 @@ class SecurityMiddleware(BaseHTTPMiddleware):
 
 
 def _secret_key() -> str:
-    configured_secret = web_secret.configured_web_secret()
-    production = config.get("APP_ENV", "development").strip().lower() == "production"
     try:
-        secret_key = web_secret.get_web_secret()
+        return web_secret.get_web_secret()
     except web_secret.WebSecretUnavailable as exc:
         raise RuntimeError("生产模式必须配置 WEB_SECRET_KEY") from exc
 
-    if production and config.web_credentials()[1] == "123456":
-        raise RuntimeError("生产模式禁止使用默认 Web 密码")
-    if not configured_secret:
-        # This legacy bootstrap write runs before lifespan. Initialize its
-        # durable guard first, but never turn a vanished established DB into
-        # an authorization-free first installation.
-        _initialize_runtime_storage()
-        config.set_and_save({"WEB_SECRET_KEY": secret_key})
-        logger.info("安装未配置 WEB_SECRET_KEY，已自动生成并持久化会话密钥")
-    return secret_key
 
-
-def _initialize_runtime_storage() -> None:
-    """Validate existing authorization before schema migration can create state."""
+def _validate_runtime_storage(path: Path, *, needs_initialization: bool) -> bool:
+    """在配置锁内只读校验已有安装，返回是否存在已核验的运行时授权。"""
     from app.agent.feature_gate import (
         RUNTIME_FENCE_KEY,
         RuntimeFenceError,
-        initialize_runtime_fence,
         read_runtime_fence,
         verify_startup_runtime_fence,
     )
 
-    with config.runtime_config_read_guard():
-        path = database.resolve_db_path()
-        fresh = first_run.needs_initialization()
-        if not path.is_file():
-            raise RuntimeFenceError("runtime_database_unavailable")
-        if fresh:
-            raise RuntimeFenceError("existing_runtime_requires_controlled_config_recovery")
-        with database.readonly_connection(path) as conn:
-            # Recognize application history before upgrading, not an arbitrary SQLite file.
-            history = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='organize_log'").fetchone()
-            columns = {row[1] for row in conn.execute('PRAGMA table_info(organize_log)')} if history else set()
-            if not {'id', 'source', 'original_path', 'new_path', 'status', 'created_at'} <= columns:
-                raise RuntimeFenceError("runtime_database_schema_unrecognized")
-            tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='settings_kv'").fetchone()
-            established = bool(tables and conn.execute("SELECT 1 FROM settings_kv WHERE key=?", (RUNTIME_FENCE_KEY,)).fetchone())
-            if established:
-                verify_startup_runtime_fence(read_runtime_fence(conn), config.capture_runtime_config_snapshot())
-        database.init_db(default_notification_chat_id=config.get("TG_CHAT_ID").strip())
-        if not established:
-            # 旧版允许只用部署环境变量。首次建立 fence 前补齐空文件，
-            # 不复制环境凭据；已有 fence 丢失配置仍由上面的校验拒绝。
-            payload, _ = config.read_env_snapshot(config.ENV_FILE)
-            if payload is None:
-                config.write_env_file(config.ENV_FILE, {}, replace=False)
-        initialize_runtime_fence()
+    if not path.is_file():
+        raise RuntimeFenceError("runtime_database_unavailable")
+    if needs_initialization:
+        raise RuntimeFenceError("existing_runtime_requires_controlled_config_recovery")
+    with database.readonly_connection(path) as conn:
+        if not database.has_mediaflux_history(conn):
+            raise RuntimeFenceError("runtime_database_schema_unrecognized")
+        settings_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings_kv'"
+        ).fetchone()
+        if not settings_table or not conn.execute(
+            "SELECT 1 FROM settings_kv WHERE key=?", (RUNTIME_FENCE_KEY,)
+        ).fetchone():
+            return False
+        if not os.path.lexists(config.ENV_FILE):
+            raise RuntimeFenceError("runtime_configuration_unavailable")
+        verify_startup_runtime_fence(read_runtime_fence(conn), config.capture_runtime_config_snapshot())
+        return True
+
+
+def _initialize_runtime_storage(*, established: bool) -> None:
+    """在持有生命周期与配置锁并完成校验后，迁移库并恢复中断任务。"""
+    from app.agent.feature_gate import initialize_runtime_fence
+
+    database.init_db(default_notification_chat_id=config.get("TG_CHAT_ID").strip())
+    if not established:
+        # 仅用部署环境变量的旧安装也需要一个文件快照来建立运行时授权。
+        payload, _ = config.read_env_snapshot(config.ENV_FILE)
+        if payload is None:
+            config.write_env_file(config.ENV_FILE, {}, replace=False)
+    initialize_runtime_fence()
 
 
 def start_background_services() -> None:
@@ -573,49 +566,63 @@ def create_app(*, start_background: bool = False) -> FastAPI:
                 atexit.unregister(release_startup_guard)
                 startup_guard_atexit_registered = False
 
-    if start_background:
-        startup_guard.enter_context(runtime_lifecycle_guard(config.PATHS))
+    prepared_database: os.stat_result | None = None
     try:
-        if start_background:
-            recovered = recover_pending_restore(
+        with ExitStack() as factory:
+            guard = startup_guard if start_background else factory
+            guard.enter_context(runtime_lifecycle_guard(config.PATHS))
+            if recover_pending_restore(
                 config.PATHS,
                 lifecycle_lock_held=True,
-            )
-        else:
-            with runtime_lifecycle_guard(config.PATHS):
-                recovered = recover_pending_restore(
-                    config.PATHS,
-                    lifecycle_lock_held=True,
-                )
-        if recovered:
-            config.reload_after_restore()
-            first_run.refresh_startup_state()
-        fresh_install = not os.path.lexists(database.resolve_db_path()) and first_run.needs_initialization()
-        if fresh_install:
-            # 表单渲染只读配置，不能由普通config.get晋升未完成的恢复备份。
-            with config._lock:
-                if config._cache is None:
-                    _payload, values, _error = first_run._read_env_snapshot(config.PATHS)
-                    config._cache = values
-            # 首装表单只用进程内会话密钥；数据库、env与签名密钥在提交时一起发布。
-            secret_key = web_secret.configured_web_secret() or secrets.token_urlsafe(48)
-            release_startup_guard()
-        else:
-            # 损坏、changing或丢失配置的旧安装，不能退化为重新创建管理员。
-            _initialize_runtime_storage()
-            secret_key = _secret_key()
+            ):
+                config.reload_after_restore()
+                first_run.refresh_startup_state()
+            path = database.resolve_db_path()
+            needs_initialization = first_run.needs_initialization()
+            fresh_install = needs_initialization and not os.path.lexists(path)
+            if fresh_install:
+                # 表单渲染只读配置，不能由普通 config.get 晋升未完成的恢复备份。
+                with config._lock:
+                    if config._cache is None:
+                        _payload, values, _error = first_run._read_env_snapshot(config.PATHS)
+                        config._cache = values
+                # 首装表单只用进程内会话密钥；数据库、env 与签名密钥在提交时一起发布。
+                secret_key = web_secret.configured_web_secret() or secrets.token_urlsafe(48)
+                release_startup_guard()
+            else:
+                with config.runtime_config_read_guard():
+                    established = _validate_runtime_storage(path, needs_initialization=needs_initialization)
+                    production = config.get("APP_ENV", "development").strip().lower() == "production"
+                    if production and config.web_credentials()[1] == "123456":
+                        raise RuntimeError("生产模式禁止使用默认 Web 密码")
+                    persist_secret = not web_secret.configured_web_secret()
+                    if persist_secret:
+                        # 旧安装发布新密钥前，先迁移库并建立持久化授权。
+                        _initialize_runtime_storage(established=established)
+                    secret_key = _secret_key()
+                    if persist_secret:
+                        config.set_and_save({"WEB_SECRET_KEY": secret_key})
+                        prepared_database = path.stat()
+                        logger.info("安装未配置 WEB_SECRET_KEY，已自动生成并持久化会话密钥")
     except BaseException:
         release_startup_guard()
         raise
 
     @asynccontextmanager
     async def installed_lifespan(_app: FastAPI):
-        nonlocal startup_guard_writers_stopped
+        nonlocal prepared_database, startup_guard_writers_stopped
         _app.state.ready = False
         with ExitStack() as lifetime:
             lifetime.callback(release_startup_guard)
             lifetime.enter_context(runtime_lifecycle_guard(config.PATHS))
-            _initialize_runtime_storage()
+            # 旧版密钥引导完成的初始化只供当前启动使用；换库或重入要重新恢复。
+            prepared, prepared_database = prepared_database, None
+            needs_initialization = first_run.needs_initialization()
+            with config.runtime_config_read_guard():
+                path = database.resolve_db_path()
+                established = _validate_runtime_storage(path, needs_initialization=needs_initialization)
+                if prepared is None or not established or not os.path.samestat(path.stat(), prepared):
+                    _initialize_runtime_storage(established=established)
             try:
                 from app.modules.strm import parse_strm_sources
 
@@ -849,9 +856,9 @@ def create_app(*, start_background: bool = False) -> FastAPI:
                     await lifetime.enter_async_context(installed_lifespan(_app))
 
             _app.state.activate_runtime = activate_runtime
-            if not first_run.needs_initialization():
-                await activate_runtime()
             try:
+                if not fresh_install or not first_run.needs_initialization():
+                    await activate_runtime()
                 yield
             finally:
                 _app.state.gcid_exports.close()

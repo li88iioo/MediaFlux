@@ -17,13 +17,14 @@ class FakeResponse:
         self.headers = {"Content-Length": str(len(self.payload))}
 
     def __enter__(self):
+        self.body = io.BytesIO(self.payload)
         return self
 
     def __exit__(self, *_args):
         return False
 
     def read(self, limit: int = -1) -> bytes:
-        return self.payload if limit < 0 else self.payload[:limit]
+        return self.body.read(limit)
 
 
 def build(version: str = "1.2.3", package: str = "docker") -> BuildInfo:
@@ -54,6 +55,63 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertTrue(result.update_available)
         self.assertEqual(result.latest_version, "1.2.4")
         self.assertEqual(result.recommended_asset_name, "MediaFlux-1.2.4-source.tar.gz")
+
+    def test_stable_release_after_full_page_of_prereleases(self) -> None:
+        urls = []
+
+        def open_page(request, **kwargs):
+            urls.append(request.full_url)
+            if len(urls) == 1:
+                page = FakeResponse([{"tag_name": f"v2.0.0-beta.{i}", "prerelease": True} for i in range(20)])
+                page.headers["Link"] = f'<{request.full_url}&page=2>; rel="next"'
+                return page
+            return FakeResponse([{"tag_name": "v1.3.0"}])
+
+        result = check_for_updates(build=build(), opener=open_page)
+        self.assertEqual(urls[1:], [urls[0] + "&page=2"])
+        self.assertTrue(result.update_available)
+        self.assertEqual(result.latest_version, "1.3.0")
+
+    def test_backport_on_first_page_does_not_hide_newer_stable_release(self) -> None:
+        first = FakeResponse([{"tag_name": "v1.4.1"}])
+        first.headers["Link"] = '<page2>; rel="next"'
+        responses = iter((first, FakeResponse([{"tag_name": "v2.0.0"}])))
+        result = check_for_updates(build=build("1.5.0"), opener=lambda *_a, **_k: next(responses))
+        self.assertTrue(result.update_available)
+        self.assertEqual(result.latest_version, "2.0.0")
+
+    def test_page_cap_with_unseen_releases_reports_incomplete_check(self) -> None:
+        page = FakeResponse([{"tag_name": "v1.4.1"}])
+        page.headers["Link"] = '<page>; rel="next"'
+        with self.assertRaisesRegex(UpdateCheckError, "无法确定最新版本"):
+            check_for_updates(build=build("1.5.0"), opener=lambda *_a, **_k: page)
+
+    def test_pagination_observes_the_original_timeout(self) -> None:
+        first = FakeResponse([{"tag_name": "v2.0.0-beta.1", "prerelease": True}])
+        first.headers["Link"] = '<page2>; rel="next"'
+        clock = [10.0]
+
+        def page_finished(*_args):
+            clock[0] = 16.0
+
+        with patch("app.modules.update_check.monotonic", side_effect=lambda: clock[0]), patch.object(
+            FakeResponse, "__exit__", side_effect=page_finished,
+        ), self.assertRaisesRegex(UpdateCheckError, "超时"):
+            check_for_updates(build=build(), timeout=5.0, opener=lambda *a, **k: first)
+
+    def test_last_page_body_cannot_extend_the_original_deadline(self) -> None:
+        response = FakeResponse([{"tag_name": "v1.3.0"}])
+        chunks = iter((response.payload[:1], response.payload[1:]))
+        clock = [10.0]
+
+        def receive(_limit: int) -> bytes:
+            clock[0] += 0.6
+            return next(chunks)
+
+        with patch.object(response, "read1", side_effect=receive, create=True), patch(
+            "app.modules.update_check.monotonic", side_effect=lambda: clock[0],
+        ), self.assertRaisesRegex(UpdateCheckError, "超时"):
+            check_for_updates(build=build(), timeout=1.0, opener=lambda *_a, **_k: response)
 
     def test_prerelease_is_opt_in_and_stable_beats_older_prerelease(self) -> None:
         payload = [

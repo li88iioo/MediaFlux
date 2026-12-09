@@ -16,16 +16,19 @@ from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Generator, IO, TYPE_CHECKING, Any, TypedDict
+from typing import IO, TYPE_CHECKING, Any, TypedDict
 
+from app.private_files import protect_private_stream
 from app.runtime_paths import RuntimePaths, protected_runtime_output_target
 from app.version import BuildInfo
 
 if TYPE_CHECKING:
+    from app.agent.feature_gate import RuntimeFence
     from app.modules.process_lock import CrossProcessLock
 
 
 BACKUP_FORMAT_VERSION = 2
+_FULL_SNAPSHOT_REQUIRED = {"database/mediaflux.db", "config/user.env"}
 _ALLOWED_PAYLOADS = {
     "database/mediaflux.db",
     "config/user.env",
@@ -48,10 +51,6 @@ class BackupManifest:
 
     def as_dict(self) -> dict[str, Any]:
         return json.loads(json.dumps(self.payload, ensure_ascii=False))
-
-
-def _sha256_bytes(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
 
 
 def _safe_read_regular(path: Path) -> bytes | None:
@@ -81,12 +80,12 @@ def _sqlite_backup_file(
     path: Path,
     target_path: Path,
     source_connection: sqlite3.Connection | None = None,
-) -> bool:
+) -> int | None:
     """在线一致性快照留在私有临时目录，避免把整个库装入内存。"""
     from app.database import readonly_connection
 
     if source_connection is None and not path.exists():
-        return False
+        return None
     try:
         source_context = (
             readonly_connection(path.resolve(), timeout=10)
@@ -94,16 +93,57 @@ def _sqlite_backup_file(
         )
         with source_context as source, closing(sqlite3.connect(target_path)) as target:
             source.backup(target)
+            return _validated_schema_version(target)
     except sqlite3.Error as exc:
         raise BackupError(f"SQLite 在线备份失败：{exc}") from exc
-    return True
 
 
-def _database_schema_version(path: Path | None) -> int:
-    if path is None:
-        return 0
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
-        return int(connection.execute("PRAGMA user_version").fetchone()[0])
+def _validated_schema_version(connection: sqlite3.Connection) -> int:
+    from app.database import has_mediaflux_history
+
+    if not has_mediaflux_history(connection):
+        raise BackupError("备份数据库缺少可识别的 MediaFlux 整理日志结构")
+    if (connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+            or connection.execute("PRAGMA foreign_key_check").fetchone() is not None):
+        raise BackupError("备份数据库完整性校验失败")
+    return int(connection.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _snapshot_authorization(
+    payloads: dict[str, Path],
+) -> tuple[RuntimeFence | None, dict[str, str] | None]:
+    """创建、校验和还原使用同一组快照字节核对配置与授权。"""
+    from app.agent.feature_gate import RUNTIME_FENCE_KEY, read_runtime_fence
+    from app.env_file import read_env_bytes
+
+    env = payloads.get("config/user.env")
+    try:
+        values = read_env_bytes(env.read_bytes()) if env is not None else None
+    except (OSError, ValueError) as exc:
+        raise BackupError("备份 user.env 无法解析") from exc
+    token = payloads.get("data/guangya_token.json")
+    if token is not None:
+        try:
+            if not isinstance(json.loads(token.read_text(encoding="utf-8")), dict):
+                raise ValueError("expected object")
+        except (OSError, ValueError, RecursionError) as exc:
+            raise BackupError("备份 guangya_token.json 无法解析为登录记录") from exc
+    database = payloads.get("database/mediaflux.db")
+    if database is None:
+        return None, values
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+            settings = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings_kv'")
+            if not settings.fetchone() or not conn.execute(
+                "SELECT 1 FROM settings_kv WHERE key=?", (RUNTIME_FENCE_KEY,)
+            ).fetchone():
+                return None, values
+            fence = read_runtime_fence(conn)
+    except (RuntimeError, sqlite3.Error) as exc:
+        raise BackupError("备份运行授权记录损坏") from exc
+    if fence.phase != "stable":
+        raise BackupError("备份运行授权处于未完成变更状态")
+    return fence, values
 
 
 def _entry(name: str, path: Path) -> dict[str, Any]:
@@ -154,7 +194,8 @@ def create_backup(
         destination.parent.mkdir(parents=True, exist_ok=True)
         payloads: dict[str, Path] = {}
         database_snapshot = Path(temporary) / "mediaflux.db"
-        if _sqlite_backup_file(paths.database_path, database_snapshot, source_connection):
+        schema_version = _sqlite_backup_file(paths.database_path, database_snapshot, source_connection)
+        if schema_version is not None:
             payloads["database/mediaflux.db"] = database_snapshot
         if include_settings:
             for name, source in (("config/user.env", paths.env_file),
@@ -167,9 +208,17 @@ def create_backup(
         if not payloads:
             raise BackupError("没有可备份的 MediaFlux 数据")
 
-        full_snapshot = include_settings and {
-            "database/mediaflux.db", "config/user.env",
-        } <= payloads.keys()
+        _snapshot_authorization(payloads)
+        full_snapshot = _FULL_SNAPSHOT_REQUIRED <= payloads.keys()
+        if not full_snapshot and destination.exists():
+            # 轮换只读取旧包中央目录，无需重新解压数据库。
+            try:
+                with zipfile.ZipFile(destination) as prior:
+                    prior_names = set(prior.namelist())
+            except (OSError, zipfile.BadZipFile) as exc:
+                raise BackupError("无法核对已有备份，部分备份请使用新的输出路径") from exc
+            if (prior_names & _ALLOWED_PAYLOADS) - payloads.keys():
+                raise BackupError("已有备份包含本次缺失的数据库、配置或登录记录，已保留原包；部分备份请另存")
         build = BuildInfo.current()
         manifest = {
             "format_version": BACKUP_FORMAT_VERSION,
@@ -178,7 +227,7 @@ def create_backup(
             "created_at": datetime.now(timezone.utc).isoformat(),
             "reason": (reason or "manual")[:100],
             "build": build.as_dict(),
-            "database_schema_version": _database_schema_version(payloads.get("database/mediaflux.db")),
+            "database_schema_version": schema_version or 0,
             "entries": [_entry(name, payloads[name]) for name in sorted(payloads)],
         }
         manifest_payload = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -223,108 +272,108 @@ def _safe_archive_name(name: str) -> str:
 def _verify_sqlite(path: Path) -> int:
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
-            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
-            foreign = connection.execute("PRAGMA foreign_key_check").fetchall()
-            schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            return _validated_schema_version(connection)
     except sqlite3.Error as exc:
         raise BackupError(f"备份数据库无法读取：{exc}") from exc
-    if integrity != "ok" or foreign:
-        raise BackupError("备份数据库完整性校验失败")
-    return schema_version
 
 
-@contextmanager
-def _verified_backup(archive_path: Path) -> Generator[tuple[BackupManifest, dict[str, Path]], None, None]:
-    """只打开归档一次，流式验证并暂存；恢复消费同一批已验证文件。"""
+def _verify_and_stage(
+    archive_path: Path,
+    staging_paths: dict[str, Path],
+) -> tuple[BackupManifest, dict[str, Path], RuntimeFence | None, dict[str, str] | None]:
+    """打开归档一次，校验并流式写入调用方持有的暂存文件。"""
     path = Path(archive_path).expanduser().resolve()
-    with tempfile.TemporaryDirectory(prefix="mediaflux-backup-verify-") as temporary:
-        payloads: dict[str, Path] = {}
-        try:
-            with zipfile.ZipFile(path) as archive:
-                raw_names = archive.namelist()
-                if len(raw_names) != len(set(raw_names)):
-                    raise BackupError("备份包含重复条目")
-                names = {_safe_archive_name(name) for name in raw_names}
-                if "manifest.json" not in names:
-                    raise BackupError("备份缺少 manifest.json")
+    payloads: dict[str, Path] = {}
+    try:
+        with zipfile.ZipFile(path) as archive:
+            raw_names = archive.namelist()
+            if len(raw_names) != len(set(raw_names)):
+                raise BackupError("备份包含重复条目")
+            names = {_safe_archive_name(name) for name in raw_names}
+            if "manifest.json" not in names:
+                raise BackupError("备份缺少 manifest.json")
+            try:
+                manifest = json.loads(archive.read("manifest.json"))
+            except (ValueError, KeyError) as exc:
+                raise BackupError("备份 manifest 无效") from exc
+            if not isinstance(manifest, dict) or manifest.get("format_version") not in {1, BACKUP_FORMAT_VERSION}:
+                raise BackupError("不支持的备份格式版本")
+            entries = manifest.get("entries")
+            if not isinstance(entries, list) or not entries:
+                raise BackupError("备份 manifest 没有有效条目")
+            expected_names: set[str] = set()
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise BackupError("备份 manifest 条目无效")
+                name = _safe_archive_name(str(entry.get("name") or ""))
+                if name == "manifest.json" or name in expected_names:
+                    raise BackupError("备份 manifest 条目重复")
+                expected_names.add(name)
+                expected_size = int(entry.get("size", -1))
+                if archive.getinfo(name).file_size != expected_size:
+                    raise BackupError(f"备份条目大小不匹配：{name}")
+                staged = staging_paths[name]
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(name) as source, _open_private(staged) as target:
+                    fingerprint = _copy_stream(source, target)
+                if fingerprint["size"] != expected_size:
+                    raise BackupError(f"备份条目大小不匹配：{name}")
+                if fingerprint["sha256"] != str(entry.get("sha256") or ""):
+                    raise BackupError(f"备份条目哈希不匹配：{name}")
+                payloads[name] = staged
+            if names != expected_names | {"manifest.json"}:
+                raise BackupError("备份内容与 manifest 不一致")
+            # v1 的缺条目仅表示未备份，不能据此删除目标。v2 完整快照
+            # 必须逐项覆盖受管文件；数据库和配置仍是完整恢复的必要输入。
+            absent = manifest.get("absent_entries", [])
+            if manifest["format_version"] == 1:
+                if "absent_entries" in manifest or "scope" in manifest:
+                    raise BackupError("历史备份不能声明文件缺席")
+            else:
+                scope = manifest.get("scope")
+                if scope not in {"full", "partial"} or not isinstance(absent, list):
+                    raise BackupError("备份快照范围无效")
+                if any(not isinstance(name, str) or name not in _ALLOWED_PAYLOADS for name in absent):
+                    raise BackupError("备份缺席条目无效")
+                if len(absent) != len(set(absent)) or expected_names & set(absent):
+                    raise BackupError("备份条目与缺席状态冲突")
+                if scope == "full":
+                    if (
+                        not _FULL_SNAPSHOT_REQUIRED <= expected_names
+                        or expected_names | set(absent) != _ALLOWED_PAYLOADS
+                    ):
+                        raise BackupError("完整备份缺少受管文件状态")
+                elif absent:
+                    raise BackupError("部分备份不能声明文件缺席")
+            database_payload = payloads.get("database/mediaflux.db")
+            if database_payload is not None:
+                actual_schema_version = _verify_sqlite(database_payload)
                 try:
-                    manifest = json.loads(archive.read("manifest.json"))
-                except (ValueError, KeyError) as exc:
-                    raise BackupError("备份 manifest 无效") from exc
-                if not isinstance(manifest, dict) or manifest.get("format_version") not in {1, BACKUP_FORMAT_VERSION}:
-                    raise BackupError("不支持的备份格式版本")
-                entries = manifest.get("entries")
-                if not isinstance(entries, list) or not entries:
-                    raise BackupError("备份 manifest 没有有效条目")
-                expected_names: set[str] = set()
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        raise BackupError("备份 manifest 条目无效")
-                    name = _safe_archive_name(str(entry.get("name") or ""))
-                    if name == "manifest.json" or name in expected_names:
-                        raise BackupError("备份 manifest 条目重复")
-                    expected_names.add(name)
-                    expected_size = int(entry.get("size", -1))
-                    if archive.getinfo(name).file_size != expected_size:
-                        raise BackupError(f"备份条目大小不匹配：{name}")
-                    staged = Path(temporary) / name
-                    staged.parent.mkdir(parents=True, exist_ok=True)
-                    with archive.open(name) as source, staged.open("xb") as target:
-                        fingerprint = _copy_stream(source, target)
-                    if fingerprint["size"] != expected_size:
-                        raise BackupError(f"备份条目大小不匹配：{name}")
-                    if fingerprint["sha256"] != str(entry.get("sha256") or ""):
-                        raise BackupError(f"备份条目哈希不匹配：{name}")
-                    payloads[name] = staged
-                if names != expected_names | {"manifest.json"}:
-                    raise BackupError("备份内容与 manifest 不一致")
-                # v1 的缺条目仅表示未备份，不能据此删除目标。v2 完整快照
-                # 必须逐项覆盖受管文件；数据库和配置仍是完整恢复的必要输入。
-                absent = manifest.get("absent_entries", [])
-                if manifest["format_version"] == 1:
-                    if "absent_entries" in manifest or "scope" in manifest:
-                        raise BackupError("历史备份不能声明文件缺席")
-                else:
-                    scope = manifest.get("scope")
-                    if scope not in {"full", "partial"} or not isinstance(absent, list):
-                        raise BackupError("备份快照范围无效")
-                    if any(not isinstance(name, str) or name not in _ALLOWED_PAYLOADS for name in absent):
-                        raise BackupError("备份缺席条目无效")
-                    if len(absent) != len(set(absent)) or expected_names & set(absent):
-                        raise BackupError("备份条目与缺席状态冲突")
-                    if scope == "full":
-                        if (
-                            not {"database/mediaflux.db", "config/user.env"} <= expected_names
-                            or expected_names | set(absent) != _ALLOWED_PAYLOADS
-                        ):
-                            raise BackupError("完整备份缺少受管文件状态")
-                    elif absent:
-                        raise BackupError("部分备份不能声明文件缺席")
-                database_payload = payloads.get("database/mediaflux.db")
-                if database_payload is not None:
-                    actual_schema_version = _verify_sqlite(database_payload)
-                    try:
-                        manifest_schema_version = int(manifest.get("database_schema_version", -1))
-                    except (TypeError, ValueError) as exc:
-                        raise BackupError("备份数据库版本字段无效") from exc
-                    if manifest_schema_version != actual_schema_version:
-                        raise BackupError("备份数据库版本与 manifest 不一致")
-        except FileNotFoundError as exc:
-            raise BackupError(f"备份文件不存在：{path}") from exc
-        except zipfile.BadZipFile as exc:
-            raise BackupError("备份不是有效 ZIP 文件") from exc
-        except (KeyError, TypeError, ValueError) as exc:
-            raise BackupError("备份 manifest 与归档内容不一致") from exc
-        yield BackupManifest(manifest), payloads
+                    manifest_schema_version = int(manifest.get("database_schema_version", -1))
+                except (TypeError, ValueError) as exc:
+                    raise BackupError("备份数据库版本字段无效") from exc
+                if manifest_schema_version != actual_schema_version:
+                    raise BackupError("备份数据库版本与 manifest 不一致")
+    except FileNotFoundError as exc:
+        raise BackupError(f"备份文件不存在：{path}") from exc
+    except zipfile.BadZipFile as exc:
+        raise BackupError("备份不是有效 ZIP 文件") from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BackupError("备份 manifest 与归档内容不一致") from exc
+    fence, values = _snapshot_authorization(payloads)
+    return BackupManifest(manifest), payloads, fence, values
 
 
 def verify_backup(archive_path: Path) -> BackupManifest:
     """验证条目白名单、哈希和 SQLite 完整性，不触碰运行数据。"""
-    with _verified_backup(archive_path) as (manifest, _payloads):
+    with tempfile.TemporaryDirectory(prefix="mediaflux-backup-verify-") as temporary:
+        staging_paths = {name: Path(temporary) / name for name in _ALLOWED_PAYLOADS}
+        manifest, *_ = _verify_and_stage(archive_path, staging_paths)
         return manifest
 
 
 _RESTORE_JOURNAL_VERSION = 2
+_RESTORE_STAGING_VERSION = 3
 _RESTORE_JOURNAL_NAME = ".mediaflux-restore.journal.json"
 _UNSUPPORTED_DIRECTORY_FSYNC_ERRNOS = {
     errno.EINVAL,
@@ -343,6 +392,10 @@ def _restore_mapping(paths: RuntimePaths) -> dict[str, Path]:
 
 def _restore_journal_path(paths: RuntimePaths) -> Path:
     return paths.data_dir / _RESTORE_JOURNAL_NAME
+
+
+def _restore_journal_temporary(paths: RuntimePaths) -> Path:
+    return paths.data_dir / f"{_RESTORE_JOURNAL_NAME}.tmp"
 
 
 def _restore_artifacts(target: Path, transaction_id: str) -> tuple[Path, Path]:
@@ -368,7 +421,7 @@ def _fsync_directory(directory: Path) -> None:
         os.close(descriptor)
 
 
-def _regular_file_fingerprint(path: Path) -> dict[str, Any] | None:
+def _regular_file_fingerprint(path: Path, *, sync: bool = False) -> dict[str, Any] | None:
     """安全读取普通单链接文件的大小与哈希；不存在时返回 None。"""
     try:
         if path.is_symlink():
@@ -378,7 +431,7 @@ def _regular_file_fingerprint(path: Path) -> dict[str, Any] | None:
         return None
     if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
         raise BackupError(f"拒绝访问非普通单链接文件：{path}")
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    flags = (os.O_RDWR if sync else os.O_RDONLY) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags)
@@ -388,6 +441,8 @@ def _regular_file_fingerprint(path: Path) -> dict[str, Any] | None:
             raise BackupError(f"恢复文件在读取期间变为不安全文件：{path}")
         if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
             raise BackupError(f"恢复文件在读取期间被替换：{path}")
+        if sync:
+            os.fsync(descriptor)
         digest = hashlib.sha256()
         size = 0
         while True:
@@ -401,26 +456,10 @@ def _regular_file_fingerprint(path: Path) -> dict[str, Any] | None:
         os.close(descriptor)
 
 
-def _fingerprint(payload: bytes) -> dict[str, Any]:
-    return {"size": len(payload), "sha256": _sha256_bytes(payload)}
-
-
-def _write_private_file(path: Path, payload: bytes | Path) -> dict[str, Any]:
-    with path.open("xb") as handle:
-        if isinstance(payload, Path):
-            with payload.open("rb") as source:
-                fingerprint = _copy_stream(source, handle)
-        else:
-            handle.write(payload)
-            fingerprint = _fingerprint(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    _fsync_directory(path.parent)
-    return fingerprint
+def _open_private(path: Path) -> IO[bytes]:
+    handle = open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600))
+    protect_private_stream(handle)
+    return handle
 
 
 def _validate_transaction_id(value: Any) -> str:
@@ -449,15 +488,22 @@ def _validate_fingerprint(value: Any, *, allow_none: bool = False) -> dict[str, 
 
 
 def _validated_journal(paths: RuntimePaths, payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict) or payload.get("version") not in (1, _RESTORE_JOURNAL_VERSION):
+    if not isinstance(payload, dict):
         raise BackupError("恢复 journal 格式无效")
+    version = payload.get("version")
     phase = str(payload.get("phase") or "")
-    if phase not in {"prepared", "committed"}:
+    staging = phase == "staging"
+    versions = (_RESTORE_STAGING_VERSION,) if staging else (1, _RESTORE_JOURNAL_VERSION)
+    if type(version) is not int or version not in versions:
+        raise BackupError("恢复 journal 格式无效")
+    if not staging and phase not in {"prepared", "committed"}:
         raise BackupError("恢复 journal 阶段无效")
     transaction_id = _validate_transaction_id(payload.get("transaction_id"))
     raw_entries = payload.get("entries")
-    if not isinstance(raw_entries, list) or not raw_entries:
+    if not isinstance(raw_entries, list) or (not staging and not raw_entries):
         raise BackupError("恢复 journal 没有有效条目")
+    if staging and raw_entries:
+        raise BackupError("恢复 journal 暂存阶段不能包含正式发布条目")
     mapping = _restore_mapping(paths)
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -478,7 +524,7 @@ def _validated_journal(paths: RuntimePaths, payload: Any) -> dict[str, Any]:
             raise BackupError("恢复 journal 的旧文件指纹冲突")
         new = _validate_fingerprint(
             raw.get("new"),
-            allow_none=payload["version"] == _RESTORE_JOURNAL_VERSION and name == "data/guangya_token.json",
+            allow_none=version >= 2 and name == "data/guangya_token.json",
         )
         entries.append({
             "name": name,
@@ -487,7 +533,7 @@ def _validated_journal(paths: RuntimePaths, payload: Any) -> dict[str, Any]:
             "new": new,
         })
     return {
-        "version": payload["version"],
+        "version": version,
         "transaction_id": transaction_id,
         "phase": phase,
         "entries": entries,
@@ -511,17 +557,14 @@ def _write_restore_journal(paths: RuntimePaths, journal: dict[str, Any]) -> None
     path = _restore_journal_path(paths)
     path.parent.mkdir(parents=True, exist_ok=True)
     _regular_file_fingerprint(path)
-    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    temporary = _restore_journal_temporary(paths)
     payload = json.dumps(validated, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    try:
-        _write_private_file(temporary, payload)
-        os.replace(temporary, path)
-        _fsync_directory(path.parent)
-    finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+    with _open_private(temporary) as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    _fsync_directory(path.parent)
 
 
 def _delete_restore_journal(paths: RuntimePaths) -> None:
@@ -542,17 +585,32 @@ def _unlink_matching(path: Path, expected: dict[str, Any] | None) -> None:
     _fsync_directory(path.parent)
 
 
-def _cleanup_database_sidecars(paths: RuntimePaths) -> None:
+def _unlink_unpublished(path: Path) -> None:
+    """仅回收事务拥有但尚无完整内容指纹的文件。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise BackupError(f"拒绝删除不安全的恢复文件：{path}")
+    path.unlink()
+    _fsync_directory(path.parent)
+
+
+def _cleanup_database_sidecars(database: Path) -> None:
     for suffix in ("-wal", "-shm", "-journal"):
-        sidecar = Path(str(paths.database_path) + suffix)
-        try:
-            info = os.lstat(sidecar)
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise BackupError(f"拒绝删除不安全的 SQLite 辅助文件：{sidecar}")
-        sidecar.unlink()
-        _fsync_directory(sidecar.parent)
+        _unlink_unpublished(database.with_name(database.name + suffix))
+
+
+def _recover_staging(paths: RuntimePaths, journal: dict[str, Any]) -> None:
+    for name, target in _restore_mapping(paths).items():
+        temporary, previous = _restore_artifacts(target, journal["transaction_id"])
+        if os.path.lexists(previous):
+            raise BackupError(f"恢复仍在暂存阶段，但已存在原文件副本：{previous}")
+        if name == "database/mediaflux.db":
+            _cleanup_database_sidecars(temporary)
+        _unlink_unpublished(temporary)
+    _delete_restore_journal(paths)
 
 
 def _recover_prepared(paths: RuntimePaths, journal: dict[str, Any]) -> None:
@@ -609,7 +667,7 @@ def _recover_committed(paths: RuntimePaths, journal: dict[str, Any]) -> None:
             raise BackupError(f"原本不存在的恢复目标出现旧副本：{backup}")
         restored_database = restored_database or entry["name"] == "database/mediaflux.db"
     if restored_database:
-        _cleanup_database_sidecars(paths)
+        _cleanup_database_sidecars(paths.database_path)
         formats = sys.modules.get("app.modules.recognition.formats")
         invalidate_cache = getattr(formats, "invalidate_cache", None)
         if callable(invalidate_cache):
@@ -617,15 +675,19 @@ def _recover_committed(paths: RuntimePaths, journal: dict[str, Any]) -> None:
     _delete_restore_journal(paths)
 
 
-def _recover_pending_restore_unlocked(paths: RuntimePaths) -> bool:
+def _recover_pending_restore_unlocked(paths: RuntimePaths) -> str | None:
     journal = _read_restore_journal(paths)
+    _unlink_unpublished(_restore_journal_temporary(paths))
     if journal is None:
-        return False
-    if journal["phase"] == "prepared":
+        return None
+    phase = journal["phase"]
+    if phase == "staging":
+        _recover_staging(paths, journal)
+    elif phase == "prepared":
         _recover_prepared(paths, journal)
     else:
         _recover_committed(paths, journal)
-    return True
+    return phase
 
 
 @contextmanager
@@ -761,161 +823,136 @@ def recover_pending_restore(
     if lifecycle_lock_held:
         with config_snapshot_guard(paths):
             with _backup_operation_guard(paths):
-                return _recover_pending_restore_unlocked(paths)
+                return _recover_pending_restore_unlocked(paths) is not None
     with _offline_restore_guard(paths):
-        return _recover_pending_restore_unlocked(paths)
+        return _recover_pending_restore_unlocked(paths) is not None
 
 
-def _transactional_restore_files(
+def _publish_restore_files(
     paths: RuntimePaths,
-    files: dict[str, tuple[Path, Path | None]],
+    journal: dict[str, Any],
+    payloads: dict[str, Path],
+    absent_entries: list[str],
 ) -> None:
-    transaction_id = uuid.uuid4().hex
+    mapping = _restore_mapping(paths)
+    transaction_id = journal["transaction_id"]
     entries: list[dict[str, Any]] = []
-    staged: list[Path] = []
-    journal_written = False
-    try:
-        for name, (target, payload) in files.items():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            old = _regular_file_fingerprint(target)
-            temporary, backup = _restore_artifacts(target, transaction_id)
-            if _regular_file_fingerprint(temporary) is not None or _regular_file_fingerprint(backup) is not None:
-                raise BackupError(f"恢复事务临时文件已存在：{target}")
-            new_fingerprint = None
-            if payload is not None:
-                staged.append(temporary)
-                new_fingerprint = _write_private_file(temporary, payload)
-            entries.append({
-                "name": name,
-                "had_target": old is not None,
-                "old": old,
-                "new": new_fingerprint,
-            })
-        journal = {
-            "version": _RESTORE_JOURNAL_VERSION,
-            "transaction_id": transaction_id,
-            "phase": "prepared",
-            "entries": entries,
-        }
-        _write_restore_journal(paths, journal)
-        journal_written = True
-        for entry in entries:
-            target, _payload = files[entry["name"]]
-            temporary, backup = _restore_artifacts(target, transaction_id)
-            current = _regular_file_fingerprint(target)
-            if entry["had_target"]:
-                if current != entry["old"]:
-                    raise BackupError(f"恢复目标在发布前被修改：{target}")
-                os.replace(target, backup)
-                _fsync_directory(target.parent)
-            elif current is not None:
-                raise BackupError(f"恢复目标在发布前被创建：{target}")
-            if entry["new"] is not None:
-                os.replace(temporary, target)
-                _fsync_directory(target.parent)
-        journal["phase"] = "committed"
-        _write_restore_journal(paths, journal)
-        _recover_committed(paths, journal)
-    except Exception as exc:
-        if journal_written:
-            try:
-                _recover_pending_restore_unlocked(paths)
-            except Exception as recovery_exc:
-                raise BackupError(
-                    f"恢复失败且自动回滚未完成：{type(recovery_exc).__name__}"
-                ) from exc
-        if isinstance(exc, BackupError):
-            raise
-        raise BackupError(f"恢复过程中发生错误：{exc}") from exc
-    finally:
-        if not journal_written:
-            for temporary in staged:
-                with suppress(OSError):
-                    temporary.unlink(missing_ok=True)
+    for name in (*payloads, *absent_entries):
+        target = mapping[name]
+        old = _regular_file_fingerprint(target)
+        temporary, previous = _restore_artifacts(target, transaction_id)
+        if os.path.lexists(previous):
+            raise BackupError(f"恢复事务原文件副本已存在：{target}")
+        staged = name in payloads
+        new = _regular_file_fingerprint(temporary, sync=staged)
+        if staged != (new is not None):
+            raise BackupError(f"恢复暂存文件与归档状态不匹配：{target}")
+        if staged:
+            _fsync_directory(temporary.parent)
+        entries.append({"name": name, "had_target": old is not None, "old": old, "new": new})
+
+    journal.update(version=_RESTORE_JOURNAL_VERSION, phase="prepared", entries=entries)
+    _write_restore_journal(paths, journal)
+    for entry in entries:
+        target = mapping[entry["name"]]
+        temporary, previous = _restore_artifacts(target, transaction_id)
+        current = _regular_file_fingerprint(target)
+        if current != entry["old"]:
+            raise BackupError(f"恢复目标在发布前被修改：{target}")
+        if entry["had_target"]:
+            os.replace(target, previous)
+            _fsync_directory(target.parent)
+        if entry["new"] is not None:
+            os.replace(temporary, target)
+            _fsync_directory(target.parent)
+    journal["phase"] = "committed"
+    _write_restore_journal(paths, journal)
+    _recover_committed(paths, journal)
+
+
+def _prepare_restored_database(
+    paths: RuntimePaths,
+    manifest: BackupManifest,
+    database_payload: Path | None,
+    fence: RuntimeFence | None,
+    env_values: dict[str, str] | None,
+) -> None:
+    from app import config
+    from app.agent.feature_gate import RUNTIME_FENCE_VERSION, _write_fence
+    from app.database import SCHEMA_VERSION
+
+    if database_payload is None:
+        raise BackupError("完整恢复要求备份包含数据库")
+    # schema 由已经完成哈希和完整性校验的暂存数据库核准。
+    backup_schema_version = int(manifest.payload["database_schema_version"])
+    if backup_schema_version > SCHEMA_VERSION:
+        raise BackupError(
+            f"备份数据库版本 {backup_schema_version} 高于当前程序支持的 {SCHEMA_VERSION}，已拒绝降级恢复"
+        )
+
+    with closing(sqlite3.connect(database_payload)) as restored, restored:
+        # 恢复只发布一个数据库文件，授权也在这份已核验的数据库中重新绑定。
+        if restored.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+            raise BackupError("恢复数据库无法退出 WAL 模式")
+        if fence is not None:
+            if env_values is None:
+                try:
+                    env_payload, env_values = config.read_env_snapshot_no_recovery(paths.env_file)
+                except (OSError, ValueError, config.AtomicPublishError) as exc:
+                    raise BackupError("无法安全读取恢复后的 user.env，已拒绝恢复") from exc
+                if env_payload is None:
+                    raise BackupError("备份未包含 user.env，且现有配置不存在，无法绑定恢复授权")
+            rebound = replace(
+                fence,
+                incarnation=uuid.uuid4().hex,
+                epoch=1,
+                config_digest=config._runtime_digest(env_values, legacy=fence.v != RUNTIME_FENCE_VERSION),
+            )
+            _write_fence(restored, rebound)
+    _cleanup_database_sidecars(database_payload)
 
 
 def restore_backup(paths: RuntimePaths, archive_path: Path) -> BackupManifest:
     """完整验证后事务替换数据库、配置与 token。调用方必须先停止服务。"""
     with _offline_restore_guard(paths):
         _recover_pending_restore_unlocked(paths)
-        with _verified_backup(archive_path) as (manifest, verified_payloads):
-            database_payload = verified_payloads.get("database/mediaflux.db")
-            if database_payload is None:
-                raise BackupError("完整恢复要求备份包含数据库")
-            # 不能只信任 manifest；必须以已经完成哈希与完整性校验的数据库
-            # payload 为准，避免降级版本恢复成功后把服务留在无法启动的状态。
-            from app.database import SCHEMA_VERSION
-
-            backup_schema_version = _database_schema_version(database_payload)
-            if backup_schema_version > SCHEMA_VERSION:
-                raise BackupError(
-                    "备份数据库版本 "
-                    f"{backup_schema_version} 高于当前程序支持的 {SCHEMA_VERSION}，"
-                    "已拒绝降级恢复"
-                )
-            # Rebind authorization only in this fully verified offline payload.
-            # The existing journal then publishes DB and (when present) env as
-            # one recoverable transaction; ordinary startup never promotes a
-            # changing fence. Legacy databases without a fence stay unchanged.
-            from app import config
-            from app.agent.feature_gate import (
-                RUNTIME_FENCE_KEY,
-                RUNTIME_FENCE_VERSION,
-                _write_fence,
-                read_runtime_fence,
-            )
-            from app.env_file import read_env_bytes
-
-            with closing(sqlite3.connect(database_payload)) as restored, restored:
-                # The journal publishes one database file, not its WAL sidecar.
-                restored.execute("PRAGMA journal_mode=DELETE")
-                has_settings = restored.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings_kv'"
-                ).fetchone()
-                if has_settings and restored.execute(
-                    "SELECT 1 FROM settings_kv WHERE key=?", (RUNTIME_FENCE_KEY,)
-                ).fetchone():
-                    try:
-                        fence = read_runtime_fence(restored)
-                    except RuntimeError as exc:
-                        raise BackupError("备份运行授权记录损坏，已拒绝恢复") from exc
-                    if fence.phase != "stable":
-                        raise BackupError("备份运行授权处于未完成变更状态，已拒绝恢复")
-
-                    archived_env = verified_payloads.get("config/user.env")
-                    try:
-                        if archived_env is not None:
-                            env_values = read_env_bytes(archived_env.read_bytes())
-                        else:
-                            _env_payload, env_values = config.read_env_snapshot_no_recovery(
-                                paths.env_file
-                            )
-                            if _env_payload is None:
-                                raise BackupError(
-                                    "备份未包含 user.env，且现有配置不存在，无法绑定恢复授权"
-                                )
-                    except BackupError:
-                        raise
-                    except (OSError, UnicodeError, ValueError, config.AtomicPublishError) as exc:
-                        raise BackupError("无法安全读取恢复后的 user.env，已拒绝恢复") from exc
-
-                    # 恢复后按归档格式核验授权，供回退目标版本直接启动。
-                    rebound = replace(
-                        fence,
-                        incarnation=uuid.uuid4().hex,
-                        epoch=1,
-                        config_digest=config._runtime_digest(env_values, legacy=fence.v != RUNTIME_FENCE_VERSION),
-                    )
-                    _write_fence(restored, rebound)
-            mapping = _restore_mapping(paths)
-            files: dict[str, tuple[Path, Path | None]] = {
-                str(entry["name"]): (
-                    mapping[str(entry["name"])],
-                    verified_payloads[str(entry["name"])],
-                )
-                for entry in manifest.entries
-            }
-            for name in manifest.payload.get("absent_entries", []):
-                files[name] = (mapping[name], None)
-            _transactional_restore_files(paths, files)
+        transaction_id = uuid.uuid4().hex
+        journal: dict[str, Any] = {
+            "version": _RESTORE_STAGING_VERSION,
+            "transaction_id": transaction_id,
+            "phase": "staging",
+            "entries": [],
+        }
+        staging_paths = {
+            name: _restore_artifacts(target, transaction_id)[0]
+            for name, target in _restore_mapping(paths).items()
+        }
+        manifest: BackupManifest | None = None
+        try:
+            # 暂存归档数据前同步事务标识。核验直接写在目标文件系统，冷启动和
+            # 重试都能定位未完成的文件，也不再在系统临时目录重复解包。
+            _write_restore_journal(paths, journal)
+            manifest, payloads, fence, env_values = _verify_and_stage(archive_path, staging_paths)
+            _prepare_restored_database(paths, manifest, payloads.get("database/mediaflux.db"), fence, env_values)
+            _publish_restore_files(paths, journal, payloads, manifest.payload.get("absent_entries", []))
             return manifest
+        except Exception as exc:
+            try:
+                phase = _recover_pending_restore_unlocked(paths)
+                if phase is None and journal["phase"] == "committed":
+                    # 日志已在收尾中删除，补齐目录同步后才确认提交完成。
+                    _recover_committed(paths, journal)
+                    _fsync_directory(paths.data_dir)
+                    phase = "committed"
+            except Exception as recovery_exc:
+                raise BackupError(f"恢复事务未能自动收尾：{type(recovery_exc).__name__}") from exc
+            if phase == "committed" and manifest is not None:
+                return manifest
+            if isinstance(exc, BackupError):
+                raise
+            raise BackupError(f"恢复过程中发生错误：{exc}") from exc
+        except BaseException:
+            if journal["phase"] == "staging":
+                with suppress(Exception):
+                    _recover_pending_restore_unlocked(paths)
+            raise

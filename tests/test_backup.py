@@ -27,6 +27,17 @@ from app.modules.process_lock import CrossProcessLock
 from app.runtime_paths import RuntimePaths
 
 
+HISTORY_TABLE = (
+    "CREATE TABLE organize_log(id INTEGER PRIMARY KEY, source TEXT, original_path TEXT, "
+    "new_path TEXT, status TEXT, created_at TEXT)"
+)
+
+
+def create_history_db(path: Path) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(HISTORY_TABLE)
+
+
 def make_paths(root: Path) -> RuntimePaths:
     return RuntimePaths(
         program_dir=root / "program",
@@ -226,11 +237,30 @@ class BackupTests(unittest.TestCase):
             root = Path(directory)
             self._run_lifecycle_restore_case(root, stop_succeeds=True)
 
+    def test_inconsistent_snapshot_preserves_last_verified_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            paths = make_paths(Path(directory))
+            paths.ensure_writable_dirs()
+            create_history_db(paths.database_path)
+            archive = create_backup(paths)
+            previous = archive.read_bytes()
+            with closing(sqlite3.connect(paths.database_path)) as connection:
+                connection.execute("PRAGMA foreign_keys=OFF")
+                connection.execute("CREATE TABLE child(parent REFERENCES organize_log(id))")
+                connection.execute("INSERT INTO child VALUES (42)")
+                connection.commit()
+            for output in (archive, None):
+                with self.subTest(output=output), self.assertRaisesRegex(BackupError, "完整性校验失败"):
+                    create_backup(paths, output=output)
+            self.assertEqual(list(paths.backup_dir.glob("*.zip")), [archive])
+            self.assertEqual(archive.read_bytes(), previous)
+            self.assertEqual(verify_backup(archive).entries[0]["name"], "database/mediaflux.db")
+
     def test_create_backup_rejects_authoritative_runtime_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             paths = make_paths(Path(directory))
             paths.ensure_writable_dirs()
-            sqlite3.connect(paths.database_path).close()
+            create_history_db(paths.database_path)
             paths.env_file.write_text("WEB_PORT=1258\n", encoding="utf-8")
             paths.token_file.write_text('{"token":"keep"}', encoding="utf-8")
 
@@ -413,7 +443,7 @@ class BackupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             paths = make_paths(Path(directory))
             paths.ensure_writable_dirs()
-            sqlite3.connect(paths.database_path).close()
+            create_history_db(paths.database_path)
             archive = create_backup(paths)
 
             with runtime_lifecycle_guard(paths):
@@ -424,7 +454,7 @@ class BackupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             paths = make_paths(Path(directory))
             paths.ensure_writable_dirs()
-            sqlite3.connect(paths.database_path).close()
+            create_history_db(paths.database_path)
             held = CrossProcessLock("backup-restore", directory=paths.data_dir)
             self.assertTrue(held.acquire(blocking=False))
             finished = threading.Event()
@@ -497,6 +527,7 @@ class BackupTests(unittest.TestCase):
             paths = make_paths(Path(directory))
             paths.ensure_writable_dirs()
             connection = sqlite3.connect(paths.database_path)
+            connection.execute(HISTORY_TABLE)
             connection.execute("CREATE TABLE sample(value TEXT)")
             connection.execute("INSERT INTO sample VALUES ('old')")
             connection.commit()
@@ -605,6 +636,7 @@ class BackupTests(unittest.TestCase):
             connection = sqlite3.connect(paths.database_path)
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(f"PRAGMA user_version={database.SCHEMA_VERSION}")
+            connection.execute(HISTORY_TABLE)
             connection.execute("CREATE TABLE sample(value TEXT)")
             connection.execute("INSERT INTO sample VALUES ('before')")
             connection.commit()
@@ -643,6 +675,7 @@ class BackupTests(unittest.TestCase):
             source_db.execute(
                 f"PRAGMA user_version={database.SCHEMA_VERSION + 1}"
             )
+            source_db.execute(HISTORY_TABLE)
             source_db.execute("CREATE TABLE future_data(value TEXT)")
             source_db.execute("INSERT INTO future_data VALUES ('future')")
             source_db.commit()
@@ -722,7 +755,7 @@ class BackupTests(unittest.TestCase):
             root = Path(directory)
             paths = make_paths(root)
             paths.ensure_writable_dirs()
-            sqlite3.connect(paths.database_path).close()
+            create_history_db(paths.database_path)
             archive = create_backup(paths)
             with zipfile.ZipFile(archive, "a") as handle:
                 handle.writestr("unexpected.txt", b"bad")
@@ -734,7 +767,7 @@ class BackupTests(unittest.TestCase):
             root = Path(directory)
             source_paths = make_paths(root / "source")
             source_paths.ensure_writable_dirs()
-            sqlite3.connect(source_paths.database_path).close()
+            create_history_db(source_paths.database_path)
             source_paths.env_file.write_text("WEB_PORT=12370\n", encoding="utf-8")
             archive = create_backup(source_paths)
 
@@ -757,13 +790,13 @@ class BackupTests(unittest.TestCase):
             root = Path(directory)
             trusted = make_paths(root / "trusted")
             trusted.ensure_writable_dirs()
-            sqlite3.connect(trusted.database_path).close()
+            create_history_db(trusted.database_path)
             trusted.env_file.write_text("WEB_PORT=12370\n", encoding="utf-8")
             trusted_archive = create_backup(trusted)
 
             replacement = make_paths(root / "replacement")
             replacement.ensure_writable_dirs()
-            sqlite3.connect(replacement.database_path).close()
+            create_history_db(replacement.database_path)
             replacement.env_file.write_text("WEB_PORT=9999\n", encoding="utf-8")
             replacement_archive = create_backup(replacement)
 
@@ -797,6 +830,7 @@ class BackupTests(unittest.TestCase):
                 for paths, value, port in ((source, "new", 12370), (target, "old", 1)):
                     paths.ensure_writable_dirs()
                     with closing(sqlite3.connect(paths.database_path)) as conn, conn:
+                        conn.execute(HISTORY_TABLE)
                         conn.execute("CREATE TABLE sample(value TEXT)")
                         conn.executemany("INSERT INTO sample VALUES (?)", [(value + "x" * 8000,)] * 200)
                     paths.env_file.write_text(f"WEB_PORT={port}\n", encoding="utf-8")
@@ -866,7 +900,7 @@ os._exit(0)
         with tempfile.TemporaryDirectory() as directory:
             paths = make_paths(Path(directory))
             paths.ensure_writable_dirs()
-            sqlite3.connect(paths.database_path).close()
+            create_history_db(paths.database_path)
 
             from app.modules import backup as backup_module
 

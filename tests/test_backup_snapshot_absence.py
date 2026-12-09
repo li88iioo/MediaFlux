@@ -1,4 +1,5 @@
 """完整快照缺席状态必须参与同一个可恢复事务；历史/部分备份不得推断删除。"""
+import hashlib
 import json
 import sqlite3
 import zipfile
@@ -8,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from app.modules import backup
-from tests.test_backup import make_paths
+from tests.test_backup import HISTORY_TABLE, make_paths
 
 TOKEN = "data/guangya_token.json"
 
@@ -17,19 +18,20 @@ def seed(root, value, *, token=None, env=True):
     paths = make_paths(root)
     paths.ensure_writable_dirs()
     with sqlite3.connect(paths.database_path) as conn:
+        conn.execute(HISTORY_TABLE)
         conn.execute("CREATE TABLE sample(value TEXT)")
         conn.execute("INSERT INTO sample VALUES (?)", (value,))
     if env:
         paths.env_file.write_text(f"SNAPSHOT='{value}'\n")
     if token is not None:
-        paths.token_file.write_text(token)
+        paths.token_file.write_text(json.dumps({"access_token": token}))
     return paths
 
 
 def state(paths):
     with sqlite3.connect(paths.database_path) as conn:
         value = conn.execute("SELECT value FROM sample").fetchone()[0]
-    return value, paths.env_file.read_text(), paths.token_file.read_text() if paths.token_file.exists() else None
+    return value, paths.env_file.read_text(), json.loads(paths.token_file.read_text())["access_token"] if paths.token_file.exists() else None
 
 
 def rewrite_manifest(archive, update):
@@ -41,6 +43,94 @@ def rewrite_manifest(archive, update):
     with zipfile.ZipFile(archive, "w") as target:
         for name, payload in payloads.items():
             target.writestr(name, payload)
+
+
+@pytest.mark.parametrize("invalid_layout", ["empty", "foreign", "incomplete", "view"])
+def test_unrecognized_database_cannot_replace_good_backup_or_live_installation(tmp_path, invalid_layout):
+    source = seed(tmp_path / "source", "archived")
+    target = seed(tmp_path / "target", "live", token="keep")
+    archive = backup.create_backup(source)
+    valid_archive = archive.read_bytes()
+
+    source.database_path.unlink()
+    with sqlite3.connect(source.database_path) as conn:
+        if invalid_layout == "foreign":
+            conn.execute("CREATE TABLE movies(id INTEGER PRIMARY KEY)")
+        elif invalid_layout == "incomplete":
+            conn.execute("CREATE TABLE organize_log(id INTEGER PRIMARY KEY)")
+        elif invalid_layout == "view":
+            conn.execute(
+                "CREATE VIEW organize_log AS SELECT 1 id, '' source, '' original_path, "
+                "'' new_path, '' status, '' created_at"
+            )
+    with pytest.raises(backup.BackupError, match="整理日志结构"):
+        backup.create_backup(source, output=archive)
+    assert archive.read_bytes() == valid_archive
+
+    # 旧程序可以生成哈希与版本均正确、数据库却缺失业务表的完整备份。
+    with zipfile.ZipFile(archive) as reader:
+        payloads = {name: reader.read(name) for name in reader.namelist()}
+    payload = source.database_path.read_bytes()
+    manifest = json.loads(payloads["manifest.json"])
+    entry = next(item for item in manifest["entries"] if item["name"] == "database/mediaflux.db")
+    entry.update(size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+    payloads[entry["name"]] = payload
+    payloads["manifest.json"] = json.dumps(manifest).encode()
+    with zipfile.ZipFile(archive, "w") as writer:
+        for name, data in payloads.items():
+            writer.writestr(name, data)
+
+    live_files = (target.database_path, target.env_file, target.token_file)
+    original = [path.read_bytes() for path in live_files]
+    with pytest.raises(backup.BackupError, match="整理日志结构"):
+        backup.verify_backup(archive)
+    with pytest.raises(backup.BackupError, match="整理日志结构"):
+        backup.restore_backup(target, archive)
+    assert [path.read_bytes() for path in live_files] == original
+    assert not backup.recover_pending_restore(target)
+
+
+@pytest.mark.parametrize("invalid_env", [b"X=\xff", b"not an assignment"])
+def test_unreadable_config_preserves_verified_rotating_backup(tmp_path, invalid_env):
+    source = seed(tmp_path / "source", "archived")
+    target = seed(tmp_path / "target", "live")
+    archive = backup.create_backup(source, output=tmp_path / "nightly.zip")
+    previous = archive.read_bytes()
+    source.env_file.write_bytes(invalid_env)
+    with pytest.raises(backup.BackupError, match="user.env"):
+        backup.create_backup(source, output=archive)
+    assert archive.read_bytes() == previous
+    assert backup.verify_backup(archive).payload["scope"] == "full"
+    backup.restore_backup(target, archive)
+    assert state(target) == ("archived", "SNAPSHOT='archived'\n", None)
+
+
+def test_corrupt_token_is_rejected_before_rotation_and_restore(tmp_path):
+    source = seed(tmp_path / "source", "archived", token="good")
+    target = seed(tmp_path / "target", "live", token="current")
+    archive = backup.create_backup(source, output=tmp_path / "nightly.zip")
+    previous = archive.read_bytes()
+    truncated = b'{"access_token":'
+    source.token_file.write_bytes(truncated)
+    with pytest.raises(backup.BackupError, match="guangya_token.json"):
+        backup.create_backup(source, output=archive)
+    assert archive.read_bytes() == previous
+
+    # 旧版本可能已经发布了带正确条目哈希的损坏凭据。
+    with zipfile.ZipFile(archive) as reader:
+        parts = {name: reader.read(name) for name in reader.namelist()}
+    manifest = json.loads(parts["manifest.json"])
+    entry = next(item for item in manifest["entries"] if item["name"] == TOKEN)
+    entry.update(size=len(truncated), sha256=hashlib.sha256(truncated).hexdigest())
+    parts.update({TOKEN: truncated, "manifest.json": json.dumps(manifest).encode()})
+    with zipfile.ZipFile(archive, "w") as writer:
+        for name, payload in parts.items():
+            writer.writestr(name, payload)
+    with pytest.raises(backup.BackupError, match="guangya_token.json"):
+        backup.verify_backup(archive)
+    with pytest.raises(backup.BackupError, match="guangya_token.json"):
+        backup.restore_backup(target, archive)
+    assert state(target) == ("live", "SNAPSHOT='live'\n", "current")
 
 
 @pytest.mark.parametrize("old_token", [None, "later-token"])
@@ -184,7 +274,7 @@ def test_committed_recovery_keeps_absence_and_cleans_saved_token(tmp_path):
     assert token_entry["new"] is None and token_entry["had_target"] is True
     assert journal is not None
     _temporary, saved_token = backup._restore_artifacts(target.token_file, journal["transaction_id"])
-    assert saved_token.read_text() == "original-token"
+    assert json.loads(saved_token.read_text()) == {"access_token": "original-token"}
     assert backup.recover_pending_restore(target)
     assert state(target) == ("new", "SNAPSHOT='new'\n", None)
     assert not saved_token.exists() and not backup.recover_pending_restore(target)
@@ -223,7 +313,72 @@ def test_interrupted_rollback_of_absence_is_idempotent(tmp_path):
     assert state(target) == ("old", "SNAPSHOT='old'\n", "original-token")
 
 
-def test_pending_v1_journal_still_recovers_without_new_absence_semantics(tmp_path):
+@pytest.mark.parametrize("boundary", ["first-journal-rename", "archive-stream", "before-prepare"])
+def test_abrupt_restore_staging_is_reclaimed_on_offline_retry(tmp_path, boundary):
+    import os
+    import subprocess
+    import sys
+
+    from tests.test_backup import _LIFECYCLE_EXEC_BOOTSTRAP
+
+    target_root = tmp_path / "target"
+    target = seed(target_root, "old", token="original-token")
+    archive = backup.create_backup(seed(tmp_path / "source", "new", token="archived-token"))
+    temp = tmp_path / "temporary"
+    temp.mkdir()
+    neighbor = target.database_path.parent / "retained-by-operator.tmp"
+    neighbor.write_bytes(b"keep")
+    crash = _LIFECYCLE_EXEC_BOOTSTRAP + r'''
+from app.cli import main
+from app.modules import backup
+from app.runtime_paths import get_runtime_paths
+paths = get_runtime_paths()
+boundary = sys.argv[3]
+publish = backup._write_restore_journal
+replace = backup.os.replace
+stream = backup._copy_stream
+def stop_before_prepare(paths, journal):
+    if boundary == "before-prepare" and journal["phase"] == "prepared":
+        os._exit(37)
+    return publish(paths, journal)
+def stop_at_rename(source, target, *args, **kwargs):
+    if boundary == "first-journal-rename" and Path(target) == backup._restore_journal_path(paths):
+        os._exit(37)
+    return replace(source, target, *args, **kwargs)
+def stop_during_stream(source, target):
+    if boundary == "archive-stream" and ".mediaflux.db.restore." in str(target.name):
+        target.write(source.read(128))
+        target.flush()
+        os._exit(37)
+    return stream(source, target)
+backup._write_restore_journal = stop_before_prepare
+backup.os.replace = stop_at_rename
+backup._copy_stream = stop_during_stream
+raise SystemExit(main(["backup", "restore", sys.argv[2]]))
+'''
+    retry = _LIFECYCLE_EXEC_BOOTSTRAP + r'''
+from app.cli import main
+raise SystemExit(main(["backup", "restore", sys.argv[2]]))
+'''
+    for script, expected in ((crash, 37), (retry, 0)):
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script, str(target_root), str(archive), boundary],
+            cwd=Path(__file__).resolve().parents[1], env={**os.environ, "TMPDIR": str(temp)},
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert proc.returncode == expected, proc.stdout + proc.stderr
+        if expected == 37:
+            assert state(target) == ("old", "SNAPSHOT='old'\n", "original-token")
+
+    assert state(target) == ("new", "SNAPSHOT='new'\n", "archived-token")
+    assert neighbor.read_bytes() == b"keep"
+    assert list(target_root.rglob("*.restore.*")) == []
+    assert list(target.data_dir.glob("*.journal.json*")) == []
+    assert list(temp.iterdir()) == []
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_pending_legacy_journal_still_recovers(tmp_path, version):
     source = seed(tmp_path / "source", "new", token="archived-token")
     target = seed(tmp_path / "target", "old", token="original-token")
     archive = backup.create_backup(source)
@@ -234,7 +389,7 @@ def test_pending_v1_journal_still_recovers_without_new_absence_semantics(tmp_pat
         backup.restore_backup(target, archive)
     journal_path = backup._restore_journal_path(target)
     journal = json.loads(journal_path.read_text())
-    journal["version"] = 1
+    journal["version"] = version
     journal_path.write_text(json.dumps(journal))
     assert backup.recover_pending_restore(target)
     assert state(target) == ("new", "SNAPSHOT='new'\n", "archived-token")
@@ -305,3 +460,74 @@ def test_v1_journal_cannot_claim_token_deletion(tmp_path):
     with pytest.raises(backup.BackupError, match="文件指纹无效"):
         backup.recover_pending_restore(target)
     assert path.exists()
+
+
+@pytest.mark.parametrize("keep_db", [True, False])
+def test_rotating_partial_backup_preserves_unique_payloads(tmp_path, keep_db):
+    source = seed(tmp_path / "source", "sample", env=not keep_db, token="saved")
+    held = tmp_path / "held.db"
+    if not keep_db:
+        source.database_path.rename(held)
+    archive = backup.create_backup(source, output=tmp_path / "daily.zip")
+    previous = archive.read_bytes()
+    if not keep_db:
+        held.rename(source.database_path)
+        source.env_file.unlink()
+    source.token_file.unlink()
+    with pytest.raises(backup.BackupError, match="已保留原包"):
+        backup.create_backup(source, output=archive)
+    assert archive.read_bytes() == previous
+    assert backup.verify_backup(archive).payload["scope"] == "partial"
+
+
+def test_partial_rotation_preserves_last_restorable_backup(tmp_path):
+    from app.cli import main
+
+    source = seed(tmp_path / "source", "before", token="token")
+    archive = backup.create_backup(source, output=tmp_path / "daily.zip")
+    previous = archive.read_bytes()
+    source.database_path.unlink()
+    with patch("app.runtime_paths.get_runtime_paths", return_value=source):
+        assert main(["backup", "create", "--output", str(archive)]) == 2
+        assert archive.read_bytes() == previous
+        partial = tmp_path / "settings.zip"
+        assert main(["backup", "create", "--output", str(partial)]) == 0
+        assert main(["backup", "restore", str(partial)]) == 2
+        assert main(["backup", "restore", str(archive)]) == 0
+    assert state(source) == ("before", "SNAPSHOT='before'\n", "token")
+
+
+@pytest.mark.parametrize("at_commit", [False, True])
+def test_restore_exit_code_follows_persisted_commit(tmp_path, at_commit):
+    from app.cli import main
+
+    target = seed(tmp_path / "target", "old", token="old-token")
+    archive = backup.create_backup(seed(tmp_path / "source", "new", token="new-token"))
+    write = backup._write_restore_journal
+    unlink = backup._unlink_matching
+    triggered = False
+
+    def write_journal(paths, journal):
+        nonlocal triggered
+        if not at_commit and journal["phase"] == "committed":
+            triggered = True
+            raise OSError("commit not published")
+        write(paths, journal)
+
+    def cleanup(path, expected):
+        nonlocal triggered
+        if at_commit and not triggered and path.exists():
+            triggered = True
+            raise OSError("temporary cleanup failure")
+        unlink(path, expected)
+
+    with (
+        patch("app.runtime_paths.get_runtime_paths", return_value=target),
+        patch.object(backup, "_write_restore_journal", side_effect=write_journal),
+        patch.object(backup, "_unlink_matching", side_effect=cleanup),
+    ):
+        assert main(["backup", "restore", str(archive)]) == (0 if at_commit else 2)
+    marker = "new" if at_commit else "old"
+    assert triggered
+    assert state(target) == (marker, f"SNAPSHOT='{marker}'\n", f"{marker}-token")
+    assert not backup.recover_pending_restore(target)

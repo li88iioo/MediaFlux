@@ -458,7 +458,7 @@ sys.addaudithook(audit)
                 trash_dir=root / "trash",
             )
             paths.config_dir.mkdir(parents=True)
-            paths.env_file.write_text("WEB_HOST=127.0.0.9\nWEB_PORT=24567\n", encoding="utf-8")
+            paths.env_file.write_text("MEDIAFLUX_INITIALIZED=1\nENV_WEB_PASSPORT=admin\nENV_WEB_PASSWORD=fixture1\nWEB_HOST=127.0.0.9\nWEB_PORT=24567\n", encoding="utf-8")
             for container, expected_port in (("0", 24567), ("1", 1258)):
                 output = io.StringIO()
                 with (
@@ -473,8 +473,11 @@ sys.addaudithook(audit)
                     self.assertEqual(output.getvalue().strip(), "MediaFlux is healthy")
 
     def test_readiness_distinguishes_background_startup_from_health(self) -> None:
-        for status, result in (("starting", 1), ("ok", 1), ("ready", 0)):
-            body = json.dumps({"status": status}).encode()
+        for status, identity, result in (
+            ("starting", {}, 1), ("ok", {}, 1), ("ready", {}, 0),
+            ("ready", {"service": "MediaFlux"}, 0), ("ready", {"service": "OtherService"}, 1),
+        ):
+            body = json.dumps({"status": status, **identity}).encode()
             with (
                 self.subTest(status=status),
                 patch("urllib.request.OpenerDirector.open", return_value=_Response(body)) as request,
@@ -543,7 +546,7 @@ sys.addaudithook(audit)
             )
             report = DiagnosticReport((DiagnosticCheck("ffprobe", "warning", "未找到 ffprobe"),))
             paths.config_dir.mkdir()
-            paths.env_file.write_text("WEB_HOST=127.0.0.9\nWEB_PORT=24678\n")
+            paths.env_file.write_text("MEDIAFLUX_INITIALIZED=1\nENV_WEB_PASSPORT=admin\nENV_WEB_PASSWORD=fixture1\nWEB_HOST=127.0.0.9\nWEB_PORT=24678\n")
             output = io.StringIO()
             with (
                 patch.dict(os.environ, {}, clear=True),
@@ -573,7 +576,7 @@ sys.addaudithook(audit)
                 trash_dir=root / "trash",
             )
             paths.config_dir.mkdir()
-            paths.env_file.write_text("WEB_HOST=127.0.0.9\nWEB_PORT=24678\n")
+            paths.env_file.write_text("MEDIAFLUX_INITIALIZED=1\nENV_WEB_PASSPORT=admin\nENV_WEB_PASSWORD=fixture1\nWEB_HOST=127.0.0.9\nWEB_PORT=24678\n")
             report = DiagnosticReport((DiagnosticCheck("ffprobe", "warning", "未找到 ffprobe"),))
             output = io.StringIO()
             with (
@@ -604,7 +607,7 @@ sys.addaudithook(audit)
                 trash_dir=root / "trash",
             )
             paths.config_dir.mkdir()
-            paths.env_file.write_text("WEB_HOST=127.0.0.9\nWEB_PORT=24678\n")
+            paths.env_file.write_text("MEDIAFLUX_INITIALIZED=1\nENV_WEB_PASSPORT=admin\nENV_WEB_PASSWORD=fixture1\nWEB_HOST=127.0.0.9\nWEB_PORT=24678\n")
             report = DiagnosticReport((DiagnosticCheck("ffprobe", "warning", "未找到 ffprobe"),))
             for container, args, expected_port in (
                 ("0", [], 24567),
@@ -714,8 +717,26 @@ sys.addaudithook(audit)
         self.assertEqual(exit_code, 0)
         self.assertFalse(paths.config_dir.exists())
         diagnostics.assert_called_once_with(
-            paths, source_paths=(), target_paths=(), host="0.0.0.0", port=1258
+            paths, source_paths=(), target_paths=(), host="127.0.0.1", port=1258
         )
+
+    def test_first_run_doctor_rejects_disallowed_configured_remote_host(self) -> None:
+        from app.modules.runtime_diagnostics import DiagnosticReport
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ, {"MEDIAFLUX_CONFIG_DIR": root, "WEB_HOST": "0.0.0.0",
+                         "MEDIAFLUX_ALLOW_REMOTE_SETUP": "0"}, clear=True,
+        ), patch("app.modules.runtime_diagnostics.run_diagnostics", return_value=DiagnosticReport(())):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["doctor", "--strict-startup", "--host", "0.0.0.0", "--port", "19136"]), 1)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(main(["doctor", "--strict-startup", "--json"]), 1)
+            [error] = json.loads(output.getvalue())
+            self.assertEqual((error["key"], error["status"]), ("runtime_config", "error"))
+            self.assertIn("首次初始化", error["message"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["doctor", "--strict-startup", "--host", "127.0.0.1"]), 0)
 
     def test_doctor_explicit_empty_host_overrides_environment_host(self) -> None:
         from app.modules.runtime_diagnostics import DiagnosticCheck, DiagnosticReport
@@ -762,6 +783,7 @@ sys.addaudithook(audit)
             )
             paths.config_dir.mkdir()
             paths.env_file.write_text(
+                "MEDIAFLUX_INITIALIZED=1\nENV_WEB_PASSPORT=admin\nENV_WEB_PASSWORD=fixture1\n"
                 "WEB_HOST='127.0.0.8' # mediaflux-literal\n"
                 "WEB_HOST=127.0.0.9\n"
                 "WEB_PORT='24678' # mediaflux-literal\n",

@@ -23,6 +23,22 @@ from tests.support import seed_rss_entry_state
 
 
 class DatabaseSchemaBaselineTests(IsolatedDatabaseTestCase):
+    def test_current_schema_number_cannot_initialize_an_unrelated_database(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "inventory.db"
+            with sqlite3.connect(path) as conn:
+                conn.execute("CREATE TABLE inventory(name TEXT)")
+                conn.execute("INSERT INTO inventory VALUES ('keep')")
+                conn.execute(f"PRAGMA user_version={db.SCHEMA_VERSION}")
+            path.chmod(0o640)
+            before = path.read_bytes()
+            with mock.patch.object(db, "resolve_db_path", return_value=path):
+                with self.assertRaisesRegex(RuntimeError, "MediaFlux 整理日志结构"):
+                    db.init_db()
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_v46_downloads_keep_receipts_and_default_to_rule_selection(self):
         request_id, _ = download_requests_repo.create_download_request("historical-offline", "magnet")
         download_requests_repo.update_download_request(

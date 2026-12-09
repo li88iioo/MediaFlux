@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import stat
 import tempfile
 import zipfile
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,6 +34,7 @@ class SupportBundleError(RuntimeError):
 _MAX_CONFIG_BYTES = 1024 * 1024
 _MAX_LOG_BYTES = 1024 * 1024
 _MAX_LOG_LINE_CHARS = 64 * 1024
+_LOG_RECORD_TIME = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) \| ")
 _WINDOWS_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
@@ -176,10 +180,19 @@ def _open_directory_fd(path: Path) -> int:
         raise
 
 
-def _tail_redacted_log(path: Path, limit: int) -> str:
-    count = max(1, min(limit, 1000))
+@dataclass(frozen=True)
+class _LogCapture:
+    status: str
+    text: str = ""
+    lines: int = 0
+    first_record_time: str | None = None
+    last_record_time: str | None = None
+    truncated: bool = False
+
+
+def _tail_redacted_log(path: Path, limit: int) -> _LogCapture:
     if os.name != "posix":
-        return "[当前平台为避免目录链接竞态，未收录应用日志]\n"
+        return _LogCapture("omitted", "[当前平台为避免目录链接竞态，未收录应用日志]\n")
 
     directory_fd = -1
     file_fd = -1
@@ -190,7 +203,7 @@ def _tail_redacted_log(path: Path, limit: int) -> str:
             path.name, dir_fd=directory_fd, follow_symlinks=False
         )
         if _is_link_like(path_metadata) or not stat.S_ISREG(path_metadata.st_mode):
-            return "[应用日志不是普通文件，已跳过]\n"
+            return _LogCapture("omitted", "[应用日志不是普通文件，已跳过]\n")
 
         flags = (
             os.O_RDONLY
@@ -204,7 +217,7 @@ def _tail_redacted_log(path: Path, limit: int) -> str:
             not stat.S_ISREG(opened_metadata.st_mode)
             or not _same_identity(path_metadata, opened_metadata)
         ):
-            return "[应用日志读取期间发生变化，已跳过]\n"
+            return _LogCapture("omitted", "[应用日志读取期间发生变化，已跳过]\n")
 
         # 多读窗口前一个字节，区分已完整落在窗口内的首行和被截断的行。
         truncated = opened_metadata.st_size > _MAX_LOG_BYTES
@@ -217,9 +230,9 @@ def _tail_redacted_log(path: Path, limit: int) -> str:
             chunks.append(chunk)
             remaining -= len(chunk)
     except FileNotFoundError:
-        return ""
+        return _LogCapture("missing")
     except (OSError, SupportBundleError) as exc:
-        return f"[无法安全读取应用日志：{type(exc).__name__}]\n"
+        return _LogCapture("omitted", f"[无法安全读取应用日志：{type(exc).__name__}]\n")
     finally:
         for descriptor in (file_fd, directory_fd):
             if descriptor >= 0:
@@ -232,27 +245,40 @@ def _tail_redacted_log(path: Path, limit: int) -> str:
     if truncated:
         raw = raw.partition(b"\n")[2]
     if b"\x00" in raw:
-        return "[应用日志包含二进制内容，已跳过]\n"
+        return _LogCapture("omitted", "[应用日志包含二进制内容，已跳过]\n")
     try:
         decoded = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
-        return "[应用日志不是有效 UTF-8，已跳过]\n"
+        return _LogCapture("omitted", "[应用日志不是有效 UTF-8，已跳过]\n")
 
     prefix = "[日志过长，已截取末尾内容]\n" if truncated else ""
-    return prefix + "".join(
-        (redact_sensitive_text(line) if len(line) <= _MAX_LOG_LINE_CHARS else "[超长日志行已跳过]") + "\n"
-        for line in decoded.splitlines()[-count:]
+    lines = decoded.splitlines()
+    truncated = truncated or len(lines) > limit
+    selected = lines[-limit:]
+    records: list[str] = []
+    timestamps: list[str] = []
+    for line in selected:
+        if len(line) > _MAX_LOG_LINE_CHARS:
+            records.append("[超长日志行已跳过]\n")
+            truncated = True
+            continue
+        if match := _LOG_RECORD_TIME.match(line):
+            timestamps.append(match[1])
+        records.append(redact_sensitive_text(line) + "\n")
+    return _LogCapture(
+        "captured", prefix + "".join(records), len(selected),
+        timestamps[0] if timestamps else None, timestamps[-1] if timestamps else None, truncated,
     )
 
 
-def _redacted_config(paths: RuntimePaths) -> tuple[dict[str, str], str]:
+def _read_config_snapshot(paths: RuntimePaths) -> tuple[dict[str, str], str]:
     try:
-        from app.config import read_env_snapshot
+        from app.config import read_env_snapshot_no_recovery
 
-        _, values = read_env_snapshot(paths.env_file, max_bytes=_MAX_CONFIG_BYTES)
+        payload, values = read_env_snapshot_no_recovery(paths.env_file, max_bytes=_MAX_CONFIG_BYTES)
     except Exception as exc:  # noqa: BLE001 - 配置损坏时仍必须生成最小支持包。
         return {}, type(exc).__name__
-    return redact_config(values), ""
+    return values, "FileNotFoundError" if payload is None else ""
 
 
 def _validate_destination(destination: Path) -> None:
@@ -416,7 +442,7 @@ def create_support_bundle(
     output: Path | None = None,
     host: str = "0.0.0.0",
     port: int = DEFAULT_WEB_PORT,
-    runtime_config_check: DiagnosticCheck | None = None,
+    resolve_endpoint: Callable[[dict[str, str]], tuple[str, int, DiagnosticCheck | None]] | None = None,
     log_lines: int = 300,
 ) -> Path:
     """创建支持包；不包含数据库、token 或原始 user.env。"""
@@ -434,6 +460,19 @@ def create_support_bundle(
     _validate_directory_chain(destination.parent)
     _validate_destination(destination)
 
+    config_values, config_error = _read_config_snapshot(paths)
+    extra_checks = []
+    if resolve_endpoint is not None:
+        host, port, endpoint_check = resolve_endpoint(config_values)
+        if endpoint_check is not None:
+            extra_checks.append(endpoint_check)
+    if config_error:
+        missing = config_error == "FileNotFoundError"
+        extra_checks.append(DiagnosticCheck(
+            "config_snapshot", "warning" if missing else "error",
+            "未读到 user.env 快照，配置可能尚未初始化或正在保存。" if missing else f"无法读取 user.env 快照：{config_error}。",
+            "请在配置保存完成后重新生成支持包。" if missing else "检查 user.env 的格式和读取权限。",
+        ))
     try:
         report = run_diagnostics(paths, host=host, port=port)
     except Exception as exc:  # noqa: BLE001 - 诊断失败不应阻断支持包生成。
@@ -447,10 +486,13 @@ def create_support_bundle(
                 ),
             )
         )
-    if runtime_config_check is not None:
-        report = DiagnosticReport((*report.checks, runtime_config_check))
+    if extra_checks:
+        report = DiagnosticReport((*report.checks, *extra_checks))
 
-    config_values, config_error = _redacted_config(paths)
+    log_path = paths.log_dir / "app.log"
+    log_limit = max(1, min(log_lines, 1000))
+    log = _tail_redacted_log(log_path, log_limit)
+    captured_at = datetime.now(timezone.utc).isoformat()
     runtime = {
         "paths": {
             "program_dir": _display_path(paths.program_dir),
@@ -462,14 +504,25 @@ def create_support_bundle(
             "trash_dir": _display_path(paths.trash_dir),
         },
         "service_endpoint": {"host": host, "port": port},
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": captured_at,
+        "log_capture": {
+            "source": log_path.name,
+            "includes_rotated_files": False,
+            "captured_at": captured_at,
+            "status": log.status,
+            "line_limit": log_limit,
+            "lines": log.lines,
+            "first_record_time": log.first_record_time,
+            "last_record_time": log.last_record_time,
+            "truncated": log.truncated,
+        },
         "privacy": {
             "local_only": True,
             "excluded": ["database", "tokens", "raw user.env", "media file listings"],
         },
     }
     config_payload = {
-        "values": config_values,
+        "values": redact_config(config_values),
         "read_error": config_error,
         "redacted": True,
     }
@@ -478,7 +531,7 @@ def create_support_bundle(
         "runtime.json": _json_bytes(runtime),
         "diagnostics.json": _json_bytes(report.as_dict()),
         "config-redacted.json": _json_bytes(config_payload),
-        "logs.txt": _tail_redacted_log(paths.log_dir / "app.log", log_lines).encode(),
+        "logs.txt": log.text.encode(),
     }
 
     _write_private_archive(destination, files)

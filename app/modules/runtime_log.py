@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 from threading import Lock
-from typing import Iterable
 
 from app.logger import (
     LOG_DIR,
@@ -77,25 +76,18 @@ def clear_logs() -> tuple[int, int, str, str]:
     return generation, 0, stream_id, ""
 
 
-def _fold_runtime_lines(lines: Iterable[str], *, suppressed: bool = False) -> tuple[list[str], bool]:
+def _fold_runtime_line(raw_line: str, suppressed: bool) -> tuple[str | None, bool]:
     """折叠历史 TeleBot traceback，并规范化可保留的轮询摘要。"""
-    output: list[str] = []
-    for raw_line in lines:
-        line = raw_line.rstrip("\r\n")
-        match = _LOG_HEADER_RE.match(line)
-        if match:
-            logger_name = match.group("logger").strip()
-            message = match.group("message")
-            suppressed = logger_name.casefold() == "telebot" and message.startswith("Exception traceback:")
-            if suppressed:
-                continue
-            normalized = normalize_telebot_polling_error(message) if logger_name.casefold() == "telebot" else None
-            line = f"{match.group('prefix')}{normalized}" if normalized is not None else line
-            output.append(redact_sensitive_text(line))
-            continue
-        if not suppressed:
-            output.append(redact_sensitive_text(line))
-    return output, suppressed
+    line = raw_line.rstrip("\r\n")
+    if match := _LOG_HEADER_RE.match(line):
+        telebot = match.group("logger").strip().casefold() == "telebot"
+        message = match.group("message")
+        suppressed = telebot and message.startswith("Exception traceback:")
+        if telebot and not suppressed:
+            normalized = normalize_telebot_polling_error(message)
+            if normalized is not None:
+                line = f"{match.group('prefix')}{normalized}"
+    return (None if suppressed else line), suppressed
 
 
 def _suppressed_before_offset(handle, offset: int) -> bool | None:
@@ -172,12 +164,6 @@ def _discarding_checkpoint(checkpoint: str) -> str:
     return f"{_DISCARDING_CHECKPOINT_PREFIX}{checkpoint}"
 
 
-def _advance_tail(tail: bytearray, payload: bytes) -> None:
-    tail.extend(payload)
-    if len(tail) > _CURSOR_CHECKPOINT_BYTES:
-        del tail[:-_CURSOR_CHECKPOINT_BYTES]
-
-
 def _truncated_line_chunk(
     handle, offset: int, stream_id: str, generation: int,
 ) -> RuntimeLogChunk:
@@ -212,9 +198,10 @@ def read_last_lines(limit: int = 200) -> list[str]:
     suppressed = False
     with APP_LOG.open("r", encoding="utf-8", errors="replace") as handle:
         for raw_line in handle:
-            visible, suppressed = _fold_runtime_lines((raw_line,), suppressed=suppressed)
-            result.extend(visible)
-    return list(result)
+            line, suppressed = _fold_runtime_line(raw_line, suppressed)
+            if line is not None:
+                result.append(line)
+    return [redact_sensitive_text(line) for line in result]
 
 
 def log_snapshot() -> tuple[int, int]:
@@ -233,8 +220,9 @@ def read_stream_chunk(
     expected_generation: int | None = None,
     max_bytes: int = _MAX_STREAM_READ_BYTES,
     max_events: int = _MAX_STREAM_EVENTS,
+    visible_tail: bool = False,
 ) -> RuntimeLogChunk:
-    """读取完整日志行，并用代次、流身份、检查点和事件数限制 tail。"""
+    """读取完整日志行。首屏在字节窗口内按可见行取尾，实时流继续限制物理行。"""
     generation = log_generation()
     requested = max(0, (offset or 0))
     if expected_generation is not None and expected_generation != generation:
@@ -340,7 +328,7 @@ def read_stream_chunk(
             )
 
         complete = payload[:last_newline + 1]
-        if complete.count(b"\n") > event_limit:
+        if not visible_tail and complete.count(b"\n") > event_limit:
             boundary = len(complete) - 1
             for _ in range(event_limit):
                 boundary = complete.rfind(b"\n", 0, boundary)
@@ -362,29 +350,27 @@ def read_stream_chunk(
             start, prefix_tail, file_head_sample[:min(start, _CURSOR_HEAD_CHECKPOINT_BYTES)]
         )
 
-    cursor = start
-    rolling_tail = bytearray(prefix_tail)
-    events: list[RuntimeLogEvent] = []
+    visible: deque[tuple[str, int]] = deque(maxlen=event_limit)
+    end = 0
     for physical_line in io.BytesIO(complete):
-        cursor += len(physical_line)
-        _advance_tail(rolling_tail, physical_line)
-        checkpoint = _checkpoint_digest(
-            cursor,
-            bytes(rolling_tail),
-            file_head_sample[:min(cursor, _CURSOR_HEAD_CHECKPOINT_BYTES)],
-        )
-        decoded = physical_line.decode("utf-8", errors="replace")
-        visible, suppressed = _fold_runtime_lines((decoded,), suppressed=suppressed)
-        events.extend(
-            RuntimeLogEvent(line=line, offset=cursor, checkpoint=checkpoint)
-            for line in visible
-        )
-    checkpoint = _checkpoint_digest(
-        cursor,
-        bytes(rolling_tail),
-        file_head_sample[:min(cursor, _CURSOR_HEAD_CHECKPOINT_BYTES)],
+        end += len(physical_line)
+        line, suppressed = _fold_runtime_line(physical_line.decode("utf-8", errors="replace"), suppressed)
+        if line is not None:
+            visible.append((line, end))
+
+    def checkpoint_after(line_end: int) -> str:
+        tail_start = line_end - _CURSOR_CHECKPOINT_BYTES
+        tail = complete[max(0, tail_start):line_end]
+        if tail_start < 0:
+            tail = prefix_tail[tail_start:] + tail
+        offset = start + line_end
+        return _checkpoint_digest(offset, tail, file_head_sample[:offset])
+
+    events = tuple(
+        RuntimeLogEvent(redact_sensitive_text(line), start + line_end, checkpoint_after(line_end))
+        for line, line_end in visible
     )
     return RuntimeLogChunk(
-        tuple(events), cursor, stream_id, reset_reason, start,
-        checkpoint, reset_checkpoint, generation,
+        events, start + end, stream_id, reset_reason, start,
+        checkpoint_after(end), reset_checkpoint, generation,
     )

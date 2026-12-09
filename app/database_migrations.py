@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Callable
 from datetime import datetime
 from html.parser import HTMLParser
+from pathlib import Path
 
 from app.logger import get_logger
 
@@ -1868,7 +1869,180 @@ def _migrate_download_offline_selection_v47(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE download_requests ADD COLUMN gy_offline_selection TEXT NOT NULL DEFAULT ''")
 
 
+def _migrate_local_media_qb_identity_v48(conn: sqlite3.Connection) -> None:
+    """保留历史任务，缺少原 qB 实例证据的旧行不补认身份。"""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(local_media_tasks)")}
+    if columns and "qb_identity" not in columns:
+        conn.execute("ALTER TABLE local_media_tasks ADD COLUMN qb_identity TEXT NOT NULL DEFAULT ''")
+
+
+def _migrate_download_qb_completion_identity_v49(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(download_requests)")}
+    if columns and "qb_completion_identity" not in columns:
+        conn.execute("ALTER TABLE download_requests ADD COLUMN qb_completion_identity TEXT NOT NULL DEFAULT ''")
+
+
+def _migrate_strm_metadata_refresh_handoff_v50(conn: sqlite3.Connection) -> None:
+    """升级时仅为仍能核实本地安装的旧元数据任务补交接凭据。"""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(strm_metadata_queue)")}
+    if not columns:
+        return
+    if "refresh_handoff_json" not in columns:
+        conn.execute("ALTER TABLE strm_metadata_queue ADD COLUMN refresh_handoff_json TEXT NOT NULL DEFAULT ''")
+    index_columns = {row[1] for row in conn.execute("PRAGMA table_info(strm_index)")}
+    if "content_fingerprint" not in index_columns:
+        return
+    policy = "job.refresh_policy_json" if "refresh_policy_json" in columns else "'{}'"
+    candidates = conn.execute(f"""
+        WITH pending AS (
+            SELECT job.id, job.source_id, job.file_id, job.filename, job.etag, job.size,
+                   replace(job.target_rel_path,char(92),'/') AS target,
+                   rtrim(replace(COALESCE(
+                       json_extract(CASE WHEN json_valid({policy}) THEN {policy} ELSE '{{}}' END,'$.media_root'),
+                       ''
+                   ),char(92),'/'),'/') AS media_root
+            FROM strm_metadata_queue AS job
+            WHERE job.provider='guangya' AND job.status IN ('running','retry_wait')
+              AND job.last_attempt_at IS NOT NULL AND job.dirty=0 AND job.refresh_handoff_json=''
+        ),
+        installed AS (
+            SELECT pending.id, row.strm_path, row.content_fingerprint, pending.size,
+                   replace(row.strm_path,char(92),'/') AS indexed_path, pending.target, pending.media_root
+            FROM pending JOIN strm_index AS row
+              ON row.source='guangya-meta:' || pending.source_id AND row.file_id=pending.file_id
+            WHERE row.filename=pending.filename AND COALESCE(row.etag,'')=pending.etag
+              AND COALESCE(row.size,0)=pending.size AND row.content_fingerprint<>'' AND row.strm_path<>''
+        )
+        SELECT id, strm_path, content_fingerprint, size, media_root
+        FROM installed
+        WHERE installed.target<>'' AND (
+            installed.target=installed.indexed_path
+            OR CASE WHEN installed.media_root='' THEN
+                substr(installed.indexed_path,-length(installed.target)-1)='/' || installed.target
+            ELSE
+                installed.indexed_path=installed.media_root || substr(installed.target,instr(installed.target,'/'))
+            END
+        )
+    """).fetchall()
+    if not candidates:
+        return
+
+    from app.modules.strm import STRM_SUBDIR, _fingerprint_matches
+    from app.modules.strm_recovery import _managed_path
+
+    verified = []
+    for job_id, indexed_path, fingerprint, size, frozen_root in candidates:
+        try:
+            indexed = Path(indexed_path)
+            # 无冻结根时，只能凭已与任务目标对齐的绝对索引定位旧输出树。
+            if frozen_root:
+                media_root = Path(frozen_root)
+            elif indexed.is_absolute():
+                media_root = next((parent for parent in indexed.parents if parent.name == STRM_SUBDIR), None)
+            else:
+                continue
+            if media_root is None or not media_root.is_absolute() or media_root.name != STRM_SUBDIR:
+                continue
+            installed = _managed_path(indexed_path, str(media_root.parent))
+            if installed is None or (size and installed.stat().st_size != size):
+                continue
+            if _fingerprint_matches(installed, fingerprint):
+                # 保留索引采用的绝对或相对写法，供取消时精确比对。
+                verified.append((indexed_path, fingerprint, job_id))
+        except (OSError, RuntimeError, ValueError):
+            # 路径暂不可读或证据缺失的任务留给正常 Worker 重新核验。
+            continue
+    conn.executemany(
+        "UPDATE strm_metadata_queue "
+        "SET refresh_handoff_json=json_object('path',?,'fingerprint',?) WHERE id=?",
+        verified,
+    )
+
+
 # 正式 schema 升级按“当前版本 -> 下一版本”登记迁移函数。
+def _migrate_media_download_target_scope_v51(conn: sqlite3.Connection) -> None:
+    """由已绑定的下载请求和受理时保存的重试来源恢复逐目标归属。"""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(media_download_admissions)")}
+    if not columns or "target_scope" in columns:
+        return
+    conn.execute(
+        "ALTER TABLE media_download_admissions ADD COLUMN "
+        "target_scope TEXT NOT NULL DEFAULT '' CHECK(target_scope IN ('','qb','guangya','both'))"
+    )
+    conn.execute(
+        "ALTER TABLE media_download_admissions ADD COLUMN retry_parent_id INTEGER "
+        "REFERENCES media_download_admissions(id) ON DELETE SET NULL"
+    )
+    conn.execute("DROP INDEX IF EXISTS idx_media_download_admissions_active")
+    conn.execute(
+        "UPDATE media_download_admissions AS a SET target_scope=COALESCE(("
+        "SELECT CASE WHEN r.targets IN ('qb','guangya','both') THEN r.targets "
+        "WHEN COALESCE(r.qb_status,'')!='' AND COALESCE(r.gy_status,'')!='' THEN 'both' "
+        "WHEN COALESCE(r.qb_status,'')!='' THEN 'qb' "
+        "WHEN COALESCE(r.gy_status,'')!='' THEN 'guangya' ELSE '' END "
+        "FROM download_requests r WHERE r.id=a.request_id),'')"
+    )
+    successors: dict[tuple[int, str], sqlite3.Row] = {}
+    for row in conn.execute(
+        "SELECT id,message_id,targets,status,created_at,updated_at FROM download_requests "
+        "WHERE message_id LIKE 'resubmit:%' AND targets IN ('qb','guangya') ORDER BY id DESC"
+    ):
+        source = str(row["message_id"]).removeprefix("resubmit:")
+        if source.isascii() and source.isdecimal() and len(source) <= 19 and 0 < int(source) < row["id"]:
+            target = str(row["targets"])
+            key = (int(source), target)
+            latest = successors.get((row["id"], target), row)
+            prior = successors.get(key)
+            if prior is None or latest["id"] > prior["id"]:
+                successors[key] = latest
+    if not successors:
+        return
+    rows = conn.execute(
+        "SELECT a.id,a.request_id,a.subscription_id,a.media_key,a.candidate_id,"
+        "CASE WHEN r.qb_status IN ('failed','manual_review','resubmitted') "
+        "AND r.gy_status='completed' THEN 'qb' WHEN r.gy_status IN ('failed','manual_review','resubmitted') "
+        "AND r.qb_status='completed' THEN 'guangya' END AS retry_target "
+        "FROM media_download_admissions a JOIN download_requests r ON r.id=a.request_id "
+        "WHERE a.target_scope='both' AND r.status='completed' "
+        "AND a.status IN ('submitted','downloading','processing')"
+    ).fetchall()
+    for admission in rows:
+        target = admission["retry_target"]
+        latest = successors.get((admission["request_id"], target))
+        if latest is None:
+            continue
+        # 一个季包请求可能由多个季集准入共同持有，各自接续同一个后继单。
+        existing = conn.execute(
+            "SELECT id FROM media_download_admissions WHERE request_id=? AND subscription_id=? AND media_key=? "
+            "AND target_scope IN ('','both',?) AND (retry_parent_id=? OR "
+            "(retry_parent_id IS NULL AND candidate_id IS ?)) ORDER BY id DESC LIMIT 1",
+            (latest["id"], admission["subscription_id"], admission["media_key"],
+             target, admission["id"], admission["candidate_id"]),
+        ).fetchone()
+        healthy = "guangya" if target == "qb" else "qb"
+        state = str(latest["status"])
+        status = (
+            state if state in {"submitted", "downloading", "cancelled"}
+            else "dispatching" if state in {"pending", "submitting"} else "processing"
+        )
+        conn.execute("UPDATE media_download_admissions SET target_scope=? WHERE id=?", (healthy, admission["id"]))
+        if existing is not None:
+            conn.execute(
+                "UPDATE media_download_admissions SET target_scope=?,retry_parent_id=?,"
+                "status=CASE WHEN status='completed' THEN status ELSE ? END WHERE id=?",
+                (target, admission["id"], status, existing["id"]),
+            )
+            continue
+        conn.execute(
+            "INSERT INTO media_download_admissions("
+            "media_key,tmdb_id,media_type,season,episode,subscription_id,subscription_revision,"
+            "candidate_id,request_id,target_scope,retry_parent_id,status,created_at,updated_at) "
+            "SELECT media_key,tmdb_id,media_type,season,episode,subscription_id,subscription_revision,"
+            "candidate_id,?,?,id,?,?,? FROM media_download_admissions WHERE id=?",
+            (latest["id"], target, status, latest["created_at"], latest["updated_at"], admission["id"]),
+        )
+
+
 _SCHEMA_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _migrate_agent_session_context_v2,
     2: _migrate_agent_session_context_v3,
@@ -1916,4 +2090,8 @@ _SCHEMA_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     44: _migrate_gcid_import_metadata_v45,
     45: _migrate_gcid_cleared_operations_v46,
     46: _migrate_download_offline_selection_v47,
+    47: _migrate_local_media_qb_identity_v48,
+    48: _migrate_download_qb_completion_identity_v49,
+    49: _migrate_strm_metadata_refresh_handoff_v50,
+    50: _migrate_media_download_target_scope_v51,
 }

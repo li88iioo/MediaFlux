@@ -4297,6 +4297,44 @@ class SecurityTests(InitializedWebTestCase):
         self.assertEqual(response.json()["checkpoint"], "chunk-checkpoint")
         self.assertEqual(response.json()["generation"], 7)
 
+    def test_runtime_log_history_takes_visible_lines_before_the_requested_limit(self):
+        headers = self._authenticated()
+        normal = "2026-12-08 00:00:00.000 | INFO    | app.worker | "
+        start = "".join(f"{normal}before-{index}\n" for index in range(20))
+        noisy = (
+            "2026-12-08 00:00:01.000 | ERROR   | TeleBot | Exception traceback:\n"
+            + "  File '/fixture/telebot.py', line 5, in polling\n" * 4200
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app.log"
+            path.write_text(start + noisy + f"{normal}last\n", encoding="utf-8")
+            with patch("app.modules.runtime_log.APP_LOG", path):
+                response = self.client.get("/api/logs/runtime?lines=5", headers=headers)
+                self.assertEqual(response.status_code, 200)
+                result = response.json()
+                self.assertEqual(result["lines"], [f"{normal}before-{i}" for i in range(16, 20)] + [f"{normal}last"])
+                self.assertEqual(result["offset"], path.stat().st_size)
+                with path.open("a", encoding="utf-8") as log:
+                    log.write(f"{normal}new\n")
+                resumed = read_stream_chunk(
+                    result["offset"], expected_stream_id=result["stream_id"],
+                    expected_checkpoint=result["checkpoint"], expected_generation=result["generation"],
+                )
+                self.assertEqual([event.line for event in resumed.events], [f"{normal}new"])
+
+    def test_runtime_log_history_reports_byte_window_truncation(self):
+        headers = self._authenticated()
+        line = b"2026-12-08 00:00:00.000 | INFO    | app.worker | " + b"a" * 1024 + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app.log"
+            path.write_bytes(line * 4200)
+            with patch("app.modules.runtime_log.APP_LOG", path):
+                response = self.client.get("/api/logs/runtime?lines=5", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["lines"], [line.decode().rstrip()] * 5)
+        self.assertEqual(response.json()["reset_reason"], "tail_rebase")
+        self.assertIn("截取", response.json()["notice"])
+
     def test_runtime_log_clear_endpoint_truncates_persistent_file_and_is_idempotent(
         self,
     ):

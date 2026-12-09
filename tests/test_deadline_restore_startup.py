@@ -17,9 +17,7 @@ def _restore_action(tmp_path, background_factory):
     if background_factory:
         from app import main
         main.app.state.release_startup_lifecycle_guard()
-    payload = tmp_path / 'restore-payload.db'
-    with closing(sqlite3.connect(paths.database_path)) as src, closing(sqlite3.connect(payload)) as dst:
-        src.backup(dst)
+    archive = backup.create_backup(paths, output=tmp_path / 'restore-fixture.zip')
     real_replace = backup.os.replace
     interrupted = False
 
@@ -33,8 +31,7 @@ def _restore_action(tmp_path, background_factory):
 
     backup.os.replace = replace_then_interrupt
     try:
-        with backup._offline_restore_guard(paths):
-            backup._transactional_restore_files(paths, {'database/mediaflux.db': (paths.database_path, payload)})
+        backup.restore_backup(paths, archive)
     except KeyboardInterrupt:
         pass
     finally:

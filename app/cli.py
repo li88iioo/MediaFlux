@@ -165,6 +165,9 @@ def _start(host: str | None, port: int | None, data_dir: str | None) -> int:
 def _local_service_url(host: str | None, port: int | None) -> str:
     from app.runtime_paths import get_runtime_paths
 
+    # status/open 连接已有服务，显式配置的地址仅用作连接目标。
+    if host is None:
+        host = os.environ.get("WEB_HOST") or None
     host, port, error = _resolve_service_endpoint(get_runtime_paths(), host, port)
     if error:
         raise ValueError(error.message)
@@ -180,7 +183,10 @@ def _status(url: str, ready: bool) -> int:
         opener = build_opener(ProxyHandler({}))
         with opener.open(url + endpoint, timeout=timeout) as response:
             payload = json.load(response)
-        healthy = isinstance(payload, dict) and payload.get("status") == expected
+        healthy = (
+            isinstance(payload, dict) and payload.get("status") == expected
+            and (not ready or payload.get("service", "MediaFlux") == "MediaFlux")
+        )
     except (OSError, ValueError, HTTPException):
         healthy = False
     print("MediaFlux is healthy" if healthy else "MediaFlux health check failed")
@@ -197,12 +203,15 @@ def _resolve_service_endpoint(
     paths: RuntimePaths,
     host: str | None,
     port: int | None,
+    *,
+    file_values: dict[str, str] | None = None,
+    check_bind: bool = False,
 ) -> tuple[str, int, DiagnosticCheck | None]:
     """只读解析运维命令使用的服务端点。"""
     from app.env_file import read_env_text
+    from app.modules.first_run import UnsafeFirstRunBindingError, resolve_bind_host
     from app.modules.runtime_diagnostics import DiagnosticCheck
 
-    host = host if host is not None else os.environ.get("WEB_HOST") or None
     port_source = "WEB_PORT 环境变量"
     try:
         if port is None:
@@ -211,23 +220,27 @@ def _resolve_service_endpoint(
                 port = DEFAULT_WEB_PORT
             elif environment_port := os.environ.get("WEB_PORT"):
                 port = int(environment_port)
-        values: dict[str, str] = {}
+        values = file_values if file_values is not None else {}
         try:
-            if (host is None or port is None) and paths.env_file.exists():
+            if file_values is None and (check_bind or host is None or port is None) and paths.env_file.exists():
                 values = read_env_text(paths.env_file.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             return host or "0.0.0.0", port or DEFAULT_WEB_PORT, DiagnosticCheck(
                 "runtime_config", "error", f"当前执行身份无法读取运行配置：{getattr(exc, 'strerror', None) or exc}。",
                 "检查已有 user.env 的读取权限和格式。",
             )
-        if host is None:
-            host = values.get("WEB_HOST") or "0.0.0.0"
+        if check_bind or host is None:
+            host = resolve_bind_host(host, file_values=values)
         if port is None:
             port_source = "user.env 中的 WEB_PORT"
             port = int(values.get("WEB_PORT") or DEFAULT_WEB_PORT)
         if 1 <= port <= 65535:
             return host, port, None
         message = "当前执行身份解析到无效的 WEB_PORT。"
+    except UnsafeFirstRunBindingError as exc:
+        return host or os.environ.get("WEB_HOST") or "127.0.0.1", port or DEFAULT_WEB_PORT, DiagnosticCheck(
+            "runtime_config", "error", str(exc), "使用回环地址启动，完成首次初始化后再开放远程访问。",
+        )
     except ValueError:
         message = f"当前执行身份无法解析 {port_source}。"
     return host or "0.0.0.0", DEFAULT_WEB_PORT, DiagnosticCheck(
@@ -275,7 +288,7 @@ def _doctor(
         )
         return _emit_doctor_checks(as_json, [check.as_dict()])
 
-    effective_host, effective_port, runtime_config_check = _resolve_service_endpoint(paths, host, port)
+    effective_host, effective_port, runtime_config_check = _resolve_service_endpoint(paths, host, port, check_bind=strict_startup)
 
     # RuntimePaths 和端口均确定后才导入诊断模块。
     from app.modules.runtime_diagnostics import DiagnosticReport, run_diagnostics
@@ -322,13 +335,10 @@ def _support_bundle(output: Path | None, log_lines: int) -> int:
 
     try:
         paths = get_runtime_paths()
-        host, port, runtime_config_check = _resolve_service_endpoint(paths, None, None)
         destination = create_support_bundle(
             paths,
             output=output,
-            host=host,
-            port=port,
-            runtime_config_check=runtime_config_check,
+            resolve_endpoint=lambda values: _resolve_service_endpoint(paths, None, None, file_values=values),
             log_lines=log_lines,
         )
     except (OSError, ValueError, SupportBundleError) as exc:
@@ -358,9 +368,11 @@ def _backup_command(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(manifest.as_dict(), ensure_ascii=False, sort_keys=True))
             else:
+                contains_database = any(entry["name"] == "database/mediaflux.db" for entry in manifest.entries)
+                contents = "includes database" if contains_database else "no database; cannot restore"
                 print(
                     f"MediaFlux backup verified: {len(manifest.entries)} files, "
-                    f"schema {manifest.as_dict().get('database_schema_version', 0)}"
+                    f"schema {manifest.payload.get('database_schema_version', 0)}, {contents}"
                 )
             return 0
         if args.backup_command == "restore":

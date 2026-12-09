@@ -6,8 +6,10 @@ import stat
 import tempfile
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from app.modules.runtime_diagnostics import DiagnosticCheck, DiagnosticReport
@@ -188,6 +190,109 @@ class SupportBundleTests(unittest.TestCase):
             with zipfile.ZipFile(output) as archive:
                 self.assertEqual(archive.read("logs.txt"), b"")
                 self.assertEqual(json.loads(archive.read("config-redacted.json"))["values"], {})
+
+    def test_support_command_does_not_recover_a_config_being_published(self) -> None:
+        from app import config
+        from app.cli import main
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = self._paths(root)
+            paths.ensure_writable_dirs()
+            output = root / "support.zip"
+            old = b"WEB_PORT=1258\n"
+            paths.env_file.write_bytes(old)
+            captured = Event()
+            resume = Event()
+            capture = config._capture_existing_target
+
+            def hold_capture(target: Path) -> Path:
+                backup = capture(target)
+                captured.set()
+                if not resume.wait(10):
+                    raise TimeoutError("config save fixture did not resume")
+                return backup
+
+            with (
+                ThreadPoolExecutor(max_workers=1) as worker,
+                patch.object(config, "_capture_existing_target", side_effect=hold_capture),
+                patch("app.runtime_paths.get_runtime_paths", return_value=paths),
+            ):
+                saving = worker.submit(config.update_env_file, paths.env_file, {"WEB_PORT": "2345"}, expected=old)
+                try:
+                    self.assertTrue(captured.wait(10))
+                    snapshot = list(paths.config_dir.glob(".user.env.recovery.*.bak"))
+                    self.assertEqual(len(snapshot), 1)
+                    self.assertEqual(main(["support-bundle", "--output", str(output)]), 0)
+                    self.assertFalse(paths.env_file.exists())
+                    self.assertEqual(snapshot[0].read_bytes(), old)
+                finally:
+                    resume.set()
+                self.assertEqual(saving.result(timeout=10).data["WEB_PORT"], "2345")
+            with zipfile.ZipFile(output) as archive:
+                reading = json.loads(archive.read("config-redacted.json"))
+                self.assertEqual(reading["values"], {})
+                self.assertTrue(reading["read_error"])
+
+    def test_support_command_uses_one_config_snapshot_for_values_and_endpoint(self) -> None:
+        from app import config
+        from app.cli import main
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = self._paths(root)
+            paths.ensure_writable_dirs()
+            output = root / "support.zip"
+            settings = (
+                "MEDIAFLUX_INITIALIZED=1\nENV_WEB_PASSPORT=operator\n"
+                "ENV_WEB_PASSWORD=example-secret\nWEB_HOST=127.0.0.1\nWEB_PORT="
+            )
+            paths.env_file.write_text(settings + "10001\n")
+            read = config.read_env_snapshot_no_recovery
+
+            def read_then_replace(path: Path, *, max_bytes: int | None = None):
+                captured = read(path, max_bytes=max_bytes)
+                config.write_env_file(path, {**captured[1], "WEB_PORT": "10002"}, replace=True)
+                return captured
+
+            with (
+                patch("app.runtime_paths.get_runtime_paths", return_value=paths),
+                patch("app.modules.support_bundle.run_diagnostics", return_value=DiagnosticReport(())) as diagnostics,
+                patch.dict(os.environ, {"MEDIAFLUX_CONTAINER": "0", "WEB_HOST": "", "WEB_PORT": ""}),
+                patch.object(config, "read_env_snapshot_no_recovery", side_effect=read_then_replace) as snapshot,
+            ):
+                self.assertEqual(main(["support-bundle", "--output", str(output)]), 0)
+            snapshot.assert_called_once()
+            diagnostics.assert_called_once_with(paths, host="127.0.0.1", port=10001)
+            with zipfile.ZipFile(output) as archive:
+                self.assertEqual(json.loads(archive.read("config-redacted.json"))["values"]["WEB_PORT"], "10001")
+                self.assertEqual(json.loads(archive.read("runtime.json"))["service_endpoint"]["port"], 10001)
+            self.assertEqual(read(paths.env_file)[1]["WEB_PORT"], "10002")
+
+    @unittest.skipUnless(os.name == "posix", "支持包在 POSIX 收录日志内容")
+    def test_bundle_declares_active_log_scope_and_exported_record_times(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = self._paths(root)
+            paths.log_dir.mkdir(parents=True)
+            rotated = paths.log_dir / "app.log.2026-12-07"
+            rotated.write_text("2026-12-07 23:59:00.001 | ERROR   | app.worker | rotated\n")
+            entries = (
+                "2026-12-08 00:00:00.000 | WARNING | app.worker | first\n"
+                "2026-12-08 00:00:01.123 | INFO    | app.worker | last\n"
+            )
+            (paths.log_dir / "app.log").write_text(entries)
+            with patch("app.modules.support_bundle.run_diagnostics", return_value=DiagnosticReport(())):
+                output = create_support_bundle(paths, output=root / "support.zip", log_lines=6)
+            with zipfile.ZipFile(output) as archive:
+                self.assertEqual(archive.read("logs.txt").decode(), entries)
+                capture = json.loads(archive.read("runtime.json"))["log_capture"]
+            self.assertEqual(capture["source"], "app.log")
+            self.assertFalse(capture["includes_rotated_files"])
+            self.assertEqual(capture["first_record_time"], "2026-12-08 00:00:00.000")
+            self.assertEqual(capture["last_record_time"], "2026-12-08 00:00:01.123")
+            self.assertEqual(capture["lines"], 2)
+            self.assertTrue(capture["captured_at"])
 
     @unittest.skipUnless(os.name == "posix", "符号链接保护仅在 POSIX 环境验证")
     def test_bundle_refuses_to_follow_log_symlink(self) -> None:

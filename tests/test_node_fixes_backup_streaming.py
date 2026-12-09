@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from app.modules import backup as backup_module
 from app.modules.backup import BackupError, create_backup, restore_backup, verify_backup
-from tests.test_backup import make_paths
+from tests.test_backup import HISTORY_TABLE, make_paths
 
 
 class BackupStreamingTests(unittest.TestCase):
@@ -19,6 +19,7 @@ class BackupStreamingTests(unittest.TestCase):
         paths = make_paths(root)
         paths.ensure_writable_dirs()
         with sqlite3.connect(paths.database_path) as conn:
+            conn.execute(HISTORY_TABLE)
             conn.execute('CREATE TABLE fixture(value BLOB)')
             conn.executemany('INSERT INTO fixture VALUES(zeroblob(1048576))', [()] * mib)
         paths.env_file.write_text('WEB_PORT=1258\n')

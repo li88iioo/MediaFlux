@@ -55,7 +55,7 @@ _lock = threading.RLock()
 _wal_setup_lock = threading.Lock()
 _wal_mode_cache: dict[str, tuple[int, int, int]] = {}
 _configured_test_mode = False
-SCHEMA_VERSION = 47
+SCHEMA_VERSION = 51
 
 LOCAL_MEDIA_INTERRUPTED_WRITE_ERROR_PREFIX = "上次进程在本地媒体写操作期间中断"
 _LOCAL_MEDIA_INTERRUPTED_PREWRITE_ERROR = (
@@ -226,7 +226,7 @@ def _ensure_wal_mode(conn: sqlite3.Connection, path: Path) -> None:
             _wal_mode_cache[cache_key] = refreshed
 
 
-def _connect() -> sqlite3.Connection:
+def _connect(*, setup_wal: bool = True) -> sqlite3.Connection:
     started = time.monotonic()
     conn: sqlite3.Connection | None = None
     try:
@@ -234,7 +234,8 @@ def _connect() -> sqlite3.Connection:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_path), check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        _ensure_wal_mode(conn, db_path)
+        if setup_wal:
+            _ensure_wal_mode(conn, db_path)
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
@@ -309,6 +310,17 @@ def _execute_schema_script(conn: sqlite3.Connection, script: str) -> None:
         raise sqlite3.OperationalError("数据库 schema 包含不完整 SQL")
 
 
+def has_mediaflux_history(conn: sqlite3.Connection) -> bool:
+    """早期未标版本的 MediaFlux 库也保有整理日志。"""
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='organize_log'"
+    ).fetchone()
+    if table is None:
+        return False
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(organize_log)")}
+    return {"id", "source", "original_path", "new_path", "status", "created_at"} <= columns
+
+
 def _database_has_user_schema(conn: sqlite3.Connection) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master "
@@ -374,6 +386,8 @@ def _prepare_schema_migration(
             "已拒绝降级启动"
         )
     if current_version == SCHEMA_VERSION:
+        if not has_mediaflux_history(conn):
+            raise RuntimeError("数据库缺少可识别的 MediaFlux 整理日志结构，已取消启动")
         return current_version
 
     migrations = []
@@ -580,11 +594,14 @@ def init_db(*, default_notification_chat_id: str = "") -> None:
     )
 
     with _lock:
-        database_existed = resolve_db_path().exists()
-        conn = _connect()
+        db_path = resolve_db_path()
+        database_existed = db_path.exists()
+        conn = _connect(setup_wal=False)
+        previous_schema_version = None
         local_media_recovery_lock = None
         try:
             previous_schema_version = _prepare_schema_migration(conn, database_existed=database_existed)
+            _ensure_wal_mode(conn, db_path)
 
             # 未打版本的早期数据库也可能已有 v1 约束表；补列与重建必须作为
             # 一个原子步骤完成，避免退出后留下半迁移 schema。
@@ -618,6 +635,8 @@ def init_db(*, default_notification_chat_id: str = "") -> None:
                     database_migrations._migrate_missing_resource_source_v40(connection)
                     database_migrations._migrate_share_retry_count_v41(connection)
                     database_migrations._migrate_strm_refresh_intent_v42(connection)
+                    database_migrations._migrate_strm_metadata_refresh_handoff_v50(connection)
+                    database_migrations._migrate_media_download_target_scope_v51(connection)
 
             _run_schema_savepoint(conn, operation=prepare_schema_baseline)
             _run_schema_savepoint(
@@ -681,7 +700,8 @@ def init_db(*, default_notification_chat_id: str = "") -> None:
             finally:
                 if local_media_recovery_lock is not None:
                     local_media_recovery_lock.release()
-                _protect_database_files()
+                if previous_schema_version is not None:
+                    _protect_database_files(db_path)
 
 
 @contextmanager

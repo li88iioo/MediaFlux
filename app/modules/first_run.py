@@ -6,7 +6,6 @@ import os
 import threading
 from dataclasses import dataclass
 
-from app import config
 from app.runtime_paths import RuntimePaths, get_runtime_paths
 
 
@@ -43,6 +42,8 @@ def _manual_recovery_message(reason: str) -> str:
 
 
 def _read_env_snapshot(paths: RuntimePaths) -> tuple[bytes | None, dict[str, str], str]:
+    from app import config
+
     try:
         payload, values = config.read_env_snapshot_no_recovery(paths.env_file)
         return payload, values, ""
@@ -61,14 +62,19 @@ def _effective_value(key: str, file_values: dict[str, str]) -> str:
     return file_values.get(key, "")
 
 
+def _installation_configured(file_values: dict[str, str]) -> bool:
+    # 正式版同时需要初始化标记和两项管理员凭据。
+    return (
+        _effective_value("MEDIAFLUX_INITIALIZED", file_values) == "1"
+        and bool(_effective_value("ENV_WEB_PASSPORT", file_values))
+        and bool(_effective_value("ENV_WEB_PASSWORD", file_values))
+    )
+
+
 def _capture_startup_state(paths: RuntimePaths | None = None) -> _StartupState:
     runtime_paths = paths or get_runtime_paths()
     env_bytes, file_values, config_error = _read_env_snapshot(runtime_paths)
-    username = _effective_value("ENV_WEB_PASSPORT", file_values)
-    password = _effective_value("ENV_WEB_PASSWORD", file_values)
-    marker = _effective_value("MEDIAFLUX_INITIALIZED", file_values)
-    # 正式版只接受由首启流程或部署清单显式写入的初始化标记。
-    initialized = marker == "1" and bool(username and password) and not config_error
+    initialized = _installation_configured(file_values) and not config_error
     return _StartupState(
         paths=runtime_paths,
         needs_initialization=not initialized,
@@ -121,11 +127,21 @@ def _remote_setup_allowed() -> bool:
     return os.getenv("MEDIAFLUX_CONTAINER", "").strip().lower() in enabled
 
 
-def resolve_bind_host(requested: str | None, *, initialized_default: str = "0.0.0.0") -> str:
-    """源码首启仅监听回环；官方容器默认开放一次性 Web 初始化。"""
+def resolve_bind_host(
+    requested: str | None, *, initialized_default: str = "0.0.0.0",
+    file_values: dict[str, str] | None = None,
+) -> str:
+    """启动取冻结的首装状态；离线诊断仅使用传入的配置快照。"""
     host = os.getenv("WEB_HOST") if requested is None else requested
-    if not needs_initialization():
-        host = host or config.get("WEB_HOST", initialized_default) or initialized_default
+    initialized = not needs_initialization() if file_values is None else _installation_configured(file_values)
+    if initialized:
+        if file_values is None and not host:
+            from app import config
+
+            host = config.get("WEB_HOST", initialized_default)
+        elif file_values is not None and not host:
+            host = file_values.get("WEB_HOST")
+        host = host or initialized_default
     elif not host:
         host = initialized_default if _remote_setup_allowed() else "127.0.0.1"
     elif not _is_loopback_host(host) and not _remote_setup_allowed():

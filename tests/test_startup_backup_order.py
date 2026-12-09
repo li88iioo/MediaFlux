@@ -9,21 +9,20 @@ import pytest
 from app.agent import feature_gate
 from app.modules import backup
 from app.modules.process_lock import CrossProcessLock
+from tests.test_backup import HISTORY_TABLE
 from tests.test_setup_bootstrap_support import first_run_case
 
 
 @pytest.mark.parametrize('first', ['startup', 'manual'])
 def test_startup_and_manual_backup_keep_config_before_backup(first, request):
     with first_run_case() as case:
-        # Importing app.main creates its module-level app. Warm the import while
-        # this case still has an empty installation; importing after the legacy
-        # database exists would migrate it outside the measured concurrency.
+        # Warm the module-level app while the runtime is still empty.
         import app.main  # noqa: F401
         case.paths.ensure_writable_dirs()
         case.paths.env_file.write_text('MEDIAFLUX_INITIALIZED=1\nENV_WEB_PASSPORT=admin\nENV_WEB_PASSWORD=synthetic-password\nWEB_SECRET_KEY=synthetic-secret\n')
         case._reload_runtime_modules()
         with closing(sqlite3.connect(case.paths.database_path)) as conn:
-            conn.execute('CREATE TABLE organize_log (id INTEGER PRIMARY KEY, source TEXT NOT NULL, original_path TEXT NOT NULL, new_path TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)')
+            conn.execute(HISTORY_TABLE)
             conn.commit()
 
         held, attempted, proceed = threading.Event(), threading.Event(), threading.Event()
@@ -59,7 +58,6 @@ def test_startup_and_manual_backup_keep_config_before_backup(first, request):
             roles[threading.current_thread()] = role
             try:
                 if role == 'startup':
-                    # Admission migrates at construction, not just lifespan.
                     with case._new_client():
                         with case.database.get_conn() as conn:
                             assert feature_gate.read_runtime_fence(conn).phase == 'stable'
@@ -83,11 +81,9 @@ def test_startup_and_manual_backup_keep_config_before_backup(first, request):
         assert not errors, errors
         assert not active
         request.node.user_properties.append(('lock_trace', repr([(roles.get(tid, 'lifespan'), name, action) for tid, name, action in events])))
-        # Construction now includes recovery (C -> B), then migration backup.
-        taken = [roles[tid] for tid, name, action in events if (name, action) == ('backup-restore', 'acquired')]
-        assert taken.count('startup') == 2
-        assert taken.count('manual') == 1
-        assert len(taken) == 3
+        # Pending-restore recovery runs at construction and migration backup runs in lifespan.
+        taken = [roles.get(tid, 'lifespan') for tid, name, action in events if (name, action) == ('backup-restore', 'acquired')]
+        assert sorted(taken) == ['lifespan', 'manual', 'startup']
         assert len(list(case.paths.backup_dir.glob('*.zip'))) == 2
         for archive in case.paths.backup_dir.glob('*.zip'):
             with zipfile.ZipFile(archive) as z:
@@ -100,6 +96,7 @@ def test_real_restore_and_recovery_keep_exclusive_lifecycle_order(tmp_path):
     paths = paths_at(tmp_path)
     paths.ensure_writable_dirs()
     with closing(sqlite3.connect(paths.database_path)) as conn:
+        conn.execute(HISTORY_TABLE)
         conn.execute('CREATE TABLE sample(value TEXT)')
         conn.execute("INSERT INTO sample VALUES ('saved')")
         conn.commit()

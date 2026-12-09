@@ -110,12 +110,14 @@ def submit_organize_confirmations(request: Request, data: dict = Body(...)):
 def runtime_logs(request: Request, lines: int = Query(default=200)):
     require_api_login(request)
     limit = max(1, min(lines, 1000))
-    chunk = read_stream_chunk(0, max_bytes=4 * 1024 * 1024)
+    chunk = read_stream_chunk(0, max_bytes=4 * 1024 * 1024, max_events=limit, visible_tail=True)
     mtime_ns, _size = log_snapshot()
     return {
-        "lines": [event.line for event in chunk.events[-limit:]],
+        "lines": [event.line for event in chunk.events],
         "source": "app.log",
         "mtime_ns": mtime_ns,
+        "reset_reason": chunk.reset_reason,
+        "notice": "--- 历史日志过长，已截取最近片段 ---" if chunk.reset_reason == "tail_rebase" else "",
         # 使用最后一条完整物理行的游标，避免初次加载时跳过尚未写完的日志行。
         "offset": chunk.offset,
         "stream_id": chunk.stream_id,

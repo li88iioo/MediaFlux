@@ -319,6 +319,7 @@ CREATE TABLE IF NOT EXISTS download_requests (
     strm_error TEXT DEFAULT '',
     strm_finished_at TEXT,
     qb_content_path TEXT DEFAULT '',
+    qb_completion_identity TEXT NOT NULL DEFAULT '',
     local_import_status TEXT DEFAULT '',
     local_import_attempts INTEGER DEFAULT 0,
     local_import_error TEXT DEFAULT '',
@@ -813,6 +814,8 @@ CREATE TABLE IF NOT EXISTS media_download_admissions (
     subscription_revision INTEGER NOT NULL DEFAULT 1,
     candidate_id INTEGER,
     request_id INTEGER,
+    target_scope TEXT NOT NULL DEFAULT '' CHECK(target_scope IN ('','qb','guangya','both')),
+    retry_parent_id INTEGER REFERENCES media_download_admissions(id) ON DELETE SET NULL,
     status TEXT NOT NULL DEFAULT 'claimed'
         CHECK(status IN ('claimed','dispatching','submitted','downloading','processing','completed','failed','released','cancelled')),
     error TEXT NOT NULL DEFAULT '',
@@ -823,8 +826,16 @@ CREATE TABLE IF NOT EXISTS media_download_admissions (
     FOREIGN KEY (candidate_id) REFERENCES media_subscription_candidates(id) ON DELETE SET NULL,
     FOREIGN KEY (request_id) REFERENCES download_requests(id) ON DELETE SET NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_media_download_admissions_active
+CREATE UNIQUE INDEX IF NOT EXISTS idx_media_download_admissions_active_qb
     ON media_download_admissions(media_key)
+    WHERE target_scope IN ('','qb','both')
+      AND status IN ('claimed','dispatching','submitted','downloading','processing');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_media_download_admissions_active_guangya
+    ON media_download_admissions(media_key)
+    WHERE target_scope IN ('','guangya','both')
+      AND status IN ('claimed','dispatching','submitted','downloading','processing');
+CREATE INDEX IF NOT EXISTS idx_media_download_admissions_active_scope
+    ON media_download_admissions(media_key,target_scope)
     WHERE status IN ('claimed','dispatching','submitted','downloading','processing');
 CREATE INDEX IF NOT EXISTS idx_media_download_admissions_subscription
     ON media_download_admissions(subscription_id, status, media_key);
@@ -1019,6 +1030,7 @@ CREATE TABLE IF NOT EXISTS strm_metadata_queue (
     last_error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    refresh_handoff_json TEXT NOT NULL DEFAULT '',
     UNIQUE(provider, source_id, file_id)
 );
 CREATE INDEX IF NOT EXISTS idx_strm_metadata_queue_due
@@ -1182,6 +1194,7 @@ CREATE TABLE IF NOT EXISTS local_media_tasks (
     owner TEXT NOT NULL DEFAULT 'admin',
     source_id INTEGER NOT NULL,
     qb_hash TEXT,
+    qb_identity TEXT NOT NULL DEFAULT '',
     content_path TEXT NOT NULL,
     trigger TEXT NOT NULL DEFAULT 'manual'
         CHECK(trigger IN ('qb_completed','scan','manual')),

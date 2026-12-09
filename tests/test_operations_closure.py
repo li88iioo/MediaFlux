@@ -183,7 +183,7 @@ def test_parallel_planning_pins_the_shared_parent_client(services):
 
     def run():
         try:
-            assert scheduler._run_parallel_planning_batch([SimpleNamespace(id=1)], 2) == 1
+            assert scheduler._run_parallel_planning_batch([SimpleNamespace(id=1, qb_hash="")], 2, in_place_roots={}) == 1
         except BaseException as exc:  # noqa: BLE001 - 将故障线程异常回传主线程断言，不允许漏报。
             errors.append(exc)
 
