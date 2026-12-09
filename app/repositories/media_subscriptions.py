@@ -8,10 +8,18 @@ from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Iterable, TypedDict
+from typing import TYPE_CHECKING, Any, Iterable, Literal, TypedDict
 
 from app.logger import redact_sensitive_text
-from app.repositories.download_requests import download_postprocess_failure, download_postprocess_issues
+from app.repositories.download_requests import (
+    ACTIVE_MEDIA_ADMISSIONS_SQL as _ACTIVE_DOWNLOAD_ADMISSION_STATES,
+    download_target_backends,
+    download_target_unsettled_sql,
+    download_postprocess_failure,
+    download_postprocess_issues,
+    download_request_review_stages,
+    list_media_download_owners,
+)
 from app import database as db
 
 if TYPE_CHECKING:
@@ -30,7 +38,6 @@ MEDIA_SUBSCRIPTION_DEFAULTS: Mapping[str, Any] = MappingProxyType({
     "sites": (),
     "check_interval_minutes": 4320,
 })
-_ACTIVE_DOWNLOAD_ADMISSION_STATES = "('claimed','dispatching','submitted','downloading','processing')"
 
 
 def get_conn():
@@ -199,6 +206,7 @@ def upsert_media_subscription(
     sites: Iterable[str] | None = None,
     check_interval_minutes: int = MEDIA_SUBSCRIPTION_DEFAULTS["check_interval_minutes"],
     expected_snapshot: dict[str, Any] | None = None,
+    expected_mapping_version: int | None = None,
     check_cancelled: Callable[[], None] = lambda: None,
 ) -> tuple[int, bool]:
     """原子创建或恢复；冻结快照冲突返回 (0, False)，不改变关联工作。"""
@@ -209,13 +217,13 @@ def upsert_media_subscription(
         snapshot = media_subscription_identity_snapshot(conn, tmdb_id, media_type)
         if expected_snapshot is not None and snapshot != expected_snapshot:
             return 0, False
-        if expected_snapshot is not None and provider != "tmdb":
+        if provider != "tmdb" and (expected_snapshot is not None or expected_mapping_version is not None):
             mapping = conn.execute(
-                "SELECT 1 FROM media_external_ids WHERE provider=? AND external_id=? "
+                "SELECT version FROM media_external_ids WHERE provider=? AND external_id=? "
                 "AND media_type=? AND tmdb_id=? AND confirmed=1",
                 (provider, external_id, media_type, tmdb_id),
             ).fetchone()
-            if mapping is None:
+            if mapping is None or (expected_mapping_version is not None and mapping["version"] != expected_mapping_version):
                 return 0, False
         check_cancelled()
         if not snapshot["exists"]:
@@ -324,6 +332,48 @@ class _SubscriptionWorkflow(TypedDict):
     manual_review_count: int
     failed_count: int
     attention_reasons: list[str]
+    review_request_ids: list[int]
+
+
+_DeliveryPhase = Literal[
+    "", "failed_count", "submitted_count", "downloading_count", "processing_count", "manual_review_count",
+]
+_DELIVERY_PHASE_ORDER: dict[_DeliveryPhase, int] = {
+    "": 0, "failed_count": 1, "submitted_count": 2, "downloading_count": 3,
+    "processing_count": 4, "manual_review_count": 5,
+}
+
+
+def _admission_workflow_phase(row, target: str) -> tuple[_DeliveryPhase, list[str]]:
+    admission_status = row["admission_status"]
+    request_status = row["status"]
+    target_error = completed_request_target_error(row)
+    issues = download_postprocess_issues(row)
+    review = download_request_review_stages(row, target=target)
+    needs_review = review or any(item["status"] in {"requires_manual", "partial"} for item in issues)
+    if admission_status in {"released", "cancelled"} or request_status in {"cancelled", "resubmitted"} or (
+        admission_status == "completed" and not target_error and not needs_review
+    ):
+        return "", []
+    reasons = [target_error] if target_error else [
+        f"{item['label']}：{item['error'] or '需要处理，请查看原任务'}" for item in issues
+    ]
+    reasons.extend(f"{stage['label']}：{stage['error'] or '提交结果待核验'}" for stage in review)
+    if target_error or needs_review:
+        return "manual_review_count", reasons
+    if "failed" in {admission_status, request_status} or any(item["status"] == "failed" for item in issues):
+        return "failed_count", reasons
+    if admission_status == "processing" or request_status == "completed":
+        return "processing_count", reasons
+    if "downloading" in {admission_status, request_status} or {row["qb_status"], row["gy_status"]} & {
+        "downloading", "completed",
+    }:
+        return "downloading_count", reasons
+    if admission_status in {"claimed", "dispatching", "submitted"} or request_status in {
+        "pending", "submitting", "submitted",
+    }:
+        return "submitted_count", reasons
+    return "", reasons
 
 
 def list_media_subscription_workflows(
@@ -345,6 +395,7 @@ def list_media_subscription_workflows(
             "manual_review_count": 0,
             "failed_count": 0,
             "attention_reasons": [],
+            "review_request_ids": [],
         }
         for subscription_id in ids
     }
@@ -364,65 +415,29 @@ def list_media_subscription_workflows(
             f"AND subscription_id IN ({placeholders}) GROUP BY subscription_id",
             ids,
         ).fetchall()
-        admission_rows = conn.execute(
-            "SELECT a.subscription_id,a.status AS admission_status,"
-            "r.status,r.targets,r.error,r.qb_status,r.gy_status,r.organize_status,"
-            "r.local_import_status,r.strm_status,r.organize_started,"
-            "r.local_import_error,r.organize_error,r.strm_error "
-            "FROM media_download_admissions a "
-            "LEFT JOIN download_requests r ON r.id=a.request_id "
-            f"WHERE a.subscription_id IN ({placeholders}) AND a.id=("
-            "SELECT a2.id FROM media_download_admissions a2 "
-            "WHERE a2.subscription_id=a.subscription_id AND a2.media_key=a.media_key "
-            "ORDER BY a2.id DESC LIMIT 1)",
-            ids,
-        ).fetchall()
+        admissions = _latest_admission_receipts(conn, "subscription_id", ids)
     for row in candidate_rows:
         workflow = result[int(row["subscription_id"])]
         workflow["available_candidate_count"] = int(row["available_candidate_count"] or 0)
         workflow["submitted_candidate_count"] = int(row["submitted_candidate_count"] or 0)
         score = row["max_relevance_score"]
         workflow["max_relevance_score"] = int(score) if score is not None else None
-    for row in admission_rows:
-        workflow = result[int(row["subscription_id"])]
-        admission_status = str(row["admission_status"] or "")
-        request_status = str(row["status"] or "")
-        target_error = _completed_request_target_error(row)
-        issues = download_postprocess_issues(row)
-        needs_review = any(item["status"] in {"requires_manual", "partial"} for item in issues)
-        # 准入已进入终态就代表这一集不再有进行中的工作。下载请求行可能仍
-        # 停留在 submitted（例如网盘侧完成后没有回写），若继续按请求状态
-        # 判定，已入库的订阅会永远显示「已推送，等待下载」。
-        if admission_status in {"released", "cancelled"} or (admission_status == "completed" and not target_error and not needs_review):
-            continue
-        reasons = [target_error] if target_error else [
-            f"{item['label']}：{item['error'] or '需要处理，请查看原任务'}" for item in issues
-        ]
-        for reason in reasons:
-            reason = redact_sensitive_text(reason)[:500]
-            if reason not in workflow["attention_reasons"] and len(workflow["attention_reasons"]) < 3:
-                workflow["attention_reasons"].append(reason)
-        backend_statuses = {str(row["qb_status"] or ""), str(row["gy_status"] or "")}
-        if target_error or request_status == "manual_review" or needs_review:
-            workflow["manual_review_count"] += 1
-        elif (
-            admission_status == "failed"
-            or request_status == "failed"
-            or any(item["status"] == "failed" for item in issues)
-        ):
-            workflow["failed_count"] += 1
-        elif admission_status == "processing" or request_status == "completed":
-            workflow["processing_count"] += 1
-        elif (
-            admission_status == "downloading"
-            or request_status == "downloading"
-            or bool(backend_statuses & {"downloading", "completed", "outcome_unknown"})
-        ):
-            workflow["downloading_count"] += 1
-        elif admission_status in {"claimed", "dispatching", "submitted"} or request_status in {
-            "pending", "submitting", "submitted"
-        }:
-            workflow["submitted_count"] += 1
+    for (subscription_id, _), receipts in admissions.items():
+        workflow = result[subscription_id]
+        phase: _DeliveryPhase = ""
+        for target, receipt in receipts.items():
+            current, reasons = _admission_workflow_phase(receipt, target)
+            if _DELIVERY_PHASE_ORDER[current] > _DELIVERY_PHASE_ORDER[phase]:
+                phase = current
+            for reason in reasons:
+                reason = redact_sensitive_text(reason)[:500]
+                if reason not in workflow["attention_reasons"] and len(workflow["attention_reasons"]) < 3:
+                    workflow["attention_reasons"].append(reason)
+            request_id = int(receipt["request_id"] or 0)
+            if current == "manual_review_count" and request_id and request_id not in workflow["review_request_ids"]:
+                workflow["review_request_ids"].append(request_id)
+        if phase:
+            workflow[phase] += 1
     return result
 
 
@@ -789,8 +804,9 @@ def finalize_media_subscription_check(
     missing_json: str,
     result_json: str,
     subscription_revision: int,
+    confirmed_library_keys: Iterable[str] = (),
 ) -> bool:
-    """仅在订阅仍处于启用 checking 状态时提交检查结果。"""
+    """提交当前巡检结果，同时撤下完整库存已证实入库的可用候选。"""
     stamp = now()
     next_check = _next_check(interval_minutes, base=stamp)
     with get_conn() as conn:
@@ -810,6 +826,13 @@ def finalize_media_subscription_check(
             ),
         )
         committed = cur.rowcount == 1
+        if committed and (present := sorted(set(confirmed_library_keys))):
+            conn.execute(
+                "UPDATE media_subscription_candidates SET status='expired',updated_at=? "
+                "WHERE subscription_id=? AND status='available' "
+                "AND media_key IN (SELECT value FROM json_each(?))",
+                (stamp, subscription_id, json.dumps(present)),
+            )
         final_status = run_status if committed else "cancelled"
         final_summary = summary if committed else "订阅在检查期间被暂停或配置已变更"
         final_error = "" if committed else final_summary
@@ -836,6 +859,7 @@ def finalize_media_subscription_check(
                     "status": final_status,
                     "expected_count": expected_count,
                     "local_count": local_count,
+                    "inflight_count": max(0, int(result_payload.get("inflight_count") or 0)),
                     "missing_count": missing_count,
                     "summary": (summary or "")[:300],
                     "action": str(
@@ -1016,7 +1040,8 @@ def replace_media_subscription_candidates(
     episode: int | None,
     candidates: Iterable[dict[str, Any]],
     expires_at: str,
-    unavailable_sites: Iterable[str] = (),
+    replace_sites: Iterable[str] = (),
+    superseded_result_ids: Iterable[str] = (),
 ) -> list[sqlite3.Row]:
     stamp = now()
     published: list[sqlite3.Row] = []
@@ -1036,8 +1061,8 @@ def replace_media_subscription_candidates(
         conn.execute(
             "UPDATE media_subscription_candidates SET status='expired',updated_at=? "
             "WHERE subscription_id=? AND media_key=? AND status='available' "
-            "AND site_id NOT IN (SELECT value FROM json_each(?))",
-            (stamp, subscription_id, media_key, json.dumps(sorted(unavailable_sites))),
+            "AND (site_id IN (SELECT value FROM json_each(?)) OR result_id IN (SELECT value FROM json_each(?)))",
+            (stamp, subscription_id, media_key, json.dumps(sorted(replace_sites)), json.dumps(sorted(superseded_result_ids))),
         )
         for item in candidates:
             row = conn.execute(
@@ -1085,31 +1110,66 @@ def get_media_subscription_candidate(
 
 def list_media_subscription_candidates(
     subscription_id: int, *, statuses: tuple[str, ...] = ("available",), limit: int = 200,
-    offset: int = 0, connection: sqlite3.Connection | None = None, refresh_expiry: bool = True,
-) -> list[sqlite3.Row]:
+    connection: sqlite3.Connection | None = None, refresh_expiry: bool = True, media_key: str = "",
+    resume_group: tuple[str, list[int]] | None = None,
+) -> list[dict[str, Any]]:
     """先按状态筛选再排序限量；空状态集合仅用于显式历史查询。"""
     clause = f" AND c.status IN ({','.join('?' for _ in statuses)})" if statuses else ""
-    params: list[Any] = [subscription_id, *statuses, refresh_expiry, max(1, min((limit or 200), 500)), offset]
+    params: list[Any] = [subscription_id, *statuses]
+    if media_key:
+        clause += " AND c.media_key=?"
+        params.append(media_key)
+    if resume_group is not None:
+        group, seen_ids = resume_group
+        # 已读编号只影响游标所在的媒体组；同组重排或前项过期都不移动边界。
+        clause += " AND c.media_key>=? AND (c.media_key>? OR c.id NOT IN (SELECT value FROM json_each(?)))"
+        params.extend((group, group, json.dumps(seen_ids)))
+    params.extend((refresh_expiry, max(1, min((limit or 200), 500))))
     with nullcontext(connection) if connection is not None else get_conn() as conn:
         if refresh_expiry:
             _expire_media_subscription_candidates_conn(conn, subscription_id=subscription_id)
-        return conn.execute(
-            "SELECT c.*,a.id AS delivery_admission_id,a.status AS delivery_status,"
-            "a.error AS delivery_error,a.request_id AS delivery_request_id,"
+        candidates = conn.execute(
+            "SELECT c.*,NULL AS delivery_admission_id,NULL AS delivery_status,"
+            "NULL AS delivery_error,r.id AS delivery_request_id,"
             "r.status AS delivery_request_status,r.qb_status AS delivery_qb_status,"
             "r.gy_status AS delivery_gy_status,r.organize_status AS delivery_organize_status,"
             "r.local_import_status AS delivery_local_import_status,"
             "r.strm_status AS delivery_strm_status,r.error AS delivery_request_error "
             "FROM media_subscription_candidates c "
-            "LEFT JOIN media_download_admissions a ON a.id=("
-            "SELECT a2.id FROM media_download_admissions a2 "
-            "WHERE a2.candidate_id=c.id ORDER BY a2.id DESC LIMIT 1) "
-            "LEFT JOIN download_requests r ON r.id=COALESCE(a.request_id,c.request_id) "
+            "LEFT JOIN download_requests r ON r.id=c.request_id "
             "WHERE c.subscription_id=?" + clause +
             " AND (? OR c.status!='available' OR datetime(c.expires_at)>datetime('now','localtime'))"
-            " ORDER BY c.media_key,c.relevance_score DESC,c.seeders DESC,c.id DESC LIMIT ? OFFSET ?",
+            " ORDER BY c.media_key,c.relevance_score DESC,c.seeders DESC,c.id DESC LIMIT ?",
             params,
         ).fetchall()
+        receipts_by_candidate = _latest_admission_receipts(conn, "candidate_id", [row["id"] for row in candidates])
+    result = []
+    for row in candidates:
+        candidate = dict(row)
+        receipts = receipts_by_candidate.get((row["id"], row["media_key"]))
+        if receipts:
+            primary_target, primary = max(
+                receipts.items(),
+                key=lambda pair: (_DELIVERY_PHASE_ORDER[_admission_workflow_phase(pair[1], pair[0])[0]], pair[1]["id"]),
+            )
+            _, reasons = _admission_workflow_phase(primary, primary_target)
+            qb = receipts.get("qb", {})
+            guangya = receipts.get("guangya", {})
+            candidate.update(
+                delivery_admission_id=primary["id"], delivery_status=primary["admission_status"],
+                delivery_error=reasons[0] if reasons else primary["admission_error"],
+                delivery_request_id=primary["request_id"], delivery_request_status=primary["status"],
+                delivery_request_error=primary["error"],
+                delivery_qb_status=qb.get("qb_status"), delivery_gy_status=guangya.get("gy_status"),
+                delivery_local_import_status=qb.get("local_import_status"),
+                delivery_organize_status=guangya.get("organize_status"), delivery_strm_status=guangya.get("strm_status"),
+                delivery_target_requests={
+                    target: {"request_id": receipt["request_id"], "status": receipt["status"]}
+                    for target, receipt in receipts.items() if receipt["request_id"]
+                },
+            )
+        result.append(candidate)
+    return result
 
 
 def _available_candidate_matches(
@@ -1144,104 +1204,173 @@ def update_media_subscription_candidate(
         return bool(cur.rowcount)
 
 
-def _transfer_failed_media_download_admissions_conn(
+def _transfer_media_download_admissions_conn(
     conn: sqlite3.Connection,
     *,
     source_request_ids: Iterable[int],
     successor_request_id: int,
+    targets: str,
     timestamp: str,
 ) -> int:
-    """在下载请求创建事务中把失败订阅准入及候选一起交给 successor。"""
+    """在认领新单的事务中移交重试目标，保留原单负责的其余目标。"""
     from app.repositories.download_requests import DownloadRequestRetryFenceError
 
     if not conn.in_transaction:
         raise DownloadRequestRetryFenceError("媒体下载准入接管事务已失效")
     source_ids = tuple(dict.fromkeys(value for value in source_request_ids))
-    if not source_ids:
+    selected = set(download_target_backends(targets))
+    if not source_ids or not selected:
         return 0
     placeholders = ",".join("?" for _ in source_ids)
     rows = conn.execute(
-        "SELECT a.id,a.media_key,a.subscription_id,a.subscription_revision,a.candidate_id,a.request_id,"
-        "s.enabled,s.deleted_at,s.revision "
+        "SELECT a.*,s.enabled,s.deleted_at,s.revision,r.targets,r.status AS request_status,"
+        "r.qb_status,r.gy_status "
         "FROM media_download_admissions a "
         "JOIN media_subscriptions s ON s.id=a.subscription_id "
-        f"WHERE a.request_id IN ({placeholders}) AND a.status='failed' ORDER BY a.id",
+        "JOIN download_requests r ON r.id=a.request_id "
+        f"WHERE a.request_id IN ({placeholders}) AND (a.status='failed' "
+        "OR (a.status='processing' AND (a.retry_parent_id IS NOT NULL "
+        "OR (r.status='completed' AND (r.qb_status='failed' OR r.gy_status='failed'))))) ORDER BY a.id",
         source_ids,
     ).fetchall()
-    for row in rows:
-        if (
-            not bool(row["enabled"])
-            or row["deleted_at"] is not None
-            or int(row["revision"] or 0) != int(row["subscription_revision"] or 0)
-        ):
-            raise DownloadRequestRetryFenceError(
-                "订阅已暂停、删除或配置已变更，未重新提交"
-            )
-        candidate_id = row["candidate_id"]
-        if candidate_id is not None:
-            candidate = conn.execute(
-                "UPDATE media_subscription_candidates SET request_id=?,updated_at=? "
-                "WHERE id=? AND subscription_id=? AND media_key=? "
-                "AND (request_id IS NULL OR request_id=?)",
-                (
-                    successor_request_id, timestamp, int(candidate_id),
-                    int(row["subscription_id"]), str(row["media_key"]),
-                    int(row["request_id"]),
-                ),
-            )
-            if candidate.rowcount != 1:
+    count = 0
+    try:
+        for row in rows:
+            owned = set(download_target_backends(row["target_scope"] or row["targets"])) or selected
+            if row["status"] == "failed" and row["request_status"] == "failed":
+                # 整单失败后，人工仍可为同一资源改选接收端。
+                owned = selected
+            transferring = owned & selected
+            if not transferring:
+                continue
+            if not row["enabled"] or row["deleted_at"] is not None or row["revision"] != row["subscription_revision"]:
                 raise DownloadRequestRetryFenceError(
-                    "媒体候选关联已变化，未重新提交"
+                    "订阅已暂停、删除或配置已变更，未重新提交"
                 )
-        try:
-            transferred = conn.execute(
-                "UPDATE media_download_admissions SET request_id=?,status='dispatching',"
-                "error='',completed_at=NULL,updated_at=? "
-                "WHERE id=? AND request_id=? AND status='failed'",
-                (
-                    successor_request_id, timestamp, int(row["id"]),
-                    int(row["request_id"]),
-                ),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise DownloadRequestRetryFenceError(
-                "同一媒体已有活动下载准入，未重复提交"
-            ) from exc
-        if transferred.rowcount != 1:
-            raise DownloadRequestRetryFenceError(
-                "媒体下载准入已变化，未重新提交"
-            )
-    return len(rows)
+            scope = "both" if len(transferring) == 2 else next(iter(transferring))
+            retained = owned - transferring
+            if retained:
+                conn.execute(
+                    "UPDATE media_download_admissions SET target_scope=?,updated_at=? WHERE id=?",
+                    (next(iter(retained)), timestamp, row["id"]),
+                )
+                _sync_media_download_admissions_conn(conn, row["request_id"], timestamp)
+                conn.execute(
+                    "INSERT INTO media_download_admissions("
+                    "media_key,tmdb_id,media_type,season,episode,subscription_id,subscription_revision,"
+                    "candidate_id,request_id,target_scope,retry_parent_id,status,created_at,updated_at) "
+                    "SELECT media_key,tmdb_id,media_type,season,episode,subscription_id,subscription_revision,"
+                    "candidate_id,?,?,id,'dispatching',?,? FROM media_download_admissions WHERE id=?",
+                    (successor_request_id, scope, timestamp, timestamp, row["id"]),
+                )
+            else:
+                if row["candidate_id"] is not None and row["retry_parent_id"] is None:
+                    candidate = conn.execute(
+                        "UPDATE media_subscription_candidates SET request_id=?,updated_at=? "
+                        "WHERE id=? AND subscription_id=? AND media_key=? "
+                        "AND (request_id IS NULL OR request_id=?)",
+                        (successor_request_id, timestamp, row["candidate_id"], row["subscription_id"],
+                         row["media_key"], row["request_id"]),
+                    )
+                    if candidate.rowcount != 1:
+                        raise DownloadRequestRetryFenceError("媒体候选关联已变化，未重新提交")
+                conn.execute(
+                    "UPDATE media_download_admissions SET request_id=?,target_scope=?,status='dispatching',"
+                    "error='',completed_at=NULL,updated_at=? WHERE id=?",
+                    (successor_request_id, scope, timestamp, row["id"]),
+                )
+            count += 1
+    except sqlite3.IntegrityError as exc:
+        raise DownloadRequestRetryFenceError("同一媒体已有活动下载准入，未重复提交") from exc
+    return count
 
 
 def list_active_media_download_admissions(subscription_id: int | None = None) -> list[sqlite3.Row]:
     params: list[Any] = []
     clause = ""
     if subscription_id is not None:
-        clause = " AND subscription_id=?"
+        clause = " AND a.subscription_id=?"
         params.append(subscription_id)
     with get_conn() as conn:
         return conn.execute(
-            "SELECT * FROM media_download_admissions "
-            f"WHERE status IN {_ACTIVE_DOWNLOAD_ADMISSION_STATES}{clause} ORDER BY id",
+            "SELECT a.*," + _ADMISSION_REQUEST_COLUMNS + " "
+            "FROM media_download_admissions a LEFT JOIN download_requests r ON r.id=a.request_id "
+            f"WHERE a.status IN {_ACTIVE_DOWNLOAD_ADMISSION_STATES}{clause} ORDER BY a.id",
             params,
         ).fetchall()
 
 
-def get_active_media_download_request(media_key: str) -> sqlite3.Row | None:
+def get_active_media_download_request(media_key: str, target: str = "both") -> sqlite3.Row | None:
     """读取去重准入实际绑定的请求，供追更投影下载状态。"""
     with get_conn() as conn:
         return conn.execute(
             "SELECT r.id,r.status,r.qb_status,r.gy_status,r.attention_cleared_at "
             "FROM media_download_admissions a JOIN download_requests r ON r.id=a.request_id "
-            f"WHERE a.media_key=? AND a.status IN {_ACTIVE_DOWNLOAD_ADMISSION_STATES}",
-            (media_key,),
+            f"WHERE a.media_key=? AND a.status IN {_ACTIVE_DOWNLOAD_ADMISSION_STATES} "
+            "AND (?='both' OR a.target_scope IN ('','both',?)) ORDER BY a.id DESC LIMIT 1",
+            (media_key, target, target),
         ).fetchone()
 
 
-def _completed_request_target_error(request) -> str:
+_ADMISSION_REQUEST_COLUMNS = (
+    "r.status AS request_status,r.targets,r.error AS request_error,r.qb_status,r.gy_status,"
+    "r.organize_started,r.organize_status,r.organize_error,r.strm_status,r.strm_error,"
+    "r.local_import_status,r.local_import_error"
+)
+
+
+def _latest_admission_receipts(
+    conn: sqlite3.Connection, column: Literal["subscription_id", "candidate_id"], ids: list[int],
+) -> dict[tuple[int, str], dict[str, dict[str, Any]]]:
+    if not ids:
+        return {}
+    rows = conn.execute(
+        f"WITH latest AS (SELECT MAX(id) AS id FROM media_download_admissions "
+        f"WHERE {column} IN (SELECT value FROM json_each(?)) GROUP BY {column},media_key,target_scope) "
+        "SELECT a.id,a.subscription_id,a.candidate_id,a.media_key,a.request_id,a.target_scope,a.retry_parent_id,"
+        "a.status AS admission_status,a.error AS admission_error," + _ADMISSION_REQUEST_COLUMNS + " "
+        "FROM latest JOIN media_download_admissions a ON a.id=latest.id "
+        "LEFT JOIN download_requests r ON r.id=a.request_id ORDER BY a.id",
+        (json.dumps(ids),),
+    ).fetchall()
+    receipts = {}
+    for row in rows:
+        selected = receipts.setdefault((row[column], row["media_key"]), {})
+        targets = download_target_backends(row["target_scope"] or row["targets"]) or ("qb", "guangya")
+        for target in targets:
+            selected[target] = media_admission_receipt(row, target=target)
+    return receipts
+
+
+def media_admission_receipt(row, *, target: str = "") -> dict[str, Any]:
+    """从持久准入的目标范围投影实际受理与后处理状态。"""
+    receipt = dict(row)
+    receipt["status"] = receipt.get("request_status")
+    receipt["error"] = receipt.get("request_error")
+    scope = target or receipt.get("target_scope")
+    if scope not in {"qb", "guangya"}:
+        return receipt
+    receipt["targets"] = scope
+    selected_field, peer_fields = (
+        ("qb_status", ("gy_status", "organize_status", "organize_started", "organize_error", "strm_status", "strm_error"))
+        if scope == "qb" else
+        ("gy_status", ("qb_status", "local_import_status", "local_import_error"))
+    )
+    selected_status = str(receipt.get(selected_field) or "")
+    peer_status = receipt.get(peer_fields[0])
+    receipt.update(dict.fromkeys(peer_fields, ""))
+    if selected_status and peer_status:
+        receipt["status"] = "submitted" if selected_status == "outcome_unknown" else selected_status
+        if selected_status not in {"failed", "manual_review", "outcome_unknown"}:
+            receipt["error"] = ""
+    return receipt
+
+
+def completed_request_target_error(request) -> str:
     """请求根 completed 仅代表传输已终止，不能掩盖用户所选目标的部分失败。"""
-    if str(request["status"] or "") != "completed":
+    request = dict(request)
+    if ("completed" not in {request["status"], request.get("request_status")}
+            and not (request.get("retry_parent_id") and request["status"] == "failed")):
         return ""
     targets = str(request["targets"] or "")
     failed = [label for target, label, key in (
@@ -1261,7 +1390,7 @@ def _download_request_admission_projection(
     status = ""
     completed_at = None
     error = ""
-    if target_error := _completed_request_target_error(request):
+    if target_error := completed_request_target_error(request):
         # 成功目标仍受本次准入保护；不能释放 media_key 后重新下载两个目标。
         status, error = "processing", target_error
     elif request_status == "cancelled":
@@ -1272,6 +1401,9 @@ def _download_request_admission_projection(
         status = "failed"
         completed_at = stamp
         error = str(request["error"] or "下载请求失败")[:500]
+    elif request_status == "manual_review":
+        status = "processing"
+        error = str(request["error"] or "下载任务需要人工核验")[:500]
     elif request_status == "completed":
         issues = download_postprocess_issues(request)
         failed_stage = next((item for item in issues if item["status"] == "failed"), None)
@@ -1284,10 +1416,6 @@ def _download_request_admission_projection(
             error = "；".join(f"{item['label']}：{item['error'] or '需要处理，请查看原任务；无需重复下载'}" for item in issues)
     elif request_status in {"submitted", "downloading"}:
         status = request_status
-    elif request_status == "manual_review":
-        # 结果未知时继续占用 media_key，防止用户重复提交造成双任务。
-        status = "processing"
-        error = str(request["error"] or "下载任务需要人工核验")[:500]
     else:
         return None
     return status, redact_sensitive_text(error)[:500], completed_at
@@ -1305,8 +1433,7 @@ def _sync_media_download_admissions_conn(
     params = (request_id,) if request_id is not None else ()
     try:
         rows = conn.execute(
-            "SELECT a.id,r.status,r.targets,r.qb_status,r.gy_status,r.error,r.organize_started,r.organize_status,r.organize_error,"
-            "r.strm_status,r.strm_error,r.local_import_status,r.local_import_error "
+            "SELECT a.id,a.target_scope,a.retry_parent_id," + _ADMISSION_REQUEST_COLUMNS + " "
             "FROM media_download_admissions a JOIN download_requests r ON r.id=a.request_id "
             "WHERE a.status IN ('claimed','dispatching','submitted','downloading','processing')"
             + scope,
@@ -1318,7 +1445,7 @@ def _sync_media_download_admissions_conn(
         raise
     updates = []
     for row in rows:
-        projection = _download_request_admission_projection(row, stamp)
+        projection = _download_request_admission_projection(media_admission_receipt(row), stamp)
         if projection is not None:
             status, error, completed_at = projection
             updates.append((status, error, completed_at, stamp, int(row["id"])))
@@ -1397,10 +1524,13 @@ def reconcile_media_download_admissions(
             revision_clause = " AND s.revision=?"
             query_params.append(expected_revision)
         rows = conn.execute(
-            "SELECT a.id,a.media_key,a.request_id,a.status AS admission_status,"
-            "r.id AS request_exists,r.status,r.targets,r.qb_status,r.gy_status,r.error,"
-            "r.organize_started,r.organize_status,r.organize_error,"
-            "r.strm_status,r.strm_error,r.local_import_status,r.local_import_error "
+            "SELECT a.id,a.media_key,a.request_id,a.status AS admission_status,a.target_scope,a.retry_parent_id,"
+            "r.id AS request_exists," + _ADMISSION_REQUEST_COLUMNS + ","
+            "CASE WHEN a.retry_parent_id IS NOT NULL OR a.target_scope='both' "
+            "OR s.download_target='both' OR r.targets='both' THEN "
+            "(a.target_scope!='guangya' AND (" + download_target_unsettled_sql("'qb'") + ")) "
+            "OR (a.target_scope!='qb' AND (" + download_target_unsettled_sql("'guangya'") + ")) "
+            "ELSE 0 END AS target_unsettled "
             "FROM media_download_admissions a "
             "JOIN media_subscriptions s ON s.id=a.subscription_id "
             "LEFT JOIN download_requests r ON r.id=a.request_id "
@@ -1417,9 +1547,12 @@ def reconcile_media_download_admissions(
             status = ""
             error = ""
             completed_at = None
+            receipt = media_admission_receipt(row)
             pending_postprocess = any(item["status"] in {"partial", "requires_manual"}
-                                      for item in download_postprocess_issues(row))
-            if media_key in keys and not _completed_request_target_error(row) and not pending_postprocess:
+                                      for item in download_postprocess_issues(receipt))
+            # 任一目标先入库只能证明媒体已可见，另一个目标继续独立跟踪交付。
+            if (media_key in keys and not row["target_unsettled"] and not completed_request_target_error(receipt)
+                    and not pending_postprocess and not download_request_review_stages(receipt)):
                 status = "completed"
                 completed_at = stamp
             else:
@@ -1431,7 +1564,7 @@ def reconcile_media_download_admissions(
                     error = "下载请求不存在"
                     completed_at = stamp
                 else:
-                    projection = _download_request_admission_projection(row, stamp)
+                    projection = _download_request_admission_projection(receipt, stamp)
                     if projection is None:
                         continue
                     status, error, completed_at = projection
@@ -1473,6 +1606,8 @@ def claim_media_download_admission(
     episode: int | None,
     subscription_revision: int,
     require_active_check: bool = False,
+    automatic_target: str = "",
+    claim: dict[str, str] | None = None,
     check_run_id: int | None = None,
     expected_candidate: Mapping[str, Any] | None = None,
 ) -> int | None:
@@ -1493,7 +1628,7 @@ def claim_media_download_admission(
                 )
                 active_params.append(check_run_id)
         active = conn.execute(
-            "SELECT 1 FROM media_subscriptions s JOIN media_subscription_candidates c "
+            "SELECT s.download_target FROM media_subscriptions s JOIN media_subscription_candidates c "
             "ON c.subscription_id=s.id WHERE s.id=? AND s.deleted_at IS NULL AND s.enabled=1 "
             "AND s.revision=? AND c.id=? AND c.status='available'" + status_clause,
             active_params,
@@ -1503,24 +1638,35 @@ def claim_media_download_admission(
         ):
             conn.rollback()
             return 0
-        duplicate = conn.execute(
-            "SELECT 1 FROM media_download_admissions "
+        owners = conn.execute(
+            "SELECT target_scope FROM media_download_admissions "
             f"WHERE media_key=? AND status IN {_ACTIVE_DOWNLOAD_ADMISSION_STATES}",
             (media_key,),
-        ).fetchone()
-        if duplicate is not None:
+        ).fetchall()
+        desired = automatic_target or str(active["download_target"])
+        targets = download_target_backends(desired)
+        covered = {target for owner in owners for target in download_target_backends(owner["target_scope"] or "both")}
+        if require_active_check:
+            covered.update(owner["target"] for owner in list_media_download_owners(
+                (media_key,), desired, source="rss", connection=conn,
+            ))
+        remaining = [target for target in targets if target not in covered]
+        if not remaining or (not require_active_check and len(remaining) != len(targets)):
             conn.rollback()
             return None
+        dispatch_target = "both" if len(remaining) == 2 else remaining[0]
         cur = conn.execute(
             "INSERT INTO media_download_admissions("
             "media_key,tmdb_id,media_type,season,episode,subscription_id,subscription_revision,"
-            "candidate_id,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'claimed',?,?)",
+            "candidate_id,target_scope,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'claimed',?,?)",
             (
                 media_key, tmdb_id, media_type, season, episode,
-                subscription_id, subscription_revision, candidate_id, stamp, stamp,
+                subscription_id, subscription_revision, candidate_id, dispatch_target, stamp, stamp,
             ),
         )
         assert cur.lastrowid is not None
+        if claim is not None:
+            claim["target"] = dispatch_target
         return cur.lastrowid
 
 
@@ -1608,16 +1754,25 @@ def update_media_download_admission(
         return bool(cur.rowcount)
 
 
-def fail_unbound_media_download_admission(admission_id: int, error: str) -> bool:
+def fail_unbound_media_download_admission(
+    admission_id: int, error: str, *, expired_candidate: Mapping[str, Any] | None = None,
+) -> bool:
     """仅释放尚未绑定请求的准入；一旦有关联请求便保守保持防重锁。"""
     stamp = now()
     with get_conn() as conn:
         cur = conn.execute(
-            "UPDATE media_download_admissions SET status='failed',error=?,"
+            "UPDATE media_download_admissions SET status=?,error=?,"
             "completed_at=?,updated_at=? WHERE id=? AND request_id IS NULL "
             "AND status IN ('claimed','dispatching')",
-            ((error or "")[:500], stamp, stamp, admission_id),
+            ("released" if expired_candidate is not None else "failed", (error or "")[:500], stamp, stamp, admission_id),
         )
+        if cur.rowcount and expired_candidate is not None:
+            candidate_id = int(expired_candidate["id"])
+            if _available_candidate_matches(conn, candidate_id, expired_candidate):
+                conn.execute(
+                    "UPDATE media_subscription_candidates SET status='expired',updated_at=? WHERE id=?",
+                    (stamp, candidate_id),
+                )
         return bool(cur.rowcount)
 
 

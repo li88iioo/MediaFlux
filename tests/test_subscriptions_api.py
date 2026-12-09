@@ -1,7 +1,7 @@
 """统一订阅中心 API 与页面契约测试。"""
 from __future__ import annotations
 
-from tests.support import seed_media_subscription_candidates
+from tests.support import assert_present, seed_media_subscription_candidates
 
 from typing import cast
 from starlette.requests import Request
@@ -1092,6 +1092,9 @@ class SubscriptionAPITests(IsolatedDatabaseTestCase):
         ), patch(
             "app.repositories.discovery.get_media_watchlist",
             return_value=watchlist[0],
+        ), patch(
+            "app.repositories.discovery.get_media_external_id",
+            return_value={"confirmed": 1, "tmdb_id": "999", "version": 3},
         ), patch("app.routes.subscriptions_api._wake_scheduler"):
             created = self.client.post(
                 "/api/subscriptions/media/from-watchlist",
@@ -1117,7 +1120,83 @@ class SubscriptionAPITests(IsolatedDatabaseTestCase):
             "seasons": [2],
             "action": "auto",
             "download_target": "both",
-        }, identity_confirmed=True)
+        }, identity_confirmed=True, expected_mapping_version=3)
+
+    def test_watchlist_save_fences_selected_identity_and_mapping_version(self) -> None:
+        from app.discovery.registry import ProviderRegistry
+        from app.discovery.service import DiscoveryService
+
+        headers = self.login()
+        source = ("bangumi", "86137", "tv")
+        discovery_repo.add_media_watchlist(*source, "星轨回声")
+        detail = {
+            media_id: {"id": int(media_id), "name": "星轨回声", "first_air_date": f"{year}-01-01"}
+            for media_id, year in (("111", "2019"), ("222", "2024"))
+        }
+        during_verification = None
+
+        def verify(media_id, media_type):
+            if during_verification == "cas_winner":
+                self.assertTrue(discovery_repo.confirm_media_external_id_if_unchanged(
+                    *source, "111", "星轨回声", "2019", None,
+                ))
+            return SimpleNamespace(tmdb_id=media_id, media_type=media_type, need_confirm=False,
+                                   title="星轨回声", year=detail[media_id]["first_air_date"][:4])
+
+        def metadata(media_id, media_type):
+            self.assertEqual(media_type, "tv")
+            if during_verification == "mapping_revision":
+                mapping = assert_present(discovery_repo.get_media_external_id(*source))
+                self.assertTrue(discovery_repo.confirm_media_external_id_if_unchanged(
+                    *source, "111", "星轨回声", "2019", dict(mapping),
+                ))
+            return detail[media_id]
+
+        def save(media_id, action, target):
+            return self.client.post("/api/subscriptions/media/from-watchlist", headers=headers, json={
+                "provider": source[0], "external_id": source[1], "media_type": source[2],
+                "tmdb_id": media_id, "action": action, "download_target": target,
+            })
+
+        discovery = DiscoveryService(registry=ProviderRegistry({}), scraper_factory=lambda: SimpleNamespace(
+            match_from_tmdb=verify,
+        ))
+        self.addCleanup(discovery.shutdown)
+        with (
+            patch("app.routes.subscriptions_api.get_discovery_service", return_value=discovery),
+            patch("app.modules.media_subscriptions._tmdb_detail", side_effect=metadata) as tmdb,
+            patch("app.routes.subscriptions_api._wake_scheduler") as wake,
+        ):
+            during_verification = "cas_winner"
+            losing = save("222", "auto", "guangya")
+            with self.subTest(step="different CAS winner"):
+                self.assertEqual(losing.status_code, 409, losing.text)
+                self.assertEqual(losing.json()["code"], "mapping_conflict")
+                tmdb.assert_not_called()
+                wake.assert_not_called()
+                self.assertEqual(media_subscriptions_repo.list_media_subscriptions(), [])
+
+            during_verification = None
+            accepted = save("111", "confirm", "qb")
+            with self.subTest(step="same selection"):
+                self.assertEqual(accepted.status_code, 201, accepted.text)
+            entry = accepted.json()["subscription"]
+            before = dict(assert_present(media_subscriptions_repo.get_media_subscription(entry["id"])))
+            wake.reset_mock()
+            rejected = save("222", "auto", "guangya")
+            with self.subTest(step="stale selection"):
+                self.assertEqual(rejected.status_code, 409, rejected.text)
+                self.assertEqual(rejected.json()["code"], "mapping_conflict")
+                self.assertEqual(dict(assert_present(media_subscriptions_repo.get_media_subscription(entry["id"]))), before)
+                wake.assert_not_called()
+
+            during_verification = "mapping_revision"
+            rejected = save("111", "auto", "guangya")
+            with self.subTest(step="revision changes during metadata read"):
+                self.assertEqual(rejected.status_code, 409, rejected.text)
+                self.assertEqual(dict(assert_present(media_subscriptions_repo.get_media_subscription(entry["id"]))), before)
+                wake.assert_not_called()
+            self.assertEqual(assert_present(discovery_repo.get_media_external_id(*source))["tmdb_id"], "111")
 
     def test_subscription_center_page_exposes_unified_navigation_and_stable_hooks(self) -> None:
         self.login()

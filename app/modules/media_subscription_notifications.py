@@ -82,13 +82,26 @@ def _event(item: dict) -> tuple[NotificationEvent, NotificationImportance]:
             layout="relaxed",
         ), importance
     if event_type == "satisfied":
+        expected = max(0, int(payload.get("expected_count") or 0))
+        local = max(0, int(payload.get("local_count") or 0))
+        inflight = max(0, int(payload.get("inflight_count") or 0))
+        heading = "✅ 追更已满足"
+        fields = [("目标媒体", title), NOTIFICATION_SECTION_BREAK]
+        if expected or local:
+            fields.append(("已入库", f"{local}/{expected} 项" if expected else f"{local} 项"))
+        if inflight:
+            heading = "📥 追更等待入库"
+            fields.append(("下载中或等待入库", f"{inflight} 项"))
+        elif local < expected:
+            heading = "📥 追更已覆盖"
+            fields.append(("状态", "本轮无待补任务，入库状态待核对"))
+        elif local:
+            fields.append(("状态", "媒体库已收录"))
+        else:
+            fields.append(("状态", "当前没有检测到缺失内容"))
         return NotificationEvent(
-            "✅ 追更已满足",
-            fields=(
-                ("目标媒体", title),
-                NOTIFICATION_SECTION_BREAK,
-                ("状态", "当前没有检测到缺失内容"),
-            ),
+            heading,
+            fields=tuple(fields),
             layout="relaxed",
         ), NotificationImportance.RESULT
     if event_type == "inconclusive":

@@ -335,6 +335,16 @@ async def create_from_watchlist(request: Request, data: Any = Body(default=None)
                 "code": "mapping_required",
                 "candidates": list(mapping.get("candidates") or []),
             }, 409)
+        tmdb_id = str(mapping["tmdb_id"])
+        expected_mapping_version = None
+        if provider != "tmdb":
+            current = discovery_repo.get_media_external_id(provider, external_id, media_type)
+            if current is not None and current["confirmed"] and current["tmdb_id"] == tmdb_id:
+                expected_mapping_version = int(current["version"])
+        if ((confirmed_tmdb_id and str(int(confirmed_tmdb_id)) != tmdb_id)
+                or (provider != "tmdb" and expected_mapping_version is None)):
+            raise MediaSubscriptionError("收藏的 TMDB 映射已变化，请刷新后核对作品",
+                                         status_code=409, code="mapping_conflict")
         subscription_fields = {
             key: payload[key]
             for key in (
@@ -348,8 +358,8 @@ async def create_from_watchlist(request: Request, data: Any = Body(default=None)
             "provider": provider,
             "external_id": external_id,
             "media_type": media_type,
-            "tmdb_id": str(mapping["tmdb_id"]),
-        }, identity_confirmed=True)
+            "tmdb_id": tmdb_id,
+        }, identity_confirmed=True, expected_mapping_version=expected_mapping_version)
         _wake_scheduler()
         return api_response(result, 201 if result.get("created") else 200)
     except MediaSubscriptionError as exc:

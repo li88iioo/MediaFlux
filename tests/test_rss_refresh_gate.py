@@ -379,13 +379,14 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
             "outcome_unknown_count": 0,
             "review_required": False,
         })
-        rows = [{"id": item, "title": f"Episode {item}"} for item in range(1, 26)]
+        rows = [{"id": item, "title": f"Episode {item}", "media_tmdb_id": "", "media_key": ""} for item in range(1, 26)]
 
         with patch(
             "app.repositories.rss.list_rss_entries", return_value=SimpleNamespace(items=rows, total=len(rows)),
         ), patch(
             "app.repositories.rss.get_rss_subscription",
-            return_value={"id": 7, "enabled": 1, "action": "download", "exclude_keywords": ""},
+            return_value={"id": 7, "enabled": 1, "action": "download", "exclude_keywords": "",
+                          "media_tmdb_id": "", "media_default_season": 1},
         ), patch(
             "app.repositories.rss.skip_pending_rss_entries", return_value=0,
         ):
@@ -407,13 +408,14 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
             "existing_count": 0, "unverified_count": 0, "failure_count": 0,
             "outcome_unknown_count": 0, "review_required": False,
         })
-        rows = [{"id": item, "title": f"Episode {item}"} for item in range(1, 106)]
+        rows = [{"id": item, "title": f"Episode {item}", "media_tmdb_id": "", "media_key": ""} for item in range(1, 106)]
 
         with patch(
             "app.repositories.rss.list_rss_entries", return_value=SimpleNamespace(items=rows, total=len(rows)),
         ), patch(
             "app.repositories.rss.get_rss_subscription",
-            return_value={"id": 7, "enabled": 1, "action": "download", "exclude_keywords": ""},
+            return_value={"id": 7, "enabled": 1, "action": "download", "exclude_keywords": "",
+                          "media_tmdb_id": "", "media_default_season": 1},
         ), patch(
             "app.repositories.rss.skip_pending_rss_entries", return_value=0,
         ):
@@ -670,7 +672,9 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
         with patch.object(
             engine, "refresh", return_value={"total": 1, "new": 1, "skipped": 0}
         ), patch(
-            "app.repositories.rss.list_rss_entries", return_value=SimpleNamespace(items=[{"id": 17, "title": "普通资源"}], total=1)
+            "app.repositories.rss.list_rss_entries", return_value=SimpleNamespace(
+                items=[{"id": 17, "title": "普通资源", "media_tmdb_id": "", "media_key": ""}], total=1,
+            )
         ), patch.object(
             engine,
             "download_many",

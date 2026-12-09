@@ -428,12 +428,9 @@ def apply_change(
                     identifier, snapshot["fields"], connection=conn
                 )
             else:
-                if conn.execute(
-                    "SELECT 1 FROM rss_entries e WHERE rss_item_id=? AND (e.status='submitting' OR EXISTS (SELECT 1 FROM download_requests r WHERE r.id=e.download_request_id AND r.status IN ('pending','submitting','submitted','downloading','outcome_unknown','manual_review'))) LIMIT 1",
-                    (identifier,),
-                ).fetchone():
+                if rss_repo.rss_subscription_has_unsettled_deliveries(conn, identifier):
                     raise RSSSubscriptionError(
-                        "RSS仍有提交中的条目，不能删除", code="busy"
+                        "RSS仍有提交中的条目或待完成的下载交付，不能删除", code="busy"
                     )
                 rss_repo.delete_rss_subscription(identifier, connection=conn)
         fields = snapshot.get("fields", {})

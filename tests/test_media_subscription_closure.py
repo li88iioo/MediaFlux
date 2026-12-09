@@ -59,13 +59,13 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
         ))
         return admission_id
 
-    def _seed_failed_subscription_request(self, suffix: int = 86034):
+    def _seed_failed_subscription_request(self, suffix: int = 86034, *, target: str = "qb"):
         tmdb_id = str(suffix)
         media_key = f"tmdb:{tmdb_id}:tv:S01E001"
         subscription_id = media_subscriptions_repo.add_media_subscription(
             provider="tmdb", external_id=tmdb_id, tmdb_id=tmdb_id, media_type="tv",
             title="重试准入闭环", monitor_mode="missing", action="confirm",
-            download_target="qb", check_interval_minutes=4320,
+            download_target=target, check_interval_minutes=4320,
         )
         candidate_id = seed_media_subscription_candidates(
             subscription_id, media_key, season=1, episode=1,
@@ -113,7 +113,7 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
         for offset, target in enumerate(("qb", "both")):
             with self.subTest(target=target):
                 subscription, candidate_id, admission_id, request_id, media_key = (
-                    self._seed_failed_subscription_request(86200 + offset)
+                    self._seed_failed_subscription_request(86200 + offset, target=target)
                 )
                 task_hash = f"{86200 + offset:040x}"
                 download_requests_repo.update_download_request(
@@ -478,17 +478,17 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
         finalize_calls = 0
         real_finalize = download_requests_repo.finalize_download_request_submission
 
-        def fail_finalize(_request_id, _claimed_targets, **_fields):
+        def fail_finalize(request_id, claimed_targets, submission_log=None, /, **fields):
             nonlocal finalize_calls
             finalize_calls += 1
             if finalize_calls == 1:
                 raise RuntimeError("simulated sqlite write failure")
-            return real_finalize(_request_id, _claimed_targets, **_fields)
+            return real_finalize(request_id, claimed_targets, submission_log, **fields)
 
         with patch(
             "app.modules.download_dispatcher._submit_qb",
             return_value={"ok": True, "task_id": "qb-accepted"},
-        ), patch(
+        ) as submit, patch(
             "app.repositories.download_requests.finalize_download_request_submission",
             side_effect=fail_finalize,
         ):
@@ -496,6 +496,7 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
                 item, "indexer:test", "qb", admission_id=admission_id,
             )
 
+        submit.assert_called_once()
         self.assertEqual(finalize_calls, 2)
         self.assertEqual(result["status"], "manual_review")
         self.assertEqual(result["request_id"], request_id)

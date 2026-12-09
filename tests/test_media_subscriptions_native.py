@@ -91,6 +91,7 @@ def test_check_updates_pages_complete_results_without_persisting_runs(backend, m
 @pytest.mark.parametrize("local_count", [1, 35], ids=["missing", "satisfied"])
 def test_real_read_preview_keeps_all_aired_missing_and_paused_saved_missing(backend, monkeypatch, local_count):
     identifier = seed()
+    monkeypatch.setattr("app.modules.media_subscriptions._tmdb_detail", Mock(return_value={"name": "完整追更"}))
     expected = [_ExpectedMedia(f"tmdb:123:tv:S01E{i:03d}", season=1, episode=i) for i in range(1, 36)]
     monkeypatch.setattr(backend.subscriptions, "_expected_tv", AsyncMock(return_value=(expected, 7, 2)))
     monkeypatch.setattr("app.modules.media_subscriptions.inspect_series_episode_sources", lambda *a, **kw: [{"server_type": "jellyfin", "status": "ready", "episodes": [[1, i] for i in range(1, local_count + 1)]}])

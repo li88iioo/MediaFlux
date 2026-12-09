@@ -11,7 +11,7 @@ from app.repositories import download_requests as download_requests_repo
 from app.repositories import rss as rss_repo
 from app.clients.qbittorrent import TorrentAddResult, TorrentTask
 from app.modules.download_dispatcher import normalize_download_url, request_keys
-from app.modules.download_tracker import DownloadTracker
+from app.modules.download_tracker import DownloadTracker, _QBTaskIndex
 from app.modules.rss import RSSEngine
 from tests.support import IsolatedDatabaseTestCase
 from tests.support import seed_rss_entry_state
@@ -399,7 +399,7 @@ class RSSQBUnifiedDownloadTests(IsolatedDatabaseTestCase):
 
         tracker._update_request(
             download_requests_repo.get_download_request(request_id),
-            [self._task(infohash)],
+            _QBTaskIndex([self._task(infohash)], downloader_url="http://qb.local"),
             [],
             qb_available=True,
             gy_available=False,

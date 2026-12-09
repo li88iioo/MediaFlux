@@ -15,9 +15,17 @@ from tests.support import isolated_test_database
 
 class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
     def test_persisted_failure_labels_do_not_follow_display_label_changes(self):
-        for episode, (stage, label) in enumerate((("organize", "自动整理"), ("local_import", "本地入库"), ("strm", "STRM 联动")), 300):
+        cases = (
+            ("guangya", "organize", "自动整理"),
+            ("qb", "local_import", "本地入库"),
+            ("guangya", "strm", "STRM 联动"),
+        )
+        for episode, (target, stage, label) in enumerate(cases, 300):
             with self.subTest(stage=stage):
-                request, admission, _ = self.seed(episode, status="completed", **{f"{stage}_status": "failed", f"{stage}_error": "failed-stage"})
+                request, admission, _ = self.seed(
+                    episode, admission_target=target, status="completed", targets=target,
+                    **{f"{stage}_status": "failed", f"{stage}_error": "failed-stage"},
+                )
                 media_subscriptions_repo.sync_media_download_admission_for_request(request)
                 self.assertEqual(self.view(admission)[:2], ("failed", f"下载后处理失败（{label}）：failed-stage"))
 
@@ -38,7 +46,7 @@ class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
                 fields = dict(status="completed", targets="both", qb_status="completed", gy_status="completed",
                               organize_status="completed", local_import_status="completed", strm_status="completed")
                 fields.update({f"{stage}_status": state, f"{stage}_error": reason})
-                request, admission, key = self.seed(episode, **fields)
+                request, admission, key = self.seed(episode, admission_target="both", **fields)
                 media_subscriptions_repo.sync_media_download_admission_for_request(request)
                 expected = self.view(admission)
                 self.assertEqual(expected[0], "processing")
@@ -89,7 +97,7 @@ class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
             check_interval_minutes=60,
         )
 
-    def seed(self, episode=1, **fields):
+    def seed(self, episode=1, *, admission_target="qb", **fields):
         key = f"tmdb:1:tv:S01E{episode:03d}"
         candidate = seed_media_subscription_candidates(
             self.subscription,
@@ -108,6 +116,7 @@ class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
             season=1,
             episode=episode,
             subscription_revision=1,
+            automatic_target=admission_target,
         )
         assert admission is not None
         self.assertTrue(
@@ -137,11 +146,12 @@ class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
             {"status": "manual_review", "error": "远端结果未知，请人工核验"},
             {
                 "status": "completed",
+                "admission_target": "guangya",
                 "organize_status": "failed",
                 "organize_error": "整理失败",
             },
-            {"status": "completed", "organize_started": -1},
-            {"status": "completed", "strm_status": "failed", "strm_error": "STRM失败"},
+            {"status": "completed", "admission_target": "guangya", "organize_started": -1},
+            {"status": "completed", "admission_target": "guangya", "strm_status": "failed", "strm_error": "STRM失败"},
             {"status": "completed", "local_import_status": "failed"},
             {"status": "completed"},
             {"status": "submitted"},
@@ -194,7 +204,7 @@ class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
                 fields = dict(status='completed', targets='both', qb_status='completed', gy_status='completed',
                               organize_status='completed', local_import_status='completed', strm_status='completed')
                 fields[failed_field] = 'failed'
-                request, admission, key = self.seed(episode, **fields)
+                request, admission, key = self.seed(episode, admission_target="both", **fields)
                 media_subscriptions_repo.sync_media_download_admission_for_request(request)
                 expected = self.view(admission)
                 self.assertEqual(expected[0], 'processing')
@@ -222,21 +232,29 @@ class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
                 self.assertEqual(media_subscriptions_repo.list_media_subscription_workflows([self.subscription])[self.subscription]['manual_review_count'], 0)
 
     def test_historical_completed_admission_does_not_hide_failed_requested_target(self):
-        _, admission, _ = self.seed(status='completed', targets='both', qb_status='completed', gy_status='failed')
+        _, admission, _ = self.seed(
+            admission_target="both", status="completed", targets="both", qb_status="completed", gy_status="failed",
+        )
         media_subscriptions_repo.update_media_download_admission(admission, status='completed', error='')
         workflow = media_subscriptions_repo.list_media_subscription_workflows([self.subscription])[self.subscription]
         self.assertEqual(workflow['manual_review_count'], 1)
         self.assertEqual(self.view(admission)[:2], ('completed', ''))  # 展示事实，不改写历史行。
 
     def test_unrequested_backend_failure_does_not_block_local_completion(self):
-        request, admission, key = self.seed(status='completed', targets='qb', qb_status='completed', gy_status='failed')
-        media_subscriptions_repo.sync_media_download_admission_for_request(request)
-        self.assertEqual(self.view(admission)[:2], ('processing', ''))
-        media_subscriptions_repo.reconcile_media_download_admissions(self.subscription, {key}, expected_revision=1)
-        self.assertEqual(self.view(admission)[:2], ('completed', ''))
-        self.assertEqual(media_subscriptions_repo.list_media_subscription_workflows([self.subscription])[self.subscription]['manual_review_count'], 0)
+        for episode, request_targets in enumerate(("qb", "both"), 1):
+            with self.subTest(request_targets=request_targets):
+                request, admission, key = self.seed(
+                    episode, admission_target="qb", status="completed", targets=request_targets,
+                    qb_status="completed", gy_status="failed", local_import_status="completed",
+                )
+                media_subscriptions_repo.sync_media_download_admission_for_request(request)
+                self.assertEqual(self.view(admission)[:2], ("processing", ""))
+                media_subscriptions_repo.reconcile_media_download_admissions(self.subscription, {key}, expected_revision=1)
+                self.assertEqual(self.view(admission)[:2], ("completed", ""))
+                workflow = media_subscriptions_repo.list_media_subscription_workflows([self.subscription])[self.subscription]
+                self.assertEqual(workflow["manual_review_count"], 0)
 
-    def test_mixed_batch_keeps_local_presence_precedence_and_bounded_reads(self):
+    def test_mixed_batch_keeps_unknown_receipts_despite_local_presence_and_bounded_reads(self):
         from contextlib import contextmanager
 
         entries = [
@@ -271,10 +289,10 @@ class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
             status, error, completed = self.view(admission)
             self.assertEqual(
                 status,
-                "completed"
-                if index < 3
-                else "processing"
+                "processing"
                 if index % 2 == 0
+                else "completed"
+                if index < 3
                 else "failed",
             )
             self.assertEqual(completed is not None, status != "processing")
@@ -338,4 +356,14 @@ os._exit(43)
             ),
             1,
         )
+        self.assertEqual(self.view(admission), expected)
+        original = download_requests_repo.get_download_request(request)
+        assert original is not None
+        self.assertEqual(original["qb_status"], "manual_review")
+        download_requests_repo.update_download_request_and_sync_media_admission(
+            request, status="completed", qb_status="completed", error="",
+        )
+        self.assertEqual(media_subscriptions_repo.reconcile_media_download_admissions(
+            self.subscription, {key}, expected_revision=1,
+        ), 1)
         self.assertEqual(self.view(admission)[0], "completed")

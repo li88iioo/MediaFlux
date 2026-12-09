@@ -6,11 +6,14 @@ from tests.support import seed_media_subscription_candidates
 import asyncio
 import os
 import threading
+from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app import database as db
+from app.indexers.models import AggregatedIndexerResult, IndexerItem
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import media_subscriptions as media_subscriptions_repo
 from app.modules.media_subscriptions import (
@@ -238,7 +241,9 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
         )
 
     @staticmethod
-    def _add_candidates(subscription_id: int, *, media_key: str, result_ids: tuple[str, ...]) -> list[int]:
+    def _add_candidates(
+        subscription_id: int, *, media_key: str, result_ids: tuple[str, ...], expires_at: str = "2099-01-01 00:00:00",
+    ) -> list[int]:
         return seed_media_subscription_candidates(
             subscription_id,
             media_key,
@@ -260,14 +265,14 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
                 }
                 for result_id in result_ids
             ],
-            expires_at="2099-01-01 00:00:00",
+            expires_at=expires_at,
         )
 
     def test_candidate_list_filters_history_before_its_limit(self):
         subscription_id = self._seed_subscription()
         key = "tmdb:86034:tv:S01E001"
         historical = self._add_candidates(subscription_id, media_key=key,
-            result_ids=tuple(f"history-{i}" for i in range(500)))
+            result_ids=tuple(f"history-{i}" for i in range(500)), expires_at="2000-01-01 00:00:00")
         current = seed_media_subscription_candidates(
             subscription_id, key, season=1, episode=1,
             candidates=[{"result_id": value, "site_id": "mikan", "title": value,
@@ -664,8 +669,12 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
             missing_json="[]",
             result_json='{"status":"satisfied","run":"stale"}',
             subscription_revision=revision,
+            confirmed_library_keys=(media_key,),
         )
         self.assertFalse(stale_committed)
+        candidate = media_subscriptions_repo.get_media_subscription_candidate(candidate_id, refresh_expiry=False)
+        assert candidate is not None
+        self.assertEqual(candidate["status"], "available")
         get_media_subscription_result_4 = media_subscriptions_repo.get_media_subscription(subscription_id)
         assert get_media_subscription_result_4 is not None
         self.assertEqual(get_media_subscription_result_4["status"], "checking")
@@ -1032,6 +1041,7 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
                     "relevance_score": 96,
                     "confidence": "high",
                     "match": "exact_episode",
+                    "auto_eligible": True,
                 }],
             }],
         }
@@ -1045,7 +1055,7 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
         sync_admissions = AsyncMock()
         download_candidate = AsyncMock()
         with patch(
-            "app.modules.media_subscriptions.TMDBClient.detail",
+            "app.modules.media_subscriptions.TMDBClient.detail_with_alternative_titles",
             return_value={"name": "平凡职业造就世界最强", "seasons": []},
         ), patch.object(
             service,
@@ -1259,23 +1269,18 @@ class MediaSubscriptionAutoCandidateSelectionTests(IsolatedDatabaseTestCase):
         return subscription_id, media_subscriptions_repo.get_media_subscription(subscription_id)
 
     @staticmethod
-    def _item(result_id: str) -> SimpleNamespace:
-        return SimpleNamespace(
+    def _item(result_id: str, *, season_episode: str = "") -> IndexerItem:
+        return IndexerItem(
+            result_id=result_id,
+            site_id="site",
+            site_name="站点",
+            title=f"测试媒体 (2026) {season_episode} 1080p WEB-DL",
+            size_text="1 GB",
+            size_bytes=1_000_000_000,
+            seeders=10,
+            published_at=datetime(2026, 8, 16),
             download_state="ready",
             relevance_score=99,
-            to_public_dict=lambda: {
-                "result_id": result_id,
-                "site_id": "site",
-                "site_name": "站点",
-                "title": f"候选 {result_id}",
-                "size_text": "1 GB",
-                "size_bytes": 1_000_000_000,
-                "seeders": 10,
-                "published_at": "2026-08-16 00:00:00",
-                "relevance_score": 99,
-                "download_state": "ready",
-                "match_reasons": [],
-            },
         )
 
     def test_movie_auto_search_skips_refreshed_submitted_candidate(self) -> None:
@@ -1290,7 +1295,7 @@ class MediaSubscriptionAutoCandidateSelectionTests(IsolatedDatabaseTestCase):
             expires_at="2099-01-01 00:00:00",
         )[0]
         media_subscriptions_repo.update_media_subscription_candidate(submitted_id, status="submitted")
-        aggregated = SimpleNamespace(items=[
+        aggregated = AggregatedIndexerResult(query="Fixture", page=1, items=[
             self._item("already-submitted"),
             self._item("available-next"),
         ], sites_attempted=("site",), sites_succeeded=("site",), errors=[], partial=False, cached=False)
@@ -1330,28 +1335,24 @@ class MediaSubscriptionAutoCandidateSelectionTests(IsolatedDatabaseTestCase):
         service = MediaSubscriptionService()
         subscription_id, row = self._seed_auto_subscription("tv")
         media_key = "tmdb:7:tv:S01E001"
+        submitted, available = [
+            replace(self._item(result_id, season_episode="S01E01"),
+                    match_reasons=("title_exact", "year_match"), download_kinds=("magnet",))
+            for result_id in ("candidate-already-submitted", "candidate-available-next")
+        ]
         submitted_id = seed_media_subscription_candidates(
             subscription_id,
             media_key,
             season=1,
             episode=1,
-            candidates=[self._item("already-submitted").to_public_dict()],
+            candidates=[submitted.to_public_dict()],
             expires_at="2099-01-01 00:00:00",
         )[0]
         media_subscriptions_repo.update_media_subscription_candidate(submitted_id, status="submitted")
-        ranked = {"items": [
-            {
-                **self._item("already-submitted").to_public_dict(),
-                "quality": {"eligible": True, "match": "exact_episode", "confidence": "high"},
-            },
-            {
-                **self._item("available-next").to_public_dict(),
-                "quality": {"eligible": True, "match": "exact_episode", "confidence": "high"},
-            },
-        ]}
-        aggregated = SimpleNamespace(items=[
-            self._item("already-submitted"), self._item("available-next")
-        ], sites_attempted=("site",), sites_succeeded=("site",), errors=[], partial=False, cached=False)
+        aggregated = AggregatedIndexerResult(
+            query="Fixture", page=1, items=[submitted, available], sites_attempted=("site",),
+            sites_succeeded=("site",), errors=[], partial=False, cached=False,
+        )
         download = AsyncMock(return_value={"ok": True, "created": True})
 
         async def scenario() -> dict:
@@ -1361,8 +1362,6 @@ class MediaSubscriptionAutoCandidateSelectionTests(IsolatedDatabaseTestCase):
             ), patch(
                 "app.modules.media_subscriptions.run_indexer_awaitable",
                 new=AsyncMock(return_value=aggregated),
-            ), patch(
-                "app.modules.media_subscriptions.rank_episode_search", return_value=ranked
             ), patch.object(service, "_ensure_active_check"), patch.object(
                 service, "download_candidate", new=download
             ):
@@ -1376,7 +1375,7 @@ class MediaSubscriptionAutoCandidateSelectionTests(IsolatedDatabaseTestCase):
         by_result = {str(item["result_id"]): int(item["id"]) for item in rows}
         self.assertEqual(auto_submitted, 1)
         download.assert_awaited_once_with(
-            by_result["available-next"],
+            by_result[str(available.result_id)],
             "qb",
             require_active_check=True,
             cancel_event=None,
@@ -1385,7 +1384,8 @@ class MediaSubscriptionAutoCandidateSelectionTests(IsolatedDatabaseTestCase):
     def test_auto_search_continues_after_candidate_loses_available_race(self) -> None:
         service = MediaSubscriptionService()
         subscription_id, row = self._seed_auto_subscription("movie")
-        aggregated = SimpleNamespace(items=[self._item("first"), self._item("second")], sites_attempted=("site",), sites_succeeded=("site",), errors=[], partial=False, cached=False)
+        aggregated = AggregatedIndexerResult(query="Fixture", page=1, items=[self._item("first"), self._item("second")],
+                                             sites_attempted=("site",), sites_succeeded=("site",))
         download = AsyncMock(side_effect=[
             MediaSubscriptionError("候选已提交", status_code=409, code="unavailable"),
             {"ok": True, "created": True},

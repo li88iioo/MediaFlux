@@ -10,7 +10,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app import database as db
 from app.repositories import download_requests as download_requests_repo
@@ -83,11 +83,11 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
         published = datetime(2026, 1, 1, tzinfo=timezone.utc)
         for episode in range(1, episode_count + 1):
             position = "2020" if media_type == "movie" else f"S01E{episode:02d}"
-            for choice in ("First", "Second"):
+            for codec in ("H264", "x264"):
                 index = len(items)
                 items.append(IndexerItem(
                     site_id="nyaa", site_name="Offline source",
-                    title=f"{title} {position} 1080p WEB-DL {choice}",
+                    title=f"{title} {position} 1080p WEB-DL {codec}",
                     detail_url=f"https://fixture.invalid/{index}",
                     download_state="ready", download_kinds=("magnet", "torrent"),
                     magnet=f"magnet:?xt=urn:btih:{index + 1:040x}",
@@ -224,6 +224,70 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
         self.assertEqual(payload["_search_rotation"], {"revision": 1, "season": 1, "episode": 2})
         self.assertNotIn("_search_rotation", checked["result"])
 
+    def test_tv_spinoff_stays_available_without_filling_the_missing_episode(self):
+        subscription_id, source, _indexer, backend = self.scenario("tv", failures=())
+        source.items = [replace(source.items[0], title="Candidate Series: Aftermath (2020) S01E01 1080p WEB-DL")]
+        service = MediaSubscriptionService()
+
+        preview = asyncio.run(service.preview_subscription_updates(subscription_id))
+        self.assertEqual(preview["delivery"]["state"], "review_required")
+        self.assertEqual(preview["resource_search"]["candidate_count"], 1)
+        for _ in range(2):
+            result = asyncio.run(service.check_subscription(subscription_id))["result"]
+            self.assertEqual((result["status"], result["missing_count"], result["inflight_count"]), ("missing", 1, 0))
+            self.assertEqual((result["candidate_count"], result["auto_submitted"]), (1, 0))
+        available = media_subscriptions_repo.list_media_subscription_candidates(subscription_id)
+        self.assertEqual([(item["title"], item["request_id"]) for item in available], [(source.items[0].title, None)])
+        self.assertEqual(self.admissions(subscription_id), [])
+        self.assertEqual(self.request_count(), 0)
+        self.assertEqual(source.resolve_titles, [])
+        backend.assert_not_called()
+
+    def assert_classified_auto_submit(self, *, title, year, season, episode, release, other, aliases=()):
+        read_detail = media_subscriptions._tmdb_detail
+        subscription_id, source, _, backend = self.scenario("tv", failures=())
+        with db.get_conn() as conn:
+            conn.execute("UPDATE media_subscriptions SET title=?,original_title=?,year=? WHERE id=?",
+                         (title, title, year, subscription_id))
+        source.items = [replace(source.items[0], title=other), replace(source.items[1], title=release)]
+        detail = {"name": title, "original_name": title, "first_air_date": f"{year}-08-02", "genre_ids": [16],
+                  "alternative_titles": {"results": [{"title": name} for name in aliases]},
+                  "seasons": [{"season_number": season, "air_date": "2026-08-21" if season == 4 else f"{year}-08-02"}]}
+        client = SimpleNamespace(
+            detail_with_alternative_titles=Mock(return_value=detail),
+            tv_season_detail=lambda *_: {"episodes": [{"episode_number": episode, "air_date": "2026-09-01"}]},
+            close=lambda: None,
+        )
+        service = MediaSubscriptionService()
+        with (patch.object(media_subscriptions, "_tmdb_detail", new=read_detail),
+              patch.object(media_subscriptions, "TMDBClient", return_value=client)):
+            preview = asyncio.run(service.preview_subscription_updates(subscription_id))
+            self.assertEqual(preview["delivery"]["state"], "auto_eligible")
+            candidates = preview["resource_search"]["items"][0]["candidates"]
+            self.assertEqual({item["title"]: item["auto_eligible"] for item in candidates}, {release: True, other: False})
+            self.assertEqual(self.request_count(), 0)
+            result = asyncio.run(service.check_subscription(subscription_id))["result"]
+        self.assertEqual(client.detail_with_alternative_titles.call_count, 2)
+        self.assertEqual((result["candidate_count"], result["auto_submitted"]), (2, 1))
+        backend.assert_called_once()
+        self.assertEqual(source.resolve_titles, [release])
+        admission, = self.admissions(subscription_id)
+        self.assertEqual((admission["season"], admission["episode"], admission["status"]), (season, episode, "submitted"))
+
+    def test_gm_team_bilingual_release_uses_verified_alias_and_season_year(self):
+        self.assert_classified_auto_submit(
+            title="诛仙", year="2022", season=4, episode=12, aliases=("Jade Dynasty",),
+            release="[GM-Team][国漫][诛仙 第4季][Jade Dynasty Ⅳ][2026][12][HEVC][GB][4K].mkv",
+            other="[GM-Team][国漫][诛仙 第4季][Jade Dynasty: Aftermath Ⅳ][2026][12][HEVC][GB][4K].mkv",
+        )
+
+    def test_gm_team_single_title_bare_episode_uses_existing_first_season_rule(self):
+        self.assert_classified_auto_submit(
+            title="牧神记", year="2024", season=1, episode=112,
+            release="[GM-Team][国漫][牧神记][2024][112][AVC][GB][1080P].mp4",
+            other="[GM-Team][国漫][牧神记 续篇][2024][112][AVC][GB][1080P].mp4",
+        )
+
     def assert_failure_stops_round(self, subscription_id, source, backend, *, submitted):
         with self.assertRaises(MediaSubscriptionError) as raised:
             asyncio.run(MediaSubscriptionService().check_subscription(subscription_id))
@@ -338,14 +402,14 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
         self.assertIn("追更已有下载请求", body)
         self.assertNotIn("已自动提交下载", body)
 
-    def test_reused_pending_request_is_dispatched_without_counting_a_new_request(self):
+    def test_reused_pending_request_counts_its_first_backend_submission(self):
         subscription_id, source, _indexer, backend = self.scenario(failures=())
         existing = download_dispatcher.create_request(
             download_dispatcher.normalize_download_url(source.items[0].magnet),
             "", "", origin="indexer:nyaa",
         )
         result = asyncio.run(MediaSubscriptionService().check_subscription(subscription_id))["result"]
-        self.assertEqual((result["auto_submitted"], result["auto_existing"]), (0, 1))
+        self.assertEqual((result["auto_submitted"], result.get("auto_existing", 0)), (1, 0))
         request = download_requests_repo.get_download_request(int(existing["id"]))
         assert request is not None
         self.assertEqual(request["status"], "submitted")

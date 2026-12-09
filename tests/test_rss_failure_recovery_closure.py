@@ -22,6 +22,7 @@ from app.clients.guangya import GuangYaClient
 from app.clients.qbittorrent import TorrentAddResult
 from app.modules import download_dispatcher as dispatcher
 from app.modules.download_tracker import DownloadTracker
+from app.modules.media_identity import parse_episode_label
 from app.modules.rss import RSSEngine, rss_entry_delivery
 from app.repositories.download_requests import apply_download_tracker_update
 from app.repositories.rss import bind_rss_entry_download, rss_retry_source_is_safe
@@ -40,14 +41,16 @@ class RSSFailureRecoveryClosureTests(InitializedWebTestCase):
     def pending(self, backend="qb", *, media_key="", enabled=1, action="download"):
         self.sequence += 1
         source = f"magnet:?xt=urn:btih:{self.sequence:040x}"
+        _, tmdb_id, _, label = media_key.split(":") if media_key else ("", "", "", "")
+        season, episode = parse_episode_label(label) or (None, None)
         sid = rss_repo.add_rss_subscription(
             f"RSS {self.sequence}", f"https://feed.invalid/{self.sequence}",
-            download_method=backend, action=action, enabled=enabled,
+            download_method=backend, action=action, enabled=enabled, media_tmdb_id=tmdb_id,
         )
         eid = int(rss_repo.add_rss_entry_with_media(
             sid, "Episode", f"guid-{self.sequence}", media_key=media_key,
-            tmdb_id=media_key.split(":")[1] if media_key else "",
-            payload=json.dumps({"torrent_url": source}),
+            tmdb_id=tmdb_id, season=season, episode=episode,
+            payload=json.dumps({"torrent_url": source, "episode": label}),
         )["id"])
         return sid, eid, dispatcher.DownloadInput("magnet", "Episode", source)
 
@@ -628,12 +631,15 @@ class RSSFailureRecoveryClosureTests(InitializedWebTestCase):
         self.assertTrue(client.post(endpoint).json()["result"]["already_processed"])
         self.assertEqual(backend.call_count, 2)
 
-    def test_retention_preserves_failed_and_unknown_delivery_not_healthy_receipts(self):
+    def test_retention_preserves_failed_and_unknown_delivery_and_reclaims_finished_receipts(self):
         failed_request, failed, _ = self.accepted()
         unknown_request, unknown, _ = self.accepted()
-        _healthy_request, healthy, _ = self.accepted()
+        healthy_request, healthy, _ = self.accepted()
         self.fail_request(failed_request)
         download_requests_repo.update_download_request(unknown_request, status="manual_review", qb_status="outcome_unknown")
+        download_requests_repo.update_download_request(
+            healthy_request, status="completed", qb_status="completed", local_import_status="completed",
+        )
         with db.get_conn() as conn:
             conn.execute("UPDATE rss_entries SET processed_at=datetime('now','-8 days')")
         self.assertEqual(rss_repo.purge_processed_rss_entries(), 1)

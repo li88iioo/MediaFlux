@@ -38,8 +38,10 @@ from app.modules import media_identity
 from app.modules.media_identity import build_media_key, parse_episode_label
 from app.modules.offline import TorrentPreparationError
 from app.repositories.rss import (
+    RSS_LIBRARY_SKIP_REASON,
     RSSEntryStateChangedError,
     RSSMediaAlreadyClaimedError,
+    RSSMediaDownloadInFlight,
     release_unsubmitted_rss_entries,
     rss_retry_source_is_safe,
 )
@@ -776,7 +778,7 @@ class RSSEngine:
                             media_tmdb_id, "tv", position[0], position[1]
                         )
                         if skip_existing and position in library_positions:
-                            automatic_skip_reason = "媒体库已存在该剧集"
+                            automatic_skip_reason = RSS_LIBRARY_SKIP_REASON
                     elif media_tmdb_id and binding_allowed:
                         identity_unresolved += 1
 
@@ -808,13 +810,13 @@ class RSSEngine:
                     )
                     if inserted.get("id") is not None:
                         new += 1
-                        reason = str(inserted.get("skip_reason") or "")
-                        if reason:
-                            skipped += 1
-                            if reason == "媒体库已存在该剧集":
-                                library_skipped += 1
-                            else:
-                                semantic_duplicates += 1
+                    reason = inserted.get("skip_reason")
+                    if reason:
+                        skipped += 1
+                        if reason == RSS_LIBRARY_SKIP_REASON:
+                            library_skipped += 1
+                        else:
+                            semantic_duplicates += 1
                 if check_cancelled is not None:
                     check_cancelled()
                 rss_repo.update_rss_subscription(sub_id, {"last_refreshed_at": db.now()}, connection=conn)
@@ -916,6 +918,7 @@ class RSSEngine:
         backend = (dispatch.get("results") or {}).get(method) or {}
         review_required = bool(
             summary.get("status") == "manual_review"
+            or summary.get("review_required")
             or dispatch.get("review_required")
             or dispatch.get("outcome_unknown")
         )
@@ -941,14 +944,14 @@ class RSSEngine:
         *,
         entry_already_claimed: bool = False,
         qb_runtime_config: dict | None = None,
-        auto_guard: Callable[[], bool] | None = None,
+        auto_guard: Callable[[sqlite3.Connection | None, sqlite3.Row | None], bool] | None = None,
         guangya_credential_generation: int | None = None,
         check_cancelled: Callable[[], None] | None = None,
     ) -> dict:
         """将单条 RSS 下载统一接入 download_request / DownloadTracker。"""
         if not entry:
             return {"error": "条目不存在", "ok": False}
-        if auto_guard is not None and not auto_guard():
+        if auto_guard is not None and not auto_guard(None, None):
             return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
 
         entry_id = int(entry["id"])
@@ -1013,25 +1016,27 @@ class RSSEngine:
                     "infohash": infohash,
                     "already_processed": True,
                 }
+        # 自动任务在领取事务内复核当前订阅和条目身份。领取获胜后沿原回执收口。
+        admission: dict[str, Any] = {}
+        claimed = entry_already_claimed or rss_repo.claim_rss_entry(entry_id, admission=admission, auto_guard=auto_guard)
+        if admission.get("retry_reason") == "auto_binding_changed":
+            return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
         if not torrent_url and not linked_key:
             code, message = ("missing_torrent_url", "条目无种子链接") if isinstance(payload, dict) else ("invalid_payload", "条目数据无效")
-            if entry_already_claimed or rss_repo.claim_rss_entry(entry_id):
+            if claimed:
                 rss_repo.record_rss_entry_failure(entry_id, code, False)
             return {"error": message, "ok": False, "method": method}
-
-        # 自动任务在真正领取前重新读取配置；手动入口不传 guard，保留暂停后
-        # 显式下载能力。已经开始的外部写入不能因后续暂停而释放防重状态。
-        if auto_guard is not None and not auto_guard():
-            return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
-        admission: dict[str, Any] = {}
-        if not entry_already_claimed and not rss_repo.claim_rss_entry(entry_id, admission=admission):
+        if not claimed:
             if admission.get("retry_reason") == "submitting":
                 return {"ok": False, "pending": True, "status": "submitting",
                         "method": method, "infohash": infohash}
-            return {"error": _rss_retry_rejection_error(admission), "ok": False, "method": method,
-                    **{key: admission.get(key) for key in (
+            rejected = {"error": _rss_retry_rejection_error(admission), "ok": False, "method": method,
+                        **{key: admission.get(key) for key in (
                         "failure_code", "retry_reason", "retry_after", "retry_at",
                     )}}
+            if admission.get("retry_reason") == "review_required" and delivery["review_required"]:
+                rejected.update(review_required=True, request_id=delivery["request_id"])
+            return rejected
 
         request_id = 0
         stage = "submit"
@@ -1050,7 +1055,7 @@ class RSSEngine:
 
                 if retry_source is None:
                     raise ValueError("原下载请求不存在")
-                bind_rss_entry_download(entry_id, linked_key, method)
+                bind_rss_entry_download(entry_id, linked_key, method, automatic=auto_guard is not None)
                 if not rss_retry_source_is_safe(retry_source, method):
                     current = rss_repo.get_rss_entry(entry_id)
                     assert current is not None
@@ -1092,12 +1097,16 @@ class RSSEngine:
                     qb_task_id_hint=infohash if method == "qb" else "",
                     rss_item_id=int(entry["rss_item_id"]),
                     rss_entry_id=entry_id,
+                    automatic_rss=auto_guard is not None,
                     log_path=_safe_download_source_marker(torrent_url),
                 )
             request_id = int(submission.get("request_id") or 0)
         except RSSMediaAlreadyClaimedError:
             return {"ok": True, "existing": True, "method": method, "status": "skipped",
                     "already_processed": True}
+        except RSSMediaDownloadInFlight as exc:
+            return {"ok": False, "pending": True, "status": "pending", "method": method,
+                    "request_id": exc.request_id, "error": str(exc)}
         except RSSEntryStateChangedError:
             logger.warning("RSS 提交状态冲突 entry_id=%s method=%s stage=bind", entry_id, method)
             return {"ok": False, "method": method, "status": "conflict",
@@ -1188,17 +1197,12 @@ class RSSEngine:
                 )
         else:
             failure_code, retryable, review_required = self._backend_failure(method, submission)
-            if current_request is not None:
-                backend_field = "qb_status" if method == "qb" else "gy_status"
-                backend_status = str(current_request[backend_field] or "").strip().lower()
-                if backend_status in {"outcome_unknown", "manual_review"} or current_request["status"] == "manual_review":
-                    failure_code = (
-                        "qb_outcome_unknown"
-                        if method == "qb"
-                        else "guangya_outcome_unknown"
-                    )
-                    retryable = False
-                    review_required = True
+            if current_request is not None and download_requests_repo.download_request_review_stages(
+                current_request, target=method,
+            ):
+                failure_code = f"{method}_outcome_unknown"
+                retryable = False
+                review_required = True
             rss_repo.record_rss_entry_failure(entry_id, failure_code, retryable, request_id=request_id)
             if review_required:
                 error = "提交结果待核对，请先检查下载器状态，勿直接重复提交"
@@ -1224,7 +1228,10 @@ class RSSEngine:
         """下载单条条目并建立可持续跟踪的统一下载请求。"""
         return self._download_entry(rss_repo.get_rss_entry(entry_id))
 
-    def download_many(self, entry_ids: list[int], *, auto_guard: Callable[[], bool] | None = None) -> dict:
+    def download_many(
+        self, entry_ids: list[int], *,
+        auto_guard: Callable[[sqlite3.Connection | None, sqlite3.Row | None], bool] | None = None,
+    ) -> dict:
         ids = list(dict.fromkeys(entry_ids))
         entries_by_id = rss_repo.get_rss_entries_by_ids(ids)
         entries = [entries_by_id.get(entry_id) for entry_id in ids]
@@ -1392,7 +1399,7 @@ class RSSEngine:
         }
 
     def auto_download(self, sub_id: int, *, expected_revision: str = "") -> dict:
-        """刷新后自动下载所有 pending 条目。"""
+        """刷新后分批下载符合当前订阅的 pending 条目。"""
         subscription = rss_repo.get_rss_subscription(sub_id)
         if subscription is None:
             return {"error": "订阅项不存在", "cancelled": True}
@@ -1401,27 +1408,20 @@ class RSSEngine:
         revision = expected_revision or rss_subscription_refresh_revision(subscription)
         # 刷新核对完整版本，后续提交只核对本轮冻结的下载相关配置。
         auto_revision = rss_subscription_refresh_revision({**dict(subscription), "updated_at": ""})
+        binding = (str(subscription["media_tmdb_id"]), int(subscription["media_default_season"]))
 
-        def auto_guard(connection: sqlite3.Connection | None = None) -> bool:
+        def auto_guard(connection: sqlite3.Connection | None = None, entry: sqlite3.Row | None = None) -> bool:
             current = rss_repo.get_rss_subscription(sub_id, connection=connection)
             return current is not None and secrets.compare_digest(
                 rss_subscription_refresh_revision({**dict(current), "updated_at": ""}), auto_revision,
-            )
+            ) and (entry is None or rss_repo.rss_entry_matches_auto_binding(entry, *binding))
 
         refreshed = self.refresh(sub_id, expected_revision=revision)
         if refreshed.get("error"):
             return refreshed
         page = rss_repo.list_rss_entries(sub_id=sub_id, status="pending", order="received_desc")
+        pending_total = page.total
         exclude = self._split_keywords(subscription["exclude_keywords"] or "")
-        excluded_ids = {row["id"] for row in page.items if exclude and self._excluded(row["title"], exclude)}
-        with db.get_conn() as conn:
-            # 标记过滤结果与暂停、修改订阅使用同一把 SQLite 写锁。
-            if excluded_ids:
-                conn.execute("BEGIN IMMEDIATE")
-            if not auto_guard(conn):
-                return {"refresh": refreshed, "error": RSS_REFRESH_CONFLICT_ERROR, "conflict": True}
-            filtered = rss_repo.skip_pending_rss_entries(conn, excluded_ids)
-        ids = [row["id"] for row in page.items if row["id"] not in excluded_ids][:_RSS_AUTO_DOWNLOAD_MAX_ENTRIES]
         deadline = time.monotonic() + _RSS_AUTO_DOWNLOAD_DEADLINE_SECONDS
         result: dict[str, Any] = {
             "total": 0,
@@ -1436,29 +1436,46 @@ class RSSEngine:
             "outcome_unknown_count": 0,
             "review_required": False,
         }
-        # download_many 是面向 Web/TG 批量操作的受控接口，单次最多 20 条；
-        # 自动订阅必须消费本轮全部 pending，不能把 API 上限误当成业务上限。
-        processed = pending = 0
-        for offset in range(0, len(ids), _RSS_DOWNLOAD_BATCH_SIZE):
-            if time.monotonic() >= deadline or not auto_guard():
+        processed = filtered = charged = 0
+        pending: int = 0
+        while True:
+            excluded_ids = {row["id"] for row in page.items if exclude and self._excluded(row["title"], exclude)}
+            with db.get_conn() as conn:
+                # 过滤与订阅版本共用 writer 顺序。网络请求均在事务提交之后。
+                if excluded_ids:
+                    conn.execute("BEGIN IMMEDIATE")
+                if not auto_guard(conn):
+                    if not processed:
+                        return {"refresh": refreshed, "error": RSS_REFRESH_CONFLICT_ERROR, "conflict": True}
+                    break
+                filtered += rss_repo.skip_pending_rss_entries(conn, excluded_ids)
+            ids = [row["id"] for row in page.items if row["id"] not in excluded_ids
+                   and rss_repo.rss_entry_matches_auto_binding(row, *binding)]
+            offset = 0
+            while offset < len(ids) and charged < _RSS_AUTO_DOWNLOAD_MAX_ENTRIES:
+                if time.monotonic() >= deadline or not auto_guard():
+                    break
+                size = min(_RSS_DOWNLOAD_BATCH_SIZE, _RSS_AUTO_DOWNLOAD_MAX_ENTRIES - charged)
+                selected = ids[offset:offset + size]
+                offset += len(selected)
+                batch = self.download_many(selected, auto_guard=auto_guard)
+                visited = len(selected) - int(batch.get("cancelled_count") or 0)
+                blocked = int(batch.get("pending_count") or 0)
+                # 等待已有请求的条目仍留在 RSS，给当前可接纳的旧条目让出额度。
+                processed += visited
+                charged += visited - blocked
+                pending += blocked
+                for key in ("succeeded", "existing", "unverified", "failed"):
+                    result[key].extend(batch.get(key) or [])
+                for key in ("total", "success_count", "existing_count", "unverified_count",
+                            "failure_count", "outcome_unknown_count"):
+                    result[key] += max(0, int(batch.get(key) or 0))
+                result["review_required"] = bool(result["review_required"]) or bool(batch.get("review_required"))
+            if (len(page.items) >= page.total or not page.items or charged >= _RSS_AUTO_DOWNLOAD_MAX_ENTRIES
+                    or time.monotonic() >= deadline or not auto_guard()):
                 break
-            batch = self.download_many(
-                ids[offset:offset + _RSS_DOWNLOAD_BATCH_SIZE], auto_guard=auto_guard,
-            )
-            processed += len(ids[offset:offset + _RSS_DOWNLOAD_BATCH_SIZE]) - int(
-                batch.get("cancelled_count") or 0
-            )
-            pending += int(batch.get("pending_count") or 0)
-            for key in ("succeeded", "existing", "unverified", "failed"):
-                result[key].extend(batch.get(key) or [])
-            for key in (
-                "total", "success_count", "existing_count", "unverified_count",
-                "failure_count", "outcome_unknown_count",
-            ):
-                result[key] += max(0, int(batch.get(key) or 0))
-            result["review_required"] = bool(result["review_required"]) or bool(
-                batch.get("review_required")
-            )
+            page = rss_repo.list_rss_entries(sub_id=sub_id, status="pending", order="received_desc",
+                                             before_id=page.items[-1]["id"])
         outcome_unknown_count = max(
             0, int(result.get("outcome_unknown_count") or 0)
         )
@@ -1477,7 +1494,7 @@ class RSSEngine:
             "review_required": bool(result.get("review_required"))
             or outcome_unknown_count > 0,
             "filtered": filtered,
-            "deferred": max(0, page.total - len(excluded_ids) - processed),
+            "deferred": max(0, pending_total - filtered - processed),
         }
 
     # ===== 工具 =====

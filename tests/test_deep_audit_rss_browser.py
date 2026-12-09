@@ -182,6 +182,22 @@ class RssFilterRefreshBrowserTests(unittest.TestCase):
         self.assertIn("失败 1 条", mixed["message"])
         self.assertIn("正在提交，尚未确认受理 2 条", mixed["message"])
 
+    def test_auto_download_reports_pending_alongside_known_results(self):
+        page = self.feedback_page()
+        page.evaluate("""async()=>{
+            const refresh={total:2,new:0,skipped:0};
+            for(const result of [{pending:1},{pending:2,downloaded:1,failed:1}]){
+                window.feedbackResponse={success:true,result:{refresh,...result}};
+                await autoDl(1,document.querySelector('#trigger'));
+            }
+        }""")
+        pending_only, mixed = page.evaluate("window.alerts")
+        self.assertEqual((pending_only["type"], pending_only["title"]), ("warning", "正在提交，尚未确认受理"))
+        self.assertIn("正在提交，尚未确认受理 1 条", pending_only["message"])
+        self.assertEqual((mixed["type"], mixed["title"]), ("warning", "自动下载部分失败"))
+        for fact in ("新增提交 1 条", "失败 1 条", "正在提交，尚未确认受理 2 条"):
+            self.assertIn(fact, mixed["message"])
+
     def test_single_explicit_success_and_failure_keep_distinct_feedback(self):
         page = self.feedback_page()
         page.evaluate("""async()=>{

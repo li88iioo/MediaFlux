@@ -4,22 +4,71 @@ from __future__ import annotations
 import asyncio
 import threading
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from app.indexers.models import AggregatedIndexerResult, IndexerItem
+from app.indexers.models import AggregatedIndexerResult, IndexerItem, IndexerSitePageState, IndexerSourceStatus
+from app.indexers.providers.btbtla import BTBtlaAdapter
+from app.indexers.registry import IndexerRegistry
+from app.indexers.result_store import IndexerResultStore
+from app.indexers.service import IndexerService
 from app.modules.media_identity import build_media_key
 from app.modules.media_subscriptions import MediaSubscriptionError, MediaSubscriptionService, _ExpectedMedia
 from app.repositories import media_subscriptions as repo
 from tests.support import isolated_test_database, seed_media_subscription_candidates
+from tests.test_indexer_btbtla_recall import BTBtlaRecallTests, FakeHttpClient
 from tests.test_media_subscriptions import check_resource_candidates
 
 
 async def _direct(awaitable):
     return await awaitable
+
+
+@pytest.mark.parametrize("media_type", ["tv", "movie"])
+@pytest.mark.parametrize("complete", [True, False], ids=["complete-inventory", "partial-inventory"])
+def test_completed_inventory_retires_available_candidates_and_keeps_submitted_history(media_type, complete):
+    with isolated_test_database(), ExitStack() as stack:
+        sid = repo.add_media_subscription(
+            provider="tmdb", external_id="86034", tmdb_id="86034", media_type=media_type,
+            title="Inventory Fixture", year="2020", action="confirm", download_target="qb", sites=["nyaa"],
+        )
+        tv = media_type == "tv"
+        season = episode = 1 if tv else None
+        key = build_media_key("86034", media_type, season, episode)
+        available, submitted = seed_media_subscription_candidates(
+            sid, key, season=season, episode=episode, expires_at="2099-01-01 00:00:00",
+            candidates=[{"result_id": value, "title": "Inventory Fixture", "site_id": "nyaa", "download_state": "ready"}
+                        for value in ("unused-release", "submitted-release")],
+        )
+        repo.update_media_subscription_candidate(submitted, status="submitted")
+        sources = [{"status": "ready", "server_type": "jellyfin", "episodes": [(1, 1)], "present": True}]
+        if not complete:
+            sources.append({"status": "unavailable", "server_type": "emby"})
+
+        service = MediaSubscriptionService()
+        stack.enter_context(patch("app.modules.media_subscriptions._tmdb_detail", return_value={
+            "name": "Inventory Fixture", "title": "Inventory Fixture", "release_date": "2020-01-01",
+        }))
+        stack.enter_context(patch.object(service, "_expected_tv", AsyncMock(return_value=(
+            [_ExpectedMedia(key, season=season, episode=episode)], 0, 0,
+        ))))
+        stack.enter_context(patch("app.modules.media_subscriptions.inspect_series_episode_sources", return_value=sources))
+        stack.enter_context(patch("app.modules.media_subscriptions.inspect_media_identity_sources", return_value=sources))
+        indexer = stack.enter_context(patch("app.modules.media_subscriptions.get_indexer_service"))
+        stack.enter_context(patch("app.modules.media_subscription_notifications.drain_media_subscription_notifications"))
+
+        result = asyncio.run(service.check_subscription(sid))["result"]
+        assert result["inventory_complete"] is complete and result["local_count"] == 1
+        assert result["status"] == ("satisfied" if complete else "inconclusive")
+        assert "_confirmed_library_keys" not in result
+        assert {row["id"]: row["status"] for row in repo.list_media_subscription_candidates(sid, statuses=())} == {
+            available: "expired" if complete else "available", submitted: "submitted",
+        }
+        indexer.assert_not_called()
 
 
 @pytest.mark.parametrize("media_type", ["tv", "movie"])
@@ -159,7 +208,7 @@ def test_search_failure_preserves_candidates_but_successful_empty_search_expires
         target = _ExpectedMedia(build_media_key("1", media_type, 1, 1), 1, 1) if media_type == "tv" else _ExpectedMedia(build_media_key("1", media_type))
         cid = seed_media_subscription_candidates(
             sid, target.media_key, season=target.season, episode=target.episode,
-            candidates=[{"result_id": "previous-resource"}], expires_at="2099-01-01 00:00:00",
+            candidates=[{"result_id": "previous-resource", "site_id": "nyaa"}], expires_at="2099-01-01 00:00:00",
         )[0]
         indexer = SimpleNamespace(search_media=AsyncMock(
             side_effect=RuntimeError("offline fixture") if failed else None,
@@ -177,6 +226,96 @@ def test_search_failure_preserves_candidates_but_successful_empty_search_expires
         assert candidate is not None
         assert candidate["status"] == ("available" if failed else "expired")
         assert (result["candidate_count"], result["auto_submitted"]) == (0, 0)
+
+
+def test_btbtla_partial_detail_keeps_prior_candidate_until_a_full_query():
+    async def check():
+        healthy_search, detail = BTBtlaRecallTests.catalog_html(1)
+        search = healthy_search + b'<div class="module-item"><a class="module-item-title" href="/detail/second.html">Demo</a></div>'
+        second = detail.replace(b"/tdown/1.html", b"/tdown/10.html").replace(b"[1GiB]", b"[2GiB]")
+        http = FakeHttpClient(b"")
+        http.responses = [search, detail, second, search, detail, b"unavailable"]
+        http.status_codes = [200, 200, 200, 200, 200, 503]
+        start = datetime.now(timezone.utc)
+        elapsed = 0.0
+
+        def clock():
+            return start + timedelta(seconds=elapsed)
+
+        indexer = IndexerService(
+            registry=IndexerRegistry({"btbtla": BTBtlaAdapter(http=http, monotonic=lambda: elapsed)}),
+            result_store=IndexerResultStore(clock=clock), clock=clock, cache_ttl_seconds=1,
+        )
+        try:
+            with isolated_test_database(), ExitStack() as stack:
+                sid = repo.add_media_subscription(
+                    provider="tmdb", external_id="1", tmdb_id="1", media_type="tv",
+                    title="Demo", year="2020", action="confirm", sites=["btbtla"],
+                )
+                target = _ExpectedMedia(build_media_key("1", "tv", 1, 1), 1, 1)
+                stack.enter_context(patch("app.modules.media_subscriptions.get_indexer_service", return_value=indexer))
+                stack.enter_context(patch("app.modules.media_subscriptions.run_indexer_awaitable", new=_direct))
+                service = MediaSubscriptionService()
+                await check_resource_candidates(service, repo.get_media_subscription(sid), {}, [target])
+                old_rows = repo.list_media_subscription_candidates(sid)
+                old = next(row for row in old_rows
+                           if (indexer.get_result(row["result_id"]).detail_url or "").endswith("/tdown/10.html"))
+                assert len(old_rows) == 2
+
+                elapsed = 121.0
+                await check_resource_candidates(service, repo.get_media_subscription(sid), {}, [target])
+                retained = repo.list_media_subscription_candidates(sid)
+                assert len(http.calls) == 6
+                assert old["id"] in {row["id"] for row in retained}
+                assert len(retained) == 2
+                assert (indexer.get_result(old["result_id"]).detail_url or "").endswith("/tdown/10.html")
+
+                elapsed = 242.0
+                http.responses.extend([healthy_search, detail])
+                http.status_codes.extend([200, 200])
+                await check_resource_candidates(service, repo.get_media_subscription(sid), {}, [target])
+                assert len(repo.list_media_subscription_candidates(sid)) == 1
+                expired = repo.get_media_subscription_candidate(old["id"])
+                assert expired is not None and expired["status"] == "expired"
+        finally:
+            await indexer.aclose()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("coverage", ["other_site_failed", "unattributed", "unverified_progress"])
+def test_incomplete_search_expires_only_authoritatively_covered_sites(coverage):
+    with isolated_test_database():
+        sid = repo.add_media_subscription(
+            provider="tmdb", external_id="1", tmdb_id="1", media_type="tv",
+            title="Demo", action="confirm", sites=["nyaa", "btbtla"],
+        )
+        target = _ExpectedMedia(build_media_key("1", "tv", 1, 1), 1, 1)
+        nyaa, btbtla = seed_media_subscription_candidates(
+            sid, target.media_key, season=1, episode=1,
+            candidates=[{"result_id": f"previous-{site}", "site_id": site} for site in ("nyaa", "btbtla")],
+            expires_at="2099-01-01 00:00:00",
+        )
+        sources: dict[str, tuple[IndexerSourceStatus, ...]] = {} if coverage == "unattributed" else {
+            "btbtla": (IndexerSourceStatus("main", "Main", "empty"),
+                       IndexerSourceStatus("backup", "Backup", "error", code="timeout")),
+        }
+        response = AggregatedIndexerResult(
+            query="Demo", page=1, items=[], sites_attempted=("nyaa", "btbtla"), sites_succeeded=("nyaa", "btbtla"),
+            partial=True, complete=False, source_statuses=sources,
+            site_page_states={
+                "nyaa": IndexerSitePageState(True, 1, False, None, coverage_complete=coverage != "unverified_progress"),
+                "btbtla": IndexerSitePageState(False, 1, False, None, coverage_complete=not sources),
+            },
+        )
+        indexer = SimpleNamespace(site_ids_for_scope=lambda _scope: ("nyaa", "btbtla"),
+                                  search_media=AsyncMock(return_value=response))
+        with patch("app.modules.media_subscriptions.get_indexer_service", return_value=indexer), patch(
+            "app.modules.media_subscriptions.run_indexer_awaitable", new=_direct,
+        ):
+            asyncio.run(check_resource_candidates(MediaSubscriptionService(), repo.get_media_subscription(sid), {}, [target]))
+        expected = {btbtla} if coverage == "other_site_failed" else {nyaa, btbtla}
+        assert {row["id"] for row in repo.list_media_subscription_candidates(sid)} == expected
 
 
 def test_tv_processes_search_publish_and_auto_download_before_the_next_target():

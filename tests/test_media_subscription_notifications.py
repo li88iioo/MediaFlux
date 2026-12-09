@@ -1,6 +1,7 @@
 """媒体追更通知规则、原子 outbox、重试与恢复回归。"""
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from unittest.mock import patch
 
@@ -59,6 +60,7 @@ class MediaSubscriptionNotificationTests(IsolatedDatabaseTestCase):
     def _finalize(
         self, *, status: str = "missing", missing_count: int = 1,
         payload: dict | None = None, summary: str = "检查完成",
+        expected_count: int = 10, local_count: int | None = None,
     ) -> int:
         run_id = media_subscriptions_repo.claim_media_subscription_check_run(self.sid, "manual")
         assert (run_id) is not None
@@ -73,8 +75,8 @@ class MediaSubscriptionNotificationTests(IsolatedDatabaseTestCase):
             summary=summary,
             payload=payload or {"status": status},
             interval_minutes=60,
-            expected_count=10,
-            local_count=10 - missing_count,
+            expected_count=expected_count,
+            local_count=expected_count - missing_count if local_count is None else local_count,
             missing_count=missing_count,
             missing_json="[]",
             result_json="{}",
@@ -182,6 +184,45 @@ class MediaSubscriptionNotificationTests(IsolatedDatabaseTestCase):
         self.assertIn("安全追更标题", body)
         self.assertNotIn("PRIVATE", body)
         self.assertEqual(list_notification_outbox()[0]["status"], "sent")
+
+    def test_satisfied_notifications_preserve_inventory_coverage(self) -> None:
+        self._enable_rule(notify_on_satisfied=True)
+        for expected, local, inflight in ((10, 8, 2), (10, 9, 1), (10, 10, 0), (0, 0, 0)):
+            self._finalize(status="satisfied", missing_count=0, expected_count=expected,
+                           local_count=local, payload={"inflight_count": inflight})
+        rows = sorted(list_notification_outbox(), key=lambda row: row["id"])
+        # 模拟升级前已入队、尚未投递的满足通知。
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE media_subscription_notification_outbox "
+                "SET payload_json=json_remove(payload_json, '$.inflight_count') WHERE event_key=?",
+                (rows[1]["event_key"],),
+            )
+
+        with patch(
+            "app.modules.telegram_notification_center.notification_target_chat_id", return_value="100",
+        ), patch(
+            "app.modules.telegram_notification_center.send_event_result",
+            return_value=TelegramSendResult(ok=True, message_id=52),
+        ) as send:
+            self.assertTrue(drain_media_subscription_notifications())
+            self.assertTrue(drain_media_subscription_notifications())
+
+        self.assertEqual(len(send.call_args_list), 4)
+        inflight, legacy, library, unaired = (render_event(call.args[0]) for call in send.call_args_list)
+        self.assertEqual(json.loads(rows[0]["payload_json"])["inflight_count"], 2)
+        self.assertIn("8/10 项", inflight)
+        self.assertIn("等待入库", inflight)
+        self.assertIn("2 项", inflight)
+        self.assertIn("9/10 项", legacy)
+        self.assertIn("入库状态待核对", legacy)
+        self.assertNotIn("媒体库已收录", legacy)
+        self.assertIn("10/10 项", library)
+        self.assertIn("媒体库已收录", library)
+        self.assertNotIn("等待入库", library)
+        self.assertIn("当前没有检测到缺失内容", unaired)
+        self.assertNotIn("媒体库已收录", unaired)
+        self.assertEqual({row["status"] for row in list_notification_outbox()}, {"sent"})
 
     def test_inconclusive_uses_error_rule_and_sends_safe_reason(self) -> None:
         self._enable_rule(notify_on_error=True)

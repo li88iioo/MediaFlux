@@ -644,6 +644,7 @@ async function autoDl(id,trigger){
         const added=Number(r.downloaded)||0;
         const existing=Number(r.existing)||0;
         const unverified=Number(r.unverified)||0;
+        const pending=Number(r.pending)||0;
         const failed=Number(r.failed)||0;
         const outcomeUnknown=Number(r.outcome_unknown_count)||0;
         const deferred=Number(r.deferred)||0;
@@ -653,12 +654,12 @@ async function autoDl(id,trigger){
             ?`检测到 ${Number(r.refresh.detected_series_count)||2} 个剧目，已跳过 TMDB 绑定和已有剧集过滤`
             :'无法确认所有条目属于同一剧目，已保留条目并跳过 TMDB 绑定和已有剧集过滤';
         const sourceNotice=rssPartialRefreshNotice(r.refresh);
-        const warning=failed>0||outcomeUnknown>0||unverified>0||deferred>0||libraryUnavailable||bindingBypassed||sourceNotice;
+        const warning=failed>0||outcomeUnknown>0||unverified>0||pending>0||deferred>0||libraryUnavailable||bindingBypassed||sourceNotice;
         const filtered=Number(r.refresh.library_skipped||0)+Number(r.refresh.semantic_duplicates||0);
         await appAlert({
-            type:failed&&(added+existing+unverified===0)?'error':warning?'warning':'success',
-            title:outcomeUnknown?'自动下载结果待核对':failed?'自动下载部分失败':sourceNotice?'自动下载已处理，部分订阅源刷新失败':deferred?'本轮自动下载完成':bindingBypassed?'自动下载完成，已有剧集过滤已跳过':libraryUnavailable?'自动下载完成，库存核对未完成':unverified?'自动下载待核验':'自动下载完成',
-            message:`刷新：拉取 ${r.refresh.total} 条，新增 ${r.refresh.new} 条${filtered?`，精确过滤 ${filtered} 条`:''}${sourceNotice?`\n${sourceNotice}`:''}\n下载：新增提交 ${added} 条 · qB 已存在 ${existing} 条 · 待核验 ${unverified} 条 · 失败 ${failed} 条${deferred?`\n剩余 ${deferred} 条保留待处理，将在下一轮继续`:''}${outcomeUnknown?`\n其中 ${outcomeUnknown} 条提交结果未知，请先检查下载器状态，勿直接重复提交`:''}${bindingBypassed?`\n${bypassDetail}`:libraryUnavailable?'\n媒体服务器暂不可核对，本次未按库存过滤':''}`
+            type:failed&&(added+existing+unverified+pending===0)?'error':warning?'warning':'success',
+            title:outcomeUnknown?'自动下载结果待核对':failed?'自动下载部分失败':pending?'正在提交，尚未确认受理':sourceNotice?'自动下载已处理，部分订阅源刷新失败':deferred?'本轮自动下载完成':bindingBypassed?'自动下载完成，已有剧集过滤已跳过':libraryUnavailable?'自动下载完成，库存核对未完成':unverified?'自动下载待核验':'自动下载完成',
+            message:`刷新：拉取 ${r.refresh.total} 条，新增 ${r.refresh.new} 条${filtered?`，精确过滤 ${filtered} 条`:''}${sourceNotice?`\n${sourceNotice}`:''}\n下载：新增提交 ${added} 条 · qB 已存在 ${existing} 条 · 待核验 ${unverified} 条 · 失败 ${failed} 条${pending?`\n正在提交，尚未确认受理 ${pending} 条`:''}${deferred?`\n剩余 ${deferred} 条保留待处理，将在下一轮继续`:''}${outcomeUnknown?`\n其中 ${outcomeUnknown} 条提交结果未知，请先检查下载器状态，勿直接重复提交`:''}${bindingBypassed?`\n${bypassDetail}`:libraryUnavailable?'\n媒体服务器暂不可核对，本次未按库存过滤':''}`
         });
         await loadEntries();
     }catch(error){await appAlert({type:'error',title:'自动下载失败',message:error.message||'请求失败，请检查网络和服务状态。'});}

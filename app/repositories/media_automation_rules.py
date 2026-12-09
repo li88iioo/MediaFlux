@@ -227,7 +227,7 @@ def _schedule_time_key(value: object) -> str | None:
 
 
 def claim_due_rules(
-    now: datetime | None = None, *, limit: int = 20
+    now: datetime | None = None, *, limit: int = 20, current_web_owner: str = "",
 ) -> list[dict[str, Any]]:
     clock = now or datetime.now().astimezone()
     stamp = _schedule_time_key(clock.isoformat())
@@ -237,6 +237,16 @@ def claim_due_rules(
     claimed = []
     with publication_guard(), db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if current_web_owner:
+            # 管理员更名后保留历史规则归属，撤销旧规则和在途领取的发布资格。
+            conn.execute(
+                "UPDATE media_automation_rules SET enabled=0,revision=revision+1,"
+                "lease_token='',lease_until='',updated_at=? WHERE enabled=1 AND kind='daily_summary' "
+                "AND CASE WHEN json_valid(settings_json) THEN "
+                "json_extract(settings_json,'$.notification_owner') GLOB 'webk:v1:*' AND "
+                "json_extract(settings_json,'$.notification_owner') <> ? END",
+                (clock.isoformat(timespec="seconds"), current_web_owner),
+            )
         conn.create_function(
             "mediaflux_rule_time", 1, _schedule_time_key, deterministic=True
         )

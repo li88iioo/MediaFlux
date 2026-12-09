@@ -19,6 +19,7 @@ from app.agent.owner_routes import (
     normalize_delivery_route,
     parse_telegram_owner_route,
     telegram_owner_route_is_currently_authorized,
+    web_kernel_owner,
 )
 from app.agent.public_safety import sanitize_public_text
 from app.logger import get_logger
@@ -82,6 +83,11 @@ def notification_route_settings(
     return {"notification_owner": owner, "notification_chat_id": chat}
 
 
+def _current_web_owner() -> str:
+    username, _ = config.web_credentials()
+    return web_kernel_owner(username) if username else ""
+
+
 def _authorized_notification_chat(rule: dict[str, Any]) -> str:
     settings = rule["settings"]
     owner = str(settings.get("notification_owner", ""))
@@ -97,6 +103,7 @@ def _authorized_notification_chat(rule: dict[str, Any]) -> str:
         )
     if (
         re.fullmatch(r"webk:v1:[0-9a-f]{64}", owner)
+        and (rule["kind"] != "daily_summary" or owner == _current_web_owner())
         and (config.get("TG_CHAT_ID", "") or "").strip() == chat
     ):
         return chat
@@ -288,7 +295,9 @@ def drain_automation_rules(*, now: datetime | None = None, limit: int = 20) -> i
         return 0
     clock = now or datetime.now().astimezone()
     completed = 0
-    for rule in rules.claim_due_rules(clock, limit=limit):
+    with config.runtime_config_read_guard():
+        claimed = rules.claim_due_rules(clock, limit=limit, current_web_owner=_current_web_owner())
+    for rule in claimed:
         try:
             chat = _authorized_notification_chat(rule)
             if not chat:
@@ -319,6 +328,7 @@ def drain_automation_rules(*, now: datetime | None = None, limit: int = 20) -> i
             # 与确认路径保持同样锁顺序：运行态准入 → 规则发布锁。
             with (
                 agent_runtime_admission(agent_enabled_check=is_agent_enabled),
+                config.runtime_config_read_guard(),
                 rules.publication_guard(),
             ):
                 if (
