@@ -342,10 +342,10 @@ def test_workspace_library_scope_follows_real_inventory_cutoff_and_batch(local_c
 
     client = MediaServer()
     monkeypatch.setattr(media_identity, "datetime", SimpleNamespace(now=lambda: datetime(2025, 7, 2, 12)))
-    monkeypatch.setattr(services, "_configured_media_sources", lambda: [("jellyfin", "Jellyfin", "", client)])
+    monkeypatch.setattr(services, "_configured_media_sources", lambda *, settings=None: [("jellyfin", "Jellyfin", "", client)])
     monkeypatch.setattr(media_library, "_profile", lambda _server: SimpleNamespace(
         server_type="emby", create_client=lambda: nullcontext(client)))
-    monkeypatch.setattr(episode_audit, "TMDBClient", TMDB)
+    monkeypatch.setattr(episode_audit, "TMDBClient", lambda *, config=None: TMDB())
     monkeypatch.setattr(episode_audit, "close_tmdb_client", lambda _client: None)
     monkeypatch.setattr(episode_audit, "search_media_servers", lambda *_args, **_kwargs: [{
         "server_type": "jellyfin", "has_more": False, "items": [MediaItem("movie-1", "雨夜", "movie")],
@@ -439,7 +439,7 @@ def test_workspace_resource_scope_uses_normalized_year_and_actual_site_results(l
         asyncio.run(service.aclose())
         indexer_runtime._stop_standalone_runtime()
 
-    assert receipt["candidate_view"] is None and "当前未展示资源候选卡" in receipt["summary"]
+    assert receipt["candidate_view"] is None and "本轮未登记资源候选卡" in receipt["summary"]
     data = receipt["data"]
     assert data["stdout"].splitlines() == ["1", "2", "0", "0"]
     exact, default, empty, unavailable, rejected = data["sdk_calls"]

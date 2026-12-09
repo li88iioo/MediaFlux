@@ -527,6 +527,49 @@ class MediaSubscriptionAgentControlTests(IsolatedDatabaseTestCase):
         self.assertEqual(adapter.resolve_titles, [])
         backend.assert_not_called()
 
+    def test_candidate_cursor_continues_after_expiry_and_new_higher_rank_in_same_episode(self) -> None:
+        ids, adapter, backend = self._candidate_download_fixture()
+        first_page = sdk.subscriptions.candidates(self.sid, limit=1)
+        seen = first_page["items"][0]["candidate_id"]
+        (unseen,) = set(ids) - {seen}
+        media_subscriptions_repo.update_media_subscription_candidate(seen, expires_at="2000-01-01 00:00:00")
+        (promoted,) = seed_media_subscription_candidates(
+            self.sid, "tmdb:86034:tv:S01E001", season=1, episode=1,
+            candidates=[{"result_id": "promoted-result", "title": "追更样本 S01E01 新来源",
+                         "site_id": "nyaa", "download_state": "ready", "relevance_score": 100, "seeders": 2000}],
+            expires_at="2099-01-01 00:00:00",
+        )
+
+        page = sdk.subscriptions.candidates(self.sid, limit=1, offset=first_page["next_offset"])
+        self.assertEqual([item["candidate_id"] for item in page["items"]], [promoted])
+        tail = sdk.subscriptions.candidates(self.sid, limit=1, offset=page["next_offset"])
+        self.assertEqual([item["candidate_id"] for item in tail["items"]], [unseen])
+        self.assertFalse(tail["has_more"])
+        self.assertIsNone(tail["next_offset"])
+        self.assertEqual(adapter.resolve_titles, [])
+        backend.assert_not_called()
+
+    def test_candidate_cursor_requires_original_subscription_and_revision(self) -> None:
+        _, _, backend = self._candidate_download_fixture()
+        cursor = sdk.subscriptions.candidates(self.sid, limit=1)["next_offset"]
+        other = media_subscriptions_repo.add_media_subscription(
+            provider="tmdb", external_id="555", tmdb_id="555", media_type="tv", title="另一订阅",
+        )
+        for subscription, offset, code in (
+            (self.sid, 1, "candidate_cursor_stale"),
+            (self.sid, {**cursor, "seen_ids": [True]}, "candidate_cursor_invalid"),
+            (other, cursor, "candidate_cursor_stale"),
+        ):
+            with self.subTest(subscription=subscription, offset=offset), self.assertRaises(MediaSubscriptionError) as exc:
+                sdk.subscriptions.candidates(subscription, offset=offset)
+            self.assertEqual(exc.exception.code, code)
+
+        get_media_subscription_service().update_subscription(self.sid, {"sites": ["mikan"]})
+        with self.assertRaises(MediaSubscriptionError) as stale:
+            sdk.subscriptions.candidates(self.sid, offset=cursor)
+        self.assertEqual(stale.exception.code, "candidate_cursor_stale")
+        backend.assert_not_called()
+
     def test_candidate_confirmation_reuses_web_admission_and_returns_original_request(self) -> None:
         from app.repositories import download_requests
 
@@ -564,6 +607,35 @@ class MediaSubscriptionAgentControlTests(IsolatedDatabaseTestCase):
         self.assertEqual((listed[first]["status"], listed[first]["request_id"]), ("submitted", request_id))
         self.assertEqual(len(adapter.resolve_titles), 1)
         backend.assert_called_once()
+
+    def test_candidate_rejected_receipt_preserves_the_failed_request(self) -> None:
+        from app.repositories import download_requests
+
+        (candidate_id, _), adapter, backend = self._candidate_download_fixture()
+        backend.return_value = {
+            "ok": False, "failure_code": "qb_rejected", "error": "qB 拒绝了该候选",
+        }
+        service = get_agent_service()
+        prepared = service.prepare("subscriptions.download_candidate", {
+            "subscription_id": self.sid, "candidate_id": candidate_id,
+        })
+        plan_id = prepared["action_plan"]["plan_id"]
+        result = service.confirm(plan_id)["result"]
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "download_failed")
+        self.assertIs(result["data"]["execution_started"], True)
+        self.assertEqual(result["data"]["failed"], ["qb"])
+        request_id = result["data"]["request_id"]
+        request = download_requests.get_download_request(request_id)
+        assert request is not None
+        self.assertEqual((request["status"], request["qb_status"]), ("failed", "failed"))
+        self.assertIn(f"下载请求 #{request_id}", result["summary"])
+        self.assertIn("qB 拒绝了该候选", result["error"])
+
+        with self.assertRaises(AgentToolError):
+            service.confirm(plan_id)
+        backend.assert_called_once()
+        self.assertEqual(len(adapter.resolve_titles), 1)
 
     def test_candidate_unknown_receipt_preserves_the_original_request(self) -> None:
         (candidate_id, _), _, backend = self._candidate_download_fixture()

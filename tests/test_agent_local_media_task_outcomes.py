@@ -14,6 +14,7 @@ from app.modules.local_media_tasks import local_tasks, local_task
 from app.agent.effect_completion import wait_for_effect_completion
 from app.agent.models import ToolContext, ToolResult
 from app.modules.local_media_outcomes import local_media_task_outcome
+from app.modules.local_media_scan_runs import record_local_media_scan
 from tests.support import IsolatedDatabaseTestCase
 
 
@@ -89,6 +90,7 @@ class LocalMediaTaskOutcomeTests(IsolatedDatabaseTestCase):
         status="completed",
         name="本集.mkv",
         action="skip",
+        already_in_place=False,
         updated_at="2026-09-12 14:22:00",
     ):
         task_id, _created = local_media_repo.admit_local_media_task(
@@ -108,10 +110,11 @@ class LocalMediaTaskOutcomeTests(IsolatedDatabaseTestCase):
                 (updated_at, task_id),
             )
         if action:
+            path = f"/private/downloads/{name}"
             local_media_repo.add_local_media_task_item(
                 task_id,
-                f"/private/downloads/{name}",
-                f"/private/library/{name}",
+                path,
+                path if already_in_place else f"/private/library/{name}",
                 role="video",
                 action=action,
                 owner="admin",
@@ -175,6 +178,41 @@ class LocalMediaTaskOutcomeTests(IsolatedDatabaseTestCase):
                 if not ok:
                     self.assertTrue(result.error)
                 self.assertEqual(result.data["task_id"], task_id)
+
+    def test_already_in_place_reaches_agent_task_and_scan_completions(self):
+        settled = self._task(name="原地已归位.mkv", already_in_place=True)
+        archived = self._task(name="确实归档.mkv", action="move")
+        conflict = self._task(name="历史冲突.mkv")
+        scan_ref = record_local_media_scan({"task_ids": [settled, archived, conflict]})
+
+        def wait(tool, kind, **scope):
+            accepted = ToolResult(
+                True, "accepted", "已排队", data=scope, model_data=dict(scope),
+                effect_metadata={"completion": {"kind": kind, **scope}},
+            )
+            return asyncio.run(wait_for_effect_completion(
+                accepted, tool=tool, context=ToolContext(), timeout_seconds=0,
+            ))
+
+        single = wait("local.retry", "local_media_task", task_id=settled)
+        assert single.ok and single.status == "completed"
+        expected = {
+            "file_outcome": "already_in_place", "archived_video_count": 0, "skipped_video_count": 0,
+            "already_in_place_video_count": 1, "unknown_video_count": 0,
+        }
+        for data in (single.data, single.data["background_job"], single.to_model_dict()["data"]):
+            assert {key: data[key] for key in expected} == expected
+        assert "已归位 1 个视频" in single.summary
+        assert "冲突跳过" not in single.summary
+
+        batch = wait("local.scan_sources", "local_media_scan", scan_ref=scan_ref)
+        assert batch.ok and batch.status == "completed"
+        stats = batch.to_model_dict()["data"]["stats"]
+        assert stats["completed"] == 3 and stats["unknown_video_count"] == 0
+        assert stats["archived_video_count"] == stats["skipped_video_count"] == stats["already_in_place_video_count"] == 1
+        assert "归档 1 个视频" in batch.summary
+        assert "已归位 1 个视频" in batch.summary
+        assert "冲突跳过 1 个视频" in batch.summary
 
     def test_list_exposes_safe_original_name_and_conflict_result(self):
         self._task()
@@ -250,12 +288,19 @@ class LocalMediaTaskOutcomeTests(IsolatedDatabaseTestCase):
             return_value=self._scan([task_id], [snapshot]),
         ):
             result = self._list(scope="skipped", scan_ref="LM900")
+            path = "/private/downloads/本集.mkv"
+            local_media_repo.add_local_media_task_item(task_id, path, path, role="video", action="skip")
+            local_media_repo.update_local_media_task(task_id, status="completed")
+            settled = self._list(scope="skipped", scan_ref="LM900").data["items"][0]
         item = result.data["items"][0]
         assert item["status"] == "completed"
         assert item["current_status"] == "requires_manual"
         assert item["file_outcome"] == "conflict_skipped"
         assert item["outcome_basis"] == "scan_snapshot"
         assert item["can_inspect"]
+        assert settled["file_outcome"] == "conflict_skipped"
+        assert settled["skipped_video_count"] == 1 and settled["already_in_place_video_count"] == 0
+        assert local_task(task_id)["task"]["already_in_place_video_count"] == 1
 
     def test_reported_waiting_task_remains_waiting_fact_after_current_failure(self):
         task_id = self._task(status="failed", action="")
@@ -300,6 +345,7 @@ class LocalMediaTaskOutcomeTests(IsolatedDatabaseTestCase):
     def test_skipped_scope_uses_video_actions_not_rss_or_task_status(self):
         self._task(name="确实归档.mkv", action="move")
         self._task(name="冲突跳过.mkv", action="skip")
+        self._task(name="原地已归位.mkv", already_in_place=True)
         self._task(name="尚未执行.mkv", status="planned", action="skip")
         result = self._list(scope="skipped")
         assert [item["original_filename"] for item in result.data["items"]] == [

@@ -833,7 +833,7 @@ def test_native_updates_movie_conditions_large_batch_tail_and_partial(native_upd
             sources.append({**_ready([], server="Emby"), "status": "unavailable", "selected": None})
         return sources
     monkeypatch.setattr(episode_audit, "inspect_series_episode_sources", inspect)
-    monkeypatch.setattr(episode_audit, "TMDBClient", _FakeTMDB)
+    monkeypatch.setattr(episode_audit, "TMDBClient", lambda *, config: _FakeTMDB())
     movie_search = Mock(return_value=[
         {"server_type": "jellyfin", "server_name": "Jellyfin", "items": [
             SimpleNamespace(type="Movie", name="Movie Title", year="2026"),
@@ -903,7 +903,7 @@ def test_native_updates_cancel_archives_only_completed_batch_facts(native_update
         finally:
             finished.set()
     monkeypatch.setattr(episode_audit, "inspect_series_episode_sources", inspect)
-    monkeypatch.setattr(episode_audit, "TMDBClient", _FakeTMDB)
+    monkeypatch.setattr(episode_audit, "TMDBClient", lambda *, config: _FakeTMDB())
     monkeypatch.setattr(episode_audit, "check_library_updates", updates)
     episode_audit.reset_episode_audit_cache_for_tests()
     async def run():

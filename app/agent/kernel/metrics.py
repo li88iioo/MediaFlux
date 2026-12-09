@@ -198,7 +198,7 @@ class KernelMetrics:
         previous = self._tasks.get(key)
         if previous is not None and previous[0] >= task["revision"]:
             return
-        self._tasks[key] = (task["revision"], status, status == "complete" and task.get("goal_verified") is True)
+        self._tasks[key] = (task["revision"], status, status == "complete" and task.get("declared_checks_verified", task.get("goal_verified")) is True)
         self._tasks.move_to_end(key)
         if len(self._tasks) > (self._history.maxlen or 500):
             self._tasks.popitem(last=False)

@@ -313,6 +313,7 @@ def test_episode_card_uses_matching_results_and_can_rerank_observed_candidates(n
         assert empty['result']['result_ids'] == [] and view is None
         native.service.result_store = IndexerResultStore()  # 冷恢复不依赖进程内临时索引缓存。
         untrusted = {**result, 'partial': False, 'complete': True, 'has_more': False,
+                     'request': {**result['request'], 'auto_download': True, 'season_year': 2024},
                      'verification_targets': [{'result_id': ids[0], 'query': 'invented', 'season': 9, 'episode': 9}]}
         untrusted['items'] = [*result['items'], {**result['items'][0], 'result_id': 'foreign-candidate-1234'}]
         before = await cold.load(owner=context.owner, session_id=context.session_id)
@@ -324,6 +325,7 @@ def test_episode_card_uses_matching_results_and_can_rerank_observed_candidates(n
         reranked, _ = await rpc_call(pipeline, context, 'resources.rank_episode', {
             'search': untrusted, 'season': 1, 'episode': 2})
         assert 'error' not in reranked
+        assert reranked['result']['request'] == result['request']
         second = next(item['result_id'] for item in result['items'] if item['title'] == titles[1])
         response, view = await display(pipeline, context, [second])
         assert response['result']['result_ids'] == [second] and view
@@ -623,9 +625,14 @@ def test_rpc_full_batch_tail_cold_restore_and_explicit_clear(native, count):
         response, view = await display(native.pipeline(cold), context, [ids[-1]])
         assert 'error' not in response and view is not None
         assert [item['result_id'] for item in view['items']] == [ids[-1]]
+        selection = {'ref': view['selection_ref'], 'positions': [1], 'target': 'guangya'}
         response, view = await display(native.pipeline(cold), context, [])
-        assert response['result']['status'] == 'empty' and view is None
-        assert await current_candidate_view(state=await cold.load(owner=context.owner, session_id=context.session_id), store=cold) is None
+        assert response['result']['status'] == 'empty' and not response['result']['presented'] and view is None
+        cleared = await cold.load(owner=context.owner, session_id=context.session_id)
+        assert await current_candidate_view(state=cleared, store=cold) is None
+        from app.agent.kernel.state_types import SelectionInvalidError
+        with pytest.raises(SelectionInvalidError):
+            await validate_selection(selection, state=cleared, store=cold)
     asyncio.run(exercise())
 
 
@@ -669,19 +676,23 @@ def test_rpc_other_query_conditions_do_not_discard_observed_ids(native, resource
 
 @pytest.mark.parametrize('layout', ['flat', 'sources'])
 @pytest.mark.parametrize('targeted', [False, True])
-def test_rpc_saved_snapshot_without_query_metadata_migrates_on_next_search(native, layout, targeted):
+def test_rpc_saved_snapshot_without_query_metadata_migrates_on_next_search(native, monkeypatch, layout, targeted):
     import json
+    from app.modules.resource_candidates import restore_resource_candidate_reference
 
     async def exercise():
         pipeline = native.pipeline()
         context = await context_for(native.store)
-        response, rpc = await rpc_call(pipeline, context, 'resources.search', {
-            'title': 'Example', **({'season': 1, 'episode': 1} if targeted else {})})
+        arguments = {'title': 'Example', 'aliases': ['Alternate'], 'sites': ['nyaa'], 'resolution': '1080p',
+                     **({'season': 1, 'episode': 1} if targeted else {})}
+        response, rpc = await rpc_call(pipeline, context, 'resources.search', arguments)
         ids = [item['result_id'] for item in response['result']['items']]
         expected = ids[:1] if targeted else ids
         snapshot = await rpc.presentation.snapshot()
         assert snapshot is not None
         source = snapshot.pop('_sources')[0]
+        source['query'].update(auto_download=True, season_year=2024)
+        source['pages'][0]['_coverage_query'] = dict(source['query'])
         snapshot['_query_arguments'] = source['query']
         snapshot['coverage'] = source['pages'][0]
         snapshot['_display_items'] = source['_display_items']
@@ -693,12 +704,27 @@ def test_rpc_saved_snapshot_without_query_metadata_migrates_on_next_search(nativ
         cold = SQLiteKernelStore(secret_provider=lambda: SECRET)
         context = await context_for(cold)
         pipeline = native.pipeline(cold)
-        response, view = await display(pipeline, context, ids)
+        native.service.result_store = IndexerResultStore()
+        with monkeypatch.context() as patches:
+            search = AsyncMock(side_effect=AssertionError("冷恢复不能重新请求站点"))
+            patches.setattr(native.service, 'search_media', search)
+            response, view = await display(pipeline, context, ids)
+            search.assert_not_awaited()
         assert 'error' not in response and view, response
         assert response['result']['result_ids'] == expected
-        await read(pipeline, context, page=2)
-        response, _ = await display(pipeline, context, ids)
-        assert 'error' not in response and response['result']['result_ids'] == expected
+        frozen = await cold.resolve(view['ref'], owner=context.owner, session_id=context.session_id,
+                                    expected_kind='resource_candidates')
+        assert restore_resource_candidate_reference(frozen)
+        assert native.service.get_result(expected[0], scope='agent').title.startswith('Example.S01E01.')
+        next_page, _ = await rpc_call(pipeline, context, 'resources.search', {**arguments, 'page': 2})
+        fresh_ids = [item['result_id'] for item in next_page['result']['items']]
+        response, _ = await display(pipeline, context, ids + fresh_ids)
+        assert 'error' not in response, response
+        assert response['result']['result_ids'] == expected + (fresh_ids[:1] if targeted else fresh_ids)
+        query, = response['result']['queries']
+        assert [page['page'] for page in query['pages']] == [1, 2]
+        assert query['query']['sites'] == ['nyaa'] and query['query']['aliases'] == ['Alternate']
+        assert {'auto_download', 'season_year'}.isdisjoint(query['query'])
     asyncio.run(exercise())
 
 
@@ -765,8 +791,9 @@ def test_present_requires_real_unique_ids(native, bad):
 
 
 class ScriptModel:
-    def __init__(self, code):
+    def __init__(self, code, answer='候选已登记，尚未下载。'):
         self.code = code
+        self.answer = answer
         self.requests = []
     async def stream(self, request, *, cancellation):
         self.requests.append(request)
@@ -774,14 +801,222 @@ class ScriptModel:
             yield ModelEvent(ModelEventType.TOOL_CALL_COMPLETED, tool_call=ModelToolCall('native-resource', 'agent.run_code', {'code': self.code}))
             yield ModelEvent(ModelEventType.FINISH, finish_reason='tool_calls')
         else:
-            yield ModelEvent(ModelEventType.TEXT_DELTA, text='候选已展示，尚未下载。')
+            yield ModelEvent(ModelEventType.TEXT_DELTA, text=self.answer)
             yield ModelEvent(ModelEventType.FINISH, finish_reason='stop')
 
 
 @pytest.mark.skipif(not sandbox.sandbox_supported(), reason='需要可运行 Bubblewrap 的 Linux 隔离工作区')
-@pytest.mark.parametrize('channel,count', [('web', 50), ('telegram', 20)])
-def test_real_sandbox_rpc_reaches_event_history_and_original_card_consumers(native, monkeypatch, channel, count):
+@pytest.mark.parametrize(('channel', 'stage', 'count'), [
+    ('telegram', 'retain', 2),
+    ('telegram', 'merge', 3),
+    ('web', 'merge', 3),
+    ('web', 'clear', 0),
+    ('telegram', 'search_only', 0),
+])
+def test_mixed_search_keeps_only_explicit_card_items(native, monkeypatch, channel, stage, count):
+    import json
+
+    import telebot
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from starlette.middleware.sessions import SessionMiddleware
+
+    from app.agent.transports import TelegramKernelTransport, WebKernelTransport
+    from app.bot import agent_adapter
+    from app.indexers import downloads
+    from app.modules import missing_resources
+    from app.routes import agent_api
     from tests.support import initialized_web_runtime
+    from tests.telegram_delivery_test_harness import delivered_foreground_parts, offline_telegram_delivery
+    from tests.test_agent_kernel_telegram_adapter import Call, FakeBot, Message
+    from tests.test_missing_resources import audit_for
+
+    def audit(arguments, **kwargs):
+        return audit_for(arguments['query'], episodes=[1, 2, 3])
+
+    original = native.service.search_media
+
+    async def search(request, site_ids=None, **kwargs):
+        result = await original(request, site_ids, **kwargs)
+        suffixes = ('E03.',) if request.episode == 3 else ('E01.', 'E02.')
+        return replace(result, items=[item for item in result.items if any(suffix in item.title for suffix in suffixes)])
+
+    monkeypatch.setattr(native.service, 'search_media', search)
+    native.service.test_count = 3
+    monkeypatch.setattr(missing_resources, 'audit_series_episodes', audit)
+    monkeypatch.setattr(missing_resources, 'get_indexer_service', lambda: native.service)
+    monkeypatch.setattr(downloads.episode_audit, 'audit_series_episodes', audit)
+    monkeypatch.setattr(downloads, 'download_target_readiness', lambda target: {target: True})
+    monkeypatch.setattr(downloads, 'guangya_download_credential_generation', lambda: 'fixture-generation')
+    monkeypatch.setattr(downloads, 'indexer_download_destination', lambda *_: {
+        'gy_target_dir': 'offline-fixture', 'gy_target_name': '离线接收目录',
+    })
+
+    async def submit(service, result_ids, target, **kwargs):
+        assert target == 'guangya'
+        assert [item['result_id'] for item in kwargs['expected_snapshot']['resources']] == result_ids
+        return {'ok': True, 'status': 'accepted', 'summary': '已受理', 'error': '', 'target': target,
+                'items': [{'result_id': identity, 'status': 'submitted', 'request_id': number}
+                          for number, identity in enumerate(result_ids, 1)]}
+
+    execute = AsyncMock(side_effect=submit)
+    monkeypatch.setattr(downloads, 'submit_indexer_download_batch', execute)
+    stage_first = stage in {'retain', 'clear'} or (stage == 'merge' and channel == 'telegram')
+    code = [
+        'from mf import resources',
+        'a = resources.search_missing([{"query": "Example", "season": 1, "episodes": [1, 2]}])',
+        'assert len(a["result_ids"]) == 2',
+        *(['print(resources.present(a["result_ids"])["presented"])'] if stage_first else []),
+        'b = resources.search("Example", season=1, episode=3)',
+        'ids = a["result_ids"] + [b["recommendation"]["selected"]["result_id"]]',
+        'print(len(ids))',
+    ]
+    if stage == 'merge':
+        code.append('print(resources.present(ids)["presented"])')
+    if stage == 'clear':
+        code.append('print(resources.present([])["presented"])')
+    model = ScriptModel('\n'.join(code), answer='已查到第 1、2、3 集，尚未下载。')
+    with initialized_web_runtime():
+        pipeline = native.pipeline()
+        session = AgentSession(model=model, catalog=pipeline.catalog, pipeline=pipeline,
+                               state_store=native.store, journal=native.store)
+        runtime = NS(store=native.store, session=session, web=WebKernelTransport(session),
+                     telegram=TelegramKernelTransport(session))
+        monkeypatch.setattr(agent_adapter, 'get_agent_kernel_runtime', lambda: runtime)
+        monkeypatch.setattr('app.agent.kernel.bootstrap.get_agent_kernel_runtime', lambda: runtime)
+        if channel == 'telegram':
+            message = Message('找资料并展示每集资源，之后一次确认下载。', chat_id=-87651, user_id=7)
+            bot = FakeBot()
+            with offline_telegram_delivery(bot, chat_id=message.chat.id, user_id=7, secret=SECRET):
+                view = agent_adapter._execute_query(bot, telebot, message, chat_id=str(message.chat.id),
+                                                    user_id='7', text=message.text)
+                receipt = json.loads(next(item.content for item in model.requests[1].messages if item.role == 'tool'))
+                assert receipt['data']['exit_code'] == 0, receipt['data']['stderr']
+                assert '3' in receipt['data']['stdout'].splitlines()
+                parts = delivered_foreground_parts(turn_id=view.turn_id)
+                card_parts = [row for row, payload in parts if payload.get('candidate_ref')]
+                assert len(card_parts) == bool(count)
+                assert any(options.get('reply_markup') for *_, options in bot.sent + bot.edits) == bool(count)
+                candidate = view.candidate_view
+                if stage == 'merge':
+                    assert candidate and card_parts
+                    card_message = Message(chat_id=message.chat.id, user_id=7, message_id=card_parts[0]['message_id'])
+
+                    def click(action):
+                        markup = next(options['reply_markup'] for *_, options in reversed(bot.sent + bot.edits)
+                                      if options.get('reply_markup'))
+                        data = next(button.callback_data for row in markup.keyboard for button in row
+                                    if button.callback_data.endswith(':' + action))
+                        call = Call(data, card_message)
+                        call.id = 'resource-mixed-' + action
+                        agent_adapter.handle_agent_callback(bot, call, telebot)
+
+                    click('e')
+                    assert 'Example.S01E03.' in bot.edits[-1][0]
+                    click('i3')
+                    assert '预览下载 3 项' in [button.text for row in bot.edits[-1][3]['reply_markup'].keyboard for button in row]
+                    click('p')
+                    owner, session_id, _ = agent_adapter._session_for_source(message.chat.id, 7, message)
+                    frozen = asyncio.run(pipeline.get_pending_plan(owner=owner, session_id=session_id))
+                    assert frozen and frozen.arguments['target'] == 'guangya'
+                    assert frozen.arguments['result_ids'] == [item['result_id'] for item in candidate['items']]
+                    assert [row['episode'] for row in frozen.arguments['verification_targets']] == [1, 2]
+                    parts = delivered_foreground_parts(owner=owner, session_id=session_id)
+                    approvals = [(row, payload) for row, payload in parts if payload.get('approval', {}).get('plan_id') == frozen.plan_id]
+                    assert len(approvals) == 1 and approvals[0][0]['message_id'] == card_message.message_id
+                    assert approvals[0][1]['approval']['preview']['data']['count'] == 3
+                    markup = bot.edits[-1][3]['reply_markup']
+                    confirmed = next(button.callback_data for row in markup.keyboard for button in row
+                                     if button.callback_data.startswith('agk:c:'))
+                    execute.assert_not_awaited()
+                    first = Call(confirmed, card_message)
+                    first.id = 'confirm-resource-mixed'
+                    agent_adapter.handle_agent_callback(bot, first, telebot)
+                    agent_adapter.handle_agent_callback(bot, first, telebot)
+                    execute.assert_awaited_once()
+        else:
+            monkeypatch.setattr(agent_api.config, 'web_credentials', lambda: ('presentation', 'unused'))
+            monkeypatch.setattr(agent_api.config, 'get', lambda key, default='': '1' if key == 'AGENT_LLM_ENABLED' else default)
+            monkeypatch.setattr(agent_api, 'get_agent_kernel_runtime', lambda: runtime)
+            monkeypatch.setattr(agent_api, 'get_web_secret', lambda: SECRET)
+            app = FastAPI()
+            app.include_router(agent_api.router)
+            app.add_middleware(SessionMiddleware, secret_key=SECRET)
+
+            @app.get('/_test_login')
+            def login(request: Request):
+                request.session.update(authenticated_session(csrf_token='test'))
+                return {'ok': True}
+
+            sid = 'mixed_presentation_web'
+            with TestClient(app, headers={'X-CSRF-Token': 'test'}) as client:
+                assert client.get('/_test_login').status_code == 200
+                response = client.post('/api/agent/query', json={
+                    'message': '找三个分集资源供点选。', 'session_id': sid, 'stream': False,
+                })
+                assert response.status_code == 200, response.text
+                candidate = response.json()['candidate_view']
+                restored = client.get('/api/agent/sessions/' + sid).json()
+                assert restored['candidate_view'] == candidate
+                if stage == 'merge':
+                    assert candidate is not None
+                    read_only_model = ScriptModel(
+                        'from mf import resources\n'
+                        'r = resources.search("Example", season=1, episode=3)\n'
+                        'assert len(r["presentation"]["result_ids"]) == 3',
+                        answer='已补查第三集。',
+                    )
+                    session.model = read_only_model
+                    response = client.post('/api/agent/query', json={
+                        'message': '只补查第三集。', 'session_id': sid, 'stream': False,
+                    })
+                    assert response.status_code == 200 and response.json()['candidate_view'] is None
+                    assert client.get('/api/agent/sessions/' + sid).json()['candidate_view'] == candidate
+                    tool_content = next(row.content for row in reversed(read_only_model.requests[1].messages)
+                                        if row.role == 'tool')
+                    read_receipt = json.loads(tool_content)
+                    assert read_receipt['data']['exit_code'] == 0
+                    assert read_receipt['candidate_view'] is None and '本轮未登记' in read_receipt['summary']
+                    session.model = model
+                    response = client.post('/api/agent/query', json={
+                        'message': '预览三集', 'session_id': sid, 'stream': False,
+                        'selection': {'ref': candidate['selection_ref'], 'positions': [1, 2, 3], 'target': 'guangya'},
+                    })
+                    assert response.status_code == 200, response.text
+                    approval = response.json()['approval']
+                    preview = approval['preview']['data']
+                    assert preview['count'] == 3 and preview['target'] == 'guangya'
+                    assert [row['position'] for row in preview['resources']] == [1, 2, 3]
+                    execute.assert_not_awaited()
+                    confirmation = {'session_id': sid, 'plan_id': approval['plan_id'], 'request_id': 'confirm-resource-mixed'}
+                    for _ in range(2):
+                        response = client.post('/api/agent/actions/confirm', json=confirmation)
+                        assert response.status_code == 200, response.text
+                    execute.assert_awaited_once()
+        if count:
+            assert candidate is not None
+            assert [item['title'] for item in candidate['items']] == [
+                f'Example.S01E{episode:02d}.1080p.WEB-DL' for episode in range(1, count + 1)
+            ]
+        else:
+            assert candidate is None
+        tool_message = next(item.content for item in model.requests[1].messages if item.role == 'tool')
+        receipt = json.loads(tool_message)
+        assert receipt['data']['exit_code'] == 0, receipt['data']['stderr']
+        assert '3' in receipt['data']['stdout'].splitlines()
+        assert receipt['candidate_view'] == ({'ref': candidate['ref'], 'count': count} if candidate else None)
+        assert '已展示' not in receipt['summary'] and '已发送' not in receipt['summary']
+        assert 'selection_ref' not in tool_message
+
+
+@pytest.mark.skipif(not sandbox.sandbox_supported(), reason='需要可运行 Bubblewrap 的 Linux 隔离工作区')
+@pytest.mark.parametrize('channel,count', [('web', 50), ('telegram', 50)])
+def test_real_sandbox_rpc_reaches_event_history_and_original_card_consumers(native, monkeypatch, channel, count):
+    import telebot
+
+    from tests.support import initialized_web_runtime
+    from tests.telegram_delivery_test_harness import delivered_foreground_parts, offline_telegram_delivery
+
     with initialized_web_runtime():
         from tests.test_agent_kernel_telegram_adapter import TELEBOT, FakeBot, Message, Call
         from app.agent.transports import WebKernelTransport, TelegramKernelTransport, QueryEnvelope
@@ -803,14 +1038,14 @@ def test_real_sandbox_rpc_reaches_event_history_and_original_card_consumers(nati
         runtime = NS(store=native.store, session=session, web=WebKernelTransport(session), telegram=TelegramKernelTransport(session))
         message = Message('搜索Example并展示全部候选，不下载', chat_id=-87651, user_id=73)
         bot = FakeBot()
+        parts = []
         if channel == 'telegram':
-            from tests.telegram_delivery_test_harness import delivered_foreground_parts, offline_telegram_delivery
-
+            message.message_thread_id = 9
             owner, sid, _ = agent_adapter._session_for_source(message.chat.id, message.from_user.id, message)
             monkeypatch.setattr(agent_adapter, 'get_agent_kernel_runtime', lambda: runtime)
             with offline_telegram_delivery(bot, chat_id=message.chat.id, user_id=73, secret=SECRET):
-                result = agent_adapter._execute_query(bot, TELEBOT, message, chat_id=str(message.chat.id), user_id='73', text=message.text)
-                delivered_foreground_parts(owner=owner, session_id=sid, turn_id=result.turn_id)
+                result = agent_adapter._execute_query(bot, telebot, message, chat_id=str(message.chat.id), user_id='73', text=message.text)
+                parts = delivered_foreground_parts(owner=owner, session_id=sid, turn_id=result.turn_id)
             assert result.status == 'success', result
             assert any(kwargs.get('reply_markup') for _, kwargs in bot.replies) or any(kwargs.get('reply_markup') for _, _, kwargs in bot.sent) or any(kwargs.get('reply_markup') for _, _, _, kwargs in bot.edits)
         else:
@@ -823,8 +1058,8 @@ def test_real_sandbox_rpc_reaches_event_history_and_original_card_consumers(nati
         import json
         tool_messages = [item for item in model.requests[-1].messages if item.role == 'tool']
         model_result = json.loads(tool_messages[-1].content)
-        assert model_result['candidate_view'] == {'ref': result.candidate_view['ref']}
-        assert '已展示可点选的资源候选卡' in model_result['summary']
+        assert model_result['candidate_view'] == {'ref': result.candidate_view['ref'], 'count': count}
+        assert f'本轮已登记 {count} 项可点选候选' in model_result['summary']
         assert 'selection_ref' not in tool_messages[-1].content
         cold = SQLiteKernelStore(secret_provider=lambda: SECRET)
         async def verify():
@@ -839,26 +1074,72 @@ def test_real_sandbox_rpc_reaches_event_history_and_original_card_consumers(nati
                        for event in journal if isinstance(event['payload'].get('result', {}).get('candidate_view'), dict))
             draft = (state.metadata.get('ux_candidate_draft') if channel == 'telegram' else None) or await agent_candidates.start_draft(NS(store=cold), owner=owner, session_id=sid, view=view)
             text, markup = agent_candidates.render(TELEBOT, view, {**draft, "expanded": True})
-            assert markup and f'#{count}' in text
-            assert any(button.callback_data.endswith(f':i{count}') for button in markup.buttons)
+            assert markup and '第 1/' in text and '#1 ' in text and f'#{count} ' not in text
+            assert any(button.callback_data.endswith(':n') for button in markup.buttons)
             assert any('agk:s:' in button.callback_data for button in markup.buttons)
             if channel == 'telegram':
                 message.reply_to_message = NS(text=text, caption='', message_id=90, chat=message.chat,
                     reply_markup=NS(keyboard=[[{'callback_data': f"agk:s:{draft['handle']}:p"}]]))
-                assert await agent_candidates.reply_selection_ref(NS(store=cold), owner=owner, session_id=sid, message=message) == view['selection_ref']
+                assert await agent_candidates.reply_candidate_ref(NS(store=cold), owner=owner, session_id=sid, message=message) == view['ref']
             assert not state.pending_effect_plan_id
             return view
         view = asyncio.run(verify())
         if channel == 'telegram':
+            from app.bot.telegram_markdown import telegram_html_text_length
+            from tests.test_agent_continuation_telegram import TelegramAPIErrorFixture
+
             monkeypatch.setattr('app.agent.kernel.bootstrap.get_agent_kernel_runtime', lambda: runtime)
-            state = asyncio.run(cold.load(owner=owner, session_id=sid))
-            draft = state.metadata['ux_candidate_draft']
-            click = Call(f"agk:s:{draft['handle']}:i{count}", message)
-            agent_candidates.handle_callback(bot, click, TELEBOT, owner=owner, session_id=sid)
+            card_row, = [row for row, payload in parts if payload.get('candidate_ref')]
+            card = Message(message_id=card_row['message_id'], chat_id=message.chat.id, user_id=0)
+            card.message_thread_id = message.message_thread_id
+            markup = bot.sent[-1][2]['reply_markup']
+            before_messages = len(bot.sent)
+
+            def click(data):
+                call = Call(data, card)
+                call.from_user = message.from_user
+                agent_adapter.handle_agent_callback(bot, call, telebot)
+
+            def button(action):
+                return next(b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data.endswith(':' + action))
+
+            def current_markup():
+                text, _, message_id, options = bot.edits[-1]
+                assert message_id == card.message_id and telegram_html_text_length(text) < 3900
+                return options['reply_markup']
+
+            with offline_telegram_delivery(bot, chat_id=message.chat.id, user_id=73, secret=SECRET):
+                expand = button('e')
+                with monkeypatch.context() as failed_edit:
+                    def throttled(*args, **kwargs):
+                        raise TelegramAPIErrorFixture(429)
+                    failed_edit.setattr(bot, 'edit_message_text', throttled)
+                    click(expand)
+                    assert '使用原消息重试' in bot.answers[-1][1]
+                click(expand)
+                markup = current_markup()
+                click(button('i1'))
+                markup = current_markup()
+                click(button('tqb'))
+                markup = current_markup()
+                old_first_page_button = button('i1')
+                for _ in range(6):
+                    click(button('n'))
+                    markup = current_markup()
+                assert f'#{count} ' in bot.edits[-1][0]
+                click(button(f'i{count}'))
+                markup = current_markup()
+                assert any(b.text == '预览下载 2 项' for row in markup.inline_keyboard for b in row)
+                before_edits = len(bot.edits)
+                click(old_first_page_button)
+                assert bot.answers[-1][2]['show_alert']
+                assert len(bot.edits) == before_edits and len(bot.sent) == before_messages
             saved = asyncio.run(cold.load(owner=owner, session_id=sid))
-            assert saved.metadata['ux_candidate_draft']['positions'] == [count]
-            chosen = asyncio.run(validate_selection({'ref': view['selection_ref'], 'positions': [count], 'target': 'guangya'}, state=saved, store=cold))
-            assert chosen.arguments['result_ids'] == [view['items'][-1]['result_id']]
+            draft = saved.metadata['ux_candidate_draft']
+            assert draft['positions'] == [1, count] and draft['target'] == 'qb'
+            chosen = asyncio.run(validate_selection({'ref': view['selection_ref'], 'positions': draft['positions'],
+                                                     'target': draft['target']}, state=saved, store=cold))
+            assert chosen.arguments['result_ids'] == [view['items'][i]['result_id'] for i in (0, -1)]
             assert not saved.pending_effect_plan_id
         if channel == 'web':
             from fastapi import FastAPI
@@ -885,7 +1166,7 @@ def test_real_sandbox_rpc_reaches_event_history_and_original_card_consumers(nati
 
 @pytest.mark.parametrize('failure', [False, True])
 @pytest.mark.parametrize('same_query', [False, True])
-def test_rpc_new_empty_or_failed_search_clears_card_before_completion(native, resource_query, monkeypatch, failure, same_query):
+def test_rpc_empty_or_failed_search_preserves_active_card(native, resource_query, monkeypatch, failure, same_query):
     async def exercise():
         pipeline = native.pipeline()
         context = await context_for(native.store)
@@ -898,7 +1179,7 @@ def test_rpc_new_empty_or_failed_search_clears_card_before_completion(native, re
         context.report_progress.reset_mock()
         async def search(request, site_ids=None, **kwargs):
             state = await native.store.load(owner=context.owner, session_id=context.session_id)
-            assert state.metadata['ux_candidate_view'] is None
+            assert state.metadata['ux_candidate_view']['ref'] == view['ref']
             if failure:
                 raise RuntimeError('fixture source unavailable')
             return AggregatedIndexerResult(query=request.title, page=request.page, items=[], sites_attempted=('nyaa',), sites_succeeded=('nyaa',))
@@ -906,24 +1187,28 @@ def test_rpc_new_empty_or_failed_search_clears_card_before_completion(native, re
         changed = ({'title': 'New'} if resource_query.method == 'resources.search' else
                    {'items': [{'query': 'New', 'season': 1}]})
         arguments = {**resource_query.arguments, 'page': 2, **({} if same_query else changed)}
-        response, _ = await rpc_call(pipeline, context, resource_query.method, arguments)
+        resolve = native.store._resolve_ref_sync
+        def resolve_search_scope(ref, owner, session_id, expected_kind):
+            assert expected_kind in {'tool_result', 'tool_result_part'}
+            return resolve(ref, owner, session_id, expected_kind)
+        with monkeypatch.context() as patches:
+            patches.setattr(native.store, '_resolve_ref_sync', resolve_search_scope)
+            patches.setattr('app.agent.domains.resources.selection._target_options',
+                            lambda _: pytest.fail('检索不应探测下载目标'))
+            response, _ = await rpc_call(pipeline, context, resource_query.method, arguments)
         assert ('error' in response) is (failure and resource_query.method == 'resources.search')
         if 'result' in response:
-            assert response['result']['presentation'] == {'result_ids': []}
+            assert response['result']['presentation'] == {'result_ids': ids}
         progress = [call.args[0] for call in context.report_progress.call_args_list]
         activities = [row['activity'] for row in progress if row.get('activity', {}).get('kind') == 'tool']
         process_progress = [row for row in progress if row.get('activity', {}).get('kind') != 'tool']
-        assert process_progress == [{'tool': resource_query.method, 'candidate_view': None}]
+        assert process_progress == []
         assert [row['status'] for row in activities] == ['running', 'failed' if failure else 'success']
         assert all(row['method'] == resource_query.method for row in activities)
         assert activities[0]['id'] == activities[1]['id']
         state = await native.store.load(owner=context.owner, session_id=context.session_id)
-        assert await current_candidate_view(state=state, store=native.store) is None
-        from app.agent.kernel.state_types import SelectionInvalidError
-        with pytest.raises(SelectionInvalidError):
-            await validate_selection(selection, state=state, store=native.store)
-        response, _ = await display(pipeline, context, ids)
-        assert 'error' not in response and response['result']['result_ids'] == ids
+        assert await current_candidate_view(state=state, store=native.store) == {key: value for key, value in view.items() if key != 'generation'}
+        assert (await validate_selection(selection, state=state, store=native.store)).arguments['result_ids'] == ids[:1]
     asyncio.run(exercise())
 
 
@@ -964,7 +1249,7 @@ def test_rpc_ranked_input_cannot_mint_a_search_batch(native):
 
 
 @pytest.mark.parametrize('newer', ['search', 'failed_search', 'present', 'clear'])
-def test_rpc_late_presentation_cannot_replace_newer_request(native, monkeypatch, newer):
+def test_rpc_late_presentation_is_superseded_only_by_present(native, monkeypatch, newer):
     import functools
     import json
     import os
@@ -1013,11 +1298,17 @@ def test_rpc_late_presentation_cannot_replace_newer_request(native, monkeypatch,
                 state=await native.store.load(owner=context.owner, session_id=context.session_id), store=native.store)
             release.set()
             late = await pending
-            assert late['result']['presented'] is False
-            assert late['result']['status'] == 'superseded'
             actual = await current_candidate_view(
                 state=await native.store.load(owner=context.owner, session_id=context.session_id), store=native.store)
-            assert actual == expected
+            if newer in {'present', 'clear'}:
+                assert late['result']['presented'] is False
+                assert late['result']['status'] == 'superseded'
+                assert late['result']['result_ids'] == []
+                assert actual == expected
+            else:
+                assert late['result']['presented'] is True
+                assert late['result']['result_ids'] == ids[:1]
+                assert actual and [item['result_id'] for item in actual['items']] == ids[:1]
             # 只阻止迟到回写；之后明确选择以前查到的资源仍然可以展示。
             response = await call('resources.present', result_ids=ids[:1])
             assert response['result']['presented'] is True
@@ -1163,6 +1454,7 @@ def test_rpc_presentation_requires_current_owner_lease_and_live_observation(nati
         identity = value['items'][0]['result_id']
         if attack == 'expired':
             native.store._clock = lambda: __import__('time').time()+901
+            await read(pipeline, context, 'Another query')
         elif attack == 'owner':
             context = await context_for(native.store, owner='other-owner')
         else:

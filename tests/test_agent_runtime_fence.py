@@ -522,18 +522,18 @@ def test_restore_rebinds_verified_payload_and_revokes_old_runtime(runtime_env, t
     old = read_record()
     archive = tmp_path / 'synthetic.zip'
     backup.create_backup(runtime_env, output=archive)
-    original = backup._transactional_restore_files
+    original = backup._publish_restore_files
     observed = []
 
-    def observe(paths, files):
-        with closing(sqlite3.connect(files['database/mediaflux.db'][1])) as conn, conn:
+    def observe(paths, journal, payloads, absent_entries):
+        with closing(sqlite3.connect(payloads['database/mediaflux.db'])) as conn, conn:
             row = json.loads(conn.execute(
                 'SELECT value FROM settings_kv WHERE key=?', (gate.RUNTIME_FENCE_KEY,)
             ).fetchone()[0])
-        observed.append((row, read_env_bytes(files['config/user.env'][1].read_bytes())))
-        return original(paths, files)
+        observed.append((row, read_env_bytes(payloads['config/user.env'].read_bytes())))
+        return original(paths, journal, payloads, absent_entries)
 
-    with patch.object(backup, '_transactional_restore_files', side_effect=observe):
+    with patch.object(backup, '_publish_restore_files', side_effect=observe):
         backup.restore_backup(runtime_env, archive)
 
     restored, restored_values = observed[0]
@@ -575,8 +575,6 @@ def test_restore_keeps_v1_backup_readable_by_both_versions(installed_v1, tmp_pat
 
 
 def test_restore_rejects_changing_backup_without_touching_existing_db_or_env(runtime_env, tmp_path):
-    import sqlite3
-
     from app.modules import backup
 
     before_env = config.ENV_FILE.read_bytes()
@@ -594,13 +592,14 @@ def test_restore_rejects_changing_backup_without_touching_existing_db_or_env(run
     assert read_record_result_6['phase'] == 'changing'
 
     archive = tmp_path / 'changing-fence.zip'
-    backup.create_backup(runtime_env, output=archive)
-    with backup._verified_backup(archive) as (_manifest, payloads):
-        with closing(sqlite3.connect(payloads['database/mediaflux.db'])) as conn, conn:
-            archived = json.loads(conn.execute(
-                'SELECT value FROM settings_kv WHERE key=?', (gate.RUNTIME_FENCE_KEY,)
-            ).fetchone()[0])
-    assert archived['phase'] == 'changing'
+    with pytest.raises(backup.BackupError, match='未完成变更状态'):
+        backup.create_backup(runtime_env, output=archive)
+    assert not archive.exists()
+    # 重建旧版能写出的归档，校验与恢复均须独立拒绝。
+    with patch.object(backup, '_snapshot_authorization', return_value=(None, None)):
+        backup.create_backup(runtime_env, output=archive)
+    with pytest.raises(backup.BackupError, match='未完成变更状态'):
+        backup.verify_backup(archive)
 
     # Restore the existing target's prior stable authorization so rejection
     # can prove that restore did not replace either canonical file.

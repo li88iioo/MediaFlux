@@ -934,7 +934,7 @@ def _episode_candidates_result(match="unknown", *, include_match=False):
 def test_missing_episode_search_without_verified_coverage_does_not_issue_a_card(store, match):
     async def exercise():
         _, pipeline, states = _runtime(store)
-        _, context = await _publish_candidates(pipeline, states)
+        original, context = await _publish_candidates(pipeline, states)
         with patch(__name__ + "._resources", return_value=_episode_candidates_result(match)):
             result = await pipeline.execute("fixture.resource_read", {"title": "仙逆"}, context=context)
         assert result.outcome.public_content["candidate_view"] is None
@@ -942,8 +942,10 @@ def test_missing_episode_search_without_verified_coverage_does_not_issue_a_card(
         assert model_resource_candidates(json.loads(result.outcome.model_content))
         assert '"recommended_download_arguments":' not in result.outcome.model_content
         state = await states.load(owner=OWNER, session_id=SESSION)
-        assert state.metadata[CANDIDATE_VIEW_KEY] is None
-        assert await current_candidate_view(state=state, store=store) is None
+        restored = await current_candidate_view(state=state, store=store)
+        assert restored is not None
+        assert restored["selection_ref"] == original["selection_ref"]
+        assert restored["items"] == original["items"]
     asyncio.run(exercise())
 
 
@@ -998,7 +1000,7 @@ def test_raw_search_keeps_model_evidence_without_publishing_unselected_cards(sto
             assert {item["result_id"] for item in model_resource_candidates(json.loads(result.outcome.model_content))} == {"ux-resource-result-001", "ux-resource-result-002"}
             assert '"recommended_download_arguments":' not in result.outcome.model_content
         state = await states.load(owner=OWNER, session_id=SESSION)
-        assert state.metadata[CANDIDATE_VIEW_KEY] is None
+        assert state.metadata.get(CANDIDATE_VIEW_KEY) is None
         assert await current_candidate_view(state=state, store=store) is None
     asyncio.run(exercise())
 

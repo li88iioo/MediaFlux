@@ -121,14 +121,14 @@ async def search(session, *, telegram=False):
     return view.candidate_view
 
 
-async def prepare(session, candidates):
+async def prepare(session, candidates, *, positions=(2, 1), target="both"):
     view = await WebKernelTransport(session).query_view(
         QueryEnvelope(
             owner=OWNER,
             session_id=SESSION,
-            message="提交两项资源到两个目标",
+            message="为所选候选预览下载",
             channel="web",
-            selection=_selection(candidates, [2, 1], "both"),
+            selection=_selection(candidates, list(positions), target),
         )
     )
     assert view.status == "approval_required" and view.approval
@@ -233,6 +233,93 @@ def test_restart_repeat_of_confirmation_preserves_completed_receipt(offline_chai
         assert restored.conversation == original.conversation
         assert restored.pending_effect_plan_id == ""
         assert all(transport.call_count == 2 for transport in offline_chain)
+
+    asyncio.run(exercise())
+
+
+def test_candidate_handling_accumulates_across_cold_confirmations_by_target(offline_chain):
+    async def exercise():
+        session, _ = runtime()
+        candidates = await search(session)
+        cases = [
+            (1, "qb", {"qb": [1], "guangya": [], "both": []}),
+            (2, "guangya", {"qb": [1], "guangya": [2], "both": []}),
+        ]
+        for position, target, expected in cases:
+            session, _ = runtime()
+            plan = await prepare(session, candidates, positions=(position,), target=target)
+            restarted, store = runtime()
+            request = EffectEnvelope(owner=OWNER, session_id=SESSION, plan_id=plan)
+            view = await TelegramKernelTransport(restarted).confirm(request)
+            assert view.status == "success"
+            (result,) = view.effect_result["data"]["items"]
+            assert (result["position"], result["succeeded"]) == (position, [target])
+            events = await store.list_events(owner=OWNER, session_id=SESSION)
+            effects = [event["payload"] for event in events if event["type"] == "effect.completed"]
+            assert effects[-1]["candidate_handling"] == {
+                "ref": candidates["ref"], "target": target, "handled_by_target": expected,
+            }
+            _, cold_store = runtime()
+            state = await cold_store.load(owner=OWNER, session_id=SESSION)
+            restored = await current_candidate_view(state=state, store=cold_store)
+            assert restored is not None and restored["selection_ref"] == candidates["selection_ref"]
+            assert restored["last_result"]["handled_by_target"] == expected
+            assert restored["last_result"]["handled_positions"] == expected[target]
+
+        with db.get_conn() as conn:
+            rows = conn.execute("SELECT qb_status,gy_status FROM download_requests ORDER BY id").fetchall()
+        assert len(rows) == 2 and rows[0]["qb_status"] == rows[1]["gy_status"] == "submitted"
+        assert all(transport.call_count == 1 for transport in offline_chain)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("unknown", "qb_rejected"), [
+    (False, False), (True, False), (True, True),
+], ids=["known-rejection", "unknown-receipt", "rejection-and-unknown"])
+def test_candidate_partial_and_unknown_receipts_do_not_resubmit_on_recovery(offline_chain, unknown, qb_rejected):
+    cloud, qb = offline_chain
+    cloud.return_value = {"ok": False, "error": "isolated cloud submission failed", "outcome_unknown": unknown}
+    if qb_rejected:
+        qb.return_value = {"ok": False, "error": "isolated qB submission rejected"}
+
+    async def exercise():
+        session, _ = runtime()
+        candidates = await search(session)
+        plan = await prepare(session, candidates, positions=(1,))
+        request = EffectEnvelope(owner=OWNER, session_id=SESSION, plan_id=plan)
+        confirmed = await WebKernelTransport(session).confirm_view(request)
+        (result,) = confirmed.effect_result["data"]["items"]
+        assert result["status"] == ("manual_review" if unknown else "partial")
+        assert result["position"] == 1 and result["succeeded"] == ([] if qb_rejected else ["qb"])
+        if unknown:
+            assert result["unknown_targets"] == ["guangya"]
+        else:
+            assert result["failed"] == ["guangya"]
+        if qb_rejected:
+            assert "qb" in result["failed"]
+
+        restarted, store = runtime()
+        state = await store.load(owner=OWNER, session_id=SESSION)
+        restored = await current_candidate_view(state=state, store=store)
+        assert restored is not None
+        expected = {"qb": [] if qb_rejected else [1], "guangya": [1] if unknown else [],
+                    "both": [1] if unknown and not qb_rejected else []}
+        assert restored["last_result"]["handled_by_target"] == expected
+        events = await store.list_events(owner=OWNER, session_id=SESSION)
+        (handling,) = [event["payload"]["candidate_handling"] for event in events
+                       if event["type"] in {"effect.completed", "effect.failed"}]
+        assert handling == {"ref": candidates["ref"], "target": "both", "handled_by_target": expected}
+        assert f"下载请求 #{result['request_id']}" in restored["last_result"]["text"]
+        replay = await TelegramKernelTransport(restarted).confirm(request)
+        assert replay.error_code == "confirmation_invalid"
+        with db.get_conn() as conn:
+            rows = conn.execute("SELECT id,qb_status,gy_status FROM download_requests").fetchall()
+        assert [tuple(row) for row in rows] == [(
+            result["request_id"], "failed" if qb_rejected else "submitted", "outcome_unknown" if unknown else "failed",
+        )]
+        cloud.assert_called_once()
+        qb.assert_called_once()
 
     asyncio.run(exercise())
 

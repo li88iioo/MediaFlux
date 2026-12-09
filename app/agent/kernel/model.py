@@ -93,6 +93,8 @@ class ModelEvent:
     type: ModelEventType
     text: str = ""
     tool_call: ModelToolCall | None = None
+    # USAGE is a cumulative observation. FINISH carries usage only when the
+    # adapter has a complete receipt for this request.
     usage: Mapping[str, int] = field(default_factory=dict)
     finish_reason: str = ""
     raw: Any = None

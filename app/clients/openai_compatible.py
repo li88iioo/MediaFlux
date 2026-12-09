@@ -533,7 +533,12 @@ def extract_provider_usage(
     if normalized == "anthropic_messages":
         prompt = _usage_int(raw.get("input_tokens"), maximum=2_000_000)
         completion = _usage_int(raw.get("output_tokens"), maximum=2_000_000)
-        cached = _usage_int(raw.get("cache_read_input_tokens", 0), maximum=2_000_000)
+        cached = _usage_int(0 if raw.get("cache_read_input_tokens") is None else raw["cache_read_input_tokens"], maximum=2_000_000)
+        created = _usage_int(0 if raw.get("cache_creation_input_tokens") is None else raw["cache_creation_input_tokens"], maximum=2_000_000)
+        if prompt is None or cached is None or created is None:
+            return None
+        # Anthropic's input_tokens excludes the two disjoint cache categories.
+        prompt += cached + created
         reasoning = 0
         total = _usage_int(raw.get("total_tokens"))
     elif normalized == "responses":
@@ -570,8 +575,10 @@ def extract_provider_usage(
         return None
     expected_total = prompt + completion
     if total is None:
+        if raw.get("total_tokens") is not None:
+            return None
         total = expected_total
-    if total < expected_total:
+    if not expected_total <= total <= 4_000_000 or cached > prompt or reasoning > completion:
         return None
     return ProviderUsage(prompt, completion, total, cached, reasoning)
 

@@ -15,6 +15,7 @@ from app import sdk
 from app.clients.tmdb import TMDBClient
 from app.discovery.models import DiscoveryPage, MediaCard, ProviderTimeout
 from app.discovery.providers.tmdb import TMDBProvider
+from app.discovery.registry import ProviderRegistry
 from app.discovery.search import DiscoverySearchService, TMDBSearchProvider
 from app.discovery.service import DiscoveryService
 from tests.support import FakeHttpSession, FakeJsonResponse, isolated_test_database
@@ -69,7 +70,7 @@ def test_hidden_discovery_page_keeps_shared_metadata_queries_available(monkeypat
     metadata.describe_media.return_value = expected.to_dict()
     calendar = SimpleNamespace(providers={"tencent": object()}, get_week=Mock(return_value={"days": [{"items": [{"title": "影片"}]}]}))
     try:
-        with patch("app.discovery.search.get_discovery_search_service", return_value=search), patch(
+        with isolated_test_database(), patch("app.discovery.search.get_discovery_search_service", return_value=search), patch(
             "app.discovery.service.get_discovery_service", return_value=metadata
         ), patch("app.discovery.calendar.service.get_calendar_service", return_value=calendar):
             result = getattr(sdk.media, method)(*args, **kwargs)
@@ -100,7 +101,7 @@ def test_search_filters_keep_title_and_actual_provider_page(enabled, arguments, 
         [card(), card(2, media_type="tv"), card(3, media_type="tv", year="2025")], True)))
     service = DiscoverySearchService(providers={"tmdb": provider})
     try:
-        with patch("app.discovery.search.get_discovery_search_service", return_value=service):
+        with isolated_test_database(), patch("app.discovery.search.get_discovery_search_service", return_value=service):
             result = sdk.media.search(" 沙丘２ ", providers=["TMDB", "tmdb"], **arguments)
         provider.search.assert_called_once_with(query, 1)
         assert [item["external_id"] for item in result["items"]] == ids
@@ -120,7 +121,7 @@ def test_search_partial_empty_and_failure_are_distinct(enabled, cards, failed, s
             providers["tmdb"].search.side_effect = ProviderTimeout("token=private")
     service = DiscoverySearchService(providers=providers)
     try:
-        with patch("app.discovery.search.get_discovery_search_service", return_value=service):
+        with isolated_test_database(), patch("app.discovery.search.get_discovery_search_service", return_value=service):
             result = sdk.media.search("作品")
         assert result["status"] == status
         assert result["ok"] is (status != "unavailable")
@@ -163,7 +164,9 @@ class AgentDiscoveryIdentityRegressionTests(unittest.TestCase):
         client = TMDBClient(api_key="test-key", proxy_url="", base_url="https://tmdb.invalid/3", session=http)
         service = DiscoverySearchService(providers={"tmdb": TMDBSearchProvider(client=client)})
         try:
-            with patch("app.config.get_bool", return_value=True), patch("app.discovery.search.get_discovery_search_service", return_value=service):
+            with isolated_test_database(), patch("app.config.get_bool", return_value=True), patch(
+                "app.discovery.search.get_discovery_search_service", return_value=service
+            ):
                 result = sdk.media.search("狐妖小红娘", media_type="tv", year="2015", providers=["tmdb"])
             self.assertEqual(len(http.calls), 1)
             self.assertEqual(http.calls[0][2]["params"]["query"], "狐妖小红娘")
@@ -175,10 +178,11 @@ class AgentDiscoveryIdentityRegressionTests(unittest.TestCase):
 @pytest.mark.parametrize("provider", ["tmdb", "douban", "bangumi"])
 def test_detail_preserves_identity_unknown_counts_and_confirmation(enabled, provider):
     with isolated_test_database():
-        service = DiscoveryService()
         item = card(42, provider=provider, media_type="tv")
+        adapter = Mock(get_detail=Mock(return_value=item))
+        service = DiscoveryService(registry=ProviderRegistry({provider: adapter}))
         try:
-            with patch.object(service, "get_detail", return_value=item), patch("app.discovery.service.get_discovery_service", return_value=service):
+            with patch("app.discovery.service.get_discovery_service", return_value=service):
                 for confirmed in (False, True):
                     seed_external_mapping(provider, "42", "tv", "4242", confirmed=confirmed)
                     result = sdk.media.detail(provider, "tv", "42")["item"]
@@ -214,16 +218,18 @@ def test_detail_keeps_specials_and_full_source_counts_without_mutation(enabled):
                               "seasons": [{"season_number": 0, "name": "特别篇", "episode_count": 29},
                                           {"season_number": 1, "name": "全集", "episode_count": 183}]}, "tv")
     with isolated_test_database():
-        service = DiscoveryService()
+        adapter = Mock(get_detail=Mock(return_value=item))
+        service = DiscoveryService(registry=ProviderRegistry({"tmdb": adapter}))
         try:
-            with patch.object(service, "get_detail", return_value=item), patch("app.discovery.service.get_discovery_service", return_value=service):
+            with patch("app.discovery.service.get_discovery_service", return_value=service):
                 result = sdk.media.detail("tmdb", "tv", "75787")["item"]
             assert result["number_of_seasons"] == 1 and result["number_of_episodes"] == 183
             assert [(s["season_number"], s["episode_count"]) for s in result["seasons"]] == [(0, 29), (1, 183)]
             assert item is not None and item.seasons is not None and item.seasons[0]["name"] == "特别篇"
-            with patch.object(service, "get_detail", return_value=None):
-                assert service.describe_media("tmdb", "tv", "1") is None
-            with patch.object(service, "get_detail", side_effect=ProviderTimeout("超时")), pytest.raises(ProviderTimeout):
+            adapter.get_detail.return_value = None
+            assert service.describe_media("tmdb", "tv", "1") is None
+            adapter.get_detail.side_effect = ProviderTimeout("超时")
+            with pytest.raises(ProviderTimeout):
                 service.describe_media("tmdb", "tv", "1")
         finally:
             service.shutdown()

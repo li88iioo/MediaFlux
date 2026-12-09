@@ -73,7 +73,7 @@ def _request(method, arguments):
 
 def _install_methods():
     methods = {}
-    for spec in json.loads(Path(__file__).with_name("mf-methods.json").read_text()):
+    for spec in json.loads(Path(__file__).with_name("mf-methods.json").read_text(encoding="utf-8")):
         namespace, name = spec["name"].split(".")
         module = globals().setdefault(namespace, ModuleType(f"{__name__}.{namespace}", spec["namespace_doc"]))
         sys.modules[module.__name__] = module
@@ -104,7 +104,7 @@ def __dir__():
 
 
 def _json_argument(value):
-    return json.loads(Path(value[1:]).read_text() if value.startswith("@") else value)
+    return json.loads(Path(value[1:]).read_text(encoding="utf-8") if value.startswith("@") else value)
 
 
 def _json_or_text(value):

@@ -9,11 +9,17 @@ import logging
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.agent.kernel.adapters import ApprovalView, TurnView
 from app.agent.owner_routes import normalize_delivery_route, telegram_owner_route_access
 from app.bot.telegram_markdown import split_telegram_html
+
+if TYPE_CHECKING:
+    from app.agent.kernel.persistence import SQLiteKernelStore
+    from app.agent.kernel.session_state import SessionState
+    from app.agent.transports import EffectEnvelope
+    from app.modules.telegram_notification_center import NotificationPublishResult
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +101,7 @@ def interaction_status(
         "channel": "telegram",
         "capabilities": {"plan_inspect": True, "plan_republish": True, "plan_details": True,
                          "explicit_confirmation": True, "web_mirror_read_only": True},
-        "recovery": {"plan_command": "/agent_plan", "task_command": "/agent_task"},
+        "recovery": {"plan_command": "/agent_plan", "candidate_command": "/agent_plan candidates", "task_command": "/agent_task"},
         "delivery": {"state": "unknown", "parts_total": 0, "parts_delivered": 0},
     }
     try:
@@ -123,18 +129,22 @@ def interaction_status(
     return result
 
 
+def _delivery_group_key(owner: str, session_id: str, delivery_id: str, chat_id: str) -> str:
+    from app.modules.telegram_notification_center import _continuation_digest, _event_key
+
+    digest = _continuation_digest(owner, session_id, delivery_id)
+    return _event_key("event", "agent", f"agent-continuation:{digest}:0", chat_id)
+
+
 def publish_payload(payload: dict[str, Any], *, progress: Any = None):
     from app.modules.telegram_notification_center import (
-        _continuation_digest,
-        _event_key,
         deliver_agent_continuation_group,
         publish_agent_continuation_parts,
     )
 
     if progress is None:
         return publish_agent_continuation_parts(payload, deliver_now=True)
-    digest = _continuation_digest(payload["owner"], payload["session_id"], payload["delivery_id"])
-    key = _event_key("event", "agent", f"agent-continuation:{digest}:0", payload["delivery_route"]["chat_id"])
+    key = _delivery_group_key(payload["owner"], payload["session_id"], payload["delivery_id"], payload["delivery_route"]["chat_id"])
     with progress.bind_delivery(key):
         if progress.message_id:
             payload["parts"][0]["edit_message_id"] = int(progress.message_id)
@@ -151,6 +161,7 @@ def publish_saved_continuation(payload: Mapping[str, Any]):
     from app.agent.kernel.session_guard import session_scope_guard
     from app.bot.agent_adapter import prepare_agent_continuation_delivery
     from app.modules.telegram_notification_center import publish_agent_continuation_parts
+    from app.repositories.telegram_notifications import get_agent_continuation_group
 
     owner, session_id = payload.get("owner"), payload.get("session_id")
     if not isinstance(owner, str) or not owner or not isinstance(session_id, str) or not session_id:
@@ -167,13 +178,20 @@ def publish_saved_continuation(payload: Mapping[str, Any]):
                     delivery_route=record["delivery_route"], delivery_id=record["delivery_id"], lifecycle_id=state.lifecycle_id,
                 )
                 trusted_seed = original == payload
+        if trusted_seed and payload["parts"][-1].get("candidate_ref"):
+            # 升级前已登记的正文组保留冻结分段，供旧续行记录补 ACK。
+            key = _delivery_group_key(owner, session_id, payload["delivery_id"], payload["delivery_route"]["chat_id"])
+            rows = get_agent_continuation_group(key)
+            if rows:
+                frozen = json.loads(rows[0]["event_json"])["_agent_continuation_delivery"]
+                if frozen.get("reply_parts_total") == len(payload["parts"]) - 1:
+                    payload = {**payload, "parts": payload["parts"][:-1]}
         return publish_agent_continuation_parts(payload, allow_seed_recovery=trusted_seed)
 
 
 def publish_foreground_turn(
     runtime: Any, view: TurnView, *, owner: str, session_id: str,
-    delivery_route: Mapping[str, Any], progress: Any, candidate: Mapping[str, Any] | None = None,
-    extra_text: str = "",
+    delivery_route: Mapping[str, Any], progress: Any, reuse_registered: bool = False,
 ):
     from app.agent.transports import TransportInputError
     from app.bot.agent_adapter import _render_turn, prepare_agent_continuation_delivery
@@ -185,7 +203,7 @@ def publish_foreground_turn(
     if (not view.lifecycle_id and not state.lifecycle_id and view.status == "failed" and view.event_count == 1
             and not view.approval and not view.effect_result and view.task is None
             and not view.candidate_view and not view.tool_calls and not view.answer
-            and not candidate and not extra_text and progress is not None
+            and progress is not None
             and view.error_code in {"workspace_unavailable", "model_not_configured", "selection_invalid"}
             and (state.owner, state.session_id) == (owner, session_id)
             and view.session_id == session_id):
@@ -204,11 +222,94 @@ def publish_foreground_turn(
         view.to_dict(), owner=owner, session_id=session_id, delivery_route=delivery_route,
         delivery_id="foreground:" + view.turn_id, lifecycle_id=view.lifecycle_id,
     )
-    if candidate:
-        payload["parts"].append({"html": str(candidate["html"]), "candidate_handle": str(candidate["handle"])})
-    elif extra_text:
-        payload["parts"].extend({"html": text} for text in split_telegram_html(extra_text, limit=3700))
-    return publish_payload(payload, progress=progress)
+    if not reuse_registered:
+        return publish_payload(payload, progress=progress)
+    from app.modules.telegram_notification_center import deliver_agent_continuation_group
+    from app.repositories.telegram_notifications import get_agent_continuation_group
+
+    key = _delivery_group_key(owner, session_id, payload["delivery_id"], payload["delivery_route"]["chat_id"])
+    if not get_agent_continuation_group(key):
+        result = publish_payload(payload, progress=progress)
+        if result.accepted or not get_agent_continuation_group(key):
+            return result
+    # 正常交付与原回执恢复可能先后到达，同一回合始终沿用已经登记的正文与编辑目标。
+    return deliver_agent_continuation_group(key)
+
+
+async def _confirmation_receipt_view(store: SQLiteKernelStore, state: SessionState, plan_id: str) -> TurnView | None:
+    from app.agent.kernel.adapters import TurnViewBuilder
+    from app.agent.kernel.completion_receipts import replay_confirmation_receipt
+    from app.agent.kernel.events import AgentEventType
+    from app.agent.kernel.session_guard import publication_execution_active
+
+    claims = await store.list_events(owner=state.owner, session_id=state.session_id, confirmed_plan_id=plan_id, limit=2)
+    if len(claims) != 1:
+        return None
+    claim = claims[0]
+    request_id, turn_id = claim["request_id"], claim["turn_id"]
+    active = state.metadata.get("active_publication") or {}
+    if turn_id in (active.get("turn_id"), active.get("execution_turn_id")) and publication_execution_active(state):
+        return None
+    history = await store.list_events(
+        owner=state.owner, session_id=state.session_id, request_id=request_id, turn_id=turn_id,
+    )
+    if not any(event["type"] == AgentEventType.TURN_STARTED
+               and event["payload"].get("kind") == "confirmation"
+               and event["payload"].get("channel") == "telegram" for event in history):
+        return None
+
+    async def original_events(**_scope):
+        return history
+
+    events = await replay_confirmation_receipt(state, plan_id=plan_id, request_id=request_id, read_events=original_events)
+    if not events or events[0].turn_id != turn_id:
+        return None
+    builder = TurnViewBuilder()
+    for event in events:
+        builder.apply(event)
+    return builder.build()
+
+
+def recover_confirmation_delivery(
+    runtime: Any, envelope: EffectEnvelope, state: SessionState, *, progress: Any,
+) -> NotificationPublishResult | None:
+    """只读取已确认的原回执，沿用原回合的投递标识和已送达卡片。"""
+    from app.modules.telegram_notification_center import deliver_agent_continuation_group
+    from app.repositories.telegram_notifications import (
+        get_agent_continuation_group,
+        latest_agent_delivery,
+        newer_agent_edit_exists,
+    )
+
+    owner, session_id = envelope.owner, envelope.session_id
+    route = normalize_delivery_route(envelope.delivery_route, owner=owner)
+    if (not route or (state.owner, state.session_id) != (owner, session_id) or not state.lifecycle_id
+            or not progress.message_id
+            or telegram_owner_route_access(owner, chat_id=route["chat_id"]) != "allowed"):
+        return None
+    rows = latest_agent_delivery(owner=owner, session_id=session_id, lifecycle_id=state.lifecycle_id,
+                                 route=route, delivered_message_id=progress.message_id)
+    card = next((row for row in rows if row["message_id"] == progress.message_id and row["delivered_revision"] > 0), None)
+    if card is None:
+        return None
+    part = json.loads(card["event_json"])["_agent_continuation_delivery"]
+    view = asyncio.run(_confirmation_receipt_view(runtime.store, state, envelope.plan_id))
+    if view is None:
+        return None
+    delivery_id = "foreground:" + view.turn_id
+    key = _delivery_group_key(owner, session_id, delivery_id, route["chat_id"])
+    if part["delivery_id"] == delivery_id:
+        return deliver_agent_continuation_group(key)
+    if (part.get("approval") or {}).get("plan_id") != envelope.plan_id:
+        return None
+    if get_agent_continuation_group(key):
+        return deliver_agent_continuation_group(key)
+    # 冻结的原卡若已被排队中的新回执接管，避免为旧结果新增一条更晚的编辑。
+    if newer_agent_edit_exists(card, {**part, "edit_message_id": progress.message_id}):
+        return None
+    return publish_foreground_turn(
+        runtime, view, owner=owner, session_id=session_id, delivery_route=route, progress=progress, reuse_registered=True,
+    )
 
 
 def _current_plan(runtime: Any, *, owner: str, session_id: str) -> ApprovalView | None:
@@ -264,7 +365,117 @@ def publish_current_plan(
     return publish_payload(payload)
 
 
+def _cancelled_effect_plan_ids(state: SessionState) -> set[str]:
+    return {row["effect_plan_id"] for row in state.conversation
+            if row.get("role") == "tool" and row.get("effect_cancelled") is True
+            and isinstance(row.get("effect_plan_id"), str)}
+
+
+def can_redisplay_candidate_draft(state: SessionState, draft: Mapping[str, Any]) -> bool:
+    phase = draft.get("phase")
+    if phase == "select":
+        return True
+    if phase not in {"approval", "result"} or state.pending_effect_plan_id:
+        return False
+    binding = state.metadata.get("ux_candidate_plan")
+    if not isinstance(binding, dict) or binding.get("ref") != draft.get("candidate_ref"):
+        return False
+    plan_id = binding.get("plan_id")
+    # 兼容已结算的原卡，以及取消已入库但卡片结算被中断的草稿。
+    return (isinstance(plan_id, str) and bool(plan_id)
+            and (phase == "result" or draft.get("plan_id") == plan_id)
+            and plan_id in _cancelled_effect_plan_ids(state))
+
+
+def candidate_recovery_source(
+    state: SessionState, view: Mapping[str, Any], route: Mapping[str, Any], *, delivery_id: str = "",
+) -> str:
+    """核验从未发送的候选段，或同一回合已取消的确认卡。"""
+    from app.repositories.telegram_notifications import (
+        get_agent_continuation_group,
+        latest_agent_delivery,
+        prefix_suppressed_candidate_delivery,
+    )
+
+    group_key = _delivery_group_key(state.owner, state.session_id, delivery_id, route["chat_id"]) if delivery_id else ""
+    scope = dict(owner=state.owner, session_id=state.session_id, lifecycle_id=state.lifecycle_id)
+    if source := prefix_suppressed_candidate_delivery(**scope, route=route, candidate_ref=view["ref"], group_key=group_key):
+        return source
+
+    turn_id = view.get("turn_id")
+    if state.pending_effect_plan_id or not isinstance(turn_id, str) or not turn_id:
+        return ""
+    cancelled_plans = _cancelled_effect_plan_ids(state)
+    if not cancelled_plans:
+        return ""
+    # 同轮生成确认时只登记确认卡。用签名取消回执与原投递组绑定候选来源。
+    rows = (get_agent_continuation_group(group_key) if group_key else
+            latest_agent_delivery(**scope, route=route, approval_turn_id=turn_id))
+    for row in rows:
+        part = json.loads(row["event_json"])["_agent_continuation_delivery"]
+        approval, source = part.get("approval"), part.get("delivery_id")
+        if (isinstance(approval, dict) and approval.get("plan_id") in cancelled_plans
+                and isinstance(source, str) and source.endswith(f":{turn_id}")
+                and (not delivery_id or source == delivery_id) and part.get("delivery_route") == route
+                and all(part.get(key) == value for key, value in scope.items())):
+            return source
+    return ""
+
+
+def publish_current_candidates(
+    runtime: Any, *, owner: str, session_id: str, delivery_route: Mapping[str, Any], request_id: str,
+    bound_ref: str = "",
+):
+    from app.agent.domains.resources.selection import current_candidate_view
+    from app.agent.transports import TransportInputError
+    from app.modules.telegram_notification_center import deliver_agent_continuation_group
+    from app.repositories.telegram_notifications import get_agent_continuation_group
+
+    route = normalize_delivery_route(delivery_route, owner=owner)
+    if not route:
+        return None
+    state = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
+    view = asyncio.run(current_candidate_view(state=state, store=runtime.store))
+    if not view or (bound_ref and bound_ref != view["ref"]):
+        return None
+    draft = state.metadata.get("ux_candidate_draft") or {}
+    has_draft = draft.get("candidate_ref") == view["ref"]
+    predecessor = draft.get("delivery_id") if has_draft else ""
+    if has_draft and (not predecessor or not can_redisplay_candidate_draft(state, draft)):
+        return None
+
+    def candidate_part(delivery_id: str):
+        key = _delivery_group_key(owner, session_id, delivery_id, route["chat_id"])
+        for row in get_agent_continuation_group(key):
+            part = json.loads(row["event_json"])["_agent_continuation_delivery"]
+            if part.get("candidate_ref") == view["ref"] and part.get("lifecycle_id") == state.lifecycle_id:
+                if part.get("delivery_route") != route:
+                    raise TransportInputError("该资源候选卡属于另一话题，请回到原话题重显。")
+                return row
+        return None
+
+    delivery_id = "candidate-view:" + hashlib.sha256(request_id.encode()).hexdigest()
+    if row := candidate_part(delivery_id):
+        return deliver_agent_continuation_group(row["event_key"])
+    if predecessor:
+        original = candidate_part(predecessor)
+        if original is None:
+            return None
+        if original["status"] in {"pending", "retry_wait", "sending"}:
+            return deliver_agent_continuation_group(original["event_key"])
+    else:
+        predecessor = candidate_recovery_source(state, view, route)
+    if not predecessor:
+        return None
+    return publish_payload({
+        "version": 1, "owner": owner, "session_id": session_id, "lifecycle_id": state.lifecycle_id,
+        "delivery_id": delivery_id, "delivery_route": route,
+        "parts": [{"html": "资源候选", "candidate_ref": view["ref"], "candidate_recovery_from": predecessor}],
+    })
+
+
 def handle_agent_plan(bot: Any, message: Any, telebot_module: Any = None) -> None:
+    from app.agent.kernel.state_types import SelectionInvalidError
     from app.agent.transports import TransportInputError
     from app.bot.agent_adapter import (
         _delivery_route,
@@ -280,27 +491,39 @@ def handle_agent_plan(bot: Any, message: Any, telebot_module: Any = None) -> Non
     if telegram_agent_access(chat_id, user_id) != "allowed":
         bot.reply_to(message, "当前身份未获准使用 Media Agent。", **_thread_kwargs(message))
         return
+    candidate_request = str(getattr(message, "text", "") or "").split()[1:] == ["candidates"]
+    command = "/agent_plan candidates" if candidate_request else "/agent_plan"
+    label = "资源候选卡" if candidate_request else "原计划"
     try:
         owner, session_id, _ = _session_for_source(chat_id, user_id, message)
-        published = publish_current_plan(
-            get_agent_kernel_runtime(), owner=owner, session_id=session_id,
-            delivery_route=_delivery_route(message, owner=owner), request_id=_request_id(message, "/agent_plan"),
-        )
+        runtime = get_agent_kernel_runtime()
+        route = _delivery_route(message, owner=owner)
+        scope = {"owner": owner, "session_id": session_id}
+        request_id = _request_id(message, command)
+        if candidate_request:
+            from app.bot.agent_candidates import reply_candidate_ref
+
+            bound_ref = asyncio.run(reply_candidate_ref(runtime, **scope, message=message, delivery_route=route))
+            published = publish_current_candidates(runtime, **scope, delivery_route=route, request_id=request_id,
+                                                   bound_ref=bound_ref)
+        else:
+            published = publish_current_plan(runtime, **scope, delivery_route=route, request_id=request_id)
         if published is None:
-            notice = "当前没有可确认的冻结计划。原卡可能已过期、已处理或被替代；请先用 /agent_task 查看任务，再请求重新预检。"
+            notice = ("当前没有可重显的资源候选卡。请重新搜索，或使用 /agent_plan 查看冻结计划。" if candidate_request else
+                      "当前没有可确认的冻结计划。用 /agent_plan candidates 重显当前候选，或用 /agent_task 查看任务。")
         elif not published.accepted:
-            notice = "这次投递未能登记，请稍后重试 /agent_plan 核实当前计划；没有创建或执行新的写入。"
+            notice = f"{label}投递未能登记，请稍后重试 {command}。"
         elif published.status == "outcome_unknown":
-            notice = "本次发送结果未知。没有重新规划或执行写入；先检查聊天记录，需要时可明确再发 /agent_plan。"
+            notice = f"{label}发送结果未知。请先核对聊天记录，需要时可再次发送 {command}。"
         elif published.status in {"failed", "suppressed"}:
-            notice = "本次投递未完成，已停止自动重试。没有重新规划或执行写入；请核对 Telegram 通道后再用 /agent_plan。"
-        elif published.status == "retry_wait":
-            notice = "原计划已登记发送；目前尚未取得完整送达回执，稍后会自动重试。有效期保持不变。"
+            notice = f"{label}投递未完成，已停止自动重试。请核对 Telegram 通道后再用 {command}。"
+        elif published.queued:
+            notice = f"{label}已登记发送，将自动重试。有效期保持不变。"
         else:
             return
-    except TransportInputError as exc:
+    except (TransportInputError, SelectionInvalidError) as exc:
         notice = str(exc)
     except Exception as exc:  # noqa: BLE001 - Telegram 命令边界不披露内部异常
         logger.warning("Telegram Agent 当前计划读取失败 type=%s", type(exc).__name__)
-        notice = "当前计划或投递状态暂时无法核实，请稍后重试 /agent_plan；没有提交新的写入。"
+        notice = f"暂时无法核实{label}的投递，请稍后重试 {command}。"
     bot.reply_to(message, notice, **_thread_kwargs(message))

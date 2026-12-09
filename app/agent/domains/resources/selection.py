@@ -277,7 +277,7 @@ async def current_candidate_view(
         public.update(summary)
         result = state.metadata.get("ux_candidate_result")
         if isinstance(result, dict) and result.get("ref") == view["ref"]:
-            public["last_result"] = {key: deepcopy(result[key]) for key in ("text", "target", "handled_positions") if key in result}
+            public["last_result"] = {key: deepcopy(result[key]) for key in ("text", "target", "handled_positions", "handled_by_target") if key in result}
         public.update(await asyncio.to_thread(_target_options, state.owner))
         return public
     except (SelectionInvalidError, KeyError, TypeError, ValueError):

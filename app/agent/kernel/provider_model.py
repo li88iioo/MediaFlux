@@ -273,6 +273,9 @@ def _usage_dict(value: Any, protocol: str) -> dict[str, int]:
     return usage.to_dict() if usage is not None else {}
 
 
+_ANTHROPIC_INPUT_USAGE = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
 @dataclass(slots=True)
 class _ReasoningSummary:
     """只累计供应商公开摘要；完整段落才交给公开脱敏，避免跨片凭据泄漏。"""
@@ -300,6 +303,8 @@ class _ProtocolState:
     emitted_calls: set[str] = field(default_factory=set)
     finish_reason: str = ""
     completed: bool = False
+    final_usage: dict[str, int] = field(default_factory=dict)
+    anthropic_input_usage: dict[str, Any] = field(default_factory=dict)
     native_blocks: dict[int, dict[str, Any]] = field(default_factory=dict)
     chat_reasoning: str | None = None
     invalid_private: bool = False
@@ -456,6 +461,7 @@ def _consume_responses_event(state: _ProtocolState, event: dict[str, Any]) -> It
                 if output := summary.finish():
                     yield output
         usage = _usage_dict(response, "responses") if isinstance(response, dict) else {}
+        state.final_usage = usage
         if usage:
             yield ModelEvent(ModelEventType.USAGE, usage=usage)
         if isinstance(response, dict):
@@ -469,9 +475,16 @@ def _consume_responses_event(state: _ProtocolState, event: dict[str, Any]) -> It
 
 def _consume_chat_completions_event(state: _ProtocolState, event: dict[str, Any]) -> Iterator[ModelEvent]:
     usage = _usage_dict(event, "chat_completions")
+    choices = event.get("choices")
+    # 官方用量帧在 finish_reason 后独立发送。兼容端也可以同帧发送。
+    if isinstance(event.get("usage"), dict) and (
+        state.finish_reason or isinstance(choices, list) and any(
+            isinstance(choice, dict) and choice.get("finish_reason") for choice in choices
+        )
+    ):
+        state.final_usage = usage
     if usage:
         yield ModelEvent(ModelEventType.USAGE, usage=usage)
-    choices = event.get("choices")
     if not isinstance(choices, list):
         return
     for choice_index, choice in enumerate(choices):
@@ -512,6 +525,9 @@ def _consume_anthropic_event(state: _ProtocolState, event: dict[str, Any]) -> It
     event_type = str(event.get("type") or "")
     if event_type == "message_start":
         message = event.get("message")
+        raw = message.get("usage") if isinstance(message, dict) else None
+        if isinstance(raw, dict):
+            state.anthropic_input_usage = {key: raw[key] for key in _ANTHROPIC_INPUT_USAGE if key in raw}
         usage = _usage_dict(message, "anthropic_messages") if isinstance(message, dict) else {}
         if usage:
             yield ModelEvent(ModelEventType.USAGE, usage=usage)
@@ -569,9 +585,17 @@ def _consume_anthropic_event(state: _ProtocolState, event: dict[str, Any]) -> It
             yield output
     elif event_type == "message_delta":
         delta = event.get("delta")
-        if isinstance(delta, dict) and delta.get("stop_reason"):
-            state.finish_reason = str(delta["stop_reason"])
-        usage = _usage_dict(event, "anthropic_messages")
+        reason = delta.get("stop_reason") if isinstance(delta, dict) else None
+        if reason:
+            state.finish_reason = str(reason)
+        raw = event.get("usage")
+        # 终态增量通常只给累计输出。不能把 message_start 的初始输出当作终值。
+        usage = {}
+        if isinstance(raw, dict):
+            state.anthropic_input_usage.update({key: raw[key] for key in _ANTHROPIC_INPUT_USAGE if key in raw})
+            usage = _usage_dict({"usage": {**state.anthropic_input_usage, **raw}}, "anthropic_messages")
+        if reason or (state.finish_reason and isinstance(raw, dict)):
+            state.final_usage = usage
         if usage:
             yield ModelEvent(ModelEventType.USAGE, usage=usage)
     elif event_type == "message_stop":
@@ -644,7 +668,8 @@ async def _finalize_protocol_events(state: _ProtocolState) -> AsyncIterator[Mode
     elif state.repair_calls:
         layout = "[]"
     private_state = _provider_state(state.protocol, "", "", layout) if layout else None
-    yield ModelEvent(ModelEventType.FINISH, finish_reason=state.finish_reason, provider_state=private_state)
+    yield ModelEvent(ModelEventType.FINISH, finish_reason=state.finish_reason,
+                     provider_state=private_state, usage=state.final_usage)
 
 
 async def iter_protocol_model_events(
@@ -886,6 +911,8 @@ class OpenAICompatibleModelAdapter(ModelAdapter):
                         ),
                         stream=True,
                     )
+                    if protocol == "chat_completions" and location.host == "api.openai.com":
+                        body["stream_options"] = {"include_usage": True}
                     # 复用已显式开启的 Responses 推理配置；不向普通模型或
                     # Chat/Anthropic 请求强加摘要参数，也不增加额外总结请求。
                     if protocol == "responses" and isinstance(body.get("reasoning"), dict):
@@ -990,6 +1017,9 @@ class OpenAICompatibleModelAdapter(ModelAdapter):
                                             if event.provider_state is not None:
                                                 event = replace(event, provider_state=replace(event.provider_state,
                                                     model=request.model or self.settings.model, endpoint=location.endpoint(protocol)))
+                                            if event.type is ModelEventType.FINISH and event.usage and attempts > 1:
+                                                # Earlier attempts have no complete receipt.
+                                                event = replace(event, usage={})
                                             emitted = True
                                             yield event
                                         return
@@ -1046,15 +1076,17 @@ class OpenAICompatibleModelAdapter(ModelAdapter):
                                                 raw_arguments=call.raw_arguments,
                                             ),
                                         )
-                                    if turn.usage is not None:
+                                    usage = turn.usage.to_dict() if turn.usage is not None else {}
+                                    if usage:
                                         emitted = True
                                         yield ModelEvent(
                                             ModelEventType.USAGE,
-                                            usage=turn.usage.to_dict(),
+                                            usage=usage,
                                         )
                                     emitted = True
                                     yield ModelEvent(
                                         ModelEventType.FINISH, finish_reason=turn.finish_reason,
+                                        usage=usage if attempts == 1 else {},
                                         provider_state=_provider_state(protocol, request.model or self.settings.model, location.endpoint(protocol), turn.private_layout_json)
                                         if turn.private_layout_json else None,
                                     )

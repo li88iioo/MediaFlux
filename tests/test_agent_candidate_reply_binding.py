@@ -16,7 +16,7 @@ from tests.test_agent_resource_batch import _target_options
 store = ux.store
 
 
-@pytest.mark.parametrize('kind', ['empty', 'text', 'caption', 'quote'])
+@pytest.mark.parametrize('kind', ['plain', 'expired', 'empty', 'text', 'caption', 'quote'])
 def test_signed_candidate_binding_reaches_current_model_message(store, monkeypatch, kind):
     monkeypatch.setattr('app.agent.domains.resources.selection._target_options', _target_options)
 
@@ -52,9 +52,16 @@ def test_signed_candidate_binding_reaches_current_model_message(store, monkeypat
         setattr(message, "quote", quote)
         body = quote.text
     # Resolve the actual signed keyboard, not injected metadata or validation.
-    assert asyncio.run(agent_candidates.reply_selection_ref(
+    plain = kind in ('plain', 'expired')
+    if plain:
+        message.reply_to_message = None
+        message.text = '下载推送到云盘'
+    if kind == 'expired':
+        monkeypatch.setattr('app.agent.kernel.ports.resource_presentation.time',
+                            NS(time=lambda: view['expires_at']))
+    assert asyncio.run(agent_candidates.reply_candidate_ref(
         runtime, owner=owner, session_id=sid, message=message,
-    )) == view['selection_ref']
+    )) == ('' if plain else view['ref'])
     with patch.object(agent_adapter, 'get_agent_kernel_runtime', return_value=runtime):
         result = agent_adapter._execute_query(
             FakeBot(), TELEBOT, message, chat_id=str(message.chat.id),
@@ -64,12 +71,21 @@ def test_signed_candidate_binding_reaches_current_model_message(store, monkeypat
     assert len(model.requests) == 1
     expected = '已校验的回复候选批次，仅可选择这些真实 result_ids：' + json.dumps([item['result_id'] for item in view['items']], ensure_ascii=False)
     last_user = next(m.content for m in reversed(model.requests[0].messages) if m.role == 'user')
-    assert last_user.count(expected) == 1, {'current_message': last_user, 'expected_binding': expected}
+    assert last_user.count(expected) == int(not plain)
+    host_line = next(line for line in model.requests[0].system_prompt.splitlines() if line.startswith('宿主通道事实'))
+    facts = json.loads(host_line[host_line.index('{'):])
+    if kind == 'expired':
+        assert 'resource_candidates' not in facts
+    else:
+        assert facts['resource_candidates']['items'] == [
+            {'position': item['position'], 'result_id': item['result_id']} for item in view['items']
+        ]
+        assert facts['resource_candidates']['handled_positions'] == []
     # Reopen SQLite independently: body capability is not the resource capability.
     cold = type(store)(secret_provider=lambda: ux.SECRET)
     saved = asyncio.run(cold.load(owner=owner, session_id=sid))
     row = next(row for row in reversed(saved.conversation) if row.get('role') == 'user')
-    if kind != 'empty':
+    if not plain and kind != 'empty':
         reply = row['reply_context']
         assert reply['text'] == body
         assert reply['source']['kind'] == kind

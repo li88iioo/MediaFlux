@@ -122,7 +122,7 @@ def bubblewrap():
     command += ["--symlink", "usr/bin", "/bin",
                 "--ro-bind", str(Path(sys.executable).resolve()), "/usr/local/bin/python",
                 "--symlink", "python", "/usr/local/bin/python3",
-                "--dev", "/dev", "--tmpfs", "/tmp"]
+                "--dev", "/dev", "--size", str(64 << 20), "--tmpfs", "/tmp"]
     for key, value in ENV.items():
         command += ["--setenv", key, value]
     return command

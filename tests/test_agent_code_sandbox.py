@@ -427,6 +427,7 @@ with ThreadPoolExecutor(4) as pool:
         from app.discovery.search import DiscoverySearchResult
         from unittest.mock import Mock
 
+        self.enterContext(isolated_test_database("workspace-search-inventory.db"))
         search = Mock()
         search.search.return_value = DiscoverySearchResult(
             query="测试剧", page=1, has_more=False, providers_attempted=("tmdb",),
@@ -856,6 +857,60 @@ with ThreadPoolExecutor(4) as pool:
         reread = await self.execute(f'import json\nv = json.load(open({valid["response_path"]!r}))["result"]\n'
                                    'print(v["items"][-1], len(v["blob"]), v["technical_evidence"]["dynamic_range"])')
         self.assertEqual(reread["stdout"].strip(), "99 5242880 None")
+
+    async def test_workspace_accounts_for_work_output_and_inflight_files(self):
+        root, _ = sandbox._workspace_location(self.context.owner, self.context.session_id)
+        mount = await self.execute('import os\nv=os.statvfs("/tmp")\nprint(v.f_blocks*v.f_frsize)')
+        self.assertEqual(mount["stdout"].strip(), str(64 << 20))
+        (root / "output/previous.txt").write_bytes(b"a" * (512 << 10))
+        with patch.object(sandbox, "_WORKSPACE_BYTES", 1 << 20):
+            result = await self.execute('from pathlib import Path\nimport time\n'
+                'Path("sample").write_bytes(b"x" * (640 << 10))\n'
+                'time.sleep(5)\nPath("finished").touch()')
+            self.assertEqual(result["error"]["code"], "workspace_storage_limit")
+            self.assertFalse((root / "work/finished").exists())
+            from app.agent.errors import ToolPipelineError
+            with self.assertRaises(ToolPipelineError) as rejected:
+                await self.execute('open("next", "w").close()')
+            self.assertEqual(rejected.exception.code, "workspace_storage_limit")
+            self.assertFalse((root / "work/next").exists())
+            self.assertEqual((root / "output/previous.txt").stat().st_size, 512 << 10)
+            other = await make_context(self.store, session="other")
+            self.assertEqual((await self.execute('print("ready")', context=other))["stdout"].strip(), "ready")
+            sandbox.clear_workspace(owner=self.context.owner, session_id=self.context.session_id)
+            self.assertEqual((await self.execute('print("ready")'))["stdout"].strip(), "ready")
+
+    async def test_short_command_entry_limit_checked_before_returning_success(self):
+        with patch.object(sandbox, "_WORKSPACE_ENTRIES", 12), patch.object(sandbox, "_STORAGE_CHECK_SECONDS", 60):
+            result = await self.execute('from pathlib import Path\nfor i in range(10): Path(str(i)).touch()')
+        self.assertEqual(result["error"]["code"], "workspace_storage_limit")
+        self.assertEqual(result["exit_code"], 0)
+
+    async def test_storage_scan_failure_keeps_output_and_withdraws_unpublished_approval(self):
+        self.catalog.register(KernelToolSpec(
+            name="resources.download", domain="resources", effect=ToolEffect.WRITE,
+            description="下载预检", input_schema={"type": "object", "properties": {}},
+            prepare=lambda *_: PreparedEffect(preview={"summary": "预检"}, snapshot_fingerprint="example"),
+            execute_confirmed=lambda *_: self.fail("未确认的操作不可执行"),
+        ))
+        progress = []
+
+        async def record(event):
+            progress.append(event["activity"])
+
+        context = replace(self.context, report_progress=record)
+        with patch.object(sandbox, "_STORAGE_CHECK_SECONDS", 60), patch.object(
+                sandbox, "_workspace_storage_issue", side_effect=[None, OSError("无法检查存储")]), patch.dict(
+                sandbox.METHODS, {"resources.download": lambda: None}):
+            result = await self.execute('print("保留这条回执", flush=True)\nfrom mf import resources\nresources.download()',
+                                        context=context)
+        self.assertEqual(result["error"]["code"], "workspace_io_error")
+        self.assertIn("保留这条回执", result["stdout"])
+        self.assertEqual(result["sdk_calls"], [
+            {"method": "resources.download", "ok": False, "status": "workspace_io_error"}])
+        self.assertEqual(progress[-1]["id"], progress[0]["id"])
+        self.assertEqual(progress[-1]["status"], "failed")
+        self.assertIsNone(await self.pipeline.get_pending_plan(owner=context.owner, session_id=context.session_id))
 
     async def test_normal_python_shell_and_persistent_files(self):
         first = await self.execute('import json, pathlib, sqlite3, subprocess, asyncio, inspect, mf\n'

@@ -148,6 +148,7 @@ async def park_read(turn: AgentTurn, call: ModelToolCall, calls: tuple[ModelTool
                 "operation": "park", "permit": permit, "call_id": call.call_id,
                 "sdk_read_retry": retry, "channel": turn.agent_input.channel,
                 "delivery_route": turn.agent_input.delivery_route, "model_policy": turn.selected_model,
+                "candidate_ref": turn.tool_context.resource_candidate_ref or turn.tool_context.unbound_candidate_ref,
             }, binding=turn.session.continuation_binding))
     except ValueError:
         return False  # 无法完整保存的结果不能宣布已进入等待。

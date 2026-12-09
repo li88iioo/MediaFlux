@@ -13,6 +13,7 @@ _MAX_ATTEMPTS = 7
 _LEASE_SECONDS = 120
 _STAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 AGENT_CONTINUATION_EVENT_PREFIX = "tg:event:agent:agent-continuation:"
+AGENT_DELIVERY_PREFIX_TERMINATED = "AgentDeliveryPrefixTerminated"
 _CONTINUATION_EVENT_RANGE = (AGENT_CONTINUATION_EVENT_PREFIX, AGENT_CONTINUATION_EVENT_PREFIX[:-1] + ";")
 # 发布端已有的 SHA256 identity + ':'；既有分段记录也使用同一顺序键，无需迁移。
 _CONTINUATION_GROUP_LENGTH = len(AGENT_CONTINUATION_EVENT_PREFIX) + 65
@@ -336,6 +337,7 @@ def enqueue_agent_delivery_parts(
 
 def latest_agent_delivery(
     *, owner: str, session_id: str, lifecycle_id: str, route: Mapping[str, Any], plan_id: str = "",
+    delivered_message_id: int = 0, approval_turn_id: str = "",
 ) -> list[dict[str, Any]]:
     """只按宿主给出的完整身份读取实际投递；不把票据存在当作消息已送达。"""
     clauses = [
@@ -350,6 +352,16 @@ def latest_agent_delivery(
     if plan_id:
         clauses.append("json_extract(event_json,'$._agent_continuation_delivery.approval.plan_id')=?")
         values.append(plan_id)
+    if approval_turn_id:
+        suffix = f":{approval_turn_id}"
+        clauses.extend((
+            "json_type(event_json,'$._agent_continuation_delivery.approval')='object'",
+            "substr(json_extract(event_json,'$._agent_continuation_delivery.delivery_id'),-length(?))=?",
+        ))
+        values.extend((suffix, suffix))
+    if delivered_message_id:
+        clauses.extend(("message_id=?", "delivered_revision>0", "sent_at IS NOT NULL"))
+        values.append(delivered_message_id)
     with db.get_conn() as conn:
         row = conn.execute(
             "SELECT event_key FROM telegram_notification_outbox WHERE " + " AND ".join(clauses)
@@ -720,10 +732,10 @@ def _suppress_blocked_parts(conn: sqlite3.Connection, event_key: str, stamp: str
         return
     conn.execute(
         "UPDATE telegram_notification_outbox SET status='suppressed',delivered_revision=revision,"
-        "last_error='AgentDeliveryPrefixTerminated',updated_at=? "
+        "last_error=?,updated_at=? "
         "WHERE event_key>=? AND event_key<? AND status IN ('pending','retry_wait') "
         f"AND CAST(substr(event_key,{_CONTINUATION_GROUP_LENGTH + 1}) AS INTEGER)>?",
-        (stamp, group, group + ":", part),
+        (AGENT_DELIVERY_PREFIX_TERMINATED, stamp, group, group + ":", part),
     )
 
 
@@ -734,6 +746,42 @@ def get_agent_continuation_group(event_key: str) -> list[dict[str, Any]]:
             "SELECT * FROM telegram_notification_outbox WHERE event_key>=? AND event_key<? ORDER BY id",
             (group, group + ":"),
         )]
+
+
+def prefix_suppressed_candidate_delivery(
+    *, owner: str, session_id: str, lifecycle_id: str, route: Mapping[str, Any],
+    candidate_ref: str, group_key: str = "",
+) -> str:
+    """定位因前文失败而从未发送的同一候选段，已有投递组时只查该组。"""
+    group = _continuation_group(group_key) if group_key else ""
+    bounds = (group, group + ":") if group else _CONTINUATION_EVENT_RANGE
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT json_extract(event_json,'$._agent_continuation_delivery.delivery_id') AS delivery_id "
+            "FROM telegram_notification_outbox WHERE event_key>=? AND event_key<? "
+            "AND topic='agent' AND chat_id=? AND status='suppressed' AND last_error=? AND json_valid(event_json) "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.owner')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.session_id')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.lifecycle_id')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.candidate_ref')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.delivery_route.chat_id')=? "
+            "AND COALESCE(json_extract(event_json,'$._agent_continuation_delivery.delivery_route.message_thread_id'),0)=? "
+            "ORDER BY id DESC LIMIT 1",
+            (*bounds, route["chat_id"], AGENT_DELIVERY_PREFIX_TERMINATED, owner, session_id, lifecycle_id,
+             candidate_ref, route["chat_id"], int(route.get("message_thread_id") or 0)),
+        ).fetchone()
+    return row["delivery_id"] if row and isinstance(row["delivery_id"], str) else ""
+
+
+def get_delivered_agent_continuation_group(chat_id: str, message_id: int) -> list[dict[str, Any]]:
+    """Resolve a delivered physical message to its original immutable reply parts."""
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT event_key FROM telegram_notification_outbox WHERE event_key>=? AND event_key<? "
+            "AND chat_id=? AND message_id=? AND delivered_revision>0 AND sent_at IS NOT NULL LIMIT 2",
+            (*_CONTINUATION_EVENT_RANGE, chat_id, message_id),
+        ).fetchall()
+    return get_agent_continuation_group(rows[0]["event_key"]) if len(rows) == 1 else []
 
 
 def bind_agent_effect_delivery(
@@ -827,8 +875,8 @@ def _recover_deliveries(conn: sqlite3.Connection, stamp: str) -> int:
     for (event_key,) in conn.execute(
         "SELECT event_key FROM telegram_notification_outbox WHERE event_key>=? AND event_key<? "
         "AND status IN ('failed','outcome_unknown','suppressed') "
-        "AND last_error<>'AgentDeliveryPrefixTerminated'",
-        _CONTINUATION_EVENT_RANGE,
+        "AND last_error<>?",
+        (*_CONTINUATION_EVENT_RANGE, AGENT_DELIVERY_PREFIX_TERMINATED),
     ).fetchall():
         _suppress_blocked_parts(conn, event_key, stamp)
     return (cur.rowcount or 0)

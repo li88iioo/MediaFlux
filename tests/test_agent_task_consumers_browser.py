@@ -292,6 +292,8 @@ class TaskConsumerBrowserTests(AgentShellBrowserCase):
             (None, None),
             ({"status": "complete", "root_goal": "DO NOT DISPLAY"}, "任务进度待核对"),
             (captured["payload"]["task"], "检查记录已齐备"),
+            ({**captured["payload"]["task"], "verification_scope": "scoped_contracts",
+              "declared_checks_verified": True, "goal_verified": False}, "已核验约定结果"),
             ({**captured["payload"]["task"], "verification_scope": "scoped_contracts", "goal_verified": True}, "已核验约定结果"),
         ):
             payload = {**captured["payload"], "task": task}

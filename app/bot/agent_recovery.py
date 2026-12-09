@@ -53,7 +53,7 @@ async def task_markup(runtime: Any, telebot: Any, *, owner: str, session_id: str
 def task_text(task: dict) -> str:
     if not task.get("task_id"):
         return "当前会话没有可恢复的持久任务。可用 /agent_plan 查看现有冻结计划，或发送新的任务。"
-    complete = ("已核验约定结果" if task.get("goal_verified") is True and task.get("verification_scope") == "scoped_contracts"
+    complete = ("已核验约定结果" if task.get("declared_checks_verified", task.get("goal_verified")) is True and task.get("verification_scope") == "scoped_contracts"
                 else "检查记录已齐备，完整业务目标仍需核验")
     labels = {"complete": complete, "completed": complete, "partial": "部分完成", "blocked": "有阻塞项",
               "running": "正在执行", "waiting": "等待后台结果", "cancelled": "已取消", "pending": "待继续"}
@@ -77,6 +77,8 @@ def task_text(task: dict) -> str:
     grant = task.get("grant") or {}
     if task.get("reason") == "confirmation_pending":
         lines.append("已有冻结计划等待确认，请用 /agent_plan 查看或取消；本次不追加预算。")
+    elif task.get("reason") == "confirmation_unavailable":
+        lines.append("暂时无法核对确认计划，请稍后刷新任务状态。")
     elif task.get("reason") == "no_active_task":
         pass  # 已结算的任务只展示真实状态和历史用量。
     elif task.get("budget_exhausted"):
@@ -201,6 +203,13 @@ def handle_task_callback(bot: Any, call: Any, telebot: Any, *, owner: str, messa
                         await stop_task
 
         view = asyncio.run(observer.consume(resume()))
+        if (view.status == "failed" and not view.lifecycle_id and view.event_count == 1
+                and view.error_code in {"task_resume_stale", "task_confirmation_pending",
+                                        "task_confirmation_unavailable", "task_resume_already_applied"}):
+            message = ("任务或检查点已变化，本次未续行。请用 /agent_task 刷新任务。"
+                       if view.error_code == "task_resume_stale" else view.error_message)
+            progress.finish(message, clear_reply_markup=True)
+            return
         published = publish_foreground_turn(runtime, view, owner=owner, session_id=session_id, delivery_route=route, progress=progress)
         if not published.accepted:
             progress.finish("任务续行回执未能登记交付。请用 /agent_task 查看实际状态，勿重复追加额度。", clear_reply_markup=True)

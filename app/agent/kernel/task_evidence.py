@@ -37,8 +37,12 @@ def normalized_arguments(method: str, arguments: Any, *, effect: str = "read") -
     if (not isinstance(method, str) or method not in METHODS or METHOD_EFFECTS.get(method) != effect
             or method.startswith(("session.", "skills.")) or type(arguments) is not dict):
         raise ValueError("task contract requires a declared SDK method and arguments")
+    signature = inspect.signature(METHODS[method])
     try:
-        bound = inspect.signature(METHODS[method]).bind(**arguments)
+        bound = signature.bind(**arguments)
+    except TypeError as exc:
+        raise ValueError(f"invalid task query arguments: expected {method}{signature}") from exc
+    try:
         bound.apply_defaults()
         result = {key: value for key, value in bound.arguments.items() if value is not Ellipsis}
         encoded = canonical(result)
@@ -91,8 +95,8 @@ def validate_contract(value: dict) -> dict:
                                                effect="write" if kind == "effect_completed" else "read")
     if kind == "scoped_read":
         conditions = value["expected"]
-        if type(conditions) is not list or len(conditions) > 16:
-            raise ValueError("expected must contain at most 16 bounded result checks")
+        if type(conditions) is not list or not 1 <= len(conditions) <= 16:
+            raise ValueError("scoped_read expected must contain 1 to 16 JSON Pointer result checks")
         for check in conditions:
             if (type(check) is not dict or set(check) not in ({"path", "equals"}, {"path", "count"})
                     or not isinstance(check.get("path"), str) or len(check["path"]) > 256
@@ -160,8 +164,11 @@ def matches_read(acceptance: dict, method: str, arguments: dict, result: Mapping
             or not complete_result(result)):
         return False
     if acceptance["kind"] == "scoped_read":
+        checks = acceptance["expected"]
+        if not checks:
+            return False
         try:
-            for check in acceptance["expected"]:
+            for check in checks:
                 actual = _pointer(result, check["path"])
                 if "count" in check:
                     if not isinstance(actual, (list, dict)) or len(actual) != check["count"]:

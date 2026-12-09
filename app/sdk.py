@@ -140,11 +140,12 @@ class Session:
     @staticmethod
     @sdk_method('control')
     def start_task(root_goal: str, constraints: list[str], obligations: list[dict], *, source: str) -> dict:
-        """仅为跨回合恢复/严格验收建任务；普通查询无需创建。source为获准用户原文。每项id/description/required=true/acceptance。
-        acceptance: observed_component含component=tmdb|qbittorrent；scoped_read含method、arguments、expected（JSON Pointer的path配equals标量或count，最多16项）；
+        """仅为跨回合恢复/严格验收建任务；普通查询无需创建。source逐字复制用户消息中的一句或一段，保留标点，不加“用户原话”等前缀。
+        obligations 每项示例 {"id":"lookup","description":"核验本单记录的接收目录编号","required":True,"acceptance":{"kind":"scoped_read","method":"activity.timeline","arguments":{"kind":"download","identifier":123},"expected":[{"path":"/data/destination_evidence/guangya/receiving/directory_id","equals":"目录编号"}]}}。多项核对要覆盖每项事实；同一下载单可在 expected 同时核验接收目录、/data/request/organize_status、/data/request/library_verification_result，当前位置另按文件 ID 查证。
+        acceptance: observed_component含component=tmdb|qbittorrent；scoped_read含method、arguments、expected（1至16项，JSON Pointer 的 path 配 equals 核验标量；count 只核验列表长度或对象键数，不能检查标量是否存在）；
         file_manifest含method=cloud.list|cloud.info、arguments、files（真实file_id/name及parent_id或path）、exact布尔值；
         effect_completed含method、arguments，须先声明再提交该写预检，只有宿主冻结计划成功终态可验收。
-        method必须为现有SDK，参数按签名补默认值；scoped_read/file_manifest拒绝不完整结果。文件path核验需include_path。
+        scoped_read/file_manifest 要求完整结果。建任务或修订后按声明读取，再用 checkpoint_task 关联本版本证据；session.task() 的 data.task.ready_read_evidence 可直接作为 read_evidence，之前的读取只能用于拟定条件。文件path核验需include_path。
         旧observed_read(criterion)只证明收到READ回执，不能证明文字目标，goal_verified始终为false。不授写权，身份/版本由宿主填充。
         """
         call = _SESSION_CALL.get()
@@ -225,11 +226,12 @@ class Subscriptions:
 
     @staticmethod
     @sdk_method('read')
-    def candidates(subscription_id: int, limit: int = 50, offset: int = 0) -> dict:
-        """分页读取此订阅已持久化的可用和已提交候选，按 next_offset 续读。
+    def candidates(subscription_id: int, limit: int = 50, offset: int | dict = 0) -> dict:
+        """读取此订阅已持久化的可用和已提交候选。首页省略 offset，续页原样传 next_offset 对象。
 
         用 items[].candidate_id 调用 download_candidate。已提交项的 request_id 可用于
         activity.timeline("download", request_id)。只读本地记录，候选过期后请在媒体追更页重新检查。
+        候选下线后游标仍能继续；已翻过的媒体组有新增时从首页重读。旧数字偏移或订阅配置变化请重读首页。
         """
         from app.modules.media_subscriptions import get_media_subscription_service
 
@@ -249,7 +251,7 @@ class Subscriptions:
     def create(provider: str, external_id: str, media_type: str, *, season: int | None = None,
                check_interval_minutes: int = 4320, action: str = "confirm", download_target: str = "guangya",
                sites: builtins.list[str] | None = None, enabled: bool = True) -> dict:
-        """确认后为精确来源条目创建/恢复订阅；tmdb/douban/bangumi，非TMDB必须已有确认映射。season仅剧集1–100，间隔5–10080分钟。默认人工确认候选/光鸭；action=notify/confirm/auto，target=guangya/qb/both，可选sites/启停。auto确认后持续自动下载，整理/STRM只沿已有配置；不支持固定星期或独立4K字幕硬过滤。创建不立即搜索下载；返回真实ID。"""
+        """确认后为精确来源条目创建/恢复订阅；tmdb/douban/bangumi，非TMDB必须已有确认映射。season仅剧集1–100，间隔5–10080分钟。仅提醒选 notify，默认 confirm 逐次确认，只有明确要求以后自动下载才选 auto。一次性下载已搜候选用 resources.download。download_target=guangya/qb/both，默认光鸭，可选sites/启停。整理/STRM沿已有配置；不支持固定星期或独立4K字幕硬过滤。创建不立即搜索下载；返回真实ID。"""
         from app.modules.media_subscriptions import get_media_subscription_service
 
         service = get_media_subscription_service()
@@ -601,7 +603,24 @@ class RSS:
 
     @staticmethod
     @sdk_method('write')
-    def create(*, name: str | EllipsisType = ..., urls: str | list[str] | EllipsisType = ..., exclude_keywords: str | EllipsisType = ..., action: str | EllipsisType = ..., enabled: bool | EllipsisType = ..., refresh_interval_minutes: int | EllipsisType = ..., download_method: str | EllipsisType = ..., media_tmdb_id: str | EllipsisType = ..., media_default_season: int | EllipsisType = ..., skip_existing_episodes: bool | EllipsisType = ..., parser: str | EllipsisType = ..., refresh_cron: str | EllipsisType = ..., qb_save_path: str | EllipsisType = ..., gy_target_dir: str | EllipsisType = ..., gy_target_dir_name: str | EllipsisType = ...) -> dict:
+    def create(
+        *,
+        name: str,
+        urls: str | list[str],
+        exclude_keywords: str | EllipsisType = ...,
+        action: str | EllipsisType = ...,
+        enabled: bool | EllipsisType = ...,
+        refresh_interval_minutes: int | EllipsisType = ...,
+        download_method: str | EllipsisType = ...,
+        media_tmdb_id: str | EllipsisType = ...,
+        media_default_season: int | EllipsisType = ...,
+        skip_existing_episodes: bool | EllipsisType = ...,
+        parser: str | EllipsisType = ...,
+        refresh_cron: str | EllipsisType = ...,
+        qb_save_path: str | EllipsisType = ...,
+        gy_target_dir: str | EllipsisType = ...,
+        gy_target_dir_name: str | EllipsisType = ...,
+    ) -> dict:
         """创建RSS配置，name和urls必填；沿Web规则校验全部字段，不立即刷新或下载。工作区需确认。"""
         values = {key: value for key, value in locals().items() if value is not Ellipsis}
         from app.modules.rss_subscriptions import apply_change
@@ -624,13 +643,14 @@ class RSS:
 
 
 class Watchlist:
-    """用户在探索页保存的收藏清单；与 subscriptions 自动追更订阅分开。"""
+    """探索收藏。问“我收藏的剧集有更新吗”直接调用 watchlist.updates() 批量查最近已播和下集；查已播缺集用 updates(mode="missing")。只列片单用 list。"""
     @staticmethod
     @sdk_method('read')
     def list(limit: int = 200, before_number: int | None = None) -> dict:
         """读取探索收藏，返回 {items, total, has_more, next}，不包含订阅独有项。
         items 每项含 id/provider/external_id/media_type/title/year；作品身份是
         (provider, external_id, media_type)，id 是收藏记录编号。has_more 为真时用 next 续页。
+        需要播出日期或缺集时直接调用 watchlist.updates 批量核对，无需先列收藏。
 
         >>> page = watchlist.list()
         >>> identities = [(row["provider"], row["external_id"], row["media_type"]) for row in page["items"]]
@@ -661,14 +681,52 @@ class Watchlist:
         return DiscoveryService.watchlist_statistics()
 
     @staticmethod
+    @sdk_method('read')
+    def updates(mode: str = "airing", watchlist_ids: builtins.list[int] | None = None, *, limit: int = 16,
+                before_number: int | None = None, as_of: str | None = None, library_name: str = "",
+                resume_token: str = "") -> dict:
+        """批量读取收藏剧集。默认 airing 读 TMDB 最近已播和下一集标记，不要求媒体库，也不扫季集。
+        inventory 批量查全库在库状态，missing 核对已播缺集，可用 library_name 指定库。
+        airing 的 window 为北京时间截至 as_of（默认当天）的含首尾七天；来源为当前 TMDB 标记，历史标记缺失保留未知。
+        items 每项含收藏 id、status、错误与可用事实；recent_update 为 True/False/None，只按最近已播日期统计。
+        complete 表示本次请求覆盖完整。最多 16 条；大清单用 data.next 翻页，data.retry 仅续查待补项。
+        缺集续查请原样传 data.retry；其中可附短期 resume_token，服务端只复用仍匹配的已核实分季清单。
+        pause 有等待时间时按其节奏重试，合并旧结果时按收藏 id 更新，勿从头重读或把未知当成无更新。
+
+        >>> result = watchlist.updates()
+        >>> recent = [row for row in result["data"]["items"] if row.get("recent_update") is True]
+        """
+        from app.agent.rate_limit import consume_agent_tool
+        from app.discovery.watchlist_reads import read_watchlist_updates
+
+        owner = _CALL_OWNER.get()
+
+        def admit_detail():
+            decision = consume_agent_tool(owner, "media.detail")
+            if decision.allowed:
+                return None
+            return {"reason": "local_rate_limit", "limit": decision.limit, "remaining": decision.remaining,
+                    "retry_after_seconds": decision.retry_after_seconds, "retry_at_epoch": decision.retry_at_epoch}
+
+        return read_watchlist_updates(
+            mode, watchlist_ids, limit=limit, before_number=before_number, as_of=as_of, library_name=library_name,
+            resume_token=resume_token, cancelled=_CALL_CANCELLED.get(), checkpoint=_READ_CHECKPOINT.get(),
+            admit_detail=admit_detail if owner else None,
+        )
+
+    @staticmethod
     @sdk_method('write')
     def add(provider: str, media_type: str, external_id: str) -> dict:
         """将已核实的作品身份加入探索收藏。工作区生成确认卡；已收藏时不重复写入。这是收藏，不是自动追更订阅。"""
         from app.discovery.models import MediaCard
         from app.discovery.service import get_discovery_service
+        from app.repositories.discovery import WatchlistIdentityChanged
 
         service = get_discovery_service()
-        prepared = service.prepare_watchlist_add(provider, media_type, external_id)
+        try:
+            prepared = service.prepare_watchlist_add(provider, media_type, external_id)
+        except WatchlistIdentityChanged as exc:
+            return {"ok": False, "status": "conflict", "error": str(exc), "current": exc.current}
         if prepared is None:
             return {"ok": False, "status": "not_found"}
         if not prepared["expected_absent"]:
@@ -1183,7 +1241,10 @@ class Media:
     @sdk_method('read')
     def search(query: str, page: int = 1, providers: list[str] | None = None, *,
                media_type: str = "", year: str = "", region: str = "", genre: str = "") -> dict:
-        """按片名搜索公网作品身份，返回完整当前页items/has_more/providers_attempted/providers_succeeded/errors/status/partial。media_type/year精确过滤本页；region/genre只作查询关键词，不保证硬性筛选。资源版本和磁力检索使用resources.search。"""
+        """按片名搜索公网作品身份，返回当前页 items、has_more、providers_attempted、providers_succeeded、errors、status 和 partial。
+        items 中 state=watchlisted 表示已加入探索收藏。同一来源可以同时有有效条目和待核验条目，后者的错误包含 affected_items 和 retry_after 秒数。
+        media_type/year 精确过滤本页。region/genre 仅作为查询关键词。资源版本和磁力检索使用 resources.search。
+        """
         from app.discovery.search import get_discovery_search_service
 
         return get_discovery_search_service().search(
@@ -1248,6 +1309,7 @@ class Media:
         item 内含作品身份、mapping_confirmed、number_of_seasons/number_of_episodes/seasons；
         季集字段为 None 表示未知，季号 0 为特别篇，采用默认季序（非发布组或 Episode Groups 季序）。
         item.credits_state=not_queried 表示未查演员。
+        item.state=watchlisted 表示已加入探索收藏。
 
         >>> item = media.detail("tmdb", "tv", "12345")["item"]
         >>> seasons = item["seasons"] if item is not None else None
@@ -1294,6 +1356,7 @@ class Media:
         events[] 含 date、update_time、schedule、audience；同一作品可有多个播出事件。
         sources[] 的 id 是平台代码，对应 items[].source；name 是展示名。covered_dates 为实际读取日期，空列表表示未提供；partial 可为官方样本，不等于漏读日期。
         refreshing 仅表示平台采集，metadata_pending 为可选海报/映射补全，不阻挡使用已发布排期。
+        跨周旧缓存中没有本周日期的节目出现在 unscheduled，保留上次核验的免费进度。
         保留VIP/免费事件和来源时间；未知时间不是停更，旧缓存不是刷新。本周外日期无覆盖；Bangumi周历用media.catalog。
         """
         from app.discovery.calendar.service import get_calendar_service
@@ -1523,7 +1586,16 @@ class Cloud:
     @sdk_method('read')
     def preview_cleanup(source_ids: builtins.list[str] | None = None, quarantine_ids: builtins.list[str] | None = None,
                         *, include_empty: bool = True, limit: int = 100, offset: int = 0) -> dict:
-        """完整扫描来源，按真实ID选择需隔离的非空残留，未选均保留；默认来源沿用整理/离线配置。candidates分页保留真实total，operations为完整选中集合：真空目录原子回收、残留移入隔离目录；从不永久删除。读取/扫描失败直接报错；cloud.change负责冻结和确认，含树快照守卫。"""
+        """完整扫描指定真实来源 ID，省略时使用整理和离线配置。来源目录本身保留。
+
+        candidates 分页展示可供选择的非空残留。按真实 ID 填写 quarantine_ids 后才会隔离选中项。
+        operations 包含本批隔离和当前已核实为空的子目录，交 cloud.change 冻结并确认。
+        stats.remaining_empty_count 包含本批容量之外的空目录，以及 stats.deferred_empty_count
+        中可能在子项处理后变空的祖先。include_empty=False 时两项均为零。
+        缺少版本或空目录保护的目录保留。按 operation_ref 核对本批终态和逐项结果。
+        要清完整个范围时，用同一组来源 ID 重新预览并逐批确认新的 operations，
+        以最后一次扫描判断是否还有可执行的空目录。
+        """
         from app.modules.guangya_residual_cleanup import preview_cleanup
 
         with _cloud_client() as client:
@@ -2248,14 +2320,14 @@ class Activity:
 
         downloads.submit 回执 request_id、resources.download 回执 data.items[].request_id
         直接传 timeline("download", request_id)，无需搜索或匹配云盘列表。
-        返回 ok/status/message/data；data.title 是已补全的文件名，data.request 是下载请求摘要，
+        返回 ok/status/message/data；data.title 是已补全的文件名，data.request 是下载请求摘要，library_verification_result 是本单上次媒体库复核结果，unknown 表示缺少结论；合集逐集看复核阶段的 targets。
         data.stages 是阶段列表（stage/status/task_bound/progress/updated_at/reason），不是 events。
         整理和 STRM 阶段的 run_id 来自本请求。需核对 STRM 明细时用 strm.status(run_id=该编号)；空值表示未记录关联。
         data.destination_evidence 按实际选择的后端返回持久证据。光鸭 receiving.kind 分为 staging（隔离暂存）、
         direct（直接接收）和 finalized（未走归档的收口目录）。parent_name/directory_name 为接收时记录的两级名称，requested_directory_id 仅是路由意图。
         organize_status=requires_manual 时仍需确认。receiving.state 为 recycled、closed 或 unverified 时位置待核验或仅存历史。
         data.organize_evidence.files 的 file_id/parent_id 是执行当时的记录，action=upsert 表示当时落位，remove 表示移除。
-        需要当前位置时优先对已知文件 ID 或 guangya.check_directory_ids 使用 cloud.info(id, include_path=True)，
+        需要当前位置时优先对已知文件 ID 或 guangya.check_directory_ids 使用 cloud.info(file_id, include_path=True)，
         无可靠 ID 时如实说明。qB 的 save_path_policy 是投递设置，observed_content_name 只显示已记录的内容名。
         下载阶段 task_bound=True 表示该请求已绑定后端任务；False 表示尚未记录关联，不证明后端没有任务。
         data.gaps 标明未复核范围，freshness=persisted_snapshot；下载完成不等于媒体库已入库。
@@ -2350,18 +2422,20 @@ class Activity:
 class Resources:
     """检索公开资源站。点名站点从首查传 sites（蜜柑用 ["mikan"]）。
     只有用户限定画质才传硬条件 resolution（4K 用 "2160p"）。未限定时留空，优先某画质只影响排序。
-    search 返回查询数据，present 展示可点选候选，download 生成下载预览，search_missing 按库补集。"""
+    search 与 search_missing 只检索；等补查、续页完成后，用 present 一次展示选中的资源。
+    download 生成整批下载预览。"""
     @staticmethod
     @sdk_method('control')
     def present(result_ids: list[str], *, resolution: str | EllipsisType = ...,
                 dynamic_range: str | EllipsisType = ..., exclude_hdr: bool | EllipsisType = ...) -> dict:
-        """展示当前会话读到的候选，支持跨作品、查询和分页选择0–50个唯一 result_id；[] 撤卡。
+        """登记当前会话已读的候选，支持混合 search_missing、search 与分页的 0–50 个唯一有效 result_id；[] 撤卡。
         此方法只更新Web/TG候选卡；下载预览用 resources.download，取消确认用 session.pending_plan("cancel")。
 
         多页或多个片名合并时按 result_id 去重，保留所选顺序。用户未指定站点且有多个来源或画质的合格候选时，展示有代表性的选项。
         省略规格沿用各项原查询，显式规格继续筛选。候选遵守已存最低画质和屏蔽词。仅本次的显式覆盖随原查询或重排绑定到对应候选。
         有季集条件时只展示匹配单集/范围包；rank_episode 重排结果也可展示。
-        工作区回执的 presented 表示实际是否出卡，只有回执里的 result_ids 可点选。另有 queries（条件和覆盖）、coverage_notice、excluded_count。
+        工作区回执的 presented 表示宿主是否已登记本次候选，result_ids 只列本次登记的选项。Web/TG 负责交付，检索命中数不代表卡片项数。
+        再调用 present 会整体替换原卡。若补查获得更多选项，把旧、新 ID 一起传入。另有 queries（条件和覆盖）、coverage_notice、excluded_count。
         单查询另有 effective_query。scope.complete 表示选全会话已观察ID，来源覆盖另行报告。
         search_missing 的 verification_targets 随选中ID保留；原始候选仍可从查询结果研究。
 
@@ -2419,8 +2493,8 @@ class Resources:
         返回 items（result_id/title/site_name/size_bytes/seeders）、request（可复用的完整查询条件）、
         site_statuses（各站状态/next_page）、partial/has_more/complete（覆盖）、technical_filter（画质依据）。
         items[].chinese_subtitle_tags 来自发布名，zh 为中文，zh-Hans/zh-Hant 为简体/繁体；空列表表示无肯定标记。实际字幕轨未核验。
-        体积/做种数为 None 表示未知。items 是当前检索和过滤范围内的候选；用 present 展示筛好的候选卡，用户可按卡片序号选择。新搜索撤下旧卡，
-        presentation.result_ids 反映当前卡片。指定季集时 items[].quality 给出 match/eligible/tags；
+        体积/做种数为 None 表示未知。items 是当前检索和过滤范围内的候选。检索期间保留原候选卡，presentation.result_ids 只反映已有卡片。
+        等补查完成后用 present 汇总选项，用户可按新卡的序号选择。指定季集时 items[].quality 给出 match/eligible/tags；
         recommendation 含 target/selected/alternatives/status，selected 可为 None。
         recommendation.matched_count 为 matched_counts 中 exact_episode 单集与 episode_pack 范围包之和，仅计当前范围。
 
@@ -2434,7 +2508,7 @@ class Resources:
             print(r["recommendation"])
             next_season = resources.search(**{**r["request"], "season": 2})
         """
-        from app.indexers.models import IndexerMediaSearchRequest
+        from app.indexers.models import IndexerMediaSearchRequest, public_media_search_arguments
         from app.indexers.ranking import (
             filter_technical_candidates,
             technical_filter_arguments,
@@ -2467,7 +2541,8 @@ class Resources:
         payload["items"], payload["technical_filter"] = filter_technical_candidates(payload["items"], quality)
         for item in payload["items"]:
             item["chinese_subtitle_tags"] = sorted(release_chinese_subtitles(item["title"]))
-        search = {"request": {**asdict(request), "sites": list(sites) if sites is not None else None, **quality}, **payload}
+        search = {"request": {**public_media_search_arguments(request), "sites": list(sites) if sites is not None else None,
+                              **quality}, **payload}
         if overrides:
             search["request"]["preference_overrides"] = overrides
         if request.season is not None and request.episode is not None:
@@ -2496,7 +2571,8 @@ class Resources:
         - groups[].searches[]：实际请求页，以 result_ids 引用根 items，保留 site_statuses/next_page。
           request 保留启用的硬条件，technical_filter 和 year_filter 报告对应的排除范围。
           两处 search 都保留 request、状态、错误和覆盖，不重复嵌入候选全文。
-        - result_ids/verification_targets：首选ID及完整季集关联，传递给展示或下载时一起保留。
+        - result_ids/verification_targets：首选ID及完整季集关联，传递给展示或下载时一起保留。需要补查时，
+          先用 search 查缺少的项，再把两类查询的有效 result_id 汇总到同一次 present，已核实的复核目标会随原 ID 保留。
         partial/has_more/complete 是覆盖；失败或剩余目标是未完成范围，不等于没有资源。
 
             r = resources.search_missing([{"query": "目标剧", "season": 1}])
@@ -2529,7 +2605,7 @@ class Resources:
         preferences: dict | None = None,
     ) -> dict:
         """用已有 search 返回值核对指定季集，可传 library.audit 的完整 audit 补充映射；不请求资源站。
-        返回新字典，保留原 request/items/site_statuses/覆盖，更新 items[].quality 和 recommendation。
+        返回新字典，保留原公开 request、items、site_statuses 和覆盖，更新 items[].quality 和 recommendation。
         recommendation.target 是本次季集，selected/alternatives 是建议；matched_count 为 eligible 单集与
         范围包之和，matched_counts 分列两者，candidate_count 还含编号待核对项。标题匹配不等于文件已验证。
         preferences 覆盖本次排序及明确调整的最低画质、屏蔽词，其他字段沿用原查询和已存偏好。
@@ -2538,22 +2614,22 @@ class Resources:
             ranked = resources.rank_episode(r, season=1, episode=3, audit=audit)
             print(ranked["recommendation"])
         """
-        from app.indexers.models import IndexerMediaSearchRequest
+        from app.indexers.models import IndexerMediaSearchRequest, public_media_search_arguments
         from app.modules.episode_resource_ranking import rank_episode_search
         from app.modules.media_preferences import owner_media_preferences
+        from app.modules.resource_candidates import public_resource_search_arguments
 
-        arguments = dict(search["request"])
-        overrides = arguments.pop("preference_overrides", None)
+        public_query = public_resource_search_arguments(search["request"])
+        overrides = public_query.get("preference_overrides")
         if overrides or preferences:
             preferences = {**owner_media_preferences(_CALL_OWNER.get()), **(overrides or {}), **(preferences or {})}
-        for key in ("sites", "resolution", "dynamic_range", "exclude_hdr"):
-            arguments.pop(key, None)
+        arguments = public_media_search_arguments(public_query)
         arguments.update(season=season, episode=episode)
         request = IndexerMediaSearchRequest.create(**arguments)
         if request.season is None or request.episode is None:
             raise ValueError("season 和 episode 必须指定有效季集")
         return rank_episode_search(
-            search, season=request.season, episode=request.episode, media=request,
+            {**search, "request": public_query}, season=request.season, episode=request.episode, media=request,
             mapping_context=(audit or {}).get("mapping_context"), preferences=preferences,
         )
 
@@ -2652,8 +2728,10 @@ def describe_namespaces() -> dict[str, str]:
 
 
 def describe_methods() -> list[dict[str, str]]:
-    """客户端与 --help 使用真实函数签名，不再维护一份模型专用 Schema。"""
+    """客户端、--help 和能力接口共享真实函数签名与声明的行为类别。"""
     namespaces = describe_namespaces()
-    return [{"name": name, "signature": str(signature(method, eval_str=True)), "doc": method.__doc__ or "",
-             "namespace_doc": namespaces[name.split(".")[0]]}
-            for name, method in METHODS.items()]
+    return [
+        {"name": name, "signature": str(signature(method, eval_str=True)), "effect": METHOD_EFFECTS.get(name, "unclassified"),
+         "doc": method.__doc__ or "", "namespace_doc": namespaces[name.split(".")[0]]}
+        for name, method in METHODS.items()
+    ]

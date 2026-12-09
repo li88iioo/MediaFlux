@@ -81,6 +81,7 @@ _WARNING_RESULT_STATUSES = frozenset(
         "inconclusive",
         "outcome_unknown",
         "manual_review",
+        "review_required",
         "stopped",
         "cancelled",
         "not_started",
@@ -162,19 +163,36 @@ def candidate_result_lines(data: Mapping[str, Any]) -> list[str]:
         position = item.get("position")
         prefix = f"#{position} · " if type(position) is int else ""
         title = sanitize_resource_title(item.get("title"), limit=160) or "资源"
-        status = "duplicate" if item.get("duplicate") else str(item.get("status") or "")
+        status = str(item.get("status") or "")
+        if item.get("review_required"):
+            status = "manual_review"
+        elif item.get("duplicate"):
+            status = "duplicate"
         text = f"{prefix}{title}：{labels.get(status, '结果未知，请先核验')}"
+        if status == "manual_review" and item.get("duplicate"):
+            text += " · 未重复提交"
         target = _TARGET_LABELS.get(str(item.get("target") or ""), "两个目标" if item.get("target") == "both" else "")
         if target:
             text += f" · {target}"
         request_id = item.get("request_id")
         if type(request_id) is int and request_id > 0:
             text += f" · 下载请求 #{request_id}"
+        batch_result = item.get("batch_result")
+        outcome = batch_result if isinstance(batch_result, Mapping) else item
+        raw_unknown = outcome.get("unknown_targets")
+        unknown = [name for name in ("qb", "guangya") if isinstance(raw_unknown, list) and name in raw_unknown]
+        evidence = outcome if unknown else item
         for key, label in (("succeeded", "已提交"), ("failed", "失败目标")):
-            if isinstance(item.get(key), list) and item[key]:
-                names = [_TARGET_LABELS[name] for name in item[key] if isinstance(name, str) and name in _TARGET_LABELS]
+            if key == "failed" and status == "manual_review" and not unknown:
+                continue
+            values = evidence.get(key)
+            if isinstance(values, list):
+                names = [_TARGET_LABELS[name] for name in values if isinstance(name, str)
+                         and name in _TARGET_LABELS and (key != "failed" or name not in unknown)]
                 if names:
                     text += f" · {label}：{'、'.join(names)}"
+        if unknown:
+            text += f" · 结果待核对：{'、'.join(_TARGET_LABELS[name] for name in unknown)}"
         lines.append(text)
     return lines
 
@@ -579,6 +597,12 @@ def format_partial_progress(
     # 工作区回执证明命令结束，不证明业务查询完成；原输出仍留在模型历史和执行记录中。
     results = [(label, result) for label, result in results
                if result.get("_tool_name") != "agent.run_code" or result.get("ok") is False]
+    if (confirmed_result is not None and public_result_state(confirmed_result) == "failed"
+            and not results and not remaining_work):
+        detail = confirmed_result.get("error") or confirmed_result.get("summary")
+        # 唯一未结清项若正是原确认的失败，沿用签名回执的正文。
+        if detail and pending_errors == (detail,) and _safe(reason) == _safe(detail):
+            return format_public_result(confirmed_result)
     if write_attempted or confirmed_result is not None:
         if confirmed_result is not None:
             lines.extend(("", format_public_result(confirmed_result)))
@@ -768,7 +792,7 @@ def public_conversation_messages(
     """投影可公开恢复的对话，过滤工具中间回合和空助手消息。"""
     messages: list[dict[str, Any]] = []
     pending_tools: list[str] = []
-    pending_candidate = False
+    pending_candidate_ref: str = ""
     # 只有同一确认计划的最终答复才能取代中间回执；不能按相似文本跨任务折叠。
     final_effects = {
         str(item["effect_plan_id"]): index
@@ -849,9 +873,10 @@ def public_conversation_messages(
             continue
         role = str(item.get("role") or "").strip()
         if role == "user":
-            if pending_candidate and candidate_view:
-                messages.append({"role": "assistant", "content": "资源候选", "candidate_view": dict(candidate_view)})
-            pending_candidate = False
+            if candidate_view and pending_candidate_ref == candidate_view.get("ref"):
+                messages.append({"role": "assistant", "content": "资源候选", "candidate_ref": pending_candidate_ref,
+                                 "candidate_view": dict(candidate_view)})
+            pending_candidate_ref = ""
             pending_tools.clear()
             content = str(item.get("content") or "").strip()
             if content:
@@ -862,21 +887,22 @@ def public_conversation_messages(
                               if isinstance(reply, Mapping) and reply.get("origin") == "web" else "")
                 if reply_text:
                     user_message["reply_to"] = reply_text[:300]
+                    if isinstance(reply, Mapping) and (ref := reply.get("candidate_ref")):
+                        user_message["reply_candidate_ref"] = ref
                 if isinstance(item.get("at"), int):
                     user_message["at"] = item["at"]
                 messages.append(user_message)
             continue
         if role == "tool":
-            if candidate_view:
-                payload = decode_tool_content(str(item.get("content") or ""))
-                if isinstance(payload.get("candidate_view"), dict) and payload["candidate_view"].get("ref") == candidate_view.get("ref"):
-                    pending_candidate = True
+            payload = decode_tool_content(str(item.get("content") or ""))
+            if "candidate_view" in payload:
+                published = payload["candidate_view"]
+                pending_candidate_ref = str(published.get("ref") or "") if isinstance(published, Mapping) else ""
+            else:
                 refs = payload.get("opaque_refs", [])
-                if isinstance(refs, list) and any(
-                    isinstance(ref, dict) and ref.get("kind") == "resource_candidates"
-                    and ref.get("ref") == candidate_view.get("ref") for ref in refs
-                ):
-                    pending_candidate = True
+                if isinstance(refs, list):
+                    pending_candidate_ref = next((ref["ref"] for ref in reversed(refs) if isinstance(ref, dict)
+                        and ref.get("kind") == "resource_candidates" and isinstance(ref.get("ref"), str)), pending_candidate_ref)
             remember_tool(item.get("tool_name"))
             continue
         if role != "assistant":
@@ -925,11 +951,14 @@ def public_conversation_messages(
                 message["candidate_result_ref"] = candidate_view["ref"]
                 if candidate_followup:
                     message["candidate_followup"] = candidate_followup
-            if pending_candidate and candidate_view:
-                message["candidate_view"] = dict(candidate_view)
-                pending_candidate = False
+            if pending_candidate_ref:
+                message["candidate_ref"] = pending_candidate_ref
+                if candidate_view and pending_candidate_ref == candidate_view.get("ref"):
+                    message["candidate_view"] = dict(candidate_view)
+                pending_candidate_ref = ""
             messages.append(message)
             pending_tools.clear()
-    if pending_candidate and candidate_view:
-        messages.append({"role": "assistant", "content": "资源候选", "candidate_view": dict(candidate_view)})
+    if candidate_view and pending_candidate_ref == candidate_view.get("ref"):
+        messages.append({"role": "assistant", "content": "资源候选", "candidate_ref": pending_candidate_ref,
+                         "candidate_view": dict(candidate_view)})
     return messages

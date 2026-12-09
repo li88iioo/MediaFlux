@@ -17,7 +17,9 @@ from app.discovery.models import (
     ProviderNotConfigured,
     ProviderTimeout,
 )
+from app.discovery.registry import ProviderRegistry
 from app.discovery.service import DiscoveryService
+from tests.support import isolated_test_database
 
 
 class _Session:
@@ -185,14 +187,16 @@ def test_invalid_identity_or_paging_is_rejected_before_provider(bad):
 
 
 def test_detail_explicitly_marks_credits_as_not_queried():
-    service = Mock(spec=DiscoveryService)
-    service.get_detail.return_value = MediaCard("tmdb", "272938", "tv", "真人剧")
-    service.describe_media.side_effect = lambda *args: DiscoveryService.describe_media(service, *args)
-    with patch("app.config.get_bool", return_value=True), patch("app.discovery.service.get_discovery_service", return_value=service):
-        result = sdk.media.detail("tmdb", "tv", "272938")
+    adapter = Mock(get_detail=Mock(return_value=MediaCard("tmdb", "272938", "tv", "真人剧")))
+    service = DiscoveryService(registry=ProviderRegistry({"tmdb": adapter}))
+    try:
+        with isolated_test_database(), patch("app.discovery.service.get_discovery_service", return_value=service):
+            result = sdk.media.detail("tmdb", "tv", "272938")
+    finally:
+        service.shutdown()
     assert result["item"]["credits_state"] == "not_queried"
     assert not {"cast", "crew"}.intersection(result["item"])
-    service.get_detail.assert_called_once_with("tmdb", "tv", "272938")
+    adapter.get_detail.assert_called_once_with("272938", "tv")
 
 
 def test_credits_and_filmography_native_reads_replace_old_specs():

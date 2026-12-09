@@ -633,11 +633,13 @@ class ForegroundDeliveryTests(unittest.TestCase):
             owner=OWNER, session_id=self.session_id, request_id="tgcb_callback-1",
         )
 
-    def test_recovery_complete_label_requires_goal_verification(self):
+    def test_recovery_complete_label_requires_verified_declared_checks(self):
         task = {**self.task_view(), "status": "complete", "budget_exhausted": False, "grant": {},
                 "verification_scope": "receipt_only", "goal_verified": False}
         self.assertIn("完整业务目标仍需核验", recovery.task_text(task))
         self.assertIn("已核验约定结果", recovery.task_text({**task, "verification_scope": "scoped_contracts", "goal_verified": True}))
+        checks_only = {**task, "verification_scope": "scoped_contracts", "declared_checks_verified": True}
+        self.assertIn("已核验约定结果", recovery.task_text(checks_only))
         exhausted = {**task, "budget_exhausted": True, "reason": "no_active_task"}
         self.assertNotIn("缩小剩余任务范围", recovery.task_text(exhausted))
 

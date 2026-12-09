@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from app import config
+from app import config, sdk
 from app.agent.domains.resources.selection import (
     current_candidate_view,
     normalize_selection,
@@ -26,7 +26,7 @@ from app.agent.domains.resources.selection import (
 from app.agent.errors import AgentToolError, ToolPipelineError
 from app.agent.feature_gate import is_agent_enabled
 from app.agent.kernel.bootstrap import get_agent_kernel_runtime
-from app.agent.kernel.capabilities import ToolEffect
+from app.agent.kernel.capabilities import KernelToolSpec, ToolEffect
 from app.agent.kernel.continuation import ACTIVE as READ_WAIT_ACTIVE
 from app.agent.kernel.state_types import SelectionInvalidError, SessionBusyError
 from app.agent.kernel.task_recovery import REQUEST_ID_MAX_LENGTH, TASK_ID_MAX_LENGTH
@@ -74,13 +74,21 @@ _MAX_REPLY_TEXT = 2000
 
 
 def _reply_context(value: Any) -> dict[str, str]:
-    """Web 引用回复：与 Telegram 无来源引用同一协议，正文按不可信参考包裹后交给模型。"""
+    """保留不可信正文和独立的候选批次引用，批次由内核核验。"""
     if value is None:
         return {}
-    text = value.get("text") if isinstance(value, dict) and set(value) == {"text"} else None
+    if not isinstance(value, dict) or not set(value).issubset({"text", "candidate_ref"}):
+        raise TransportInputError("reply_to 无效")
+    text = value.get("text")
     if not isinstance(text, str) or not text.strip() or len(text) > _MAX_REPLY_TEXT:
         raise TransportInputError("reply_to 无效")
-    return {"text": text.strip(), "origin": "web"}
+    context = {"text": text.strip(), "origin": "web"}
+    if "candidate_ref" in value:
+        ref = value["candidate_ref"]
+        if not isinstance(ref, str) or not re.fullmatch(r"ref_[A-Za-z0-9_-]{24}", ref):
+            raise TransportInputError("reply_to.candidate_ref 无效")
+        context["candidate_ref"] = ref
+    return context
 
 
 def _request_id(value: Any) -> str:
@@ -146,18 +154,41 @@ def _error(exc: Exception):
     return api_error("Media Agent 暂时不可用", 500)
 
 
+def _tool_capability(tool: KernelToolSpec) -> dict[str, str]:
+    return {
+        "name": tool.name, "domain": tool.domain,
+        "description": tool.description, "effect": tool.effect.value,
+    }
+
+
+def _capability_snapshot(owner: str) -> dict[str, Any]:
+    session = get_agent_kernel_runtime().session
+    tools = [_tool_capability(tool) for tool in session.catalog.visible({})]
+    model_tools = [
+        {**_tool_capability(tool), "model_name": tool.model_name}
+        for tool in session.visible_model_tools({"owner": owner, "channel": "web"})
+    ]
+    sdk_methods = [
+        {key: method[key] for key in ("name", "signature", "effect")}
+        for method in sdk.describe_methods()
+    ]
+    return {
+        "tools": tools,
+        "count": len(tools),
+        "host_catalog": {"registered_count": len(session.catalog), "visible_count": len(tools)},
+        "model_tools": model_tools,
+        "model_tool_count": len(model_tools),
+        "sdk_methods": sdk_methods,
+        "sdk_method_count": len(sdk_methods),
+    }
+
+
 @router.get("/capabilities")
 async def capabilities(request: Request):
     require_api_login(request)
     try:
         _require_enabled()
-        catalog = (await run_in_threadpool(get_agent_kernel_runtime)).session.catalog
-        tools = [
-            {"name": tool.name, "domain": tool.domain,
-             "description": tool.description, "effect": tool.effect.value}
-            for tool in catalog.visible({})
-        ]
-        return api_response({"tools": tools, "count": len(tools)})
+        return api_response(await run_in_threadpool(_capability_snapshot, _owner()))
     except Exception as exc:  # noqa: BLE001 - HTTP fault boundary
         return _error(exc)
 
@@ -231,6 +262,11 @@ async def query(request: Request, data: Annotated[Any, Body()] = None):
                 or any(type(number) is not int or not 0 < number < 2**53 for number in receipt_ids)):
             raise TransportInputError("下载回执编号无效")
         use_receipts = receipt_ids and not reply_context and not {"action_key", "selection"}.intersection(data)
+        metadata: dict[str, str | list[int]] = {}
+        if use_receipts:
+            metadata["download_request_ids"] = list(dict.fromkeys(receipt_ids))
+        if "candidate_ref" in reply_context:
+            metadata["candidate_context"] = reply_context["candidate_ref"]
         envelope = QueryEnvelope(
             owner=owner,
             session_id=session_id,
@@ -238,7 +274,7 @@ async def query(request: Request, data: Annotated[Any, Body()] = None):
             request_id=request_id,
             channel="web",
             reply_context=reply_context,
-            metadata={"download_request_ids": list(dict.fromkeys(receipt_ids))} if use_receipts else {},
+            metadata=metadata,
             selection=normalize_selection(data["selection"]) if "selection" in data else None,
             initial_read_tool=initial_read_tool,
             initial_read_arguments=initial_read_arguments,

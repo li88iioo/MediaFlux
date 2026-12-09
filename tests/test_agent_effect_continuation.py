@@ -43,11 +43,12 @@ GOAL = '将 source 中的测试视频改名为 admitted.mp4，完成后重新读
 
 
 class FollowScript(NativeScript):
-    def __init__(self, *, resume=False):
+    def __init__(self, *, resume=False, usage=None):
         super().__init__('tmdb')
         self.steps = ['inspect', 'finish'] if resume else ['change']
         self.prefix = 'resumed' if resume else 'source'
         self.change_arguments = None
+        self.usage = usage
 
     async def respond(self, request):
         body = json.loads(request.content)
@@ -69,8 +70,10 @@ class FollowScript(NativeScript):
             }[step]
             message = {'tool_calls': [{'id': self.prefix+'-'+step, 'type': 'function',
                 'function': {'name': tool, 'arguments': json.dumps(args)}}]}
-        return httpx.Response(200, json={'choices': [{'message': message,
-            'finish_reason': 'stop' if step == 'finish' else 'tool_calls'}]})
+        payload = {'choices': [{'message': message, 'finish_reason': 'stop' if step == 'finish' else 'tool_calls'}]}
+        if self.usage is not None:
+            payload['usage'] = self.usage
+        return httpx.Response(200, json=payload)
 
 
 def _session(store, script, client, reads, *, stack):
@@ -148,7 +151,8 @@ async def _ready_case(tmp_path, *, channel='web', route=None, fail_write=False, 
 def test_native_effect_wait_resumes_original_cloud_goal_without_a_synthetic_user(agent_llm_enabled, tmp_path):
     async def run():
         async with _ready_case(tmp_path) as (cold, candidate, client, reads, stack, source_users):
-            follow = FollowScript(resume=True)
+            usage = {'prompt_tokens': 20, 'completion_tokens': 5, 'total_tokens': 25}
+            follow = FollowScript(resume=True, usage=usage)
             resumed = _session(cold, follow, client, reads, stack=stack)
             assert await resumed.resume_wait(candidate=candidate)
             final = await cold.load(owner=OWNER, session_id=SID)
@@ -157,6 +161,9 @@ def test_native_effect_wait_resumes_original_cloud_goal_without_a_synthetic_user
             assert [r for r in final.conversation if r['role'] == 'user'] == source_users
             assert await cold.due_continuations() == []
             assert final.metadata['active_publication']['status'] == 'finished'
+            budget = final.metadata['effect_waits'][candidate['wait_id']]['continuation']['budget']
+            assert budget['token_spent'] == candidate['budget']['token_spent'] + 2 * usage['total_tokens']
+            assert budget['model_spent'] == candidate['budget']['model_spent'] + 2
             with db.get_conn() as conn:
                 assert conn.execute('SELECT COUNT(*) FROM organize_operation_jobs').fetchone()[0] == 1
     asyncio.run(run())

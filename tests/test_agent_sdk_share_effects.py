@@ -30,6 +30,7 @@ from app.agent.kernel.ports.mediaflux_policy import MediaFluxAuthorizationPolicy
 from app.agent.kernel.state_types import CancellationToken, StalePublicationError
 from app.agent.kernel.tool_calls import ToolCallContext
 from app.clients.guangya import GuangYaShareError, GuangYaWriteRejected
+from app.modules.process_lock import CrossProcessLock
 from tests.support import initialized_web_runtime
 from tests.test_agent_guangya_share_generation import ShareClient
 from tests.test_guangya_read_contracts import ReadClient
@@ -131,11 +132,18 @@ def test_root_workspace_file_ipc_reads_real_ids_and_only_prepares_write(backend,
         store = SQLiteKernelStore()
         context = await context_for(store)
         effects = executor(store)
-        data, bridge = await sandbox._execute(backend.root / "workspace", {"code":
+        arguments = {"code":
             'from mf import cloud\nimport json\nprint(json.dumps(cloud.shares()))\n'
             + ("cloud.revoke_share(['20002'])\n" if tool == "cloud.revoke_share" else
                "cloud.share(['file-1'], expires_days=7, access_code='Ab12Cd34', allow_download=False)\n")
-            + "open('/work/replayed', 'w').write('bad')\n", "timeout_seconds": 20}, context, effects)
+            + "open('/work/replayed', 'w').write('bad')\n", "timeout_seconds": 20}
+        lock = CrossProcessLock("share-workspace", directory=backend.root)
+        assert lock.acquire(blocking=False)
+        try:
+            data, bridge = await sandbox._execute(backend.root / "workspace", arguments, context, effects,
+                                                  lock_fd=lock.fileno_for_child())
+        finally:
+            lock.release()
         assert backend.client.writes == [], data
         assert [row["method"] for row in data["sdk_calls"]] == ["cloud.shares", tool], data
         assert json.loads(data["stdout"])["items"][1]["share_id"] == "20002"

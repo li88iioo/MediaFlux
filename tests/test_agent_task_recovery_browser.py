@@ -91,6 +91,21 @@ class AgentTaskRecoveryBrowserTests(AgentShellBrowserCase):
     def recovery_calls(self, page):
         return page.evaluate(r"window.__kernelCalls.filter(call => /^\/api\/agent\/sessions\/[^/]+\/task-recovery$/.test(call.url))")
 
+    def test_unavailable_confirmation_status_can_refresh_into_plain_resume(self):
+        unavailable = {**recovery_view(available=False), "reason": "confirmation_unavailable",
+                       "budget_exhausted": False}
+        page = self.recovery_page(shape(), recovery=unavailable, viewport={"width": 390, "height": 844})
+        bar = page.locator(".agent-task-recovery")
+        bar.get_by_text("暂时无法核对确认计划", exact=False).wait_for()
+        self.assertEqual(bar.get_by_role("button").count(), 1)
+
+        ready = {**unavailable, "reason": "ready", "can_resume": True}
+        page.evaluate("({session, value}) => window.__kernelConfig.taskRecoveryBySession[session] = value",
+                      {"session": SESSION, "value": ready})
+        bar.get_by_role("button", name="刷新任务状态", exact=True).click()
+        bar.get_by_role("button", name="从已保存进度继续", exact=True).wait_for()
+        self.assertNotIn("暂时无法核对确认计划", bar.inner_text())
+
     def test_restore_coalesces_only_inflight_recovery_and_refresh_reads_fresh_budget(self):
         page = self.recovery_page(shape(), recovery=recovery_view(), deferred=True)
         page.wait_for_function("window.__recoveryDeferred.length === 1")

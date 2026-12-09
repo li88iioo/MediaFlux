@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -469,6 +470,44 @@ class AgentKernelBrowserTests(unittest.TestCase):
         self.assertTrue(card.locator("[data-effect-confirm]").is_visible())
         self.assertNotIn("未完成的准备文字", page.locator("#agentTranscript").inner_text())
 
+    def test_candidate_controls_follow_presentation_instead_of_search(self) -> None:
+        def candidate(ref: str, count: int) -> dict:
+            return {
+                "ref": ref, "selection_ref": "selection-" + ref, "expires_at": time.time() + 300,
+                "items": [{"position": episode, "title": f"Example.S01E{episode:02d}.1080p"}
+                          for episode in range(1, count + 1)],
+                "recommended_positions": [1, 2], "target": "guangya",
+                "targets": [{"value": "guangya", "label": "光鸭", "available": True}],
+            }
+
+        page = self.make_page(viewport={"width": 390, "height": 844})
+
+        def send(message: str, answer: str, result: dict) -> None:
+            page.evaluate("events => { window.__kernelConfig.queryEvents = events; }", [
+                _event(1, "turn.started"),
+                _event(2, "tool.completed", {"tool": "agent.run_code", "result": result}),
+                _event(3, "turn.completed", {"status": "success", "answer": answer}),
+            ])
+            page.locator("#agentPrompt").fill(message)
+            page.locator("#agentComposer").evaluate("form => form.requestSubmit()")
+            page.get_by_text(answer, exact=True).wait_for()
+            page.wait_for_function("document.getElementById('agentSend').getAttribute('aria-busy') === 'false'")
+
+        send("显示前两集", "找到前两集。", {"candidate_view": candidate("first", 2)})
+        first = page.locator('[data-candidate-view="first"] .agent-candidate-select')
+        self.assertTrue(first.is_enabled())
+        send("只查第三集", "找到第三集。", {})
+        self.assertTrue(first.is_enabled())
+        self.assertEqual(page.locator(".agent-candidates").count(), 1)
+        send("合在一起展示", "找到三集。", {"candidate_view": candidate("combined", 3)})
+        self.assertTrue(first.is_disabled())
+        combined = page.locator('[data-candidate-view="combined"]')
+        combined.locator(".agent-candidates-more > summary").click()
+        combined.locator("[data-candidate-position='3']").check()
+        self.assertTrue(combined.get_by_role("button", name="预览下载 3 项").is_enabled())
+        send("撤下候选卡", "已撤下。", {"candidate_view": None})
+        self.assertTrue(combined.get_by_role("button", name="预览下载 3 项").is_disabled())
+
     def test_preview_terminal_replaces_confirmation_with_visible_result(self) -> None:
         for event_type, payload, expected in (
             ("turn.cancelled", {"reason": "user_cancelled"}, "本轮处理已停止。"),
@@ -490,6 +529,50 @@ class AgentKernelBrowserTests(unittest.TestCase):
                 self.assertEqual(page.locator("[data-effect-confirm]").count(), 0)
                 self.assertEqual(page.locator("[data-effect-cancel]").count(), 0)
                 self.assertNotIn("已提交操作可能继续执行", page.locator("#agentTranscript").inner_text())
+                page.close()
+
+    def test_reply_to_superseded_candidate_preserves_its_ref_live_and_after_reload(self) -> None:
+        old_answer, new_answer = "#1 利兹港的版本", "#1 灯台湾的版本"
+        old_ref, new_ref = "ref_" + "A" * 24, "ref_" + "B" * 24
+
+        def candidate(ref: str, title: str) -> dict:
+            return {"ref": ref, "selection_ref": "selection-" + ref, "expires_at": time.time() + 300,
+                    "items": [{"position": 1, "title": title}], "recommended_positions": [1]}
+
+        old, current = candidate(old_ref, "利兹港"), candidate(new_ref, "灯台湾")
+        for recovered in (False, True):
+            with self.subTest(recovered=recovered):
+                page = self.make_page({
+                    "sessions": {"sessions": [{"session_id": SESSION_ID, "title": "资源搜索"}] if recovered else []},
+                    "sessionDetails": {SESSION_ID: {
+                        "messages": [{"role": "assistant", "content": old_answer, "candidate_ref": old_ref},
+                                     {"role": "assistant", "content": new_answer, "candidate_ref": new_ref,
+                                      "candidate_view": current}],
+                        "candidate_view": current,
+                    }},
+                }, stored_session=SESSION_ID if recovered else "")
+
+                def send(message: str, events: list[dict], shown: str) -> None:
+                    page.evaluate("events => { window.__kernelConfig.queryEvents = events; }", events)
+                    page.locator("#agentPrompt").fill(message)
+                    page.locator("#agentComposer").evaluate("form => form.requestSubmit()")
+                    page.get_by_text(shown, exact=True).wait_for()
+                    page.wait_for_function("document.getElementById('agentSend').getAttribute('aria-busy') === 'false'")
+
+                if not recovered:
+                    for view, answer in ((old, old_answer), (current, new_answer)):
+                        send("搜索另一部作品", [_event(1, "turn.started"),
+                            _event(2, "tool.completed", {"result": {"candidate_view": view}}),
+                            _event(3, "turn.completed", {"status": "success", "answer": answer})], answer)
+                page.get_by_role("article", name="助手回复").filter(has_text="利兹港的版本").get_by_role(
+                    "button", name="回复这条消息",
+                ).click()
+                page.locator("#agentReplyBar").wait_for(state="visible")
+                send("引用中的 #1 先预览", [_event(1, "turn.failed", {"message": "旧候选已失效。"})], "旧候选已失效。")
+                calls = [json.loads(call["body"]) for call in page.evaluate("window.__kernelCalls")
+                         if call["url"] == "/api/agent/query"]
+                self.assertEqual(calls[-1]["reply_to"]["candidate_ref"], old_ref)
+                self.assertIn("利兹港的版本", calls[-1]["reply_to"]["text"])
                 page.close()
 
     def test_stream_display_toggle_hides_only_incremental_body(self) -> None:

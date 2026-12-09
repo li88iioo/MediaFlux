@@ -69,10 +69,10 @@ _TERMINAL_STATUSES = {
 }
 
 
-_LOCAL_MEDIA_OUTCOME_FIELDS = (
-    "file_outcome", "video_count", "archived_video_count",
-    "skipped_video_count", "unknown_video_count",
+_LOCAL_MEDIA_VIDEO_COUNTS = (
+    "archived_video_count", "skipped_video_count", "already_in_place_video_count", "unknown_video_count",
 )
+_LOCAL_MEDIA_OUTCOME_FIELDS = ("file_outcome", "video_count", *_LOCAL_MEDIA_VIDEO_COUNTS)
 
 
 @dataclass(frozen=True)
@@ -216,7 +216,7 @@ def _local_media_scan_status(tracker: _CompletionTracker) -> ToolResult:
     """只冻结指定 LM 回执的成员；轮询真实任务与文件事实，不使用通知旧快照。"""
     from app import database as db
     from app.modules.local_media_models import LOCAL_BUSY_TASK_STATUSES
-    from app.modules.local_media_outcomes import local_media_task_outcome
+    from app.modules.local_media_outcomes import local_media_task_outcome, local_media_video_summary
     from app.modules.local_media_scan_runs import (
         local_media_scan_summary,
         resolve_local_media_scan,
@@ -257,15 +257,15 @@ def _local_media_scan_status(tracker: _CompletionTracker) -> ToolResult:
     stats = {
         "total": len(membership), "completed": 0, "running": 0,
         "requires_manual": 0, "failed": 0, "unknown": missing,
-        "missing_tasks": missing, "archived_video_count": 0,
-        "skipped_video_count": 0, "unknown_video_count": 0,
+        "missing_tasks": missing,
+        **dict.fromkeys(_LOCAL_MEDIA_VIDEO_COUNTS, 0),
         "failed_sources": _bounded_int(tracker.value.get("scan_summary", {}).get("failed_sources")),
         "enqueue_failures": _bounded_int(tracker.value.get("scan_summary", {}).get("enqueue_failures")),
     }
     for task_id, task in tasks.items():
         raw_status = str(task["status"])
         outcome = local_media_task_outcome(task, items.get(task_id, []))
-        for key in ("archived_video_count", "skipped_video_count", "unknown_video_count"):
+        for key in _LOCAL_MEDIA_VIDEO_COUNTS:
             stats[key] += outcome[key]
         if raw_status in LOCAL_BUSY_TASK_STATUSES:
             stats["running"] += 1
@@ -300,8 +300,7 @@ def _local_media_scan_status(tracker: _CompletionTracker) -> ToolResult:
         status=status,
         summary=(
             f"{heading}：共 {stats['total']} 个任务，"
-            f"归档 {stats['archived_video_count']} 个视频，"
-            f"冲突跳过 {stats['skipped_video_count']} 个视频，"
+            f"{local_media_video_summary(stats)}，"
             f"来源失败 {stats['failed_sources']} 个，"
             f"失败 {stats['failed']} 个任务，待人工 {stats['requires_manual']} 个任务"
         ),

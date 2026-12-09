@@ -2236,6 +2236,49 @@ class AgentUXBrowserTests(unittest.TestCase):
         self.assertEqual(page.locator('.agent-candidate-row').count(), 2)
         self.assertEqual(page.evaluate("window.__kernelCalls.filter(call => call.url === '/api/agent/query').length"), 0)
 
+    def test_conversation_confirmation_updates_original_candidate_card_in_same_page(self):
+        view = candidate_view()
+        view.update(recommended_positions=[1, 2], target='qb')
+        plan = {
+            'plan_id': 'plan_ux_candidate_conversation', 'tool_name': 'resources.download',
+            'effect': 'WRITE', 'preview': {'summary': '将候选 #1 提交到 qBittorrent'}, 'confirmation': {},
+        }
+        receipt = '下载请求 #276 已提交到 qBittorrent。'
+        page = self.page({
+            'queryEvents': events_for_candidates(view),
+            'confirmEvents': [
+                harness._event(1, 'turn.started', {'kind': 'confirmation'}),
+                harness._event(2, 'effect.completed', {
+                    'plan_id': plan['plan_id'], 'tool': 'resources.download', 'receipt': receipt,
+                    'candidate_handling': {'ref': view['ref'], 'target': 'qb',
+                                           'handled_by_target': {'qb': [1], 'guangya': [], 'both': []}},
+                }),
+                harness._event(3, 'turn.completed', {'status': 'success', 'answer': receipt}),
+            ],
+        })
+        prompt = page.locator('#agentPrompt')
+        send = page.locator('#agentSend')
+        prompt.fill('搜索并展示两项候选')
+        send.click()
+        page.wait_for_selector('.agent-candidate-select:not([disabled])')
+        card = page.locator('.agent-candidates')
+        checked = card.locator('input[data-candidate-position]:checked')
+        self.assertEqual(checked.evaluate_all('items => items.map(item => Number(item.dataset.candidatePosition))'), [1, 2])
+        page.evaluate('events => {window.__kernelConfig.queryEvents = events}', [
+            harness._event(1, 'turn.started'),
+            harness._event(2, 'effect.approval_required', {'plan': plan}),
+            harness._event(3, 'turn.completed', {'status': 'approval_required'}),
+        ])
+        prompt.fill('把刚才的候选 #1 预览到 qB，等我确认。')
+        send.click()
+        page.locator('[data-effect-confirm]').click()
+        page.locator('.agent-result-card:not(.agent-streaming)').filter(has_text=receipt).wait_for()
+        self.assertEqual(checked.evaluate_all('items => items.map(item => Number(item.dataset.candidatePosition))'), [2])
+        queries = _query_bodies(page)
+        self.assertEqual(len(queries), 2)
+        self.assertNotIn('selection', queries[1])
+        self.assertEqual(page.evaluate("window.__kernelCalls.filter(call => call.url === '/api/agent/actions/confirm').length"), 1)
+
     def test_batch_preview_and_results_stay_in_search_card(self):
         view = candidate_view()
         events = [harness._event(1, 'turn.started'), harness._event(2, 'effect.approval_required', {

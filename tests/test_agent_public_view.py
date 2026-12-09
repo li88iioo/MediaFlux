@@ -86,6 +86,31 @@ class AgentKernelPublicViewTests(unittest.TestCase):
                 if confirmed_result is not None:
                     self.assertIn(receipt["summary"], text)
 
+    def test_confirmation_failure_without_other_work_uses_the_failure_receipt(self):
+        receipt = {
+            "ok": False, "status": "download_failed", "summary": "追更候选下载提交失败（下载请求 #21）",
+            "error": "qB 拒绝了该候选", "data": {"request_id": 21, "target": "qb"},
+        }
+        text = format_partial_progress(
+            receipt["error"], [], confirmed_result=receipt, current_errors=iter([receipt["error"]]),
+            analysis_text="下载已经开始。",
+        )
+        self.assertEqual(text, format_public_result(receipt))
+
+    def test_confirmation_failure_preserves_an_independent_query_failure(self):
+        reason = "请求超时"
+        receipt = {"ok": False, "status": "download_failed", "summary": "下载请求 #21 提交失败", "error": reason}
+        results = [("查询媒体库", {"ok": False, "error": reason})]
+        text = format_partial_progress(
+            reason, results, confirmed_result=receipt, current_errors=[reason, reason],
+            remaining_work=["核对入库状态"],
+        )
+        self.assertIn(format_public_result(receipt), text)
+        self.assertIn("部分完成", text)
+        self.assertIn("查询媒体库", text)
+        self.assertIn("未完成的查询：请求超时", text)
+        self.assertIn("尚未完成：核对入库状态", text)
+
     def test_partial_reads_deduplicate_only_summaries_covered_by_analysis(self):
         summary = "光鸭列表完成：共3个对象"
         other_summary = "媒体库检查通过"

@@ -398,12 +398,39 @@ def test_resource_request_roundtrip_preserves_scope_and_filters():
         assert len(calls) == before
 
 
+def test_unscoped_resource_request_can_be_replayed_with_all_public_arguments():
+    requests = []
+
+    async def search(request, *, site_ids, scope):
+        requests.append((request, site_ids, scope))
+        return AggregatedIndexerResult(query=request.title, page=request.page, items=[],
+                                       sites_attempted=("nyaa",), sites_succeeded=("nyaa",))
+
+    service = SimpleNamespace(search_media=search, registry=SimpleNamespace(ids=lambda: (), enabled_ids=lambda: ()))
+    with patch("app.indexers.runtime.get_indexer_service", return_value=service):
+        first = sdk.resources.search(
+            "Demo", original_title="原名", english_title="English Title", aliases=["别名"], year=2024,
+            media_type="tv", sites=["nyaa"], sort_mode="published_desc", resolution="1080p", dynamic_range="SDR",
+            exclude_hdr=True, preference_overrides={"minimum_resolution": "any", "excluded_keywords": ["raw"]},
+        )
+        saved_query = json.loads(json.dumps(first["request"]))
+        saved_query["page"] = 2
+        second = sdk.resources.search(**saved_query)
+    assert first["items"] == second["items"] == []
+    assert "recommendation" not in first and "recommendation" not in second
+    assert second["request"] == {**first["request"], "page": 2}
+    first_request, second_request = requests
+    assert second_request[1:] == first_request[1:] == (["nyaa"], "agent")
+    assert first_request[0].cache_identity() == second_request[0].cache_identity()
+    assert first_request[0].page == 1 and second_request[0].page == 2
+
+
 def test_resource_rerank_recomputes_identity_for_the_current_request():
     from app.indexers.models import IndexerMediaSearchRequest
     from app.indexers.ranking import rank_item
 
     request = IndexerMediaSearchRequest.create(title="Example Show", year=2026, media_type="tv", season=1, episode=1)
-    source = {"request": asdict(request), "items": [
+    source = {"request": {**asdict(request), "auto_download": True, "season_year": 2012}, "items": [
         rank_item(IndexerItem("nyaa", "Nyaa", f"Example Show {year} S01E02 {quality}",
                               result_id=f"year-{year}-resource-001", download_state="ready",
                               download_kinds=("magnet",), seeders=seeders),
@@ -420,6 +447,8 @@ def test_resource_rerank_recomputes_identity_for_the_current_request():
             # 较晚年份可能是分季/发行年份；只有早于首播的年份构成确定冲突。
             assert ranked["recommendation"]["matched_count"] == (1 if year == 2026 else 2)
             assert ranked["items"][1]["quality"]["eligible"] is (year == 2012)
+            assert ranked["request"] == {key: value for key, value in before["request"].items()
+                                         if key not in {"auto_download", "season_year"}}
             assert source == before
 
 
@@ -906,6 +935,7 @@ def test_sdk_registration_requires_an_explicit_effect_without_wrapping_functions
     assert methods["new.remove"] is Undeclared.remove
     assert effects == {"new.remove": "write"}
     assert set(sdk.METHOD_EFFECTS) == set(sdk.METHODS)
+    assert {item["name"]: item["effect"] for item in sdk.describe_methods()} == sdk.METHOD_EFFECTS
     assert sdk.WRITE_METHODS == {name for name, effect in sdk.METHOD_EFFECTS.items() if effect == "write"}
 
 
@@ -973,6 +1003,42 @@ def test_python_client_and_cli_share_real_signatures(tmp_path, sdk_client):
     assert calls[-1] == ("library.presence", {"items": identities})
 
 
+def test_rss_create_binds_required_arguments_and_passes_typed_values(sdk_client):
+    from app.agent.kernel.ports.sdk_effects import rss_configuration_tools
+
+    module, calls = sdk_client
+    name = '追更 "例"\n第二行'
+    url = "https://example.invalid/rss?key=a&lang=zh"
+    values = {"name": name, "urls": url}
+    create = next(tool for tool in rss_configuration_tools() if tool.name == "rss.create")
+    required = create.input_schema["required"]
+    assert required == ["name", "urls"]
+    for missing in required:
+        arguments = {key: value for key, value in values.items() if key != missing}
+        with pytest.raises(TypeError, match=missing):
+            module.rss.create(**arguments)
+        with pytest.raises(TypeError, match=missing):
+            sdk.prepare_sdk_method("rss.create", arguments, owner="test-owner")
+        flags = [part for key, value in arguments.items() for part in ("--" + key, value)]
+        with patch.object(sys, "argv", ["mf", "rss.create", *flags]), pytest.raises(SystemExit) as error:
+            module.main()
+        assert error.value.code == 2
+    assert calls == []
+
+    assert module.rss.create(**values) == values
+    with patch.object(sys, "argv", ["mf", "rss.create", "--name", name, "--urls", url]):
+        module.main()
+    assert calls == [("rss.create", values)] * 2
+
+    urls = [url, "https://example.invalid/other"]
+    with patch.object(sys, "argv", ["mf", "rss.create", "--name", name, "--urls", json.dumps(urls),
+                                   "--no-enabled", "--media-default-season", "0", "--exclude-keywords", ""]):
+        module.main()
+    expected = {"name": name, "urls": urls, "enabled": False, "media_default_season": 0, "exclude_keywords": ""}
+    assert calls[-1] == ("rss.create", expected)
+    assert sdk.prepare_sdk_method("rss.create", expected, owner="test-owner") == expected
+
+
 def test_sdk_help_examples_read_real_response_paths(sdk_client):
     from app.clients.base import SeriesEpisodeInventory
     from app.discovery.models import MediaCard
@@ -992,7 +1058,7 @@ def test_sdk_help_examples_read_real_response_paths(sdk_client):
         with (isolated_test_database(),
               patch("app.services.inspect_series_episode_sources", return_value=[_ready(inventory.episodes)]),
               patch("app.modules.episode_audit.inspect_series_episode_sources", return_value=[_ready(inventory.episodes)]),
-              patch("app.modules.episode_audit.TMDBClient", side_effect=_FakeTMDB),
+              patch("app.modules.episode_audit.TMDBClient", side_effect=lambda *, config=None: _FakeTMDB()),
               patch("app.modules.media_library._client", return_value=nullcontext((SimpleNamespace(server_type="jellyfin"), client))),
               patch("app.discovery.service.get_discovery_service", return_value=discovery)):
             discovery_repo.add_media_watchlist("tmdb", "12345", "tv", "目标剧", "2026")

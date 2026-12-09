@@ -142,7 +142,11 @@ print({"stats": preview["stats"], "total_candidates": preview["total"],
                   for row in preview["candidates"][:10]]})
 ```
 
-核对空目录及残留候选；需要隔离非空残留时，把明确选中的真实 ID 放进 `quarantine_ids` 再预览。`candidates` 为分页展示，`operations` 是完整选中集合，展示页大小不是执行上限。真空目录回收，选中残留移入隔离目录，其余保留；核对完整操作后走第 03 节。省略 `source_ids` 会使用配置来源，不适合只清理一个媒体目录的任务。
+`candidates` 为非空残留的分页展示。需要隔离时，把明确选中的真实 ID 放进 `quarantine_ids` 再预览。`operations` 只包含本批隔离与当前已核实为空的子目录，核对后按第 03 节提交确认。
+
+`stats.planned_empty_count` 是本批要回收的空目录数。`stats.remaining_empty_count` 包含本批容量之外的空目录和可能随后变空的祖先，其中 `stats.deferred_empty_count` 是等待复扫的祖先数。向用户说明本批范围和待复扫数量。用 `cloud.operation(operation_ref)` 核对本批终态与逐项结果后，按预览 `sources` 中的同一组 ID 重新扫描。下一批使用新的 `operations` 和确认卡，隔离选择只取本轮重新核对过的 ID。要清完整个范围，以最后一次复扫中是否仍有可执行的空目录为准，并说明保留的项目。
+
+只清理一个媒体目录时明确传入其 `source_ids`。省略时会扫描配置的整理和离线来源。
 
 “回收这个已空的媒体目录本身”：先 `cloud.list(directory_id)` 核实为空，再精确提交目录自身，执行器仍会检查空目录条件：
 

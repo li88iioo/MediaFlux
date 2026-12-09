@@ -87,6 +87,20 @@ def test_recommendation_only_combines_verified_complementary_ranges():
     assert _recommend([items[0], candidate_item({"title": "Other.S01E01-04"}, 2)]) == [1]
 
 
+def test_telegram_candidates_identify_two_works_with_the_same_episode_range():
+    titles = ["Orbit Harbour", "Hill Station"]
+    items = [candidate_item({"title": f"{title} S01E03-E04 1080p WEB-DL",
+                             "site_name": "Nyaa", "size_text": "1.12 GiB"}, position)
+             for position, title in enumerate(titles, 1)]
+    text, markup = agent_candidates.render(TELEBOT, {"items": items}, {
+        "handle": "ref_" + "a" * 24, "positions": [], "expanded": True, "target": "guangya",
+    })
+    assert [line.split()[1:3] for line in text.splitlines() if line.startswith("#")] == [title.split() for title in titles]
+    assert text.count("S1 · 03–04 集") == 2
+    item_labels = [button.text for button in markup.buttons if button.callback_data.endswith((":i1", ":i2"))]
+    assert all(title in label for title, label in zip(titles, item_labels, strict=True))
+
+
 @pytest.mark.parametrize("natural", [False, True])
 def test_both_intent_inputs_share_one_batch_plan_and_settle_after_confirm(store, natural):
     class Model:
@@ -385,10 +399,10 @@ def test_telegram_reply_binding_uses_signed_batch_and_rejects_replaced_search(st
         draft = await agent_candidates.start_draft(runtime, owner=OWNER, session_id=SESSION, view=view)
         message = Message()
         message.reply_to_message = SimpleNamespace(reply_markup=SimpleNamespace(keyboard=[[{"callback_data": f"agk:s:{draft['handle']}:p"}]]))
-        assert await agent_candidates.reply_selection_ref(runtime, owner=OWNER, session_id=SESSION, message=message) == view["selection_ref"]
+        assert await agent_candidates.reply_candidate_ref(runtime, owner=OWNER, session_id=SESSION, message=message) == view["ref"]
         await _publish_candidates(pipeline, states)
         with pytest.raises(SelectionInvalidError):
-            await agent_candidates.reply_selection_ref(runtime, owner=OWNER, session_id=SESSION, message=message)
+            await agent_candidates.reply_candidate_ref(runtime, owner=OWNER, session_id=SESSION, message=message)
     asyncio.run(exercise())
 
 

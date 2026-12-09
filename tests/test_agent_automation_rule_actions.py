@@ -27,7 +27,7 @@ class AutomationRuleTests(IsolatedDatabaseTestCase):
         with db.get_conn() as conn:
             conn.execute("DELETE FROM media_automation_rules")
         self.context = ToolContext(
-            owner=web_kernel_owner("owner-one"), session_id="test-session"
+            owner=web_kernel_owner(config.web_credentials()[0]), session_id="test-session"
         )
         original_get = config.get
         route_config = patch(

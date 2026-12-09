@@ -24,6 +24,7 @@ from app.sensitive_data import redact_sensitive_text
 
 from . import telegram_reference
 from .capabilities import ToolEffect
+from .continuation_budget import final_token_usage
 from .conversation_context import model_entry_messages, persisted_conversation
 from .events import AgentEventType
 from .model import (
@@ -94,6 +95,15 @@ async def build_request(
         + "。相对日期以此为基准；旧记录的时间不代表现在。"
     )
     interaction = await turn.interaction_status(turn.state.pending_effect_plan_id or "")
+    selection = turn.session.catalog.selection
+    if selection is not None and not turn.explaining and not turn.confirming:
+        bound_ref = turn.tool_context.resource_candidate_ref
+        unbound_reply = turn.tool_context.unbound_candidate_reply
+        candidates = selection.model_context(turn.state, bound_ref=bound_ref, unbound_reply=unbound_reply)
+        if candidates:
+            interaction["resource_candidates"] = candidates
+        elif unbound_reply:
+            interaction["resource_candidate_reply"] = "引用未绑定候选批次。按编号下载时请用户在候选卡中点选。明确要重新检索时，先用 resources.present 登记本轮候选再预览。"
     batch = turn.agent_input.reply_context.get("organize_batch")
     if (turn.agent_input.channel == "telegram" and isinstance(batch, Mapping)
             and batch.get("detail_token") is not None and not turn.confirming and not turn.explaining):
@@ -105,8 +115,7 @@ async def build_request(
             "usage": "回复摘要说「全部跳过」或回复详情说「跳过这个」时，直接调用 skip_preview 出一张确认卡。只跳过本页或指定组时须传已核对的 confirmation_ids。只问状态时使用 read。",
         }
     if round_task:
-        from .task_recovery import recovery_view
-        recovery = recovery_view(turn.state, turn.session.state_store._clock(), turn.session.limits.budget())
+        recovery = await turn.session.task_recovery_from_state(turn.state)
         interaction["recovery"].update(task_resume_available=recovery["can_resume"],
             budget_exhausted=recovery["budget_exhausted"], budget_grant_available=recovery["grant"]["available"],
             remaining_grants=recovery["grant"]["remaining_grants"])
@@ -318,10 +327,11 @@ async def next_round(
         return _ModelRound("", tuple(calls), "", None,
                            turn.tool_definitions, turn.session.system_prompt, True)
     request = await build_request(turn, round_task, consumed_end=consumed_end)
-    # 每次实际请求的上下文（含 schema/native state）加输出上限；失败/取消均不退还。
+    # 先预扣完整上下文与输出上限，只有正常结束的可信终帧才能核销。
     cost = estimated_tokens({"system": request.system_prompt, "tools": request.tools,
                              "messages": [message.to_dict() for message in request.messages]}) + request.max_output_tokens
-    await turn.reserve_budget(model=1, tokens=cost)
+    reservation_id = secrets.token_urlsafe(12)
+    await turn.reserve_budget(model=1, tokens=cost, token_reservation_id=reservation_id)
     turn.model_calls += 1
     phase = "answer_recovery" if turn.round_index == turn.recovery_round else (
         "confirmed_synthesis" if turn.confirmed_result is not None else "planning"
@@ -331,6 +341,8 @@ async def next_round(
     calls: list[ModelToolCall] = []
     finish_reason = ""
     provider_state = None
+    reported_usage: dict[str, int] = {}
+    actual_tokens = None
     token = turn.tool_context.cancellation
     token.interruptible = True
     policy = turn.tool_context.continuation_policy
@@ -379,17 +391,14 @@ async def next_round(
                                 "round": turn.round_index + 1,
                             },
                         )
-                elif model_event.type is ModelEventType.USAGE:
-                    for key, value in model_event.usage.items():
-                        try:
-                            turn.total_usage[key] = turn.total_usage.get(key, 0) + max(
-                                0, value
-                            )
-                        except (TypeError, ValueError):
-                            continue
                 elif model_event.type is ModelEventType.FINISH:
                     finish_reason = model_event.finish_reason
                     provider_state = model_event.provider_state
+                    actual_tokens = final_token_usage(model_event.usage)
+                if model_event.type in (ModelEventType.USAGE, ModelEventType.FINISH):
+                    # 一次请求的用量帧是累计值，最终回执可能重复包含同一组数值。
+                    reported_usage.update({key: value for key, value in model_event.usage.items()
+                                           if type(value) is int and value >= 0})
     except TimeoutError as exc:
         if not deadline.expired():
             raise
@@ -406,9 +415,13 @@ async def next_round(
         return None
     finally:
         token.interruptible = False  # 工具阶段协作停止，保留已完成的批量结果。
+        for key, value in reported_usage.items():
+            turn.total_usage[key] = turn.total_usage.get(key, 0) + value
 
     if not finish_reason:
         raise ModelProviderError("Provider 回复未完整结束：缺少模型回合结束事件")
+    token.raise_if_cancelled()
+    await turn.settle_model_tokens(reservation_id, actual_tokens)
     assistant_text = "".join(text_parts).strip()
     return _ModelRound(assistant_text, tuple(calls), finish_reason, provider_state,
                        tuple(request.tools), request.system_prompt, False)

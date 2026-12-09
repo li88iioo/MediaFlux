@@ -71,6 +71,7 @@ _PUBLIC_TOOL_LABELS: dict[str, str] = {
     "watchlist.list": "读取收藏片单",
     "watchlist.get": "收藏条目详情",
     "watchlist.statistics": "收藏统计",
+    "watchlist.updates": "核对收藏剧集更新",
     "library.counts": "媒体库数量统计",
     "library.presence": "核对媒体库收录",
     "library.episodes": "查询媒体库季集",

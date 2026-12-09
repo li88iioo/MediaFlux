@@ -375,6 +375,7 @@ class SQLiteKernelStore:
         limit: int = 200,
         request_id: str = "",
         turn_id: str = "",
+        confirmed_plan_id: str = "",
     ) -> list[dict[str, Any]]:
         if turn_id and not request_id:
             raise ValueError("event turn scope requires request_id")
@@ -385,6 +386,7 @@ class SQLiteKernelStore:
             limit,
             request_id,
             turn_id,
+            confirmed_plan_id,
         )
 
     async def list_sessions(
@@ -1187,12 +1189,17 @@ class SQLiteKernelStore:
 
     def _list_events_sync(
         self, owner: str, session_id: str, limit: int, request_id: str = "", turn_id: str = "",
+        confirmed_plan_id: str = "",
     ) -> list[dict[str, Any]]:
         owner_digest, session_digest = self._scope(owner, session_id)
         scope = {column: value for column, value in (("request_id", request_id), ("turn_id", turn_id)) if value}
         query = "SELECT event_id,event_json,event_hmac FROM agent_kernel_events WHERE owner_digest=? AND session_digest=?"
         query += "".join(f" AND {column}=?" for column in scope)
         params = (owner_digest, session_digest, *scope.values())
+        if confirmed_plan_id:
+            query += (" AND event_type=? AND CASE WHEN json_valid(event_json)"
+                      " THEN json_extract(event_json,'$.payload.plan_id') END=?")
+            params += (AgentEventType.TOOL_STARTED.value, confirmed_plan_id)
         with db.get_conn() as conn:
             if turn_id:
                 rows = conn.execute(query + " ORDER BY sequence", params).fetchall()
@@ -1214,5 +1221,10 @@ class SQLiteKernelStore:
                 continue
             if any(value.get(column) != expected for column, expected in scope.items()):
                 continue
+            if confirmed_plan_id:
+                payload = value.get("payload")
+                if (value.get("type") != AgentEventType.TOOL_STARTED or not isinstance(payload, dict)
+                        or payload.get("kind") != "confirmed_effect" or payload.get("plan_id") != confirmed_plan_id):
+                    continue
             result.append(value)
         return result

@@ -13,7 +13,7 @@ def active_remaining(budget, now):
 
 
 def reserve_budget_values(budget, value, now):
-    """先扣后请求，不退款；旧有限上限只能收紧，缺失历史成本不补造。"""
+    """请求前扣减额度；旧有限上限只能收紧，缺失历史成本不补造。"""
     updated = dict(budget)
     for kind in (*BUDGET_COUNTERS, "active"):
         key = kind + "_limit"
@@ -37,7 +37,42 @@ def reserve_budget_values(budget, value, now):
     updated["active_since"] = None if value.get("stop") else now
     if not value.get("stop") and active_remaining(updated, now) == 0:
         raise ValueError("active_time_budget_exceeded")
+    if value.get("stop"):
+        updated.pop("token_reservation", None)
+    elif reservation := value.get("token_reservation"):
+        tokens = reservation["tokens"]
+        if type(tokens) is not int or not 0 < tokens <= value.get("token_spent", 0) or not value.get("model_spent"):
+            raise ValueError("invalid token reservation")
+        # 每个预算同时只执行一个模型请求。新请求接替时保留上次未核实的预扣。
+        updated["token_reservation"] = {"id": reservation["id"], "tokens": tokens}
     budget.update(updated)
+
+
+def settle_token_reservation(budget: dict, reservation_id: str, actual_tokens: int | None) -> int:
+    """领取同一次请求的预扣并调整差额；迟到或重复回执不能改动其它预扣。"""
+    reservation = budget.get("token_reservation")
+    if reservation is None or reservation["id"] != reservation_id:
+        return 0
+    if actual_tokens is not None and (type(actual_tokens) is not int or actual_tokens <= 0):
+        raise ValueError("invalid final token usage")
+    delta = 0 if actual_tokens is None else actual_tokens - reservation["tokens"]
+    if budget["token_spent"] + delta < 0:
+        raise ValueError("invalid token settlement")
+    budget["token_spent"] += delta
+    del budget["token_reservation"]
+    return delta
+
+
+def final_token_usage(usage) -> int | None:
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    total = usage.get("total_tokens")
+    if any(type(value) is not int or value < 0 for value in (prompt, completion, total)):
+        return None
+    if total <= 0 or total < prompt + completion:
+        return None
+    # 缓存和推理是已包含在总用量内的明细。
+    return total
 
 
 def exhausted(budget, now):

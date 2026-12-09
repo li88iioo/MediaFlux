@@ -15,6 +15,7 @@ import pytest
 from app import sdk
 from app.agent.errors import ToolPipelineError
 from app.agent.kernel import sandbox
+from app.agent.kernel.ports.sdk_effects import rss_configuration_tools
 from app.agent.kernel.session_service import SessionService
 from app.agent.kernel.state_types import CancellationToken, StalePublicationError
 from app.agent.kernel.tool_calls import ToolCallContext
@@ -169,27 +170,28 @@ def test_native_cancel_then_fresh_preflight_preserves_new_confirmation_receipt(r
     async def run():
         original = await rig.preview()
         pipeline = rig.session.pipeline
+        create = next(tool for tool in rss_configuration_tools() if tool.name == "rss.create")
         native_write = replace(
             rig.session.catalog.get(dialogue.WRITE),
-            name="rss.create",
-            model_name="rss__create",
+            name=create.name,
+            model_name=create.model_name,
+            input_schema=create.input_schema,
         )
         rig.session.catalog.register(native_write)
         context = await context_for(rig.session)
-        with patch.dict(sandbox.METHODS, {"rss.create": lambda name: None}):
-            result = await code(
-                rig.session,
-                context,
-                """from mf import session, rss
+        result = await code(
+            rig.session,
+            context,
+            """from mf import session, rss
 assert session.pending_plan("cancel")["data"]["cancelled"]
-rss.create(name="replacement")
+rss.create(name="replacement", urls="https://example.invalid/feed")
 raise AssertionError("预检后必须等待原确认入口")
 """,
-            )
+        )
         assert result.effect_plan is not None
         replacement = result.effect_plan
         assert replacement.plan_id != original.plan_id and replacement.arguments == {
-            "name": "replacement"
+            "name": "replacement", "urls": "https://example.invalid/feed",
         }
         assert result.outcome.public_content["status"] == "approval_required"
         assert rig.rows() == []

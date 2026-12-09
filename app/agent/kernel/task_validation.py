@@ -13,11 +13,11 @@ def _object(value: Any, keys: set[str]) -> dict:
     return value
 
 
-def _text(value: Any, maximum: int = 512) -> str:
+def _text(value: Any, maximum: int = 512, *, field: str = "") -> str:
     # 任务声明可引用用户的路径/链接和多行原话；不是对外工具摘要。
     # source是否来自获准用户仍由proposal核对，文字不产生文件操作授权。
     if type(value) is not str or not value.strip() or len(value) > maximum:
-        raise ValueError("invalid task text")
+        raise ValueError(f"invalid task text: {field} requires a non-empty string (max {maximum})" if field else "invalid task text")
     if (contains_sensitive_credential(value)
             or any((ord(char) < 32 and char not in "\n\r\t") or ord(char) == 127 for char in value)):
         raise ValueError("unsafe task text")

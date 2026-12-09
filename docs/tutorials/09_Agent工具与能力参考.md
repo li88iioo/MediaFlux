@@ -6,9 +6,9 @@
 
 ## 1. 如何阅读清单
 
-- 普通生产模型只有 `agent.run_code`；业务与会话控制通过 Python/Shell 工作区中的 `mf` SDK 使用，Skills 按需读取。
-- 下表业务方法是工作区接口；完整签名以 `mf --help` 和 SDK methods 为准，不把内部执行目录作为模型工具集。
-- 表中风险等级用于说明操作影响；SDK 方法类别唯一由 `sdk_method` 声明。`LOW_WRITE` 本身不免确认，已授予的范围授权按原范围、期限和次数生效。
+- 隔离工作区可用时，普通生产模型通过 `agent.run_code` 进入工作区，使用 `mf` SDK 执行业务与会话操作，按需读取 Skills。
+- `GET /api/agent/capabilities` 中的 `tools` 是空上下文下可用的宿主工具，`model_tools` 是当前 Web 起始轮的模型入口，`sdk_methods` 提供下表方法的公开签名与 `effect`。也可用 `mf <模块.方法> --help` 查看完整参数。
+- 表中风险等级说明操作影响。`sdk_method` 声明 `read`（业务读取）、`write`（业务写入）、`control`（宿主状态或会话控制）与 `local_write`（本地资料写入）。确认规则仍按具体方法和范围授权生效。
 - `READ` 指不执行目标业务写入；仍可能发起外部请求、消耗搜索额度、写入会话引用或刷新缓存。它不等于完全离线、零成本。
 - `WRITE` / `DANGER` 默认先准备 EffectPlan，用户确认后才执行；`library.refresh` / `media.refresh` 明确免交互确认，仍经过冻结、执行与回执链路。只读预览不授权写入；是否可执行由对应方法的确认策略决定。
 - 各领域（包括光鸭）的可调用方法通过 `mf --help`、`mf <模块> --help` 和 SDK 方法文档发现；读取方法文档不会取得写入授权。
@@ -51,7 +51,7 @@
 | `observed_component` | 指定受支持的配置组件，沿既有宿主配置检查器验收。 |
 | `observed_read` | 兼容旧任务的读取回执。自由文本 `criterion` 不会被解释为业务验证器，完成后仍是 `receipt_only`，不能证明改名、移动或入库已完成。 |
 
-任务 `status=complete` 表示已声明检查项齐备。只有宿主明确投影 `verification_scope=scoped_contracts` 且 `goal_verified=true` 时，界面才显示“已核验约定结果”；它只覆盖已列入的条件。实际效果仍应以冻结执行回执及必要的文件回读为准。
+任务 `status=complete` 表示已声明检查项齐备。只有宿主明确投影 `verification_scope=scoped_contracts` 且 `declared_checks_verified=true` 时，界面才显示“已核验约定结果”；它只覆盖已列入的条件。通用查询的字段比对只证明指定字段符合预期，即使全部通过也不会据此把整个业务目标标为已验证。在当前任务版本完成读取后，`session.task()` 返回的 `data.task.ready_read_evidence` 列出已匹配的读取检查项和证据编号，可交给 `checkpoint_task` 的 `read_evidence`。实际效果仍应以冻结执行回执及必要的文件回读为准。
 
 | SDK 方法 | 用途 |
 |---|---|
@@ -169,6 +169,7 @@
 | `media.resolve(provider, external_id, media_type, title, year="")`（SDK） | READ | 只读返回已确认映射或完整 TMDB 候选，包含真实 tmdb_id/media_type；不自动保存。 |
 | `media.confirm_mapping(provider, external_id, media_type, tmdb_id)`（SDK） | WRITE | 按真实来源与目标 ID 预览，用户确认后保存映射。来源、目标或旧映射变化时需重新预检；不收藏、订阅或下载。 |
 | `watchlist.list/get/statistics`（SDK） | READ | 读取本地收藏列表、真实 id 对应作品及完整统计。列表按 `next` 续页，`total` 为全库总数；外部探索关闭时仍可读取已保存收藏。 |
+| `watchlist.updates`（SDK） | READ | 批量核对收藏的剧集。默认查看最近七天的 TMDB 播出情况和下一集排期，`inventory` 查在库情况，`missing` 查已播缺集。每页最多 16 条，用 `data.next` 翻页，用 `data.retry` 续查未完成项。 |
 | `watchlist.add` | WRITE | 工作区通过 `mf.watchlist.add(provider, media_type, external_id)` 预检并确认添加精确影视条目；支持原有范围授权和批量确认，不会下载资源。 |
 | `watchlist.remove` | WRITE | 工作区通过 `mf.watchlist.remove(watchlist_number)` 预检并确认移除精确收藏；不会删除媒体文件或下载任务。 |
 | `library.recommend`（SDK） | READ | 从已配置的 Jellyfin / Emby 本地媒体库分页读取最多5000个候选，结合50条真实历史确定性推荐；仅最终作品列表按limit截取。省略参数采用当前身份已存偏好，显式空数组/0/False优先。库存未读全或总数未知保留partial/None，计数仅代表已扫描范围；返回真实ID及完整元数据。 |
@@ -178,7 +179,7 @@
 
 ### 2.7 资源索引与统一接入
 
-资源搜索返回真实 `result_ids`；工作区用 `resources.present` 将当前搜索批的候选投递到现有 Web/TG 卡片，下载另行预检和确认。直接链接与分享复用受控接入链路。
+资源搜索返回真实 `result_ids`。工作区用 `resources.present` 汇总本次要展示的候选，Web 或 Telegram 再投递卡片。需要下载时，用户可以选择卡片上的版本，也可以在同一会话中指定这些候选和下载目标，核对下载预览后确认。直接链接与分享复用受控接入链路。
 
 定义：[`sdk.py`](../../app/sdk.py)、[`kernel/ports/resource_presentation.py`](../../app/agent/kernel/ports/resource_presentation.py)。
 
@@ -186,7 +187,7 @@
 |---|---|---|
 | `resources.sources()`（SDK） | READ | 读取 Agent 范围的站点就绪声明及 `configuration` 手动站点配置，不探测网络。Agent 使用全部公共站点，Sukebei 需授权；`ready` 不代表站点连通。 |
 | `resources.search(...)`（SDK） | READ | 使用共用索引服务检索资源；完整结果可在工作区过滤、保存，返回实际参与站点、部分失败与截取范围。 |
-| `resources.present(result_ids, ...)`（SDK） | READ | 只展示当前会话最近一次实际搜索批中的 0–50 个真实 ID，沿用查询规格和缺集复核目标；空列表明确撤卡。复用 Web/TG 批选与回复绑定，不下载、不新建确认。 |
+| `resources.present(result_ids, ...)`（SDK） | READ | 按给定的 0–50 个真实 ID 展示当前会话中的候选，支持跨查询和分页。继续搜索时保留已登记的候选卡，再次展示时替换卡片，传空列表撤卡。沿用原查询规格和缺集复核目标。复用 Web/TG 批选与回复绑定，不下载、不新建确认。 |
 | `cloud.inspect_share(url)`（SDK） | READ | 完整读取分享顶层文件列表，返回真实文件 ID、数量与覆盖范围；分页无法完成时明确失败，不截取前 200 项冒充完整。 |
 | `cloud.transfer_share(url, file_ids)`（SDK） | DANGER | 明确选择真实文件 ID，冻结所选文件及配置目标；冷确认重新读取并核对后进入既有持久转存任务。结果未知时不得重新转存。 |
 | `resources.download(result_ids, target="preferred", verification_targets=None)`（SDK） | WRITE | 按真实资源 ID 批量预检和确认，沿用 owner 偏好或显式目标；缺集复核目标经服务端审计后随原请求持久化。 |
@@ -220,13 +221,13 @@ RSS 规则订阅和影视追更订阅是不同对象；本组也维护观看/下
 | `rss.diagnose` | READ | 原生 SDK 本地诊断调度、积压、失败和不一致状态；`attention.next` 可续页，不访问订阅源。 |
 | `rss.subscriptions` | READ | 原生 SDK 读取完整 RSS 配置及条目计数；`limit/after_id` 与 `next` 真实分页，URL 凭据脱敏。 |
 | `rss.subscription` | READ | 按真实 `subscription_id` 读取完整配置、调度及条目聚合；保留长字段，URL 凭据脱敏。 |
-| `rss.create` | WRITE | 原生 SDK 创建 RSS 配置；沿 Web 规则校验地址、过滤、调度、下载目标/路径及媒体绑定，工作区先确认，不立即刷新或下载。 |
+| `rss.create(*, name, urls, ...)` | WRITE | 必须传订阅名称和订阅地址，`urls` 可传字符串或字符串数组；CLI 必须同时提供 `--name` 与 `--urls`。沿 Web 规则校验配置，工作区先确认，保存后不立即刷新或下载。 |
 | `rss.update` | WRITE | 仅更新明确提供的配置字段；保留 False、0、空字符串语义，确认时原子复核配置快照，无关计数不使确认失效。 |
 | `rss.delete` | DANGER | 确认后删除指定订阅及其本地条目；运行中刷新/提交拒绝删除，不删除下载任务或媒体文件。 |
 | `subscriptions.list(status="", enabled=None, limit=200, before_updated_at=None, before_id=None)` | READ | 完整持久订阅、真实 id、revision、last_error、缺失与工作流；按 next 续读，不再裁成16条摘要。持久状态不等于实时库存。 |
 | `subscriptions.check_updates(subscription_id=None, limit=8, before_updated_at=None, before_id=None)` | READ | 分页实时比较 TMDB 已播与 Jellyfin/Emby 库存，保留全部缺失差异与不完整原因；每项资源搜索仍限首个缺集及有界候选，按 next 读完。不提交下载，不创建后台检查。 |
 | `subscriptions.get(subscription_id)` | READ | 精确真实 ID 读取完整配置/策略、修订号、已保存错误与缺失；不存在直接报错。 |
-| `subscriptions.candidates(subscription_id, limit=50, offset=0)` | READ | 分页查看指定订阅已保存的候选。用候选编号选片，已提交项可用请求编号查询下载时间线。 |
+| `subscriptions.candidates(subscription_id, limit=50, offset=0)` | READ | 分页查看指定订阅的可用和已提交候选。续页把 `next_offset` 对象原样传给 `offset`。用候选编号选片，已提交项可用请求编号查询下载时间线。 |
 | `subscriptions.download_candidate(subscription_id, candidate_id, target="")` | WRITE | 预览并确认提交一个已保存的候选。默认沿用订阅下载目标；用户可以为本次指定目标。 |
 | `subscriptions.update(subscription_id, **显式变更)` | LOW_WRITE / DANGER | 启停与策略合并；未传字段保留，单独恢复启用保留在途工作；暂停/策略变化使未提交工作失效。完整配置/修订/准入作用域CAS，已进入提交阶段无法撤回，不立即检查下载。 |
 | `subscriptions.create(provider, external_id, media_type, season=None, check_interval_minutes=4320, action="confirm", download_target="guangya", sites=None, enabled=True)` | LOW_WRITE / WRITE | 唯一媒体追更创建/恢复入口；精确来源与已确认映射，支持单季、站点、策略、目标及启停。默认3天；原自动规则的每周语义显式传10080。auto确认后持续自动下载，仅沿已有整理/STRM联动，不支持固定星期或独立4K/字幕硬过滤。 |
@@ -246,6 +247,8 @@ RSS 规则订阅和影视追更订阅是不同对象；本组也维护观看/下
 | `rss.refresh` | WRITE | 刷新 subscription_ids 或 scope=all_configured，不自动下载；run_id 可用 rss.activity(run_id=...) 查询。 |
 | `rss.download` | DANGER | 指定 pending entry_ids，或省略 ID 选择最近 limit 项（默认10，可按 subscription_id 过滤）；确认冻结完整集合及 qB/光鸭目标，has_more 明示剩余。 |
 | `rss.retry` | DANGER | 范围参数同 download，仅重试原冷却、次数和失败分类允许的条目；未知投递结果不重放。 |
+
+候选续页使用上一页的 `next_offset` 对象，`null` 表示已读到末页。翻页期间候选过期或被撤下，续页仍读取后续可用候选。订阅配置变更、沿用升级前的数字偏移，或想查看已翻过媒体组的新候选时，从首页重读。完整巡检确认电影或剧集已入库后，会撤下该作品或对应季集的旧可用候选，已提交项可继续查看原回执。
 
 ### 2.10 媒体自动化规则与摘要
 
@@ -294,7 +297,7 @@ RSS 规则订阅和影视追更订阅是不同对象；本组也维护观看/下
 | `cloud.search_files` | READ | 按文件或目录名称查全盘索引，按 next_page 翻页；同名项目保留各自的 ID 和父目录。 |
 | `cloud.list` / `cloud.info` | READ | 在指定目录内列举、过滤或递归盘点；info 按真实 ID 读属性，include_path=True 可核实完整路径。 |
 | `cloud.preview_names` | READ | 按真实ID预览删除旧Mbps字段、字面替换或media_hygiene；返回完整名称、冲突与operations，无序号、TTL或私有计划。 |
-| `cloud.preview_cleanup` | READ | 检查整理/离线来源或真实来源ID；只显式quarantine_ids进入隔离区，其余残留保留。候选分页，operations为完整选择；空目录要求原子回收能力。 |
+| `cloud.preview_cleanup` | READ | 检查整理/离线来源或真实来源ID；只显式quarantine_ids进入隔离区，其余残留保留。候选分页显示。operations 包含本批操作，空目录要求原子回收能力。stats.remaining_empty_count 表示本批之后仍需重新预览的空目录数。 |
 | `cloud.change` | WRITE/DANGER | 提交预览operations或真实ID操作；expected/expected_tree保留预览快照，require_empty要求真空目录。单次最多200对象与200新建目录，超限报错。沿用SQLite冻结确认与持久operation_ref；取消不写、未知结果先核验，不重放脚本。 |
 | `cloud.inspect_media(file_id)` | SDK READ | 检查真实云盘目录或文件，保留完整视频、伴随文件与目录事实。 |
 | `cloud.search_media(file_id, query, media_type, year)` | SDK READ | 查询匹配候选，返回明确 provider/external_id/tmdb_id，不依赖会话临时序号。 |
@@ -495,7 +498,7 @@ SDK预览不保存目录TTL、序号或OBS/OBJ句柄。普通操作直接使用�
 
 ## 5. 维护这份清单
 
-1. 公开方法以 [`app/sdk.py`](../../app/sdk.py) 的真实签名与 `describe_methods()` 为准；`sdk_method` 是方法分类的唯一来源，`METHODS` / `WRITE_METHODS` 由公开命名空间自动收集。普通模型入口以 [`kernel/bootstrap.py`](../../app/agent/kernel/bootstrap.py) 的显式集合为准，不按内部注册数量推断模型工具数量。
+1. 公开方法的签名与行为类别由 [`app/sdk.py`](../../app/sdk.py) 的 `describe_methods()` 投影，`METHODS` 和 `METHOD_EFFECTS` 从已声明的公开方法收集，`WRITE_METHODS` 从类别派生。当前 Web 模型入口来自 [`kernel/bootstrap.py`](../../app/agent/kernel/bootstrap.py) 的显式集合，经当前身份和入口可用性过滤。
 2. 业务写入同时核对 `WRITE_METHODS`、`build_tool_catalog()` 及 [`kernel/ports/sdk_effects.py`](../../app/agent/kernel/ports/sdk_effects.py) 的执行合同；媒体刷新明确声明无需交互确认，仍沿原执行器留存回执。其他操作不因 `LOW_WRITE` 自动取消确认；[`kernel/batch_effects.py`](../../app/agent/kernel/batch_effects.py) 负责组合确认。
 3. `session.*` 的宿主状态方法沿 [`kernel/session_service.py`](../../app/agent/kernel/session_service.py)，不把内部业务函数重复计为模型工具；SDK 业务对象必须沿真实 ID 和版本核验。
 4. 功能新增/退役时同步更新名称、用途、配置条件和本文核对日期；真实 SDK 签名、方法语义和确认卡优先，不恢复动态业务窗口或旧工具目录。

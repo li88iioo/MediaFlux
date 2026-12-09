@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import sqlite3
 import threading
 import unittest
@@ -11,6 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import database as db
+from app.agent.kernel.projection import DefaultProjector
+from app.agent.models import ToolResult
+from app.agent.public_view import candidate_result_lines
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import agent_download_verification as agent_download_verification_repo
 from app.indexers import downloads
@@ -49,7 +53,8 @@ class BatchConvergenceTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db_path)) as connection:
             return connection.execute("SELECT COUNT(*) FROM download_requests").fetchone()[0]
 
-    def run_overlap(self, outcome, *, target="guangya", reverse=False, pending=False, pending_origin="agent:nyaa", verification_targets=None):
+    def run_overlap(self, outcome, *, target="guangya", reverse=False, pending=False, pending_origin="agent:nyaa",
+                    verification_targets=None, qb_outcome=None):
         """先解析整批；后端认领后 alias 返回 submitting，再放行后端。"""
         started = threading.Event()
         alias_returned = threading.Event()
@@ -68,7 +73,7 @@ class BatchConvergenceTests(unittest.TestCase):
 
         service = self.service(resolve)
 
-        def remote_submit(row, **kwargs):
+        def remote_submit(row, backend_result):
             self.assertCountEqual(resolved_ids, [FIRST, ALIAS], "写入前必须完成整批只读解析")
             get_download_request_result = download_requests_repo.get_download_request(row["id"])
             assert get_download_request_result is not None
@@ -80,7 +85,7 @@ class BatchConvergenceTests(unittest.TestCase):
                 persisted_before_write.extend(saved["targets"])
             started.set()
             self.assertTrue(alias_returned.wait(5), "重复项必须先返回；不得串行化")
-            return dict(outcome)
+            return dict(backend_result)
 
         submit_resolved = downloads._submit_indexer_download
         async def observe(service, resolved, **kwargs):
@@ -93,9 +98,14 @@ class BatchConvergenceTests(unittest.TestCase):
             return result
 
         ids = [ALIAS, FIRST] if reverse else [FIRST, ALIAS]
+        # 双失败样本在第一个后端仍持有认领时制造真正的 duplicate。
+        # qB 已明确失败后再次选择该目标会走已有显式补投，不能冒充去重。
+        qb_reply = ({"ok": True, "task_id": "fake-qb"} if qb_outcome is None else qb_outcome)
         with (
-            patch.object(dispatcher, "_submit_guangya", side_effect=remote_submit) as gy,
-            patch.object(dispatcher, "_submit_qb", return_value={"ok": True, "task_id": "fake-qb"}) as qb,
+            patch.object(dispatcher, "_submit_guangya", side_effect=lambda row, **_: (
+                remote_submit(row, outcome) if qb_outcome is None else dict(outcome))) as gy,
+            patch.object(dispatcher, "_submit_qb", side_effect=lambda row, **_: (
+                dict(qb_reply) if qb_outcome is None else remote_submit(row, qb_reply))) as qb,
             patch.object(downloads, "_submit_indexer_download", side_effect=observe),
         ):
             result = self.submit(service, ids, target, verification_targets=verification_targets,
@@ -233,6 +243,7 @@ class BatchConvergenceTests(unittest.TestCase):
             "succeeded": first["succeeded"],
             "failed": first["failed"],
             "error": first["error"],
+            **({"unknown_targets": first["unknown_targets"]} if "unknown_targets" in first else {}),
         })
         self.assertIn("同批", alias["error"])
         self.assertNotIn("正在处理", alias["error"])
@@ -273,6 +284,8 @@ class BatchConvergenceTests(unittest.TestCase):
     def test_duplicate_unknown_outcome_stays_review_required(self):
         result, first, alias = self.run_overlap({"ok": False, "outcome_unknown": True})
         self.assert_merged(result, first, alias, "manual_review")
+        self.assertEqual(first["unknown_targets"], ["guangya"])
+        self.assertEqual(alias["batch_result"]["unknown_targets"], ["guangya"])
         self.assertEqual(result["status"], "review_required")
         self.assertEqual(result["review_required"], 1)
         self.assertEqual(result["failed"], 0)
@@ -288,14 +301,125 @@ class BatchConvergenceTests(unittest.TestCase):
             repeated = self.submit(self.service(resolve), [FIRST, ALIAS], "guangya")
         remote.assert_not_called()
         self.assertEqual([item["existing_status"] for item in repeated["items"]], [original["status"]] * 2)
-        self.assertEqual((repeated["status"], repeated["succeeded"]), ("conflict", 0))
+        self.assertEqual((repeated["status"], repeated["succeeded"]), ("review_required", 0))
+        self.assertEqual((repeated["review_required"], repeated["duplicate"]), (1, 2))
+        self.assertTrue(all(item["review_required"] for item in repeated["items"]))
+        self.assertTrue(all(item["unknown_targets"] == ["guangya"] for item in repeated["items"]))
         self.assertEqual(download_requests_repo.get_download_request(first["request_id"]), original)
         self.assertEqual(self.request_count(), 1)
+
+    def test_both_targets_split_rejection_from_unknown_through_agent_projection(self):
+        result, first, alias = self.run_overlap(
+            {"ok": False, "outcome_unknown": True, "error": "https://private.example/receipt"},
+            target="both", qb_outcome={"ok": False, "failure_code": "qb_rejected"},
+        )
+        self.assert_merged(result, first, alias, "manual_review")
+        self.assertEqual((result["status"], result["failed"], result["review_required"]), ("review_required", 0, 1))
+        self.assertEqual(first["failed"], ["qb", "guangya"])
+        self.assertEqual(first["unknown_targets"], ["guangya"])
+        self.assertEqual(alias["batch_result"]["unknown_targets"], ["guangya"])
+        stored = download_requests_repo.get_download_request(first["request_id"])
+        assert stored is not None
+        self.assertEqual((stored["qb_status"], stored["gy_status"]), ("failed", "outcome_unknown"))
+        projected = DefaultProjector().project(ToolResult(
+            False, result["status"], result["summary"],
+            data={"source_type": "resource_candidates", "items": result["items"]},
+        ))
+        public = projected.public_content["data"]
+        self.assertEqual(public["items"][0]["unknown_targets"], ["guangya"])
+        self.assertEqual(public["items"][1]["batch_result"]["unknown_targets"], ["guangya"])
+        model_items = json.loads(projected.model_content)["data"]["items"]
+        self.assertEqual(model_items[0]["unknown_targets"], ["guangya"])
+        self.assertEqual(model_items[1]["batch_result"]["unknown_targets"], ["guangya"])
+        for line in candidate_result_lines(public):
+            self.assertIn("失败目标：qBittorrent", line)
+            self.assertIn("结果待核对：光鸭", line)
+        legacy = {key: value for key, value in first.items() if key != "unknown_targets"}
+        [legacy_line] = candidate_result_lines({"source_type": "resource_candidates", "items": [legacy]})
+        self.assertIn("结果未知，请先核验", legacy_line)
+        self.assertNotIn("失败目标", legacy_line)
+        self.assertNotIn("private.example", projected.model_content)
+
+    def test_both_targets_can_name_qb_unknown_with_known_cloud_failure(self):
+        result, first, alias = self.run_overlap(
+            {"ok": False, "error": "文件违规"}, target="both",
+            qb_outcome={"ok": False, "failure_code": "qb_outcome_unknown"},
+        )
+        self.assert_merged(result, first, alias, "manual_review")
+        self.assertEqual((first["failed"], first["unknown_targets"]), (["qb", "guangya"], ["qb"]))
+        self.assertEqual(alias["batch_result"]["unknown_targets"], ["qb"])
+        stored = download_requests_repo.get_download_request(first["request_id"])
+        assert stored is not None
+        self.assertEqual((stored["qb_status"], stored["gy_status"]), ("outcome_unknown", "failed"))
 
     def test_pending_request_reuse_can_supply_final_result_without_created(self):
         result, first, alias = self.run_overlap({"ok": True}, pending=True)
         self.assertFalse(first["created"])
         self.assert_merged(result, first, alias, "submitted")
+
+    def _assert_existing_review_after_missing_target_submits(self, qb_status):
+        existing = dispatcher.create_request(
+            dispatcher.normalize_download_url(MAGNET), "", "", origin="indexer:nyaa", initial_targets="qb",
+        )
+        request_id = existing["id"]
+        self.assertEqual(download_requests_repo.finalize_download_request_submission(
+            request_id, ("qb",), qb_status=qb_status, error="qb: fixture missing receipt",
+        ), "submitted" if qb_status == "outcome_unknown" else "manual_review")
+
+        async def resolve(_result_id, *, scope):
+            return ResolvedDownload("magnet", MAGNET)
+
+        service = self.service(resolve)
+        with patch.object(dispatcher, "_submit_qb") as qb, patch.object(
+            dispatcher, "_submit_guangya", return_value={"ok": True, "task_id": "fixture-cloud"},
+        ) as guangya:
+            both = self.submit(service, [FIRST], "both")
+            cloud = self.submit(service, [FIRST], "guangya")
+        qb.assert_not_called()
+        guangya.assert_called_once()
+        item, = both["items"]
+        self.assertEqual((both["status"], both["review_required"]), ("review_required", 1))
+        self.assertEqual((item["request_id"], item["succeeded"], item["failed"]), (request_id, ["guangya"], []))
+        self.assertTrue(item["review_required"])
+        if qb_status == "outcome_unknown":
+            self.assertEqual(item["unknown_targets"], ["qb"])
+        else:
+            self.assertNotIn("unknown_targets", item)
+        self.assertEqual((cloud["status"], cloud["review_required"]), ("conflict", 0))
+        self.assertNotIn("unknown_targets", cloud["items"][0])
+        self.assertEqual(self.request_count(), 1)
+
+    def test_both_targets_reports_existing_review_after_only_missing_target_submits(self):
+        self._assert_existing_review_after_missing_target_submits("manual_review")
+
+    def test_both_targets_names_recorded_unknown_after_only_missing_target_submits(self):
+        self._assert_existing_review_after_missing_target_submits("outcome_unknown")
+
+    def test_receipt_write_exception_keeps_only_persisted_target_unknown(self):
+        async def resolve(_result_id, *, scope):
+            return ResolvedDownload("magnet", MAGNET)
+
+        finalize = download_requests_repo.finalize_download_request_submission
+
+        def fail_cloud_receipt(request_id, targets, *args, **updates):
+            if targets == ("guangya",) and updates.get("gy_status") == "submitted":
+                raise sqlite3.OperationalError("fixture rejected cloud receipt")
+            return finalize(request_id, targets, *args, **updates)
+
+        with (
+            patch.object(dispatcher, "_submit_qb", return_value={"ok": False, "failure_code": "qb_outcome_unknown"}) as qb,
+            patch.object(dispatcher, "_submit_guangya", return_value={"ok": True, "task_id": "cloud-accepted"}) as cloud,
+            patch.object(download_requests_repo, "finalize_download_request_submission", side_effect=fail_cloud_receipt),
+        ):
+            result = self.submit(self.service(resolve), [FIRST], "both")
+        qb.assert_called_once()
+        cloud.assert_called_once()
+        item, = result["items"]
+        stored = download_requests_repo.get_download_request(item["request_id"])
+        assert stored is not None
+        self.assertEqual((stored["qb_status"], stored["gy_status"]), ("outcome_unknown", "manual_review"))
+        self.assertEqual((item["status"], item["failed"], item["unknown_targets"]), ("manual_review", [], ["qb"]))
+        self.assertNotIn("fixture rejected", json.dumps(result))
 
     def test_external_in_progress_is_not_merged_with_different_request(self):
         existing = dispatcher.create_request(

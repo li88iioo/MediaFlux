@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from requests import HTTPError, Response
 
 from app import sdk
 from app.modules import media_library, media_user
@@ -22,6 +23,7 @@ class MediaClient:
 
     def __init__(self):
         self.user_id = "viewer"
+        self.credential_user_id: str | None = self.user_id
         self.items: dict[str, dict[str, Any]] = {
             "movie1": {
                 "Id": "movie1",
@@ -67,10 +69,18 @@ class MediaClient:
     def _request(self, path, params=None, *, timeout=None):
         self.read_calls.append((path, deepcopy(params)))
         params = params or {}
+        if path == "/Users/Me":
+            if self.credential_user_id is None:
+                response = Response()
+                response.status_code = 400
+                raise HTTPError(response=response)
+            return {"Id": self.credential_user_id}
         if path.startswith("/Users/"):
             return deepcopy(self.items.get(path.rsplit("/", 1)[-1], {}))
+        if path == "/Playlists/created1/Users":
+            return []
         if path.startswith("/Playlists/") and not path.endswith("/Items"):
-            return {"OpenAccess": False}
+            return {"OpenAccess": False, "Shares": []}
         if path.startswith("/Playlists/"):
             values = self.members[path.split("/")[2]]
             start, limit = params.get("StartIndex", 0), params.get("Limit", 20)
@@ -309,6 +319,46 @@ def test_create_private_playlist_is_user_bound_and_verified(backend):
     assert result["data"]["may_be_shared"] is False
     assert backend.client.calls[0][2]["json"] == {"Name": "新片单", "Ids": ["movie1", "movie2"],
                                                    "UserId": "viewer", "MediaType": "Video", "IsPublic": False}
+    assert backend.client.read_calls.count(("/Users/Me", None)) == 2
+    assert ("/Playlists/created1/Users", None) in backend.client.read_calls
+
+
+@pytest.mark.parametrize("credential_user_id", [None, "another-user"])
+def test_create_private_playlist_refuses_credentials_without_the_selected_owner(backend, credential_user_id):
+    backend.client.credential_user_id = credential_user_id
+    with pytest.raises(MediaLibraryError) as error:
+        prepare(backend, "create_playlist", name="新片单", item_ids=["movie1"])
+    assert error.value.code == "provider_user_required"
+    assert backend.client.read_calls == [("/Users/Me", None)]
+    assert not backend.client.calls and "created1" not in backend.client.items
+
+
+def test_create_private_playlist_rechecks_credential_user_before_confirmed_write(backend):
+    snapshot = prepare(backend, "create_playlist", name="新片单", item_ids=["movie1"])
+    backend.client.credential_user_id = "another-user"
+    with pytest.raises(MediaLibraryError) as error:
+        media_user.execute_change(snapshot)
+    assert error.value.code == "provider_user_required"
+    assert not backend.client.calls and "created1" not in backend.client.items
+
+
+@pytest.mark.parametrize("endpoint,status", [("/Playlists/created1", 503), ("/Playlists/created1/Users", 403)])
+def test_private_playlist_preserves_accepted_id_on_readback_http_failure(backend, endpoint, status):
+    snapshot = prepare(backend, "create_playlist", name="新片单", item_ids=["movie1"])
+    original = backend.client._request
+
+    def temporary_failure(path, *args, **kwargs):
+        if path == endpoint:
+            response = Response()
+            response.status_code = status
+            raise HTTPError(response=response)
+        return original(path, *args, **kwargs)
+
+    backend.client._request = temporary_failure
+    result = media_user.execute_change(snapshot)
+    assert result["status"] == "outcome_unknown" and result["data"]["playlist_id"] == "created1"
+    assert len(backend.client.calls) == 1
+    assert sdk.library.playlist(result["data"]["playlist_id"])["items"][0]["item_id"] == "movie1"
 
 
 @pytest.mark.parametrize("operation,arguments,playlist_id", [

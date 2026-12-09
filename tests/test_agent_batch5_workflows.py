@@ -12,7 +12,7 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app import config, database as db, sdk
 from app.repositories import rss as rss_repo
@@ -293,7 +293,9 @@ class Batch5AgentWorkflowTests(IsolatedDatabaseTestCase):
     def test_discovery_detail_candidates_and_confirmed_mapping(self) -> None:
         service = self._mapping_service()
         card = MediaCard(provider="douban", external_id="1292052", media_type="movie", title="肖申克的救赎", year="1994")
-        with patch.object(service, "get_detail", return_value=card), patch("app.discovery.service.get_discovery_service", return_value=service):
+        provider = Mock(get_detail=Mock(return_value=card))
+        with patch.object(service.registry, "get", return_value=provider), \
+                patch("app.discovery.service.get_discovery_service", return_value=service):
             detail = sdk.media.detail("douban", "movie", "1292052")
             candidates = sdk.media.resolve("douban", "1292052", "movie", card.title, card.year)
             self.assertIsNone(discovery_repo.get_media_external_id("douban", "1292052", "movie"))
@@ -310,6 +312,7 @@ class Batch5AgentWorkflowTests(IsolatedDatabaseTestCase):
         stored = discovery_repo.get_media_external_id("douban", "1292052", "movie")
         assert stored is not None
         self.assertEqual((stored["tmdb_id"], stored["confirmed"]), ("278", 1))
+        self.assertEqual([call.args for call in provider.get_detail.call_args_list], [("1292052", "movie")] * 3)
 
     def test_discovery_mapping_cas_allows_only_one_concurrent_confirmation(self) -> None:
         service = self._mapping_service()

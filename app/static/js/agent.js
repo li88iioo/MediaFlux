@@ -83,6 +83,7 @@
     const sessionEdits = new Set();
     let mainSessionId = '';
     let replyDraft = '';
+    let replyCandidateRef = '';
     let composingPrompt = false;
     let viewingChannel = '';
     // 宽屏常驻会话栏；窄屏收为抽屉。
@@ -169,7 +170,7 @@
 
     function taskVerificationView(task, status) {
         const scoped = task?.verification_scope === 'scoped_contracts';
-        const verified = status === 'complete' && scoped && task?.goal_verified === true;
+        const verified = status === 'complete' && scoped && (task?.declared_checks_verified ?? task?.goal_verified) === true;
         return {
             scope: verified ? 'verified' : scoped ? 'scoped_contracts' : 'receipt_only',
             completeLabel: verified ? '已核验约定结果' : '检查记录已齐备',
@@ -322,18 +323,18 @@
         return accountChanged;
     }
 
-    function fillDraft(text, replyTo) {
+    function fillDraft(text, replyTo, candidateRef = '') {
         const value = clipText(String(text || '').trim(), promptLimit);
         if (!promptInput || !value) return;
         if ((promptInput.value.trim() && promptInput.value.trim() !== value)
-            || (replyTo !== undefined && replyDraft && replyDraft !== replyTo)) {
+            || (replyTo !== undefined && replyDraft && (replyDraft !== replyTo || replyCandidateRef !== candidateRef))) {
             announce(responseStatus, '输入框已有草稿，请先发送或清空后再选择。');
             window.showToast?.('已保留输入框中的草稿，请先发送或清空后再选择', 'warning');
             promptInput.focus();
             return;
         }
         promptInput.value = value;
-        if (replyTo !== undefined) setReply(replyTo);
+        if (replyTo !== undefined) setReply(replyTo, candidateRef);
         saveDraft();
         resizePrompt();
         promptInput.focus();
@@ -911,8 +912,9 @@
         scrollToBottom(true);
     }
 
-    function setReply(text) {
+    function setReply(text, candidateRef = '') {
         replyDraft = String(text || '').trim().slice(0, REPLY_LIMIT);
+        replyCandidateRef = replyDraft ? candidateRef : '';
         if (replyText) replyText.textContent = clipText(replyDraft.replace(/\s+/g, ' '), 160);
         if (replyBar) replyBar.hidden = !replyDraft;
         syncSend();
@@ -1625,6 +1627,7 @@
             retry.type = 'button';
             retry.dataset.agentDraft = turn.requestMessage;
             retry.dataset.agentReplyTo = turn.requestReplyTo || '';
+            retry.dataset.agentReplyCandidateRef = turn.requestReplyCandidateRef || '';
             actions.append(retry);
             turn.card.append(actions);
         }
@@ -2166,14 +2169,28 @@
         syncCandidateButtons();
     }
 
-    function rememberCandidateEffectResult(turn, result) {
-        const state = turn?.candidateGroup?._candidateState;
+    function handledCandidatePositions(receipt, target) {
+        return receipt?.handled_by_target?.[target] ?? (receipt?.target === target ? receipt.handled_positions : []) ?? [];
+    }
+
+    function rememberCandidateEffectResult(turn, payload) {
+        const receipt = payload.candidate_handling;
+        const group = receipt
+            ? [...(transcript?.querySelectorAll('.agent-candidates') || [])].find(card => card.dataset.candidateView === receipt.ref && card.dataset.expired !== 'true')
+            : turn?.candidateGroup;
+        const state = group?._candidateState;
         if (!state) return;
-        const handled = Array.isArray(result?.data?.items) ? result.data.items : [];
-        for (const item of handled) {
-            if (item?.status !== 'failed' && Number.isInteger(item?.position)) state.selected.delete(item.position);
+        if (receipt) {
+            state.view.last_result = receipt;
+            for (const pos of handledCandidatePositions(receipt, state.target)) state.selected.delete(pos);
+        } else {
+            // 已经保存的历史事件只有逐项回执。
+            for (const item of payload.result?.data?.items ?? []) {
+                if (['submitted', 'duplicate', 'manual_review'].includes(item?.status)) state.selected.delete(item.position);
+            }
         }
-        saveCandidateDraft(turn.candidateGroup);
+        saveCandidateDraft(group);
+        syncCandidateButtons();
     }
 
     function isTerminalEvent(event) {
@@ -2269,10 +2286,11 @@
             const planId = String(payload.plan_id || turn.activePlanId || '');
             rememberEffectReceipt(turn, planId, payload);
             if (planId) turn.completedPlanIds?.add(planId);
-            rememberCandidateEffectResult(turn, payload.result || {});
+            rememberCandidateEffectResult(turn, payload);
             break;
         }
         case 'effect.failed': {
+            rememberCandidateEffectResult(turn, payload);
             const planId = String(payload.plan_id || turn.activePlanId || '');
             rememberEffectReceipt(turn, planId, payload);
             turn.effectError = String(payload.message || '操作未能确认，请以服务端回执核对。').trim();
@@ -2797,14 +2815,14 @@
         void createDownloadCard({url});
     }
 
-    function queryRequest(message, requestId, signal, selection = null, targetSessionId = sessionId, actionKey = '', replyTo = '') {
+    function queryRequest(message, requestId, signal, selection = null, targetSessionId = sessionId, actionKey = '', replyTo = '', candidateRef = '') {
         const receiptIds = !replyTo && !selection && !actionKey && !viewingChannel && targetSessionId === sessionId
             ? recentDownloadRequestIds(targetSessionId) : [];
         return fetch('/api/agent/query', {
             method: 'POST', headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({session_id: targetSessionId, request_id: requestId, stream: true,
                 ...(actionKey ? {action_key: actionKey} : {message, ...(selection ? {selection} : {}),
-                    ...(replyTo ? {reply_to: {text: replyTo}} : {}),
+                    ...(replyTo ? {reply_to: {text: replyTo, ...(candidateRef ? {candidate_ref: candidateRef} : {})}} : {}),
                     ...(receiptIds.length ? {download_request_ids: receiptIds} : {})})}),
             signal,
         });
@@ -2872,7 +2890,8 @@
     function renderTaskRecovery(task, owner) {
         taskRecoveryBar?.remove();
         taskRecoveryBar = null;
-        if (!task?.task_id || (!task.can_resume && !task.budget_exhausted) || viewingChannel
+        const confirmationUnavailable = task?.reason === 'confirmation_unavailable';
+        if (!task?.task_id || (!task.can_resume && !task.budget_exhausted && !confirmationUnavailable) || viewingChannel
             || ['complete', 'completed', 'cancelled'].includes(task.status)) return;
         const bar = document.createElement('div');
         bar.className = 'agent-task-recovery';
@@ -2882,6 +2901,8 @@
         const allowed = grant ? Boolean(task.grant?.available) : Boolean(task.can_resume);
         description.textContent = task.reason === 'confirmation_pending'
             ? '已有冻结计划等待确认，请先查看当前确认卡或取消计划。'
+            : confirmationUnavailable
+                ? '暂时无法核对确认计划，请稍后刷新任务状态。'
             : task.grant?.blocked_reason === 'configured_limit_below_spent'
                 ? '宿主已收紧任务限额，追加一轮仍不足以继续；本次未消耗追加次数。请调整预算设置或缩小剩余任务范围。'
             : allowed
@@ -2990,13 +3011,14 @@
         }
         clearReceiptObserverForNewRequest();
         const replyTo = actionKey ? '' : replyDraft;
+        const candidateRef = replyTo ? replyCandidateRef : '';
         ++sessionLoadGeneration;
-        expireCandidateCards();
         appendUser(message, {replyTo, at: Math.floor(Date.now() / 1000)});
         if (replyTo) setReply('');
         const turn = createAssistantTurn();
         turn.requestMessage = message;
         turn.requestReplyTo = replyTo;
+        turn.requestReplyCandidateRef = candidateRef;
         turn.boundSelection = Boolean(actionKey);
         if (actionKey) resizePrompt();
         else clearPrompt();
@@ -3015,7 +3037,7 @@
         setBusy(true);
         announce(responseStatus, 'Media Agent 正在处理请求');
         try {
-            const response = await queryRequest(message, requestId, controller.signal, null, targetSessionId, actionKey, replyTo);
+            const response = await queryRequest(message, requestId, controller.signal, null, targetSessionId, actionKey, replyTo, candidateRef);
             if (!isCurrentActiveRequest(active)) return;
             const terminalEvent = await readEventStream(response, (event) => {
                 if (!isCurrentActiveRequest(active)) return;
@@ -3557,6 +3579,7 @@
                 const content = folded ? String(message.candidate_followup || '') : String(message.content || '');
                 if (folded && !content) continue;
                 const turn = createAssistantTurn(placement);
+                if (message.candidate_ref) turn.item.dataset.replyCandidateRef = message.candidate_ref;
                 if (Array.isArray(message.activities)) message.activities.slice(-MAX_TURN_ACTIVITIES).forEach(activity => updateTurnActivity(turn, activity));
                 finalizeAnswer(turn, content);
                 if (message.candidate_view) {
@@ -3602,6 +3625,7 @@
                 const userMessage = [...(payload.messages || [])].reverse().find(message => message.role === 'user');
                 turn.requestMessage = userMessage?.content || '';
                 turn.requestReplyTo = userMessage?.reply_to || '';
+                turn.requestReplyCandidateRef = userMessage?.reply_candidate_ref || '';
                 active.turn = turn;
                 prepareActiveStatus(active, activeProgressText(payload.active_turn, active));
             }
@@ -3617,6 +3641,7 @@
                 turn.boundSelection = active?.kind === 'candidate_preview';
                 turn.requestMessage = active?.turn?.requestMessage || '';
                 turn.requestReplyTo = active?.turn?.requestReplyTo || '';
+                turn.requestReplyCandidateRef = active?.turn?.requestReplyCandidateRef || '';
                 turn.confirmationRequested = active?.kind === 'confirm';
                 const failureMessage = terminalTurn.status === 'failed' && message === '本轮未能完成'
                     ? '当前会话摘要未提供具体失败原因。可查看日志定位；涉及文件变更时，请先核对结果。'
@@ -3998,12 +4023,13 @@
     }
 
     function removeCandidateView(turn) {
+        if (turn?.item) delete turn.item.dataset.replyCandidateRef;
         const group = turn?.candidateGroup;
-        if (!group) return;
-        scheduleCandidateExpiry(null);
-        group.remove();
-        turn.candidateGroup = null;
-        syncCandidateButtons();
+        if (group) {
+            group.remove();
+            turn.candidateGroup = null;
+        }
+        expireCandidateCards();
     }
 
     function candidateStorageKey(ref) {
@@ -4071,6 +4097,7 @@
         if (turn.candidateGroup?.dataset.candidateView === view.ref) return turn.candidateGroup;
         const items = view.items.filter(item => typeof item?.title === 'string' && Number.isInteger(item.position) && item.position > 0);
         if (!items.length) return;
+        if (turn.item) turn.item.dataset.replyCandidateRef = view.ref;
         const previousGroup = turn.candidateGroup;
         const group = element('section', 'agent-candidates');
         group.dataset.candidateView = view.ref;
@@ -4084,10 +4111,11 @@
         let stored = null;
         try { stored = JSON.parse(sessionStorage.getItem(candidateStorageKey(view.ref)) || 'null'); } catch (_) { /* Optional draft. */ }
         const positions = Array.isArray(stored?.positions) ? stored.positions : recommended;
-        const handled = Array.isArray(view.last_result?.handled_positions) ? view.last_result.handled_positions : [];
-        const selected = new Set(positions.filter(pos => items.some(item => item.position === pos) && !handled.includes(pos)));
+        const receipt = view.last_result;
         const targets = Array.isArray(view.targets) ? view.targets : [];
-        const target = targets.some(item => item.value === stored?.target) ? stored.target : view.target || 'guangya';
+        const target = [stored?.target, receipt?.target, view.target].find(value => targets.some(item => item.value === value)) || view.target || 'guangya';
+        const handled = handledCandidatePositions(receipt, target);
+        const selected = new Set(positions.filter(pos => items.some(item => item.position === pos) && !handled.includes(pos)));
         const toolbar = element('div', 'agent-candidate-toolbar');
         const targetLabel = element('label', 'agent-candidate-target');
         targetLabel.append(element('span', '', view.target_source === 'saved_preference' ? '下载目标 · 已保存偏好' : '下载目标 · 可切换'));
@@ -4141,7 +4169,11 @@
         note.setAttribute('aria-live', 'polite');
         const output = element('div', 'agent-candidate-output');
         group._candidateState = {view: {...view, items}, selected, target, details, preview, count, note, output, storageKey: candidateStorageKey(view.ref)};
-        select.addEventListener('change', () => { group._candidateState.target = select.value; syncCandidateButtons(); saveCandidateDraft(group); });
+        select.addEventListener('change', () => {
+            group._candidateState.target = select.value;
+            for (const pos of handledCandidatePositions(group._candidateState.view.last_result, select.value)) selected.delete(pos);
+            syncCandidateButtons(); saveCandidateDraft(group);
+        });
         details.addEventListener('toggle', () => saveCandidateDraft(group));
         group.append(heading, summary);
         const coverageNotice = typeof view.coverage_notice === 'string' ? view.coverage_notice.trim() : '';
@@ -4159,8 +4191,7 @@
             output.append(restored);
             replaceApprovalWithResult(restored, view.last_result.text);
         }
-        syncCandidateButtons();
-        scheduleCandidateExpiry(group);
+        expireCandidateCards(group);
         scrollToBottom();
         return group;
     }
@@ -4479,7 +4510,8 @@
             const article = reply.closest('.agent-message');
             // 与回答正文共用可撤销的引用栏，直接下载仅引用实际提交回执。
             const narrative = [...(article?.querySelectorAll('.agent-narrative') || [])].map(node => node.innerText).join('\n').trim();
-            setReply(article?.dataset.downloadReceipt || narrative || article?.querySelector('.agent-message-body')?.innerText || '');
+            setReply(article?.dataset.downloadReceipt || narrative || article?.querySelector('.agent-message-body')?.innerText || '',
+                article?.dataset.replyCandidateRef || '');
         }
         const quote = event.target.closest('[data-quote-jump]');
         if (quote) jumpToQuoted(quote.dataset.quoteJump || '');
@@ -4496,7 +4528,7 @@
         const action = event.target.closest('[data-agent-action-key]');
         if (action && !action.disabled) sendQuery(action.dataset.agentActionTitle, action.dataset.agentActionKey);
         const draft = event.target.closest('[data-agent-draft]');
-        if (draft) fillDraft(draft.dataset.agentDraft, draft.dataset.agentReplyTo);
+        if (draft) fillDraft(draft.dataset.agentDraft, draft.dataset.agentReplyTo, draft.dataset.agentReplyCandidateRef);
     });
     window.visualViewport?.addEventListener('resize', syncViewportHeight, {passive: true});
     window.addEventListener('resize', syncViewportHeight, {passive: true});

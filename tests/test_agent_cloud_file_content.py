@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
@@ -83,7 +84,7 @@ def test_logout_during_read_does_not_return_previous_account_text(cloud_file, mo
         sdk.cloud.read_text("item")
 
 
-def test_read_text_via_real_workspace(cloud_file, tmp_path):
+def test_read_text_via_real_workspace(cloud_file, tmp_path, monkeypatch):
     if unavailable := sandbox.workspace_unavailable_reason():
         pytest.skip(unavailable)
     content = "<title>Episode</title>"
@@ -92,10 +93,14 @@ def test_read_text_via_real_workspace(cloud_file, tmp_path):
     async def run():
         state = InMemorySessionStateStore()
         context = await make_context(state, owner="browser", session="first")
-        terminal, _ = await sandbox._execute(tmp_path / "workspace", {"code":
-            "import json, mf\n"
-            "print(json.dumps(mf.cloud.read_text('item')))"
-        }, context, ToolPipeline(catalog=ToolCatalog(), state_store=state))
+        monkeypatch.setattr(sandbox, "get_runtime_paths", lambda: SimpleNamespace(runtime_dir=tmp_path, data_dir=tmp_path))
+        catalog = ToolCatalog()
+        pipeline = ToolPipeline(catalog=catalog, state_store=state)
+        catalog.register(sandbox.run_code_tool(pipeline))
+        outcome = await pipeline.execute("agent.run_code", {"code":
+            "import json, mf\nprint(json.dumps(mf.cloud.read_text('item')))"
+        }, context=context)
+        terminal = outcome.outcome.public_content["data"]
         assert terminal["exit_code"] == 0, terminal
         result = json.loads(terminal["stdout"])
         assert result["content"] == content

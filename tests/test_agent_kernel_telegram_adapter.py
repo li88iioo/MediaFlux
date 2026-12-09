@@ -14,6 +14,7 @@ from app.agent.kernel.events import AgentEventType, EventFactory
 from app.agent.kernel.state_types import SessionBusyError
 from app.bot import agent_adapter as adapter
 from app.bot import agent_candidates
+from app.bot.agent_delivery import publish_foreground_turn
 from app.bot.telegram_markdown import telegram_html_text_length
 from tests.support import FakeTelegramBot, fake_telebot_types, isolated_test_database
 
@@ -199,21 +200,11 @@ class FakeLifecycle:
             raise self.error
 
 
-def terminal(_runtime, view, *, owner, session_id, delivery_route, progress,
-             candidate=None, extra_text=""):
+def terminal(_runtime, view, *, owner, session_id, delivery_route, progress, reuse_registered=False):
     body = adapter._render_approval_turn(view) if view.approval else adapter._render_turn(view)
     chunks = list(filter(None, adapter.split_telegram_html(body, limit=adapter._MAX_MESSAGE))) or ["Agent 未返回可显示的回答，请重试。"]
     markup = adapter._approval_markup(TELEBOT, view.approval, owner=owner, session_id=session_id,
                                      message_thread_id=delivery_route.get("message_thread_id")) if view.approval else None
-    if candidate:
-        source = dict(view.candidate_view or {})
-        draft = {"handle": candidate["handle"], "positions": source.get("recommended_positions", []),
-                 "target": source.get("target", "guangya"), "expanded": False, "phase": "select"}
-        _body, markup = agent_candidates.render(TELEBOT, source, draft, owner=owner,
-                                               session_id=session_id, message_thread_id=delivery_route.get("message_thread_id"))
-        chunks.append(candidate["html"])
-    elif extra_text:
-        chunks.append(extra_text)
     delivered = progress.finish_many(chunks, reply_markup=markup, clear_reply_markup=True)
     return types.SimpleNamespace(accepted=True, delivered=delivered, status="sent" if delivered else "retry_wait")
 
@@ -350,24 +341,40 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
                 self.assertEqual(text, baseline)
 
     def _query_candidate_response(self, answer, candidates, *, status="success", draft_error=None, approval=None):
-        transport = FakeTelegramTransport(TurnView(
-            session_id="tg_session", turn_id="turn-candidate-answer", request_id="candidate-answer",
-            status=status, answer=answer, error_message="索引站查询失败", candidate_view=candidates, approval=approval,
-        ))
-        runtime = types.SimpleNamespace(telegram=transport, store=FakeStore())
+        from app import database as db
+        from app.agent.kernel.persistence import SQLiteKernelStore
+        from tests.telegram_delivery_test_harness import offline_telegram_delivery
+
         bot = FakeBot()
         access = self._patch_access()
         draft = {"handle": "ref_" + "x" * 24, "positions": candidates.get("recommended_positions", []),
                  "target": "guangya", "expanded": False, "phase": "select"}
+        publish = publish_foreground_turn if candidates else terminal
         with (isolated_test_database(), access[0], access[1], access[2],
-              patch.object(adapter, "get_agent_kernel_runtime", return_value=runtime),
+              offline_telegram_delivery(bot, chat_id=-100, user_id=7, secret="offline-telegram-candidate-adapter"),
+              patch("app.bot.agent_delivery.publish_foreground_turn", new=publish),
               patch("app.bot.agent_candidates.start_draft", new=AsyncMock(return_value=draft, side_effect=draft_error)) as start):
-            self.assertTrue(adapter.handle_agent_message(
-                bot, TELEBOT, Message("仙逆完美世界有更新吗？4k的排除1080")))
+            source = Message("仙逆完美世界有更新吗？4k的排除1080")
+            owner, session_id, _ = adapter._session_for_source(-100, 7, source)
+            store = SQLiteKernelStore()
+            _, state = asyncio.run(store.begin_turn(owner=owner, session_id=session_id, request_id="candidate-answer"))
+            candidate_view = {**candidates, "ref": "ref_" + "a" * 24}
+            transport = FakeTelegramTransport(TurnView(
+                session_id=session_id, turn_id="turn-candidate-answer", request_id="candidate-answer",
+                status=status, answer=answer, error_message="索引站查询失败", candidate_view=candidate_view,
+                approval=approval, lifecycle_id=state.lifecycle_id,
+            ))
+            pipeline = types.SimpleNamespace(get_pending_plan=AsyncMock(return_value=approval))
+            runtime = types.SimpleNamespace(telegram=transport, store=store, session=types.SimpleNamespace(pipeline=pipeline))
+            with (patch.object(adapter, "get_agent_kernel_runtime", return_value=runtime),
+                  patch("app.bot.agent_candidates.current_candidate_view", new=AsyncMock(return_value=candidate_view))):
+                self.assertTrue(adapter.handle_agent_message(bot, TELEBOT, source))
+            with db.get_conn() as conn:
+                delivery_states = [row["status"] for row in conn.execute("SELECT status FROM telegram_notification_outbox ORDER BY id")]
         messages = [(text, kwargs) for text, _, _, kwargs in bot.edits]
         messages += [(text, kwargs) for _, text, kwargs in bot.sent]
         messages += bot.replies
-        return messages, start
+        return messages, start, delivery_states
 
     def test_no_recommendation_keeps_query_answer_without_download_keyboard(self):
         candidates = {"items": [{"position": 1, "title": "完美世界.S01E01.1080p"}],
@@ -379,7 +386,7 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
             "找到两项可查看的2160p资源，可按序号指定预检。",
         ):
             with self.subTest(answer=answer):
-                messages, start = self._query_candidate_response(answer, candidates)
+                messages, start, _ = self._query_candidate_response(answer, candidates)
                 self.assertTrue(any(answer in text for text, _ in messages))
                 self.assertFalse(any(kwargs.get("reply_markup") for _, kwargs in messages))
                 self.assertFalse(any("资源搜索与批选" in text for text, _ in messages))
@@ -388,13 +395,14 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
     def test_explicitly_selected_general_resources_keep_the_manual_picker(self):
         candidates = {"items": [{"position": 2, "title": "示例资源.2160p"}],
                       "recommended_positions": [], "explicit_selection": True}
-        messages, start = self._query_candidate_response("找到一个符合要求的版本。", candidates)
+        messages, start, states = self._query_candidate_response("找到一个符合要求的版本。", candidates)
         self.assertTrue(any("找到一个符合要求的版本" in text for text, _ in messages))
         self.assertEqual(sum(bool(kwargs.get("reply_markup")) for _, kwargs in messages), 1)
         start.assert_awaited_once()
+        self.assertEqual(states, ["sent", "sent"])
 
     def test_empty_candidate_items_never_generate_preview_controls(self):
-        messages, start = self._query_candidate_response(
+        messages, start, _ = self._query_candidate_response(
             "未找到匹配资源。", {"items": [], "recommended_positions": [1]})
         self.assertTrue(any("未找到匹配资源" in text for text, _ in messages))
         self.assertFalse(any(kwargs.get("reply_markup") for _, kwargs in messages))
@@ -405,11 +413,15 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
         candidates = {"items": [{"position": 1}], "recommended_positions": [1]}
         for error in (adapter.SelectionInvalidError(), OSError("private storage detail")):
             with self.subTest(error=type(error).__name__):
-                messages, start = self._query_candidate_response(answer, candidates, draft_error=error)
+                messages, start, states = self._query_candidate_response(answer, candidates, draft_error=error)
                 start.assert_awaited_once()
                 output = "\n".join(text for text, _ in messages)
                 self.assertEqual(output.count(answer), 1)
-                self.assertEqual(output.count("重新搜索"), 1)
+                if isinstance(error, OSError):
+                    self.assertEqual(states, ["sent", "retry_wait"])
+                else:
+                    self.assertEqual(states, ["sent", "sent"])
+                    self.assertEqual(output.count("重新搜索"), 1)
                 self.assertNotIn("Agent 暂时无法完成", output)
                 self.assertNotIn("private storage detail", output)
                 self.assertFalse(any(kwargs.get("reply_markup") for _, kwargs in messages))
@@ -417,10 +429,10 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
     def test_empty_rendered_answer_or_no_chunks_gets_readable_receipt(self):
         fallback = "Agent 未返回可显示的回答，请重试。"
         for answer in ("", " \x00 "):
-            messages, _ = self._query_candidate_response(answer, {})
+            messages, _, _ = self._query_candidate_response(answer, {})
             self.assertEqual([text for text, _ in messages].count(fallback), 1)
         with patch.object(adapter, "split_telegram_html", return_value=()):
-            messages, _ = self._query_candidate_response("正文", {})
+            messages, _, _ = self._query_candidate_response("正文", {})
         self.assertEqual([text for text, _ in messages].count(fallback), 1)
 
     def test_multipart_approval_only_last_message_has_plan_buttons(self):
@@ -430,7 +442,7 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
                              "resources": [{"title": "🎞" * 180}] * 5, "effects": ["📦" * 180] * 4}},
             result={}, expires_at="", confirmation={"action": "预览资源"},
         )
-        messages, _ = self._query_candidate_response("", {}, status="approval_required", approval=approval)
+        messages, _, _ = self._query_candidate_response("", {}, status="approval_required", approval=approval)
         parts = [(text, kwargs.get("reply_markup")) for text, kwargs in messages if text != "思考中…"]
         self.assertGreater(len(parts), 1)
         self.assertIn("等待确认", parts[0][0])
@@ -440,7 +452,7 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
 
     def test_recommendation_is_appended_after_the_complete_answer(self):
         answer = "结论：完美世界有4K资源。\n" + "查询依据与版本说明。" * 700 + "\n完整回答结束。"
-        messages, start = self._query_candidate_response(answer, {
+        messages, start, states = self._query_candidate_response(answer, {
             "items": [{"position": 1, "title": "完美世界.S01E01.2160p"}],
             "recommended_positions": [1],
         })
@@ -452,13 +464,15 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
         self.assertIn("资源推荐与批选", controls[0][0])
         self.assertNotIn("结论：", controls[0][0])
         self.assertTrue(any("预览下载 1 项" == button.text
-                            for button in controls[0][1]["reply_markup"].buttons))
+                            for row in controls[0][1]["reply_markup"].inline_keyboard for button in row))
         start.assert_awaited_once()
+        self.assertGreater(len(states), 2)
+        self.assertTrue(all(state == "sent" for state in states))
 
     def test_failed_or_cancelled_turn_cannot_be_replaced_by_a_candidate_card(self):
         for status, expected in (("failed", "索引站查询失败"), ("cancelled", "已停止")):
             with self.subTest(status=status):
-                messages, start = self._query_candidate_response("", {
+                messages, start, _ = self._query_candidate_response("", {
                     "items": [{"position": 1, "title": "仙逆.2160p"}], "recommended_positions": [1],
                 }, status=status)
                 self.assertTrue(any(expected in text for text, _ in messages))

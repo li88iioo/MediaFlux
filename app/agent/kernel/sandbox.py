@@ -55,6 +55,9 @@ _CLIENT = Path(__file__).with_name("workspace_client.py")
 _SKILLS = Path(__file__).parent.parent / "skills"
 _OUTPUT_CHARS = 16_000
 _REQUEST_BYTES = 4 * 1024 * 1024
+_WORKSPACE_BYTES = 256 << 20
+_WORKSPACE_ENTRIES = 4096
+_STORAGE_CHECK_SECONDS = 0.5
 _SCOPED_READS = {"library.episodes", "library.audit", "library.updates", "resources.search", "cloud.search_files", "playback.failures", "strm.failures", "strm.status"}
 _SCOPE_UNKNOWN = "查询范围未确认"
 _SITE_ID = re.compile(r"[a-z0-9_-]{1,32}")
@@ -269,7 +272,7 @@ def _workspace_probe() -> str:
     """固定无业务命令验证实际系统权限，不把已安装依赖误当可执行；进程内只探测一次。"""
     try:
         result = subprocess.run([sys.executable, "-I", "-S", "-B", str(_CHILD), "--check"],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=10)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"无法启动代码工作区隔离：{exc}"
     if result.returncode:
@@ -314,6 +317,34 @@ def _adopt_legacy_work(directory: int) -> None:
     os.fchown(directory, os.geteuid(), os.getegid())
 
 
+def _workspace_storage_issue(root: Path) -> str | None:
+    """累计会话文件和在途 SDK 文件。目录遍历锚定文件描述符，不跟随软链接。"""
+    total = entries = 0
+
+    def scan_error(exc: OSError) -> None:
+        if not isinstance(exc, FileNotFoundError):
+            raise exc
+
+    for name in ("work", "output", "run"):
+        directory = root / name
+        if not directory.exists():
+            continue
+        for _, dirs, files, fd in os.fwalk(directory, onerror=scan_error):
+            entries += len(dirs) + len(files)
+            if entries > _WORKSPACE_ENTRIES:
+                return f"本会话工作文件及输出超过 {_WORKSPACE_ENTRIES} 项；请新建会话，原文件仍保留。"
+            for filename in files:
+                try:
+                    info = os.stat(filename, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue  # 客户端已读走响应，或文件在扫描期间改名。
+                if stat.S_ISREG(info.st_mode):
+                    total += max(info.st_size, info.st_blocks * 512)
+                    if total > _WORKSPACE_BYTES:
+                        return f"本会话工作文件及输出超过 {_WORKSPACE_BYTES >> 20} MiB；请新建会话，原文件仍保留。"
+    return None
+
+
 def _prepare_workspace(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
     root.chmod(0o700)
@@ -339,13 +370,15 @@ def _prepare_workspace(root: Path) -> None:
             shutil.rmtree(entry)
         else:
             entry.unlink()
-    content = {"mf.py": _CLIENT.read_text(),
+    if issue := _workspace_storage_issue(root):
+        raise ToolPipelineError(issue, code="workspace_storage_limit")
+    content = {"mf.py": _CLIENT.read_text(encoding="utf-8"),
                "mf-methods.json": json.dumps(describe_methods(), ensure_ascii=False),
                "cli": '#!/bin/sh\nexec /usr/local/bin/python -m mf "$@"\n'}
     for name, value in content.items():
         path = root / "opt/mf" / name
         path.unlink(missing_ok=True)
-        path.write_text(value)
+        path.write_text(value, encoding="utf-8")
         path.chmod(0o555 if name == "cli" else 0o444)
 
 
@@ -365,6 +398,7 @@ class _SDKRequests:
         self.session_service = SessionService(effects, context)
         self.presentation = ResourcePresentation(context, effects, self.session_service.snapshots)
         self.proposal: PipelineResult | None = None
+        self.proposal_request = ""
         self.stop_ready = asyncio.Event()
         self.quota_stop_request: str | None = None
         self.read_retry: SDKReadRetry | None = None
@@ -596,6 +630,7 @@ class _SDKRequests:
                         prepared = replace(prepared, effect_plan=None)
                     if prepared.effect_plan is not None:
                         self.proposal = prepared
+                        self.proposal_request = name
                         self.calls.append({"method": method, "ok": True, "status": "approval_required"})
                         await self.context.report_progress({"activity": _sdk_activity(
                             name, method, arguments, status="approval_required")})
@@ -721,7 +756,12 @@ class _SDKRequests:
             self.completed_responses.append((name, call))
 
     async def poll(self):
+        next_check = time.monotonic() + _STORAGE_CHECK_SECONDS
         while True:
+            if time.monotonic() >= next_check:
+                if issue := await asyncio.to_thread(_workspace_storage_issue, self.root):
+                    return issue
+                next_check = time.monotonic() + _STORAGE_CHECK_SECONDS
             for name, task in tuple(self.pending.items()):
                 if task.done():
                     del self.pending[name]
@@ -741,14 +781,14 @@ class _SDKRequests:
                         self.pending[name] = asyncio.create_task(self.dispatch(name))
             await asyncio.sleep(0.020)
 
-    async def close(self):
+    async def close(self, *, archive: bool = True):
         pending = tuple(self.pending.values())
         for task in pending:
             task.cancel()
         results = await asyncio.gather(*pending, return_exceptions=True)
         error = next((result for result in results if isinstance(result, OSError)), None)
         try:
-            for name, call in self.completed_responses:
+            for name, call in self.completed_responses if archive else ():
                 target = self.root / "output" / (uuid.uuid4().hex + ".sdk.json")
                 try:
                     # worker 已退出；搬移同一普通文件，客户端的单链接校验保持不变。
@@ -777,12 +817,55 @@ def _output_preview(path: Path) -> tuple[str, bool]:
         return head[:_OUTPUT_CHARS - len(gap) - len(tail)] + gap + tail, True
 
 
-async def _execute(root: Path, arguments: dict, context: ToolCallContext, effects: EffectExecutor) -> tuple[dict, _SDKRequests]:
-    await asyncio.to_thread(_prepare_workspace, root)
+# 正常等待给监督进程启动和回收子孙留出时间，收尾再单独限时。
+_SUPERVISOR_WALL_GRACE_SECONDS = 10
+_SUPERVISOR_TERM_GRACE_SECONDS = 5
+_SUPERVISOR_KILL_GRACE_SECONDS = 2
+
+
+async def _finish_before_cancel[T](operation: asyncio.Future[T]) -> T:
+    cancellation = None
+    try:
+        while True:
+            try:
+                return await asyncio.shield(operation)
+            except asyncio.CancelledError as exc:
+                if operation.cancelled():
+                    raise
+                cancellation = cancellation or exc
+    finally:
+        if cancellation is not None:
+            raise cancellation
+
+
+async def _reap_supervisor(process: asyncio.subprocess.Process, finished: asyncio.Task[int]) -> OSError | None:
+    if process.returncode is not None:
+        return None
+
+    signal_error = None
+    for stop, grace in ((process.terminate, _SUPERVISOR_TERM_GRACE_SECONDS),
+                        (process.kill, _SUPERVISOR_KILL_GRACE_SECONDS)):
+        try:
+            stop()
+        except ProcessLookupError:
+            pass  # 进程先于信号退出，仍等候同一个回收任务确认状态。
+        except OSError as exc:
+            signal_error = signal_error or exc
+        await asyncio.wait((finished,), timeout=grace)
+        if process.returncode is not None:
+            return signal_error
+    return TimeoutError("尝试强制停止后仍未确认工作区监督进程退出")
+
+
+async def _execute(root: Path, arguments: dict, context: ToolCallContext, effects: EffectExecutor,
+                   *, lock_fd: int) -> tuple[dict, _SDKRequests]:
+    # 线程还在改写工作区时，调用方不能释放工作区锁。
+    prepare = asyncio.get_running_loop().run_in_executor(None, _prepare_workspace, root)
+    await _finish_before_cancel(prepare)
     context.cancellation.raise_if_cancelled()
     language = arguments.get("language", "python")
     script = root / "run" / ("code.py" if language == "python" else "code.sh")
-    script.write_text(arguments["code"])
+    script.write_text(arguments["code"], encoding="utf-8")
     script.chmod(0o444)
     command = (["/usr/local/bin/python", "-P", "-B", "-u", "-c",
                 "import mf, runpy; runpy.run_path('/run/code.py', init_globals={'mf': mf}, run_name='__main__')"]
@@ -793,58 +876,92 @@ async def _execute(root: Path, arguments: dict, context: ToolCallContext, effect
     timeout = arguments.get("timeout_seconds", 120)
     process = None
     io_error = None
+    storage_issue = None
     finished = stopped = poller = stop_ready = None
+    supervisor_exited = watchdog_expired = False
+
+    async def start_supervisor(stdout, stderr) -> None:
+        nonlocal process, finished
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-S", "-B", str(_CHILD),
+            "--root", str(root), "--timeout", str(timeout), "--", *command,
+            stdin=asyncio.subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+            env={"MF_WORKSPACE_PARENT_PID": str(os.getpid())}, start_new_session=True, pass_fds=(lock_fd,),
+        )
+        finished = asyncio.create_task(process.wait())
+
+    async def finish_execution() -> OSError | None:
+        nonlocal supervisor_exited
+        supervisor_exited = process is None
+        try:
+            if poller is not None:
+                poller.cancel()
+                await asyncio.gather(poller, return_exceptions=True)
+            shutdown_error = await _reap_supervisor(process, finished) if process is not None and finished is not None else None
+            supervisor_exited = process is None or process.returncode is not None
+            # 未确认退出时只关宿主 IPC，监督进程仍持有同一把工作区锁。
+            archive_error = await rpc.close() if supervisor_exited else await rpc.close(archive=False)
+            return shutdown_error or archive_error
+        finally:
+            waiters = [task for task in (finished, stopped, stop_ready) if task is not None]
+            for task in waiters:
+                task.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+            if supervisor_exited:
+                for name in ("mf-requests", "mf-responses"):
+                    shutil.rmtree(root / "run" / name)
+
     try:
         try:
             with paths["stdout"].open("wb") as stdout, paths["stderr"].open("wb") as stderr:
                 paths["stdout"].chmod(0o644)
                 paths["stderr"].chmod(0o644)
-                process = await asyncio.create_subprocess_exec(
-                    sys.executable, "-I", "-S", "-B", str(_CHILD),
-                    "--root", str(root), "--timeout", str(timeout), "--", *command,
-                    stdin=asyncio.subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                    env={"MF_WORKSPACE_PARENT_PID": str(os.getpid())}, start_new_session=True,
-                )
+                # 取消与启动交错时，先接收监督进程句柄，再走同一条收尾路径。
+                await _finish_before_cancel(asyncio.create_task(start_supervisor(stdout, stderr)))
+                assert finished is not None and process is not None
                 rpc.uid = os.geteuid()
                 poller = asyncio.create_task(rpc.poll())
-                finished = asyncio.create_task(process.wait())
                 stopped = asyncio.create_task(context.cancellation.wait())
                 stop_ready = asyncio.create_task(rpc.stop_ready.wait())
-                await asyncio.wait((finished, stopped, poller, stop_ready), return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait((finished, stopped, poller, stop_ready),
+                                             return_when=asyncio.FIRST_COMPLETED,
+                                             timeout=timeout + _SUPERVISOR_WALL_GRACE_SECONDS)
                 context.cancellation.raise_if_cancelled()
+                watchdog_expired = not done and process.returncode is None
                 if poller.done():
-                    poller.result()
+                    storage_issue = poller.result()
         except OSError as exc:
             io_error = exc
         finally:
-            if poller is not None:
-                poller.cancel()
-                await asyncio.gather(poller, return_exceptions=True)
-            if process is not None and process.returncode is None:
-                process.terminate()
-                await process.wait()
-            archive_error = await rpc.close()
-            io_error = io_error or archive_error
-            for task in (finished, stopped, stop_ready):
-                if task is not None and not task.done():
-                    task.cancel()
-            await asyncio.gather(*(t for t in (finished, stopped, stop_ready) if t is not None), return_exceptions=True)
-            for name in ("mf-requests", "mf-responses"):
-                shutil.rmtree(root / "run" / name)
+            cleanup_error = await _finish_before_cancel(asyncio.create_task(finish_execution()))
+            io_error = (io_error or cleanup_error) if supervisor_exited else cleanup_error
         context.cancellation.raise_if_cancelled()
-        data: dict[str, Any] = {"exit_code": process.returncode if process else None, "timed_out": bool(process and process.returncode == 124),
+        exit_code = process.returncode if process is not None and supervisor_exited else None
+        data: dict[str, Any] = {"exit_code": exit_code, "timed_out": not watchdog_expired and exit_code == 124,
                 "working_directory": "/work", "sdk_calls": rpc.calls}
         for stream, path in paths.items():
             preview, truncated, output_path = "", False, None
-            try:
-                preview, truncated = _output_preview(path)
-                output_path = "/output/" + path.name
-            except OSError as exc:
-                io_error = io_error or exc
+            if supervisor_exited:
+                try:
+                    preview, truncated = _output_preview(path)
+                    output_path = "/output/" + path.name
+                except OSError as exc:
+                    io_error = io_error or exc
             data[stream] = preview
             data[f"{stream}_truncated"] = truncated
             data[f"{stream}_path"] = output_path
-        if io_error is not None:
+        # 短命令可能在首次巡检前退出；已归档的 SDK 响应也计入同一会话。
+        if supervisor_exited:
+            try:
+                storage_issue = storage_issue or await asyncio.to_thread(_workspace_storage_issue, root)
+            except OSError as exc:
+                io_error = io_error or exc
+        context.cancellation.raise_if_cancelled()
+        if watchdog_expired:
+            data["error"] = {"code": "workspace_supervisor_timeout", "message": "工作区监督进程超过宿主等待期限"}
+        elif storage_issue and supervisor_exited:
+            data["error"] = {"code": "workspace_storage_limit", "message": storage_issue}
+        elif io_error is not None:
             data["error"] = {"code": "workspace_io_error", "message": redact_sensitive_text(str(io_error))}
         return data, rpc
     except BaseException as exc:
@@ -895,7 +1012,7 @@ async def run_code(pipeline: ToolPipeline, arguments: dict[str, Any], context: T
     if not lock.acquire(blocking=False):
         raise ToolPipelineError("同一会话的工作区仍有命令执行中", code="workspace_busy")
     try:
-        data, rpc = await _execute(root, arguments, context, pipeline)
+        data, rpc = await _execute(root, arguments, context, pipeline, lock_fd=lock.fileno_for_child())
     finally:
         lock.release()
     # 与终端相同，exit_code/stderr 是下一步观察；捕获过的错误不变成永久任务失败。
@@ -903,6 +1020,14 @@ async def run_code(pipeline: ToolPipeline, arguments: dict[str, Any], context: T
     if data.get("error") and proposal is not None:
         assert proposal.effect_plan is not None
         await pipeline.discard_unpublished_effect(plan=proposal.effect_plan, context=context)
+        error = data["error"]
+        for call in rpc.calls:
+            if call.get("status") == "approval_required":
+                call.update(ok=False, status=error["code"])
+        activity = _sdk_activity(rpc.proposal_request, proposal.tool.name, proposal.arguments,
+                                 status="failed", error=error["message"])
+        if activity:
+            await context.report_progress({"activity": activity})
         proposal = None
     retry = rpc.read_retry if not data.get("error") else None
     resumed_failure = (next((call for call in rpc.calls if call.get("ok") is False), None)
@@ -927,20 +1052,23 @@ async def run_code(pipeline: ToolPipeline, arguments: dict[str, Any], context: T
     if proposal is not None:
         assert proposal.effect_plan is not None
         content["approval"] = proposal.effect_plan.public_dict()
+    resource_call = any(call["method"] in rpc.presentation.methods for call in rpc.calls)
+    candidate_view = await rpc.presentation.turn_view() if resource_call else None
     if rpc.presentation.changed:
-        content["candidate_view"] = {key: value for key, value in rpc.presentation.view.items() if key != "generation"} if rpc.presentation.view else None
+        content["candidate_view"] = {key: value for key, value in candidate_view.items() if key != "generation"} if candidate_view else None
     patch = rpc.task_observations()
     # 路径属于隔离工作区，是后续命令的真实输入；不能套用云盘 DTO 的 opaque-ref 隐藏规则。
     safe = _json_safe(content)
-    # 卡片经公开事件交付；模型已有SDK展示回执，不重复读取UI列表/按钮/选择凭证。
+    # 公开事件携带实际卡片，模型只读本轮登记事实。Telegram 是否送达由通道确认。
     model = {key: value for key, value in safe.items() if key != "candidate_view"}
-    if "candidate_view" in safe:
-        model["candidate_view"] = {"ref": safe["candidate_view"]["ref"]} if safe["candidate_view"] else None
-        if status == "success":
-            card_status = ("已展示可点选的资源候选卡，点选后可预览下载。"
-                           if safe["candidate_view"] else
-                           "当前未展示资源候选卡。若用户要点选且有匹配项，用 mf.resources.present 展示后再答复。")
-            model["summary"] = f"{summary} {card_status}"
+    if resource_call:
+        model["candidate_view"] = {"ref": candidate_view["ref"], "count": len(candidate_view["items"])} if candidate_view else None
+        card_status = (
+            f"本轮已登记 {len(candidate_view['items'])} 项可点选候选。正文只说明检索事实，卡片由通道交付。"
+            if candidate_view else
+            "本轮未登记资源候选卡。若用户要点选且有匹配项，汇总有效 ID 后调用 mf.resources.present。正文只说明检索事实。"
+        )
+        model["summary"] = f"{summary} {card_status}"
     outcome = ToolOutcome(model_content=json.dumps(model, ensure_ascii=False), public_content=safe)
     return PipelineResult(tool=pipeline.catalog.get(tool_calls.RUN_CODE_TOOL), arguments=arguments,
                           outcome=outcome, task_patch=patch,
@@ -957,7 +1085,7 @@ def run_code_tool(pipeline: ToolPipeline) -> KernelToolSpec:
         for name, description in describe_namespaces().items()
     )
     skills = "\n".join(
-        f"/skills/{path.parent.name}/SKILL.md：{next(line for line in path.read_text().splitlines() if line.strip()).lstrip('# ')}"
+        f"/skills/{path.parent.name}/SKILL.md：{next(line for line in path.read_text(encoding='utf-8').splitlines() if line.strip()).lstrip('# ')}"
         for path in sorted(_SKILLS.glob("*/SKILL.md"))
     )
     return KernelToolSpec(

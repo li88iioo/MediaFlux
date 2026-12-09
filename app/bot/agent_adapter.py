@@ -415,7 +415,7 @@ def _task_summary(task: Any) -> str:
     labels = {
         "complete": (
             "已核验约定结果"
-            if isinstance(task, Mapping) and task.get("goal_verified") is True
+            if isinstance(task, Mapping) and task.get("declared_checks_verified", task.get("goal_verified")) is True
             and task.get("verification_scope") == "scoped_contracts"
             else "检查记录已齐备，完整业务目标仍需核验"
         ),
@@ -737,6 +737,12 @@ def prepare_agent_continuation_delivery(
     elif task_controls:
         parts[-1]["task_controls"] = True
         parts[-1]["task_identity"] = {key: turn.task.get(key) for key in ("task_id", "epoch", "revision")} if turn.task else {}
+    candidate = view.get("candidate_view")
+    if (not turn.approval and turn.status in {"success", "partial"}
+            and isinstance(candidate, Mapping) and candidate.get("items")
+            and (candidate.get("recommended_positions") or candidate.get("explicit_selection") is True)
+            and isinstance(ref := candidate.get("ref"), str) and ref):
+        parts.append({"html": "资源候选", "candidate_ref": ref})
     return json.loads(json.dumps({
         "version": 1, "owner": owner, "session_id": session_id,
         "delivery_id": delivery_id, "lifecycle_id": lifecycle_id, "delivery_route": route, "parts": parts,
@@ -826,19 +832,19 @@ def _send_agent_continuation_part(
                 body += "\n\n<i>原计划已过期、被替代或已处理；以上仅为事实记录，不代表执行结果。没有执行新操作，请用 /agent_plan 查看当前计划。</i>"
         except Exception as exc:  # 计划读取与按钮路由写入都在请求 Telegram 之前。
             return TelegramSendResult(False, error=f"AgentPlanUnavailable:{type(exc).__name__}", status_code=503)
-    elif payload.get("candidate_handle"):
+    elif payload.get("candidate_ref") or payload.get("candidate_handle"):
         try:
             import telebot
-            from app.bot.agent_candidates import load_draft, render
+            from app.bot.agent_candidates import delivery_draft, render
+
             runtime = get_agent_kernel_runtime()
-            candidate_view, draft = asyncio.run(load_draft(
-                runtime, owner=owner, session_id=session_id,
-                handle=str(payload["candidate_handle"]), message_id=message_id,
-            ))
+            candidate_view, draft = asyncio.run(delivery_draft(runtime, payload, message_id=message_id))
             body, markup = render(telebot, candidate_view, draft, owner=owner, session_id=session_id,
                                   message_thread_id=route.get("message_thread_id"))
         except (SelectionInvalidError, ReferenceError):
-            body += "\n\n候选已过期或已更新，请重新搜索后选择。"
+            if payload.get("candidate_recovery_from"):
+                return TelegramSendResult(False, error="AgentCandidateRecoveryObsolete", status_code=410)
+            body = "候选已过期或已更新，请重新搜索后选择。"
         except Exception as exc:
             return TelegramSendResult(False, error=f"AgentCandidateUnavailable:{type(exc).__name__}", status_code=503)
     elif payload.get("task_controls"):
@@ -936,7 +942,7 @@ def _execute_query(
     torrent: tuple[str, dict[str, Any]] | None = None,
 ) -> TurnView:
     try:
-        owner, session_id, thread_id = _session_for_source(chat_id, user_id, source)
+        owner, session_id, _ = _session_for_source(chat_id, user_id, source)
         if torrent is not None:
             stored_session, file = torrent
             if stored_session != session_id:
@@ -962,11 +968,13 @@ def _execute_query(
         ):
             raise _QueryAdmissionError("该消息已经处理，请勿重复发送。")
 
-        from app.bot.agent_candidates import reply_selection_ref
+        from app.bot.agent_candidates import reply_candidate_ref
 
         runtime = get_agent_kernel_runtime()
-        candidate_context = asyncio.run(reply_selection_ref(runtime, owner=owner, session_id=session_id, message=source))
         delivery_route = _delivery_route(source, owner=owner)
+        candidate_context = asyncio.run(reply_candidate_ref(
+            runtime, owner=owner, session_id=session_id, message=source, delivery_route=delivery_route,
+        ))
         reply_context = _reply_context(source, delivery_route=delivery_route)
     except (_QueryAdmissionError, SelectionInvalidError):
         raise
@@ -1003,30 +1011,25 @@ def _execute_query(
         ))
         from app.bot.agent_delivery import publish_foreground_turn
 
-        candidate = None
-        extra_text = ""
-        candidates = dict(view.candidate_view or {})
-        if not view.approval and view.status in {"success", "partial"} and candidates.get("items") and (
-            candidates.get("recommended_positions") or candidates.get("explicit_selection") is True
-        ):
-            from app.bot.agent_candidates import render, start_draft
-
-            try:
-                draft = asyncio.run(start_draft(runtime, owner=owner, session_id=session_id, view=candidates))
-                card, _markup = render(
-                    telebot_module, candidates, draft, owner=owner, session_id=session_id, message_thread_id=thread_id,
-                )
-                candidate = {"html": card, "handle": draft["handle"]}
-            except Exception as exc:  # 候选卡独立于已完成的查询，正文仍须送达。
-                logger.warning("Telegram Agent 候选卡不可用 type=%s", type(exc).__name__)
-                extra_text = "候选按钮暂不可用，请重新搜索后选择。"
         published = publish_foreground_turn(
             runtime, view, owner=owner, session_id=session_id,
             delivery_route=delivery_route, progress=progress,
-            candidate=candidate, extra_text=extra_text,
         )
         if not published.accepted:
             progress.finish("本轮结果已形成，但 Telegram 交付登记失败。请用 /agent_plan 查看现有计划，或 /agent_task 查看任务；没有因此重新执行操作。")
+        elif view.candidate_view and published.status in {"outcome_unknown", "failed", "suppressed"}:
+            from app.repositories.telegram_notifications import AGENT_DELIVERY_PREFIX_TERMINATED, get_notification
+
+            with suppress(Exception):  # 恢复提示失败不改变已经持久化的候选与送达状态。
+                row = get_notification(published.event_key)
+                statuses = {"failed": "发送失败", "outcome_unknown": "送达结果未知"}
+                if row and row["last_error"] == AGENT_DELIVERY_PREFIX_TERMINATED:
+                    statuses["suppressed"] = "未发送"
+                if row and (status := statuses.get(row["status"])):
+                    part = json.loads(row["event_json"]).get("_agent_continuation_delivery") or {}
+                    if part.get("candidate_ref") == view.candidate_view["ref"]:
+                        bot.reply_to(source, f"资源候选卡{status}。若未看到卡片，请发送 /agent_plan candidates 重显当前有效候选。",
+                                     **_thread_kwargs(source))
         return view
     except Exception:
         with suppress(Exception):
@@ -1171,7 +1174,25 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
         bot.answer_callback_query(call.id, "当前计划暂时无法核对，请稍后重试。", show_alert=True)
         return
     if not plan_matches:
-        bot.answer_callback_query(call.id, "该计划已处理或被替代，请用 /agent_plan 查看当前计划。", show_alert=True)
+        notice = "该计划已处理或被替代，请用 /agent_plan 查看当前计划。"
+        if state is not None and match.group("action") in {"c", "r"}:
+            from app.bot.agent_delivery import recover_confirmation_delivery
+
+            try:
+                recovery = recover_confirmation_delivery(
+                    runtime, envelope, state, progress=_ExistingMessageProgress(bot, call.message),
+                )
+            except Exception as exc:  # 已消费的计划只允许读回执，读失败保持未知。
+                logger.warning("Telegram Agent 原确认回执读取失败 type=%s", type(exc).__name__)
+                recovery = None
+            if recovery and recovery.delivered:
+                bot.answer_callback_query(call.id, "已取回原确认回执。")
+                return
+            if recovery and recovery.queued:
+                bot.answer_callback_query(call.id, "原确认回执已登记，等待投递。")
+                return
+            notice = "该计划已处理或被替代，原回执暂无法核实。请用 /agent_plan 查看当前计划。"
+        bot.answer_callback_query(call.id, notice, show_alert=True)
         return
     if match.group("action") in {"d", "r"}:
         from app.bot.agent_delivery import publish_current_plan
@@ -1274,10 +1295,10 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
             next_plan_id=view.approval.plan_id if view.approval else "")
         published = publish_foreground_turn(
             runtime, view, owner=owner, session_id=session_id,
-            delivery_route=envelope.delivery_route, progress=_ExistingMessageProgress(bot, call.message),
+            delivery_route=envelope.delivery_route, progress=_ExistingMessageProgress(bot, call.message), reuse_registered=True,
         )
         if not published.accepted:
-            bot.reply_to(call.message, "确认回执已形成，但 Telegram 交付登记失败。请用 /agent_task 核对结果，勿重复提交。",
+            bot.reply_to(call.message, "确认回执已形成，但 Telegram 交付登记失败。请在原卡点「重发确认卡」取回原回执。",
                          **_thread_kwargs(call.message))
     except Exception as exc:  # noqa: BLE001 - Telegram transport boundary
         logger.warning("Telegram Agent 确认执行失败 type=%s", type(exc).__name__)
@@ -1379,6 +1400,7 @@ def handle_agent_guide(
     if enabled and telegram_enabled:
         text += (
             "\n\n/agent_plan — 查看或重发原冻结计划，查看完整分页详情"
+            "\n/agent_plan candidates — 重显当前有效的资源候选卡"
             "\n/agent_task — 查看已保存进度和预算，明确选择继续"
             "\n\n要让 Agent 选集，请在 .torrent 文件的附言中写 /agent 加处理说明。"
         )

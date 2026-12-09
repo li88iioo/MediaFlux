@@ -20,6 +20,8 @@ Media Agent 是现有媒体业务的自然语言入口，不是第二套下载�
 
 模型可以在会话工作区运行普通 Python 或 Shell（`agent.run_code`），使用标准库、子进程和文件完成分页、筛选、统计。`/work` 的资料跨调用保留；超出展示长度的 stdout/stderr 保存为文件，可以继续读取。脚本失败会返回实际退出码和错误，模型可直接修正重试。
 
+每次命令的临时目录 `/tmp` 最多使用 64 MiB。每个会话的工作文件、命令输出和 SDK 请求响应合计限 256 MiB、4096 个条目。宿主在启动前、运行中和结束时检查用量，发现超限会停止命令并保留已有文件。可新建会话继续工作，或在确认不再需要旧文件后重置原会话。运行中两次检查之间，用量可能短暂超过阈值；部署需要严格磁盘上限时，可为工作区所在卷设置文件系统配额。
+
 业务调用使用 `from mf import watchlist, library, media, resources` 或 `mf --help`，直接复用 MediaFlux 服务。脚本可查询媒体、完整排期、资源、云盘和运行活动，也可调用收藏修改、批量下载与云盘文件变更；业务写入经过同一套预检、冻结与回执链路，按方法声明决定是否交互确认。脚本遇到确认卡时结束，确认后只执行卡中的操作，不重放脚本。
 
 `/skills` 提供内置流程文档。当前任务资料保存到 `/work`；已验证、可复用的方法使用 `mf.skills.save` 保存，下一会话可通过 `list/get` 查阅，`restore` 可恢复历史版本。更新时传入读取的 `revision`，避免覆盖并发修改。普通会话重置会清理工作文件但保留长期技能；技能按身份隔离，正文按需读取。主机凭据和正式媒体目录不会挂进工作区，工作区也没有任意网络访问权。
@@ -194,7 +196,7 @@ MODEL → TOOL → MODEL → TOOL → … → FINAL
 
 Telegram 的前台最终回复与后台续行共用持久投递队列。完整分段和确认身份一次入库，每次发送前复核原计划；429 等明确可重试故障可恢复，发送结果未知时保留该状态，不自动重发可能已送达的消息。计划存在与 Telegram 已收到消息是两个独立事实。
 
-在原 Telegram 会话或话题发送 `/agent_plan`，可查看、重发当前冻结卡并翻页查看全部操作及有效期。这不会调用模型重新规划，不改变参数，也不延长有效期；过期、撤销或被替代的卡不会恢复执行按钮。Web 中的 Telegram 历史镜像保持只读，不能用它确认 Telegram 的计划。
+收到搜索结果正文却没看到可点选的版本时，在原 Telegram 会话或话题发送 `/agent_plan candidates`，找回当前仍有效的候选卡。已经点过「预览下载」、要找回待确认的下载计划时，使用 `/agent_plan`，可以翻页核对全部操作及有效期。这不会调用模型重新规划，不改变参数，也不延长有效期；过期、撤销或被替代的卡不会恢复执行按钮。Web 中的 Telegram 历史镜像保持只读，不能用它确认 Telegram 的计划。
 
 任务恢复用 Telegram 的 `/agent_task` 或 Web 的任务恢复控件。额度尚足时，从已保存进度继续；确已耗尽时，可明确点击“追加一轮预算并继续”。每个任务最多追加两次，每次至多增加一份原始额度，仍受当前更严格的配置限制。已花费额度、证据和执行回执均保留，重复请求不会重复追加；模型 SDK 没有追加权限。已有确认卡时先处理原卡，任务恢复按钮不代替写入确认。
 
@@ -255,7 +257,7 @@ Web 与 Telegram 分别管理自己的会话历史与确认计划。TG 私聊话
 | “我订阅了哪些 RSS？哪些剧集在追更？” | 分别查询 `rss.subscriptions` 和 `subscriptions.list` |
 | “只列出光鸭 /电视剧 下的子目录，不要整理。” | SDK `cloud.list(parent_id="真实目录ID", kinds=["directory"])` 的浏览能力；不应以刮削或垃圾清理预览代替列目录 |
 | “把这几集建一个目录，按核对后的季集号改名。” | 目录观察 → 元数据/季集核对 → 文件变更冻结预览；用户确认后执行，不等于直接启动刮削入库 |
-| “NFO 同步已经关闭，把等待中的伴随元数据任务取消。” | 先查 `strm.metadata_status`，再预检取消等待队列；不能把 `queued` 数量误读成正在运行 |
+| “NFO 同步已经关闭，把等待中的伴随元数据任务取消。” | 先查 `strm.metadata_status`，再预检可取消的下载待办。已经落盘并等待通知媒体库刷新的项目会继续交接 |
 
 媒体库返回的 `open_url` 是详情/打开链接，不保证唤起第三方 App，也不是带凭据的永久播放直链。优先使用与该服务器匹配且运行中的反代地址，否则回退到合法的原媒体服务器页面地址；不能确认 URL 安全可用时省略，不编造链接。
 
@@ -348,7 +350,7 @@ python tools/agent_doctor.py --json
 
 | 方法与路径 | 用途 |
 |---|---|
-| `GET /api/agent/capabilities` | 当前能力概况 |
+| `GET /api/agent/capabilities` | 宿主执行目录、Web 模型入口与 SDK 方法 |
 | `POST /api/agent/query` | 请求会话；默认 NDJSON，`stream: false` 返回聚合视图 |
 | `POST /api/agent/query/cancel` | 停止指定会话的当前回合 |
 | `POST /api/agent/actions/confirm` | 按 `plan_id` 确认；`stream: true` 时返回事件流 |
@@ -358,6 +360,12 @@ python tools/agent_doctor.py --json
 | `POST /api/agent/tasks/resume` | 用户明确请求继续原任务，携带任务版本和幂等请求编号；`grant` 显式控制是否追加有界额度 |
 | `POST /api/agent/session/reset` | 重置会话；正在执行的已确认写入可能阻止重置 |
 | `GET /api/agent/metrics` | 运行指标，不是任务执行接口 |
+
+`GET /api/agent/capabilities` 保留 `tools` 和 `count`，两者对应宿主目录在空上下文下的可用条目。`host_catalog.registered_count` 包含条件尚未满足的内部条目，`host_catalog.visible_count` 与原 `count` 一致。宿主条目的 `effect` 为 `read`、`write` 或 `danger`。
+
+`model_tools` 和 `model_tool_count` 对应当前登录身份在 Web 起始回合可见的入口，`model_name` 是发送给模型的工具名。生产环境中的 `agent.run_code` 需要隔离工作区可用；工作区不可用时该列表为空。具体回合还受会话上下文和执行模式限制。
+
+`sdk_methods` 和 `sdk_method_count` 对应公开的 Python/Shell SDK，每个条目带 `name`、`signature` 和 `effect`。SDK 分类为 `read`、`write`、`control` 和 `local_write`。方法调用仍按业务配置、会话与确认规则判定。
 
 业务请求身份来自服务端登录/授权，不由请求正文随意指定 owner。指标另有独立抓取密钥机制，不能用指标密钥授权写操作。
 

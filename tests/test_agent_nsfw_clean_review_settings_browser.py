@@ -231,7 +231,10 @@ class NsfwCleanReviewSettingsBrowserTests(unittest.TestCase):
         child = page.locator(f'[data-key="{KEY}"]')
         self.assertTrue(child.is_checked())
         self.assertFalse(child.is_disabled())
-        child.focus()
+        # 从相邻说明按钮按 Tab，确认 Space 送到真实键盘焦点。
+        page.locator(".metadata-nsfw-clean-review .metadata-help-trigger").click()
+        page.keyboard.press("Tab")
+        self.assertTrue(child.evaluate("input => input === document.activeElement"))
         page.keyboard.press("Space")
         self.assertFalse(child.is_checked())
         self.assertEqual(child.locator("..").locator(".toggle-slider").evaluate(

@@ -312,6 +312,18 @@ class RecentDownloadStatusProjectionTests(IsolatedDatabaseTestCase):
         self.assertEqual(missing.status, "unavailable")
         self.assertFalse(_contains_key(missing.data, "request_id"))
 
+    def test_cancelled_local_import_keeps_completed_download_out_of_attention(self):
+        request_id = self._request("stopped-local-import")
+        download_requests_repo.update_download_request(
+            request_id, status="completed", qb_status="completed", local_import_status="cancelled",
+        )
+        result = build_recent_download_status(self._record(request_id), position=1)
+        self.assertEqual(result.status, "completed")
+        self.assertTrue(result.data["terminal"])
+        self.assertFalse(result.data["needs_attention"])
+        self.assertEqual(result.data["local_processing"]["local_import"], "cancelled")
+        self.assertIn("本地自动入库已停止", result.summary)
+
     def test_guangya_completed_waiting_for_organize_is_not_terminal(self):
         request_id = self._request("gy-organize", target="guangya")
         download_requests_repo.update_download_request(

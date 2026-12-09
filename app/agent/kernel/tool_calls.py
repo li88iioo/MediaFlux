@@ -161,6 +161,12 @@ class ToolCallContext:
     call_id: str = ""
     reobservation_source: Mapping[str, Any] | None = field(default=None, repr=False)
     scoped_trust: bool = False
+    unbound_candidate_ref: str = ""
+
+    @property
+    def unbound_candidate_reply(self) -> bool:
+        return (bool(self.user_reply_context or self.unbound_candidate_ref)
+                and not self.resource_candidate_ref and self.selection_arguments is None)
 
     def policy_context(self) -> dict[str, Any]:
         return {

@@ -10,7 +10,8 @@
 | --- | --- |
 | 库内检索/计数 | `library.search` 查标题/演员/媒体类型，年份核元数据；count_only 取多源记录数（非去重作品），按每源 next_offset 续页，未知计数保留。 |
 | 移除收藏 | `watchlist.list` 按标题、年份和类型锁定收藏记录，再用 `watchlist.remove(watchlist_id=...)` 出确认卡。 |
-| 收藏更新 | `watchlist.list` 按 next 读全、筛 tv，逐部 `library.audit`。 |
+| 收藏播出更新 | `watchlist.updates()` 一批读取 TMDB 最近已播和下一集。问最近播了什么时直接用，有无媒体库均可查。 |
+| 收藏在库与缺集 | 明确问是否在库用 `watchlist.updates(mode="inventory")`；问已播但缺哪集用 `mode="missing"`，指定库时传 `library_name`。 |
 | 查缺集并找资源 | 确认作品身份后一次调用 `resources.search_missing`。每个目标传 query、tmdb_id、season 和用户指定的 library_name；as_of、sites、resolution、dynamic_range 传给本次调用。其 audit 已核对库存与播出日期。 |
 | 指定资源 | `resources.search`；用户点名站点时传 `sites`（如蜜柑为 `["mikan"]`），省略会访问默认站点。身份歧义用 `media.search/detail`，本地库存用 `library.episodes`，已播对照用 `library.audit`。 |
 | TMDB 季集与特别篇 | 身份已核实后用 `media.episodes(tmdb_id, season)` 读该季完整逐集表，`season=0` 查特别篇；`media.detail` 只有季概览，`library.episodes` 查本地已入库库存。保留实际集号、未播和未知日期，`source_complete` 仅描述本次来源列表。 |
@@ -19,7 +20,11 @@
 
 ## 收藏与缺集
 
-收藏身份是 `(provider, external_id, media_type)`，id 是收藏记录编号。`watchlist.list` 按 has_more/next 读完；TMDB 剧集用 external_id，其他来源用 `media.resolve` 读取已确认映射。未确认映射保留未知，不用名称猜对应关系。
+收藏身份是 `(provider, external_id, media_type)`，id 是收藏记录编号。`watchlist.list` 用于浏览原清单；`watchlist.updates` 直接读所选或全部收藏剧集，沿已确认 TMDB 身份批量核对。未确认映射保留未知，不用名称猜对应关系。单问播出不调用媒体库，不为已有标记的作品重复查详情或逐季扫全剧；确需核实某个未知季集时才定点读取 `media.episodes`。
+
+播出答复标明 `data.window` 的北京时间起止日，逐项列最近已播、下一集及未核实原因。`recent_update=True` 才计入窗口内更新，`False` 表示已有最近一集日期但早于窗口，`None` 表示未知。用 `data.counts` 和 `data.complete` 核对覆盖，不能把查到了详情当作都最近更新；没有下一集排期不能推出停播、完结或已入库。
+
+保存每批结果及 `data.retry`、`data.next`。遇到 `data.pause`，按当次等待时间恢复，仅用 `watchlist.updates(**data["retry"])` 补这些编号，按收藏 id 合并已核实结果。完成待补项后用原 `data.next` 翻页；补查结果的 `complete` 只覆盖该次请求。保留同一截止日和库范围。由本地额度停止脚本时先复用已归档回执；尚未开始的调用按原参数重试。结果只覆盖部分时直接报告已核实和待核实项。
 
 用户明确要移除或先给确认，且收藏目标唯一时，直接用原收藏 id 调 `watchlist.remove`。工作区调用会生成可点击的确认卡，用户点击后才移除该条收藏。只有仍无法区分同名收藏时才询问。继续追更是保留订阅，更新范围只包括选中的收藏记录。
 
@@ -41,9 +46,9 @@
 
 仅本次放宽最低画质或解除屏蔽词时，`resources.search(preference_overrides=...)` 用 `minimum_resolution="any"` 允许低于原门槛，解除指定词时用 `preferences.get` 取得当前 `excluded_keywords` 并仅移除该词。需要重排已有结果可把同样的字段传给 `resources.rank_episode(..., preferences=...)`。这些字段只影响当次结果与候选卡。
 
-搜索结果可作为查询证据。可点选清单只用 `resources.present` 回执中实际展示的 `result_ids`，遵守本次硬规格和生效的最低画质、屏蔽词。需要说明排除情况时，可在正文概括原因或数量，可选编号只对应实际卡片。只有 `presented=true` 才说明已展示。
+搜索结果可作为查询证据。先完成 `search_missing`、补充的 `search` 和续页，再按要求合并、去重真实 `result_id`，用一次 `resources.present` 登记完整候选。已有卡会保留，补搜新增选项只有在下一次 `present` 传入全部所选 ID 后才加入同一张卡。可点选范围以本轮最终宿主回执的 `candidate_view.count` 为准；为空时不引导用户点击或选序号。正文列实际找到的片名、季集和站点，交付由 Web/TG 完成。
 
-向用户推荐可选资源时，用 `resources.present` 把筛好的 result_id 发成候选卡，跨查询和分页合并时按 ID 去重。用户未限定站点或画质时，从符合要求且可下载的候选中兼顾已查到的多个来源和版本；只有一个来源有合格项时，按实际覆盖说明。用户说“只查”时可以展示卡片；明确只要文字或数量时直接回答。正文用片名、季集和站点，让用户按卡片序号选择。result_id 和工作区文件路径供会话内部复用。
+向用户推荐可选资源时，遵守本次硬规格和生效的最低画质、屏蔽词。用户未限定站点或画质时，从符合要求且可下载的候选中兼顾已查到的多个来源和版本；只有一个来源有合格项时，按实际覆盖说明。用户说“只查”时可以展示卡片；明确只要文字或数量时直接回答。result_id 和工作区文件路径供会话内部复用。
 
 `resources.download` 生成整批下载预览，显式传用户目标，省略沿偏好。`search_missing` 的 result_ids/verification_targets 整体保留并传下载，覆盖资源包全部集。出确认卡即结束脚本，确认只执行冻结操作，后续核验用新命令。取消待确认用 `session.pending_plan("cancel")`；`resources.present([])` 仅撤候选卡。
 
@@ -62,6 +67,8 @@
 收藏用 watchlist；作品追更用 `subscriptions`：`list` 按 next 读全，`get` 查策略/工作流，`check_updates` 实时续页，每项最多搜首个缺集；暂停/partial/unknown 不算无更新。
 
 用户要处理订阅通知里的候选时，查 `subscriptions.candidates(subscription_id)`，用返回的候选编号预览 `subscriptions.download_candidate(subscription_id, candidate_id)`。用户换下载目标时传 target；已提交项用 request_id 查下载时间线。调整以后搜索的站点用 `subscriptions.update(subscription_id, sites=[...])`。
+
+刚问过要不要提交这几集下载，用户答“推送”就承接这次下载，未指定目标沿用下载偏好。明确说“下载推送到云盘”时，沿用这些候选的 result_id，一次调用 `resources.download(ids, target="guangya")`。回复数字选择“订阅通知”只授权 `action="notify"`；只有明确要求今后自动下载才用 `auto`。用户撤卡后改要这几集的下载，重新预览一次性下载。
 
 排查每日摘要时用 `automation.digests()`。把 next_run_at 和服务器当前时间对照，报告下次调度；delivery_ready 和 delivery_blocked_reason 只说明此刻能否投递。未给漏收日期时保留未知，历史送达需要当次投递记录。
 

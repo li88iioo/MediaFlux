@@ -16,7 +16,7 @@ from app.agent.feature_gate import RuntimeFence, require_runtime_fence
 
 from .batch_progress import observe_batch, restored_effect_tool
 from .completion_receipts import EFFECT_PENDING, _completion_cipher, _late_receipt
-from .continuation_budget import BUDGET_COUNTERS, exhausted, reserve_budget_values
+from .continuation_budget import BUDGET_COUNTERS, exhausted, reserve_budget_values, settle_token_reservation
 from .conversation_codec import conversation_payload, json_text
 from .conversation_state import commit_conversation
 from .session_guard import publication_execution_active
@@ -277,13 +277,16 @@ def apply_actions(state, lease, updates, now, conn=None):
         if not record or not task or record["task_id"] != task["task_id"]:
             raise ValueError("trusted task budget unavailable")
         budget = record["budget"]
-        if operation == "reserve":
+        if operation in {"reserve", "settle_tokens"}:
             if value.get("task_id") and value["task_id"] != task["task_id"]:
                 raise ValueError("selected task budget changed")
-            reserve_budget_values(budget, value, now)
-            if lease.continuation_id:
-                record["state"] = "running"
-                record["last_checked_at"] = now
+            if operation == "settle_tokens":
+                settle_token_reservation(budget, value["reservation_id"], value["actual_tokens"])
+            else:
+                reserve_budget_values(budget, value, now)
+                if lease.continuation_id:
+                    record["state"] = "running"
+                    record["last_checked_at"] = now
             continue
         if operation == "park":
             permit = value["permit"]
@@ -309,6 +312,7 @@ def apply_actions(state, lease, updates, now, conn=None):
                           anchor=anchor, admission_fence=asdict(update.binding.fence),
                           effective_digest=update.binding.effective_digest,
                           model_policy=value["model_policy"],
+                          candidate_ref=value.get("candidate_ref", ""),
                           channel=value["channel"], delivery_route=route, source_request_id=lease.request_id,
                           source_turn_id=record.get("source_turn_id", lease.turn_id), publication_generation=lease.generation,
                           first_park_at=first, parked_at=now, due_at=due, expires_at=expires,
@@ -559,6 +563,8 @@ def apply_effect_action(state, lease, update, now):
     if value["operation"] == "reserve":
         reserve_budget_values(budget, value, now)
         record.update(state="running", last_checked_at=now, claim_until=now + EFFECT_ACTIVE_SECONDS + CLAIM_SECONDS)
+    elif value["operation"] == "settle_tokens":
+        settle_token_reservation(budget, value["reservation_id"], value["actual_tokens"])
     elif value["operation"] == "park":
         permit = value["permit"]
         if not isinstance(permit, _ReadPermitRejected) or permit.rate_limit["reason"] != "quota":

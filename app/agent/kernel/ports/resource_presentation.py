@@ -3,19 +3,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from copy import deepcopy
 
 from app.agent.domains.resources.selection import (
     CANDIDATE_VIEW_KEY, RESOURCE_KIND, issue_candidate_view, resource_download_arguments,
 )
-from app.agent.kernel.state_types import StateUpdate
+from app.agent.kernel.state_types import StalePublicationError, StateUpdate
 from app.agent.kernel.references import ReferenceError, ResultSnapshotReader
 from app.modules.resource_candidates import capture_candidates, merge_candidates, presentation_snapshot, reranked_candidates
 
 
+def _active_view(view, *, bound_ref=""):
+    """只读已签发会话视图；预览、发送和按钮仍核验真实引用。"""
+    if (not isinstance(view, dict) or not view.get("items") or not view.get("ref")
+            or view.get("expires_at", 0) <= time.time()
+            or (bound_ref and bound_ref != view["ref"])):
+        return None
+    return view
+
+
 class ResourcePresentation:
     """宿主绑定实际SDK搜索观察；模型只提交真实result_ids。"""
+
+    search_methods = {"resources.search", "resources.search_missing", "resources.rank_episode"}
+    methods = search_methods | {"resources.present"}
 
     def __init__(self, context, effects, snapshots: ResultSnapshotReader):
         self.context = context
@@ -25,29 +38,39 @@ class ResourcePresentation:
         self.operation_id: str | None = None
         self.changed = False
         self.view = None
+        self.view_loaded = False
 
     async def _state(self):
         self.context.cancellation.raise_if_cancelled()
-        return await self.effects.state_store.load(owner=self.context.owner, session_id=self.context.session_id)
+        state = await self.effects.state_store.load(owner=self.context.owner, session_id=self.context.session_id)
+        if state.generation != self.context.lease.generation:
+            raise StalePublicationError("候选回合已被替代")
+        return state
 
     async def _commit(self, *updates):
         self.context.cancellation.raise_if_cancelled()
         await self.effects.state_store.commit(self.context.lease, updates=updates)
 
     async def begin(self, method):
-        if method not in {"resources.search", "resources.search_missing", "resources.present"}:
-            return None
-        async with self.lock:
-            self.operation_id = uuid.uuid4().hex
-            if method != "resources.present":
-                await self._commit(StateUpdate(f"metadata.{CANDIDATE_VIEW_KEY}", None))
-                self.view, self.changed = None, True
-                await self.context.report_progress({"tool": method, "candidate_view": None})
-            return self.operation_id
+        if method == "resources.present":
+            async with self.lock:
+                self.operation_id = uuid.uuid4().hex
+                return self.operation_id
+        return None
 
-    async def snapshot(self):
-        state = await self._state()
+    async def turn_view(self):
+        if not self.view_loaded:
+            self.view = (await self._state()).metadata.get(CANDIDATE_VIEW_KEY)
+            self.view_loaded = True
+        view = _active_view(self.view)
+        return view if view and view.get("turn_id") == self.context.turn_id else None
+
+    async def snapshot(self, *, state=None):
+        if state is None:
+            state = await self._state()
         scope = state.metadata.get("resource_candidate_scope") or {}
+        if self.context.unbound_candidate_reply and scope.get("generation") != self.context.lease.generation:
+            return None
         handle = scope.get("result_handle")
         if not handle:
             return None
@@ -59,35 +82,38 @@ class ResourcePresentation:
         return deepcopy(snapshot) if cached else snapshot
 
     async def observed(self, method, arguments, result, *, operation_id: str | None = None, snapshot=None):
-        if method in {"resources.search", "resources.search_missing", "resources.rank_episode"}:
+        if method in self.search_methods:
             from app.indexers.runtime import get_indexer_service
             async with self.lock:
+                state = await self._state()
                 try:
-                    previous = await self.snapshot()
+                    previous = await self.snapshot(state=state)
                 except ReferenceError:
                     previous = None
                 if method == "resources.rank_episode":
                     captured = reranked_candidates(previous, result, arguments.get("preferences"))
-                    if captured is None:
-                        return
                 else:
-                    assert operation_id is not None
-                    captured = await asyncio.to_thread(capture_candidates, result, arguments, get_indexer_service(), "rs_" + operation_id)
-                captured = merge_candidates(previous, captured)
-                handle = await self.effects.save_result(json.dumps(captured, ensure_ascii=False), self.context)
-                await self._commit(StateUpdate("metadata.resource_candidate_scope", {"result_handle": handle}))
-                # 搜索开始时已经撤下旧卡；把实际展示状态一并返回，避免调用方
-                # 将仍可复用的候选快照误认为仍在页面展示的候选。
-                state = await self._state()
-                view = state.metadata.get(CANDIDATE_VIEW_KEY) or {}
+                    captured = await asyncio.to_thread(capture_candidates, result, arguments, get_indexer_service(), "rs_" + uuid.uuid4().hex)
+                if captured is not None:
+                    captured = merge_candidates(previous, captured)
+                    handle = await self.effects.save_result(json.dumps(captured, ensure_ascii=False), self.context)
+                    await self._commit(StateUpdate("metadata.resource_candidate_scope", {
+                        "result_handle": handle, "generation": self.context.lease.generation,
+                    }))
+                self.view = state.metadata.get(CANDIDATE_VIEW_KEY)
+                self.view_loaded = True
+                view = _active_view(self.view)
+                if self.context.unbound_candidate_reply and view and view["generation"] != self.context.lease.generation:
+                    view = None
                 result["presentation"] = {
-                    "result_ids": [item["result_id"] for item in view.get("items", [])],
+                    "result_ids": [item["result_id"] for item in view["items"]] if view else [],
                 }
         elif method == "resources.present":
             async with self.lock:
-                # 同一工作区允许并发 SDK 调用，展示顺序取请求顺序而非完成顺序。
+                # 并发展示按请求顺序；只读搜索完成时不取得换卡权限。
                 if operation_id != self.operation_id:
-                    result.update(presented=False, status="superseded", summary="已有后续查询或展示，本次候选未发布。")
+                    result.update(presented=False, status="superseded", result_ids=[], verification_targets=[],
+                                  summary="已有后续展示请求，本次候选未登记。")
                     return
                 if result["result_ids"]:
                     assert snapshot is not None
@@ -102,14 +128,39 @@ class ResourcePresentation:
                 else:
                     view = None
                 await self._commit(StateUpdate(f"metadata.{CANDIDATE_VIEW_KEY}", view))
-                self.view, self.changed = view, True
-                result["presented"] = view is not None
+                self.view, self.view_loaded, self.changed = view, True, True
+                displayed_ids = [item["result_id"] for item in view["items"]] if view else []
+                result.update(presented=bool(view), result_ids=displayed_ids)
+                if view:
+                    result["summary"] = f"已登记 {len(displayed_ids)} 项可点选候选，等待当前通道交付。"
+                elif arguments["result_ids"]:
+                    result.update(status="empty", verification_targets=[], excluded_count=len(arguments["result_ids"]),
+                                  summary="本轮未登记可点选的资源候选。")
+                else:
+                    result["summary"] = "已撤下资源候选卡。"
                 await self.context.report_progress({"tool": method, "candidate_view":
                     {key: value for key, value in view.items() if key != "generation"} if view else None})
 
 
 class ResourceSelection:
     """资源候选选择、冻结计划和执行回执的领域绑定。"""
+
+    @staticmethod
+    def model_context(state, *, bound_ref: str, unbound_reply: bool = False):
+        """让普通聊天追问也能引用当前卡中的位置，保留已处理项的区别。"""
+        view = _active_view(state.metadata.get(CANDIDATE_VIEW_KEY), bound_ref=bound_ref)
+        if not view or (unbound_reply and view["generation"] != state.generation):
+            return None
+        receipt = state.metadata.get("ux_candidate_result") or {}
+        if receipt.get("ref") != view["ref"]:
+            receipt = {}
+        return {
+            "items": [{"position": item["position"], "result_id": item["result_id"]} for item in view["items"]],
+            "handled_positions": receipt.get("handled_positions", []),
+            "handled_by_target": receipt.get("handled_by_target", {}),
+            "download_preview": "mf.resources.download(result_ids, target=...)",
+            "usage": "用户要下载当前候选时，把所选集的真实 result_id 合成一次下载预览。光鸭云盘用 guangya。只说推送且对象不清时，围绕当前候选问清目标；持续追更需另有明确要求。",
+        }
 
     async def admit(self, agent_input, *, state_store, reference_store, catalog):
         from app.agent.domains.resources.selection import validate_selection
@@ -127,13 +178,13 @@ class ResourceSelection:
                     raise KeyError("selection must require confirmation")
             except KeyError as exc:
                 raise ToolPipelineError("候选预览能力暂不可用", code="selection_unavailable") from exc
-        if agent_input.metadata.get("candidate_context") and selection is None:
+        if (reply_ref := agent_input.metadata.get("candidate_context")) and selection is None:
             state = await state_store.load(owner=agent_input.owner, session_id=agent_input.session_id)
-            items = (state.metadata.get(CANDIDATE_VIEW_KEY) or {}).get("items") or []
-            if not items:
-                raise SelectionInvalidError()
-            candidate = await validate_selection({"ref": agent_input.metadata["candidate_context"],
-                "positions": [items[0]["position"]], "target": "guangya"},
+            view = _active_view(state.metadata.get(CANDIDATE_VIEW_KEY), bound_ref=reply_ref)
+            if not view:
+                raise SelectionInvalidError("回复的搜索批次已过期或被新搜索替代，请基于当前候选选择。")
+            candidate = await validate_selection({"ref": view["selection_ref"],
+                "positions": [view["items"][0]["position"]], "target": "guangya"},
                 state=state, store=reference_store, for_preview=False)
         return selection, candidate, tool
 
@@ -156,8 +207,15 @@ class ResourceSelection:
             return
         state = await state_store.load(owner=context.owner, session_id=context.session_id)
         view = state.metadata.get(CANDIDATE_VIEW_KEY) or {}
-        required = bool(context.resource_candidate_ref or context.selection_arguments is not None)
-        reference = context.resource_candidate_ref or view.get("ref")
+        bound_ref = context.resource_candidate_ref
+        # 同回合细化仍按原引用的结果 ID 授权。候选撤下后停止预检。
+        active = _active_view(view)
+        unbound_reply = context.unbound_candidate_reply
+        if ((bound_ref and not active)
+                or (unbound_reply and (not active or active["generation"] != context.lease.generation))):
+            raise ToolPipelineError("无法核对引用中的候选批次，请在候选卡里点选或重新搜索后预览。", code="candidate_scope_mismatch")
+        required = bool(bound_ref or context.selection_arguments is not None or unbound_reply)
+        reference = bound_ref or view.get("ref")
         if not reference:
             return
         from app.agent.kernel.references import ReferenceError
@@ -194,7 +252,7 @@ class ResourceSelection:
             }),)
         return ()
 
-    def confirmed_result(self, result, public_result):
+    def confirmed_result(self, result, public_result, state):
         from app.agent.public_view import format_public_result
 
         if not result or result.tool.name != "resources.download" or result.effect_plan is None:
@@ -204,7 +262,28 @@ class ResourceSelection:
             return None
         data = public_result.get("data")
         items = data.get("items", []) if isinstance(data, dict) else []
-        return {"ref": binding["ref"], "text": format_public_result(public_result),
-                "target": result.arguments.get("target"),
-                "handled_positions": [binding["positions"][item["result_id"]] for item in items
-                    if item.get("result_id") in binding["positions"] and item.get("status") != "failed"]}
+        target = result.arguments.get("target")
+        previous = state.metadata.get("ux_candidate_result") or {}
+        history = previous.get("handled_by_target", {}) if previous.get("ref") == binding["ref"] else {}
+        handled = {backend: set(history.get(backend, [])) for backend in ("qb", "guangya")}
+        # 旧会话只有最后一次目标与位置，能证明的范围仍然可用。
+        if previous.get("ref") == binding["ref"] and not history:
+            for backend in handled:
+                if previous.get("target") in (backend, "both"):
+                    handled[backend].update(previous.get("handled_positions", []))
+        for item in items:
+            pos = binding["positions"].get(item.get("result_id"))
+            if pos is None:
+                continue
+            outcome = item.get("batch_result") or item
+            for backend, positions in handled.items():
+                if target not in (backend, "both"):
+                    continue
+                status = outcome.get("status")
+                if (status in {"submitted", "duplicate"} or backend in (outcome.get("succeeded") or [])
+                        or (status == "manual_review" and backend in outcome.get("unknown_targets", handled))):
+                    positions.add(pos)
+        by_target = {key: sorted(values) for key, values in handled.items()}
+        by_target["both"] = sorted(handled["qb"] & handled["guangya"])
+        return {"ref": binding["ref"], "text": format_public_result(public_result), "target": target,
+                "handled_by_target": by_target, "handled_positions": by_target.get(target, [])}

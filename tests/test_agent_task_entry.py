@@ -536,6 +536,15 @@ def test_admitted_multiline_file_goal_is_task_data_not_a_public_summary_filter()
         make_patch(args, SimpleNamespace(request_id='other-source', user_source='另外一个用户目标'))
 
 
+def test_task_declaration_identifies_missing_acceptance_kind():
+    from app.agent.kernel.task_state import validate_proposal
+
+    args = proposal()
+    del args["obligations"][0]["acceptance"]["kind"]
+    with pytest.raises(ValueError, match=r"obligations\[\]\.acceptance\.kind"):
+        validate_proposal(args)
+
+
 @pytest.mark.parametrize('unsafe', ['api_key=sk_live_ABCDEF1234567890Secret', 'token=actualPrivateCredential987654321', '目标\x00秘密', '目标\x1b[31m秘密', '目标\x7f秘密'])
 def test_task_text_still_rejects_credentials_and_terminal_controls(unsafe):
     from app.agent.kernel.task_state import validate_proposal

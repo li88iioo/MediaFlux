@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from app.agent.errors import ToolPipelineError
 
@@ -18,6 +18,7 @@ MAX_GRANTS = 2
 TASK_ID_MAX_LENGTH = 64
 REQUEST_ID_MAX_LENGTH = 128
 KINDS = ("model", "tool", "token", "active")
+TaskConfirmationStatus = Literal["none", "pending", "unavailable"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +64,8 @@ def budget_limits(record: dict, defaults: dict) -> dict:
     return result
 
 
-def recovery_view(state: Any, now: float, defaults: dict | None = None) -> dict:
+def recovery_view(state: Any, now: float, defaults: dict | None = None, *,
+                  confirmation: TaskConfirmationStatus | None = None) -> dict:
     task = state.metadata.get("task")
     record = state.metadata.get("read_wait") or {}
     active = bool(task and task["status"] in {"partial", "blocked"})
@@ -81,7 +83,9 @@ def recovery_view(state: Any, now: float, defaults: dict | None = None) -> dict:
         remaining["active"] = active_remaining(budget, now)
     used_grants = len(record.get("budget_grants", []))
     out = bound and exhausted(budget, now)
-    pending = bool(state.pending_effect_plan_id)
+    if confirmation is None:
+        # 事务内以会话指针为最后一道门槛；只有宿主可在持锁准入中撤下无效票据。
+        confirmation = "pending" if state.pending_effect_plan_id else "none"
     increment = {kind: _effective_base(record, defaults or {}).get(kind + "_limit") for kind in KINDS} if bound else {}
     remaining_grants = max(0, MAX_GRANTS - used_grants) if bound else 0
     can_advance = bound and all(limit is None or
@@ -90,14 +94,15 @@ def recovery_view(state: Any, now: float, defaults: dict | None = None) -> dict:
     return {
         **(identity(task) or {"task_id": "", "epoch": 0, "revision": 0}),
         "status": task["status"] if task else "empty", "task": public_task,
+        "declared_checks_verified": bool(public_task and public_task["declared_checks_verified"]),
         "goal_verified": bool(public_task and public_task["goal_verified"]),
         "verification_scope": public_task["verification_scope"] if public_task else "untracked",
-        "can_resume": active and bound and not out and not pending,
+        "can_resume": active and bound and not out and confirmation == "none",
         "budget_exhausted": out,
-        "reason": ("confirmation_pending" if pending else "no_active_task" if not active
+        "reason": ("confirmation_" + confirmation if confirmation != "none" else "no_active_task" if not active
                    else "budget_unavailable" if not bound else "budget_exhausted" if out else "ready"),
         "budget": {"used": spent, "limit": limits, "remaining": remaining},
-        "grant": {"available": bool(active and bound and out and not pending and remaining_grants and can_advance),
+        "grant": {"available": bool(active and bound and out and confirmation == "none" and remaining_grants and can_advance),
                   "remaining_grants": remaining_grants,
                   "blocked_reason": "configured_limit_below_spent" if out and not can_advance else "",
                   "increment": increment,
@@ -107,7 +112,8 @@ def recovery_view(state: Any, now: float, defaults: dict | None = None) -> dict:
     }
 
 
-def validate_resume(state: Any, request: TaskResumeRequest, now: float, defaults: dict) -> dict:
+def validate_resume(state: Any, request: TaskResumeRequest, now: float, defaults: dict, *,
+                    confirmation: TaskConfirmationStatus | None = None) -> dict:
     task = state.metadata.get("task")
     record = state.metadata.get("read_wait") or {}
     if any(row.get("request_id") == request.request_id for row in
@@ -115,9 +121,11 @@ def validate_resume(state: Any, request: TaskResumeRequest, now: float, defaults
         raise ToolPipelineError("该继续操作已受理，未重复追加或调用模型。", code="task_resume_already_applied")
     if identity(task) != request.expected or not task or task["status"] not in {"partial", "blocked"}:
         raise ToolPipelineError("任务或检查点已变化，请重新查看任务恢复入口。", code="task_resume_stale")
-    if state.pending_effect_plan_id:
+    view = recovery_view(state, now, defaults, confirmation=confirmation)
+    if view["reason"] == "confirmation_pending":
         raise ToolPipelineError("原任务已有待确认计划，请查看原卡；继续不代表确认执行。", code="task_confirmation_pending")
-    view = recovery_view(state, now, defaults)
+    if view["reason"] == "confirmation_unavailable":
+        raise ToolPipelineError("暂时无法核对确认计划，请稍后刷新任务状态。", code="task_confirmation_unavailable")
     if view["reason"] == "budget_unavailable":
         raise ToolPipelineError("原任务缺少可恢复的预算记录，请核对任务历史。", code="task_budget_unavailable")
     if request.grant and not view["grant"]["available"]:

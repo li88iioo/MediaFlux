@@ -600,12 +600,86 @@ def test_emitted_usage_prevents_retry(agent_llm_enabled):
     assert [str(e.type) for e in result['events']] == ['usage'] and result['error']
 
 
+@pytest.mark.parametrize("host,variant", [
+    ("api.openai.com", "duplicate"),
+    ("api.example.com", "complete"),
+    ("api.example.com", "lost-usage"),
+    ("api.example.com", "malformed-usage"),
+    ("api.example.com", "lost-done"),
+])
+def test_chat_final_usage_is_a_separate_receipt_after_finish_reason(agent_llm_enabled, host, variant):
+    usage = {"prompt_tokens": 22, "completion_tokens": 6, "total_tokens": 28,
+             "prompt_tokens_details": {"cached_tokens": 10},
+             "completion_tokens_details": {"reasoning_tokens": 3}}
+    frames: list[dict[str, Any]] = [
+        {"choices": [{"delta": {"content": "answer"}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+    if variant == "lost-usage":
+        frames.insert(0, {"choices": [], "usage": usage})  # Early snapshot cannot stand in for a final receipt.
+    else:
+        frames.append({"choices": [], "usage": usage if variant != "malformed-usage" else {"total_tokens": 28}})
+        if variant == "duplicate":
+            frames.append(frames[-1])
+    action = stream_action(*frames)
+    if variant != "lost-done":
+        action["data"] += b"data: [DONE]\n\n"
+    result = wire([action], configured="chat_completions", api_url=f"https://{host}/v1")
+    assert result["requests"][0]["body"].get("stream_options") == (
+        {"include_usage": True} if host == "api.openai.com" else None
+    )
+    finished = [event for event in result["events"] if event.type == "finish"]
+    if variant == "lost-done":
+        assert not finished and result["error"] is not None
+    else:
+        assert result["error"] is None and len(finished) == 1
+        assert finished[0].usage == ({"prompt_tokens": 22, "completion_tokens": 6, "total_tokens": 28,
+                                     "cached_tokens": 10, "reasoning_tokens": 3} if variant in {"complete", "duplicate"} else {})
+
+
+@pytest.mark.parametrize("complete_usage", [True, False])
+def test_anthropic_only_final_cumulative_output_reconciles_with_cached_input(agent_llm_enabled, complete_usage):
+    start = {"type": "message_start", "message": {"usage": {"input_tokens": 5, "output_tokens": 1,
+              "cache_read_input_tokens": 7, "cache_creation_input_tokens": 3}}}
+    partial = {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 2}}
+    terminal: dict[str, Any] = {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}
+    if complete_usage:
+        terminal["usage"] = {"output_tokens": 8}
+    result = wire([stream_action(start, partial, terminal, {"type": "message_stop"})], configured="anthropic_messages")
+    assert result["error"] is None
+    assert result["events"][-1].type == "finish"
+    assert result["events"][-1].usage == ({"prompt_tokens": 15, "completion_tokens": 8, "total_tokens": 23,
+                                          "cached_tokens": 7, "reasoning_tokens": 0} if complete_usage else {})
+
+
+def test_responses_final_usage_keeps_reasoning_and_cached_as_breakdowns(agent_llm_enabled):
+    completed = {"type": "response.completed", "response": {"status": "completed", "usage": {
+        "input_tokens": 19, "output_tokens": 5, "total_tokens": 24,
+        "input_tokens_details": {"cached_tokens": 9}, "output_tokens_details": {"reasoning_tokens": 2},
+    }}}
+    result = wire([stream_action(completed)], configured="responses")
+    assert result["error"] is None
+    assert result["events"][-1].type == "finish"
+    assert result["events"][-1].usage == {"prompt_tokens": 19, "completion_tokens": 5, "total_tokens": 24,
+                                         "cached_tokens": 9, "reasoning_tokens": 2}
+
+
 def test_json_usage_and_finish_prevent_replay_on_context_exit(agent_llm_enabled):
     payload = dict(status='completed', output=[], usage={'input_tokens': 1, 'output_tokens': 1, 'total_tokens': 2})
     result = wire([dict(status=200, data=json.dumps(payload).encode())],
                   exit_error=httpx.ReadError('offline exit'))
     assert protocols(result) == ['responses']
     assert [str(e.type) for e in result['events']] == ['usage', 'finish'] and result['error']
+
+
+def test_complete_receipt_after_an_uncertain_wire_attempt_retains_reporting(agent_llm_enabled):
+    payload = dict(status="completed", output=[], usage={"input_tokens": 5, "output_tokens": 1})
+    result = wire([httpx.ReadTimeout("offline first response"), dict(status=200, data=json.dumps(payload).encode())])
+    assert protocols(result) == ["responses", "responses"]
+    assert result["error"] is None
+    usage, finish = result["events"]
+    assert usage.type == "usage" and usage.usage["total_tokens"] == 6
+    assert finish.type == "finish" and not finish.usage
 
 
 @pytest.mark.parametrize('failure', [

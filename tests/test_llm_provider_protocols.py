@@ -65,6 +65,7 @@ class LLMProviderProtocolTests(unittest.TestCase):
                         "input_tokens": 12,
                         "output_tokens": 3,
                         "cache_read_input_tokens": 2,
+                        "cache_creation_input_tokens": 4,
                     }
                 },
             ),
@@ -73,7 +74,8 @@ class LLMProviderProtocolTests(unittest.TestCase):
             with self.subTest(protocol=protocol):
                 self.assertEqual(
                     extract_provider_usage(envelope, protocol),
-                    ProviderUsage(12, 3, 15, 2, 1 if protocol != "anthropic_messages" else 0),
+                    ProviderUsage(18, 3, 21, 2, 0) if protocol == "anthropic_messages"
+                    else ProviderUsage(12, 3, 15, 2, 1),
                 )
 
         self.assertIsNone(extract_provider_usage({}, "responses"))

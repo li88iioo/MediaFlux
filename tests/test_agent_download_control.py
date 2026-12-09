@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app import config
+from app.clients.qbittorrent import TorrentTask
 from app.repositories import download_requests as download_requests_repo
 from app.agent.confirmation import SQLiteConfirmationStore
 from app.agent.errors import ToolPipelineError
@@ -24,6 +25,7 @@ from app.agent.kernel.ports.mediaflux_policy import MediaFluxAuthorizationPolicy
 from app.agent.kernel.state_types import CancellationToken
 from app.agent.kernel.tool_calls import ToolCallContext
 from app.modules import qb_control
+from app.modules.local_media_models import qb_torrent_identity
 from tests.support import initialized_web_runtime
 
 
@@ -200,6 +202,42 @@ def test_native_qb_cancel_drift_and_unknown_never_replay(qb_backend, monkeypatch
             if change == "drift":
                 assert error.value.code == "confirmation_stale" and error.value.execution_started is False
             assert client.writes == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("same_instance", [True, False])
+def test_native_qb_remove_unknown_reports_only_committed_local_stop(qb_backend, same_instance):
+    async def run():
+        client = qb_backend.client
+        client.url = "http://qb.invalid"
+        seed = TorrentTask("a" * 40, "fixture", 1, "stalledUP", "/qb", "/qb/fixture.mkv",
+                           3, 3, 0, 0, 0, 0, "", 2)
+        original = deepcopy(seed)
+        if not same_instance:
+            original.added_on = 1
+        client.tasks = [seed]
+        client.mode = "unknown"
+        request_id, _ = download_requests_repo.create_download_request("pending-native-import", "magnet")
+        download_requests_repo.update_download_request(
+            request_id, status="completed", qb_status="completed", qb_task_id=seed.hash,
+            qb_completion_identity=qb_torrent_identity(original, client.url), local_import_status="pending",
+        )
+        store = SQLiteKernelStore()
+        context = await _context(store)
+        effects = _executor(store)
+        plan = (await effects.prepare("downloads.remove", {"hashes": [seed.hash]}, context=context)).effect_plan
+        assert plan is not None
+        public = (await effects.execute_confirmed(plan.plan_id, context=context)).outcome.public_content
+        assert public["status"] == "outcome_unknown" and public["data"]["accepted"] is None
+        assert public["data"]["tracking_stopped"] is same_instance
+        assert ("本地跟踪已停止" in json.dumps(public, ensure_ascii=False)) is same_instance
+        row = download_requests_repo.get_download_request(request_id)
+        assert row is not None and row["status"] == row["qb_status"] == "completed"
+        assert row["local_import_status"] == ("cancelled" if same_instance else "pending")
+        with pytest.raises(ToolPipelineError):
+            await effects.execute_confirmed(plan.plan_id, context=context)
+        assert client.writes == [("delete", seed.hash)]
+
     asyncio.run(run())
 
 

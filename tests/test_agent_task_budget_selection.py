@@ -172,8 +172,8 @@ print(mf.media.search('success'))'''})), final()])
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("ending", ["answer", "provider-error", "cancel"])
-def test_request_estimate_is_debited_before_stream_and_never_refunded(task_store, ending):
+@pytest.mark.parametrize("ending", ["answer", "missing-usage", "missing-finish", "provider-error", "finish-then-error", "cancel"])
+def test_model_reservation_settles_only_after_a_complete_successful_stream(task_store, ending):
     from app.agent.kernel.provider_model import ModelProviderError
     from app.agent.model_context_budget import estimated_tokens
 
@@ -181,39 +181,104 @@ def test_request_estimate_is_debited_before_stream_and_never_refunded(task_store
         initialize_runtime_fence()
         agent, model = session(task_store, [calls(task_call(declaration()))])
         first_stream, at_wire = model.stream, []
+        first_usage = {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}
+        final_usage = {"prompt_tokens": 13, "completion_tokens": 4, "total_tokens": 17,
+                       "cached_tokens": 6, "reasoning_tokens": 2}
 
         async def stream(request, *, cancellation):
             if not model.requests:
                 async for event in first_stream(request, cancellation=cancellation):
-                    yield event
+                    yield replace(event, usage=first_usage) if event.type is ModelEventType.FINISH else event
                 return
             model.requests.append(request)
             at_wire.append(dict((await task_store.load(owner=OWNER, session_id=SID)).metadata["read_wait"]["budget"]))
-            yield ModelEvent(ModelEventType.USAGE, usage={"total_tokens": 7})
+            yield ModelEvent(ModelEventType.USAGE, usage=final_usage)
+            yield ModelEvent(ModelEventType.USAGE, usage=final_usage)
             if ending == "provider-error":
                 raise ModelProviderError("offline model interrupted")
             if ending == "cancel":
                 cancellation.cancel()
                 cancellation.raise_if_cancelled()
+            if ending == "missing-finish":
+                return
             for event in final():
-                yield event
+                yield replace(event, usage=final_usage) if ending != "missing-usage" and event.type is ModelEventType.FINISH else event
+            if ending == "finish-then-error":
+                raise ModelProviderError("offline response cleanup failed")
 
         model.stream = stream
         events = await collect(agent.run(AgentInput(message=GOAL, owner=OWNER, session_id=SID)))
         budget = (await task_store.load(owner=OWNER, session_id=SID)).metadata["read_wait"]["budget"]
-        estimated = sum(estimated_tokens({"system": r.system_prompt, "tools": r.tools,
-            "messages": [m.to_dict() for m in r.messages]}) + r.max_output_tokens for r in model.requests)
         assert len(model.requests) == 2
-        assert budget["token_spent"] == at_wire[0]["token_spent"] == estimated > 7
+        second = model.requests[1]
+        estimate = estimated_tokens({"system": second.system_prompt, "tools": second.tools,
+            "messages": [m.to_dict() for m in second.messages]}) + second.max_output_tokens
+        assert at_wire[0]["token_spent"] == 11 + estimate
+        assert budget["token_spent"] == 11 + (17 if ending == "answer" else estimate)
         assert budget["model_spent"] == 2
         assert budget["model_limit"] is budget["tool_limit"] is None
-        if ending == "answer":
-            assert events[-1].payload["usage"] == {"total_tokens": 7}
+        if ending in {"answer", "missing-usage"}:
+            assert events[-1].payload["usage"] == {**final_usage, "prompt_tokens": 22,
+                                                  "completion_tokens": 6, "total_tokens": 28}
         elif ending == "cancel":
             assert events[-1].type.value == "turn.cancelled"
         else:
             assert events[-1].payload["finish_reason"] == "model_provider_error"
             assert events[-1].payload["status"] == "partial"
+
+    asyncio.run(run())
+
+
+def test_token_settlement_is_idempotent_and_survives_resuming_the_same_task(task_store):
+    from app.agent.kernel.persistence import SQLiteKernelStore
+    from app.agent.kernel.state_types import StalePublicationError
+
+    async def run():
+        before = await old_task(task_store, exhaust="none")
+        task = before.metadata["task"]
+        spent = before.metadata["read_wait"]["budget"]["token_spent"]
+        binding = _capture_creation_binding()
+        lease, _ = await task_store.begin_turn(owner=OWNER, session_id=SID, request_id="reserve-usage")
+
+        def reserve(reservation_id):
+            return _ContinuationAction("", {
+                "operation": "reserve", "model_spent": 1, "token_spent": 100,
+                "token_reservation": {"id": reservation_id, "tokens": 100},
+            }, binding=binding)
+
+        settlement = _ContinuationAction("", {
+            "operation": "settle_tokens", "task_id": task["task_id"],
+            "reservation_id": "before-restart", "actual_tokens": 175,
+        }, binding=binding)
+        await task_store.commit(lease, updates=(reserve("before-restart"),))
+        cold = SQLiteKernelStore(secret_provider=lambda: "task-test-only")
+        for _ in range(2):
+            state = await cold.commit(lease, updates=(settlement,))
+            assert state.metadata["read_wait"]["budget"]["token_spent"] == spent + 175
+        await cold.commit(lease, updates=(reserve("interrupted"),))
+        state = await cold.commit(lease, updates=(settlement,))
+        assert state.metadata["read_wait"]["budget"]["token_spent"] == spent + 275
+        assert state.metadata["read_wait"]["budget"]["token_reservation"]["id"] == "interrupted"
+
+        usage = {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}
+        answer = final()
+        answer[-1] = replace(answer[-1], usage=usage)
+        agent, model = session(cold, [answer])
+        request = dict(owner=OWNER, session_id=SID, task_id=task["task_id"], epoch=task["epoch"],
+                       revision=task["revision"], request_id="resume-after-interruption", grant=False)
+        events = await collect(agent.resume_task(**request))
+        assert events[-1].payload["usage"] == usage
+        assert len(model.requests) == 1
+        after = await cold.load(owner=OWNER, session_id=SID)
+        budget = after.metadata["read_wait"]["budget"]
+        assert budget["token_spent"] == spent + 288 and "token_reservation" not in budget
+        assert budget["model_spent"] == before.metadata["read_wait"]["budget"]["model_spent"] + 3
+        duplicate = await collect(agent.resume_task(**request))
+        assert duplicate[-1].payload["code"] == "task_resume_already_applied"
+        assert len(model.requests) == 1
+        with pytest.raises(StalePublicationError):
+            await cold.commit(lease, updates=(settlement,))
+        assert (await cold.load(owner=OWNER, session_id=SID)).metadata["read_wait"]["budget"] == budget
 
     asyncio.run(run())
 

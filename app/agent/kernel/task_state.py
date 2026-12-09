@@ -94,23 +94,23 @@ def validate_proposal(value: dict) -> dict:
     optional = {"read_evidence"} if operation == "checkpoint" else set()
     _object(value, {"operation", *_OPERATION_FIELDS[operation], *(optional & value.keys())})
     if "source" in value:
-        _text(value["source"], 2048)
+        _text(value["source"], 2048, field="source")
     if operation in {"create", "revise"}:
-        _text(value["root_goal"], 2048)
+        _text(value["root_goal"], 2048, field="root_goal")
         for constraint in _array(value["constraints"], 8):
-            _text(constraint)
+            _text(constraint, field="constraints[]")
         obligations = _array(value["obligations"], 16, 1)
         ids = []
         for obligation in obligations:
             _object(obligation, {"id", "description", "required", "acceptance"})
-            ids.append(_text(obligation["id"], 64))
-            _text(obligation["description"])
+            ids.append(_text(obligation["id"], 64, field="obligations[].id"))
+            _text(obligation["description"], field="obligations[].description")
             if obligation["required"] is not True:
                 raise ValueError("all M1 obligations must be required")
             acceptance = obligation["acceptance"]
             if type(acceptance) is not dict:
                 raise ValueError("invalid acceptance")
-            kind = _text(acceptance.get("kind"), 64)
+            kind = _text(acceptance.get("kind"), 64, field="obligations[].acceptance.kind")
             if kind == "observed_component":
                 _object(acceptance, {"kind", "component"})
                 if acceptance["component"] not in COMPONENTS:
@@ -119,7 +119,7 @@ def validate_proposal(value: dict) -> dict:
                 obligation["acceptance"] = validate_contract(acceptance)
             else:
                 _object(acceptance, {"kind", "criterion"})
-                _text(acceptance["criterion"])
+                _text(acceptance["criterion"], field="obligations[].acceptance.criterion")
         if len(set(ids)) != len(ids):
             raise ValueError("duplicate obligation id")
     if operation == "checkpoint":
@@ -158,7 +158,7 @@ def proposal(arguments: dict, context: Any, *, catalog: ToolCatalog | None = Non
     if source and source not in context.user_source:
         history = getattr(context, "user_history", ()) if args["operation"] == "create" else ()
         if not any(source in text for text in history):
-            raise ValueError("task source must be current admitted user text or verified history for create")
+            raise ValueError("task source must be a verbatim substring of the admitted user message (or verified history for create); copy a phrase without a prefix")
     digests = {}
     for item in args.get("obligations", []):
         acceptance = item["acceptance"]
@@ -427,9 +427,14 @@ def reduce_task(
         facts = {f["evidence_id"]: f for f in task["verified_facts"]}
         read_links = args.get("read_evidence", {})
         obligations = {o["id"]: o for o in task["obligations"]}
-        for oid in read_links:
-            if oid not in obligations or obligations[oid]["acceptance"]["kind"] not in READ_KINDS | SCOPED_KINDS:
+        for oid, evidence_id in read_links.items():
+            obligation = obligations.get(oid)
+            if obligation is None or obligation["acceptance"]["kind"] not in READ_KINDS | SCOPED_KINDS:
                 raise ValueError("read evidence must name a declared observation obligation")
+            acceptance = obligation["acceptance"]
+            if (acceptance["kind"] == "scoped_read" and not acceptance["expected"]
+                    and evidence_id not in obligation["evidence_ids"]):
+                raise ValueError("scoped_read has no expected result checks. Use session.revise_task to declare them.")
         for evidence_id in {*args["evidence_ids"], *read_links.values()}:
             fact = facts.get(evidence_id)
             if not fact or not valid_fact(
@@ -474,7 +479,8 @@ def reduce_task(
                     raise ValueError("invalid linked evidence")
             if evidence_id := read_links.get(obligation["id"]):
                 if not _matches(facts[evidence_id], obligation["acceptance"], task):
-                    raise ValueError("read obligation requires actual READ evidence")
+                    raise ValueError(f"{obligation['id']}: read obligation requires actual READ evidence "
+                                     "matching the declared method, arguments and result checks")
                 obligation["evidence_ids"] = [evidence_id]
             # 先完整校验旧关联，再按登记顺序规范化；不能自动关联新观察。
             existing = set(obligation["evidence_ids"])
@@ -553,15 +559,32 @@ def task_projection(task: Mapping | None, *, material_availability: dict[str, bo
         fact.pop("scope", None)
         fact.pop("call_id", None)
     result["acceptance_scope"] = "declared_obligations"
-    scoped = all(o["acceptance"]["kind"] in SCOPED_KINDS | {"observed_component"} for o in result["obligations"])
+    acceptances = [o["acceptance"] for o in result["obligations"]]
+    scoped = all(a["kind"] in SCOPED_KINDS | {"observed_component"}
+                 and (a["kind"] != "scoped_read" or a["expected"]) for a in acceptances)
     result["verification_scope"] = "scoped_contracts" if scoped else "receipt_only"
-    result["goal_verified"] = bool(result["status"] == "complete" and scoped)
+    result["declared_checks_verified"] = result["status"] == "complete" and scoped
+    # Arbitrary JSON pointers certify only the declared fields, independent of the goal text.
+    result["goal_verified"] = result["declared_checks_verified"] and not any(
+        a["kind"] == "scoped_read" for a in acceptances)
     if "workflow" in result:
         from .task_workflow import project_workflow
         result["workflow"] = project_workflow(dict(task), availability=material_availability)
     result["remaining_obligation_ids"] = [
         o["id"] for o in result["obligations"] if o["state"] != "verified"
     ]
+    # 仅提示最近一次读取能证明的条件，提交检查点时仍按当前任务版本重新校验。
+    latest_reads = {f["query_key"]: f for f in result["verified_facts"] if f.get("verifier_version") == "read-v2"}
+    ready = {}
+    for obligation in result["obligations"]:
+        acceptance = obligation["acceptance"]
+        if (obligation["state"] == "verified" or acceptance["kind"] not in {"scoped_read", "file_manifest"}
+                or acceptance.get("expected") == [] or result["status"] == "cancelled"):
+            continue
+        fact = latest_reads.get(query_key(acceptance["method"], acceptance["arguments"]))
+        if fact and _matches(fact, acceptance, result):
+            ready[obligation["id"]] = fact["evidence_id"]
+    result["ready_read_evidence"] = ready
     linked = {eid for o in result["obligations"] for eid in o["evidence_ids"]}
     result["unassociated_evidence_ids"] = [
         f["evidence_id"]

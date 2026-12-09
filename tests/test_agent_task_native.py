@@ -127,6 +127,8 @@ from mf import session, diagnostics
 t = session.start_task(**{args!r})['data']['task']
 assert t['revision'] == 1 and t['status'] == 'partial'
 assert session.task()['data']['task'] == t
+empty = session.checkpoint_task([], [])
+assert empty['status'] == 'partial' and '0/2' in empty['summary']
 if {fail_first!r}:
     try:
         diagnostics.component('tmdb')
@@ -142,7 +144,7 @@ t = session.task()['data']['task']
 assert len(t['verified_facts']) == 2
 assert not any(o['state'] == 'verified' for o in t['obligations'])
 done = session.checkpoint_task([f['evidence_id'] for f in t['verified_facts']], [])
-assert done['data']['task']['status'] == 'complete'
+assert done['data']['task']['status'] == 'complete' and '2/2' in done['summary']
 print(json.dumps(done))'''
     async def run():
         initialize_runtime_fence()

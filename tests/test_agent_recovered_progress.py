@@ -166,7 +166,7 @@ def workspace_session(store, tmp_path, monkeypatch, agent_llm_enabled):
         commands = iter(waves)
         sequence = 0
 
-        async def execute_workspace(root, arguments, context, effects):
+        async def execute_workspace(root, arguments, context, effects, *, lock_fd: int):
             nonlocal sequence
             sequence += 1
             async with _bridge(root / str(sequence), effects, context=context) as (rpc, _):

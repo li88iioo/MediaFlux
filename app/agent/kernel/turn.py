@@ -50,7 +50,7 @@ from .adapters import TurnViewBuilder
 from .capabilities import KernelToolSpec, ToolEffect
 from .completion_receipts import replay_confirmation_receipt
 from .continuation import _ContinuationAction, continuation_record, record_budget
-from .continuation_budget import active_remaining, reserve_budget_values
+from .continuation_budget import active_remaining, reserve_budget_values, settle_token_reservation
 from .conversation_context import (
     contextual_message,
     restore_messages,
@@ -67,7 +67,7 @@ from .model import (
 from .provider_model import ModelConfigurationError, ModelProviderError, OpenAICompatibleModelAdapter, UncommittableModelTurn
 from .session_guard import foreground_execution_guard, publication_execution_active, session_scope_guard
 from .task_state import TaskPatch, identity, observation_patch, task_projection
-from .task_recovery import TaskResumeRequest, budget_limits, recovery_view
+from .task_recovery import TaskResumeRequest, budget_limits, validate_resume
 
 if TYPE_CHECKING:
     from .session import AgentSession
@@ -319,9 +319,14 @@ class AgentTurn:
         self.selection_tool = None
         selection = self.session.pipeline.selection
         if selection is not None:
-            self.validated_selection, self.candidate_context, self.selection_tool = await selection.admit(
-                self.agent_input, state_store=self.session.state_store,
-                reference_store=self.session.pipeline.reference_store, catalog=self.session.catalog)
+            try:
+                self.validated_selection, self.candidate_context, self.selection_tool = await selection.admit(
+                    self.agent_input, state_store=self.session.state_store,
+                    reference_store=self.session.pipeline.reference_store, catalog=self.session.catalog)
+            except SelectionInvalidError:
+                if not (self.is_read_resume and self.agent_input.metadata.get("candidate_context")):
+                    raise
+                # 旧卡失效时仍可恢复已领取的 READ，后续按未绑定引用准入。
         elif "selection" in self.agent_input.metadata or self.agent_input.metadata.get("candidate_context"):
             raise ToolPipelineError("候选预览能力暂不可用", code="selection_unavailable")
         self.contextual_message = contextual_message(self.agent_input)
@@ -388,16 +393,22 @@ class AgentTurn:
                     pending_guard: PendingEffectGuard | None = None
                     selection_guard: CandidateSelectionGuard | None = None
                     task_resume = None
+                    pending_state = await self.session.state_store.load(
+                        owner=self.agent_input.owner, session_id=self.agent_input.session_id)
                     if self.task_resume is not None:
                         if self.session.continuation_binding is None:
                             raise ToolPipelineError("当前任务恢复运行时不可用。", code="task_runtime_unavailable")
+                        limits = self.session.limits.budget()
+                        if pending_state.pending_effect_plan_id:
+                            confirmation = await self.session.task_confirmation_status(pending_state)
+                            # 只有本次请求确实可以继续，才清理已经无效的旧票据。
+                            validate_resume(pending_state, self.task_resume, self.session.state_store._clock(),
+                                            limits, confirmation=confirmation)
                         task_resume = _ContinuationAction("", {
                             "operation": "task_resume", "request": self.task_resume,
-                            "limits": self.session.limits.budget(),
+                            "limits": limits,
                         }, binding=self.session.continuation_binding)
                     else:
-                        pending_state = await self.session.state_store.load(
-                            owner=self.agent_input.owner, session_id=self.agent_input.session_id)
                         if self.validated_selection is not None:
                             selection_guard = self.validated_selection.guard
                         elif self.candidate_context is not None:
@@ -413,12 +424,18 @@ class AgentTurn:
                             self.explanation_plan = pending_plan
                         if pending_plan is not None:
                             pending_guard = self.session.pipeline.pending_guard(pending_state, pending_plan)
-                        elif pending_state.pending_effect_plan_id:
+                    if pending_state.pending_effect_plan_id and pending_guard is None:
+                        try:
                             await self.session.pipeline._cancel_effect_scoped(
                                 pending_state.pending_effect_plan_id,
                                 lease=PublicationLease(self.agent_input.owner, self.agent_input.session_id,
                                     pending_state.generation, secrets.token_urlsafe(12), self.agent_input.request_id),
                             )
+                        except (OSError, sqlite3.Error) as exc:
+                            if self.task_resume is None:
+                                raise
+                            raise ToolPipelineError("暂时无法清理失效的确认计划，请稍后刷新任务状态。",
+                                                    code="task_confirmation_unavailable") from exc
                     self.lease, self.state = await self.session.state_store.begin_turn(
                         owner=self.agent_input.owner,
                         session_id=self.agent_input.session_id,
@@ -489,6 +506,8 @@ class AgentTurn:
                 "budget": self.task_budget or self._local_budget},
             selection_arguments=self.validated_selection.arguments if self.validated_selection else None,
             resource_candidate_ref=self.candidate_context.guard.ref if self.candidate_context else "",
+            unbound_candidate_ref=self.agent_input.metadata.get("candidate_context", "")
+            if self.is_read_resume and self.candidate_context is None else "",
             # Capture the admitted/restored task before either stale refresh or
             # the normal tool loop; later explanation rows are not task goals.
             user_source=self.agent_input.message,
@@ -519,11 +538,13 @@ class AgentTurn:
             return True
         if task:
             self._task_focus_identity = {key: task[key] for key in ("task_id", "epoch")}
-        view = recovery_view(self.state, self.session.state_store._clock(), self.session.limits.budget())
+        view = await self.session.task_recovery_from_state(self.state)
         if view["budget_exhausted"]:
             answer = "原任务的累计额度已用完；已保留检查点、证据和执行记录，本次未调用模型。"
             if view["reason"] == "confirmation_pending":
                 answer += "请先查看并处理原确认卡。"
+            elif view["reason"] == "confirmation_unavailable":
+                answer += "暂时无法核对确认计划，请稍后刷新任务状态。"
             elif view["grant"]["available"]:
                 answer += "可在任务恢复入口点击“追加额度并继续”，每次追加原额度一份，每个任务最多追加两次。"
             else:
@@ -631,18 +652,21 @@ class AgentTurn:
                              "summary": str(exc) if isinstance(exc, ToolPipelineError) else "确认执行状态未知，请先查询真实业务状态再决定是否重试。"}
             if isinstance(exc, ToolPipelineError) and exc.execution_started is not None:
                 public_result["data"] = {"execution_started": exc.execution_started}
+        candidate_result = (self.session.pipeline.selection.confirmed_result(result, public_result, self.state)
+                            if self.session.pipeline.selection is not None else None)
         receipt_saved = await remember_result(self,
             tool_name=result.tool.name if result else "confirmed_effect",
             content=result.outcome.model_message() if result else json.dumps(public_result, ensure_ascii=False),
             public_content=format_public_result(public_result),
-            candidate_result=self.session.pipeline.selection.confirmed_result(result, public_result)
-                if self.session.pipeline.selection is not None else None,
+            candidate_result=candidate_result,
         )
         failed = public_result.get("ok") is False
         stopped = public_result.get("status") in {"stopped", "cancelled"}
         await self.publish(AgentEventType.EFFECT_FAILED if failed else AgentEventType.EFFECT_COMPLETED, {
             "plan_id": self.plan_id, "tool": result.tool.name if result else "confirmed_effect", "result": result.outcome.audit_result() if result else public_result,
             "receipt": format_public_result(public_result),
+            **({"candidate_handling": {key: candidate_result[key] for key in ("ref", "target", "handled_by_target")}}
+               if candidate_result else {}),
             "code": str(public_result.get("status") or "effect_failed") if failed else "",
             "message": str(public_result.get("error") or public_result.get("summary") or "执行未完成") if failed else "",
             "elapsed_ms": result.elapsed_ms if result else 0,
@@ -1100,7 +1124,7 @@ class AgentTurn:
         if blocking:
             status = "partial"
         answer = answer or format_partial_progress(
-            {"token_budget_exceeded": "累计估算 token 额度已用完，已停止后续调用。",
+            {"token_budget_exceeded": "累计 Token 额度已用完，已停止后续模型请求。",
              "active_time_budget_exceeded": "活跃执行时间额度已用完，已停止后续调用。",
              "task_budget_exceeded": "原任务累计执行额度已用完，已停止后续调用。",
              "model_round_budget_exceeded": "模型调用次数已达上限，已停止后续调用。",
@@ -1225,7 +1249,7 @@ class AgentTurn:
     async def reserve_budget(self, *, model: int = 0, tools: int = 0, tokens: int = 0,
                              tool: KernelToolSpec | None = None,
                              arguments: Mapping[str, Any] | None = None, stop: bool = False,
-                             task_operation: str | None = None) -> None:
+                             task_operation: str | None = None, token_reservation_id: str = "") -> None:
         debit = {"model_spent": model, "tool_spent": tools, "token_spent": tokens}
         self._pending_budget = {key: self._pending_budget.get(key, 0) + amount for key, amount in debit.items()}
         lease = self.tool_context.lease
@@ -1255,6 +1279,8 @@ class AgentTurn:
                 value.update(budget_limits(record, value))
         value.update(stop=stop)
         value["discovery_spent"] = 0
+        if token_reservation_id:
+            value["token_reservation"] = {"id": token_reservation_id, "tokens": tokens}
         try:
             if budget is not None and not control:
                 value.update({} if stop else self._pending_budget)
@@ -1275,5 +1301,18 @@ class AgentTurn:
             code = (reason if reason in {"token_budget_exceeded", "active_time_budget_exceeded"}
                     else "task_budget_exceeded" if budget is not None
                     else "model_round_budget_exceeded" if model else "tool_budget_exceeded")
-            raise ToolPipelineError("累计执行预算已用完，未继续调用；估算token额度不是实际账单。", code=code) from exc
+            raise ToolPipelineError("累计执行预算已用完，本次调用已停止。", code=code) from exc
+        self.sync_budget_context()
+
+    async def settle_model_tokens(self, reservation_id: str, actual_tokens: int | None) -> None:
+        if self.task_budget is None:
+            delta = settle_token_reservation(self._local_budget, reservation_id, actual_tokens)
+            self._pending_budget["token_spent"] = self._pending_budget.get("token_spent", 0) + delta
+        else:
+            self.state = await self.session.state_store.commit(self.tool_context.lease, updates=(
+                _ContinuationAction("", {
+                    "operation": "settle_tokens", "task_id": self._budget_task_id,
+                    "reservation_id": reservation_id, "actual_tokens": actual_tokens,
+                }, binding=self.session.continuation_binding),
+            ))
         self.sync_budget_context()

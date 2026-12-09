@@ -132,7 +132,7 @@ def test_native_updates_refreshes_the_same_persisted_list(monkeypatch, tmp_path)
             return {"episodes": [{"episode_number": number, "air_date": "2026-01-01"} for number in (1, 2)]}
 
     monkeypatch.setattr(episode_audit, "inspect_series_episode_sources", inspect)
-    monkeypatch.setattr(episode_audit, "TMDBClient", TMDB)
+    monkeypatch.setattr(episode_audit, "TMDBClient", lambda *, config: TMDB())
     monkeypatch.setattr(episode_audit, "close_tmdb_client", lambda _client: None)
     episode_audit.reset_episode_audit_cache_for_tests()
 

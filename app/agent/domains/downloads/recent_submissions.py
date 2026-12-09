@@ -475,10 +475,13 @@ def build_recent_download_status(
         data["library_verification"] = automatic_verification
 
     status = "attention" if needs_attention else ("completed" if terminal else "in_progress")
+    summary = _phase_summary(phase)
+    if processing.get("local_import") == "cancelled":
+        summary += "，本地自动入库已停止"
     return ToolResult(
         True,
         status,
-        _phase_summary(phase),
+        summary,
         data=data,
         evidence=[_evidence("读取本地持久化下载请求与 tracker 快照；未访问下载后端或触发写操作。")],
         suggestions=_phase_suggestions(phase),
@@ -762,7 +765,7 @@ def _local_processing_projection(row: Any) -> dict[str, str]:
         organize_phase = "attention"
     else:
         organize_phase = "started" if started else "not_started"
-    result = {"local_import": stage(local), "guangya_organize": organize_phase}
+    result = {"local_import": "cancelled" if local == "cancelled" else stage(local), "guangya_organize": organize_phase}
     if strm:
         result["strm"] = stage(strm)
     return result

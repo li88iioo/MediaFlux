@@ -15,7 +15,9 @@ from unittest.mock import AsyncMock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app import sdk
 from app.agent.kernel.adapters import TurnView
+from app.agent.kernel.bootstrap import build_agent_kernel_runtime
 from app.agent.kernel.session_state import SessionState
 from app.agent.kernel.state_types import SessionBusyError
 from app.routes import agent_api as agent_kernel_api
@@ -232,12 +234,48 @@ class AgentKernelApiTests(IsolatedDatabaseTestCase):
         catalog.visible.return_value = (visible,)
         catalog.__len__ = unittest.mock.Mock(return_value=3)
         self.runtime.session.catalog = catalog
+        self.runtime.session.visible_model_tools = unittest.mock.Mock(return_value=())
         response = self.client.get("/api/agent/capabilities")
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["count"], len(data["tools"]))
-        self.assertEqual([tool["name"] for tool in data["tools"]], ["demo.read"])
+        self.assertEqual(data["tools"], [{
+            "name": "demo.read", "domain": "demo", "description": "visible tool", "effect": "read",
+        }])
+        self.assertEqual(data["host_catalog"], {"registered_count": 3, "visible_count": 1})
         catalog.visible.assert_called_once_with({})
+        self.runtime.session.visible_model_tools.assert_called_once_with({
+            "owner": "webk:v1:" + "a" * 64, "channel": "web",
+        })
+
+    def test_capabilities_separates_production_model_entries_from_sdk_methods(self):
+        model = unittest.mock.Mock()
+        for workspace_error in ("", "test workspace unavailable"):
+            with self.subTest(workspace_error=workspace_error), patch(
+                "app.agent.kernel.bootstrap.workspace_unavailable_reason", return_value=workspace_error,
+            ):
+                session = build_agent_kernel_runtime(model=model).session
+                self.runtime.session = session
+                response = self.client.get("/api/agent/capabilities")
+                self.assertEqual(response.status_code, 200, response.text)
+                data = response.json()
+                host = {tool["name"]: tool for tool in data["tools"]}
+                self.assertEqual(data["count"], len(host))
+                self.assertEqual(data["host_catalog"]["registered_count"], len(session.catalog))
+                self.assertLess(data["count"], len(session.catalog))
+                self.assertTrue(session.catalog.has("session.batch"))
+                self.assertNotIn("session.batch", host)
+                self.assertEqual(host["rss.create"]["effect"], "write")
+                expected = [] if workspace_error else [{**host["agent.run_code"], "model_name": "agent__run_code"}]
+                self.assertEqual(data["model_tools"], expected)
+                self.assertEqual(data["model_tool_count"], len(expected))
+                methods = {method["name"]: method for method in data["sdk_methods"]}
+                self.assertEqual(data["sdk_method_count"], len(sdk.METHODS))
+                self.assertEqual({name: method["effect"] for name, method in methods.items()}, sdk.METHOD_EFFECTS)
+                self.assertIn("session.batch", methods)
+                self.assertNotIn("agent.run_code", methods)
+                self.assertTrue(methods["rss.create"]["signature"].startswith("(*, name: str, urls: str | list[str],"))
+        self.assertEqual(model.mock_calls, [])
 
     def test_query_streams_canonical_ndjson_without_trace_replay_wrapper(self):
         response = self.client.post(

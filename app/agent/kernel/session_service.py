@@ -107,9 +107,17 @@ class SessionService:
         from .task_workflow import material_availability
         availability = await material_availability(task, self.executor.reference_store,
             owner=context.owner, session_id=context.session_id) if task else None
-        return {"ok": True, "status": task["status"] if task else "empty",
-                "summary": "当前持久验收任务" if task else "当前没有持久验收任务；普通计划可保存在workspace笔记中",
-                "data": {"task": task_projection(task, material_availability=availability)}}
+        public = task_projection(task, material_availability=availability)
+        if public is None:
+            return {"ok": True, "status": "empty", "summary": "当前没有持久验收任务；普通计划可保存在workspace笔记中",
+                    "data": {"task": None}}
+        remaining = len(public["remaining_obligation_ids"])
+        total = len(public["obligations"])
+        summary = f"已核验 {total - remaining}/{total} 项声明条件。"
+        if remaining and patch and patch.operation in {"create", "revise", "checkpoint"}:
+            summary += ("读取条件满足后，session.task() 的 data.task.ready_read_evidence 给出可提交的 read_evidence。"
+                        "无法取得证据的项目保留待核验。")
+        return {"ok": True, "status": public["status"], "summary": summary, "data": {"task": public}}
 
     async def task(self) -> dict:
         return await self._task(None)

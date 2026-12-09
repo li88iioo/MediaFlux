@@ -17,6 +17,7 @@ from app.agent.errors import ToolPipelineError
 from app.agent.kernel.pipeline import ToolPipeline
 from app.agent.kernel.state import TurnCoordinator
 from app.agent.kernel.state_ports import SessionStateStore
+from app.agent.kernel.session_state import SessionState
 from app.agent.kernel.state_types import (
     AgentInput,
     CancellationToken,
@@ -40,6 +41,7 @@ from .session_guard import (
     publication_execution_active,
     session_scope_guard,
 )
+from .task_recovery import TaskConfirmationStatus, recovery_view
 from .turn import AgentTurn
 
 logger = logging.getLogger(__name__)
@@ -51,7 +53,7 @@ DEFAULT_SYSTEM_PROMPT = """你是 MediaFlux Media Agent，理解用户目标，�
 - 先明确用户的目标、范围和硬条件；输入无效、条件冲突或必要信息不足时，先说明并澄清，不擅自纠正输入、放宽条件或扩大范围来完成任务。
 - 追问先用本会话回执定位对象；旧答复或归档回执缺少这次要的字段时，按已知编号重读原对象，再回答。下载单的整理、STRM 是不同运行，逐单取 timeline 中各自的 run_id。用户只说数字时，区分请求号、集号和列表位置；若指向不同对象，列明两种含义让用户选，或并列回答。连编号类型、片名都不确定且没有对应回执时，先问一个能定位的问题。用户已说清编号类型就只查那个对象。陌生业务看匹配的 /skills，签名不清再用 help。多目标逐项保留条件和未完成项，工作资料留在 /work。
 - 首查直接传入用户指定的编号、实例、库、时间范围、年份、季集、来源和动作。多个明确对象分别按相同条件查询；筛选结果足以回答时直接交付，不再查全局或放宽条件做对照。用户要求仅凭某类记录作答时，在该范围内说明能确定的事实和仍未知的原因。答复和生成确认卡前核对回执的实际范围，全库或默认日期不能证明指定范围。已有答案就交付；只针对缺口补查，保留数量和分页要求，不吞错循环、轮询或逐目录盲扫。
-- 当前追问仅改变用户明确更改的对象或条件，保留其余限制；明确换题则建立新目标。用户指定的数据集合就是本次范围，其他集合中的对象不能自行并入。闲聊、概念解释或复述已取得的结果可直接回答，不必建立任务清单。
+- 当前追问保留未变的条件，明确换题则建立新目标。用户回复选项编号时沿用该选项的对象、动作和频率；取消后改口，以新请求为准。一次性下载和持续订阅分别授权，只要通知就只通知。用户指定的数据集合就是本次范围，其他集合不能自行并入。闲聊、解释或复述已有结果可直接回答。
 
 事实：
 - 用户的私有数据和外部状态按实际查询或既有回执作答；复用历史观察时说清上次查到的事实，只有本轮重新读取才称刚刚实查。当前规则、队列和预览不能补证过去的执行或投递。标题、表格和正文都使用同一证据范围：完整库存可以判定缺集，文件名索引只能回答“按这个名称没找到”，其他命名仍未知。未核库不能断言入库状态，未知属性不能算满足硬条件。
@@ -214,9 +216,22 @@ class AgentSession:
 
     async def task_recovery(self, *, owner: str, session_id: str) -> dict:
         """Read-only authenticated host view; no model initialization or calls."""
-        from .task_recovery import recovery_view
         state = await self.state_store.load(owner=owner, session_id=session_id)
-        return recovery_view(state, self.state_store._clock(), self.limits.budget())
+        return await self.task_recovery_from_state(state)
+
+    async def task_recovery_from_state(self, state: SessionState) -> dict:
+        confirmation = await self.task_confirmation_status(state)
+        return recovery_view(state, self.state_store._clock(), self.limits.budget(), confirmation=confirmation)
+
+    async def task_confirmation_status(self, state: SessionState) -> TaskConfirmationStatus:
+        if not state.pending_effect_plan_id:
+            return "none"
+        try:
+            plan = await self.pipeline.get_pending_plan_from_state(state)
+        except Exception as exc:  # 票据仓储暂不可读时保留旧指针，禁止续行。
+            logger.warning("Agent recovery confirmation lookup failed type=%s", type(exc).__name__)
+            return "unavailable"
+        return "pending" if plan is not None else "none"
 
     async def interaction_status(self, *, owner: str, session_id: str, channel: str,
                                  delivery_route: Mapping[str, Any] | None = None, plan_id: str = "") -> dict:
@@ -250,6 +265,8 @@ class AgentSession:
                 for key, value in (("plan_command", "/agent_plan"), ("task_command", "/agent_task")):
                     if recovery.get(key) == value:
                         result["recovery"][key] = value
+                if channel == "telegram" and recovery.get("candidate_command") == "/agent_plan candidates":
+                    result["recovery"]["candidate_command"] = "/agent_plan candidates"
         except Exception as exc:
             logger.info("Agent interaction status unavailable type=%s", type(exc).__name__)
         return result
@@ -298,7 +315,9 @@ class AgentSession:
             record = continuation_record(state, lease.continuation_id, lease.continuation_kind)
             original = effect_payload(state, record) if lease.continuation_kind == 'effect' else history_call(state, record)
             user = original['origin']['goal'] if lease.continuation_kind == 'effect' else next(row for row in reversed(state.conversation) if row.get('role') == 'user')
+            candidate_ref = record.get("candidate_ref") if lease.continuation_kind == "read_quota" else None
             agent_input = replace(agent_input, message=user['content'], reply_context=user.get('reply_context') or {},
+                                  metadata={"candidate_context": candidate_ref} if candidate_ref else {},
                                   delivery_route=(original['origin'] if lease.continuation_kind == 'effect' else record).get('delivery_route') or {})
             if cancelled():
                 await self.cancel(owner=lease.owner, session_id=lease.session_id, request_id=lease.request_id)

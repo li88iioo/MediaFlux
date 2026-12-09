@@ -11,10 +11,11 @@ from tests.test_setup_bootstrap_support import first_run_case
 
 @pytest.mark.parametrize('agent_enabled', ['0', '1'])
 def test_startup_rejects_configuration_mismatch_before_migration(agent_enabled):
-    from app.main import _initialize_runtime_storage
     from tests.test_setup_bootstrap_support import initialize_paths
 
     with first_run_case() as case:
+        from app.main import create_app
+
         initialize_paths(case.paths, {'AGENT_LLM_ENABLED': agent_enabled})
         case._reload_runtime_modules()
         with case.database.get_conn() as conn:
@@ -27,7 +28,7 @@ def test_startup_rejects_configuration_mismatch_before_migration(agent_enabled):
         before_config = case.paths.env_file.read_bytes()
         with patch.object(case.database, 'init_db', wraps=case.database.init_db) as init:
             with pytest.raises(gate.RuntimeFenceError, match='^runtime_snapshot_mismatch$'):
-                _initialize_runtime_storage()
+                create_app(start_background=False)
             init.assert_not_called()
         assert case.paths.database_path.read_bytes() == before_db
         assert case.paths.env_file.read_bytes() == before_config

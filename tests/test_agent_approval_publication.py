@@ -26,6 +26,8 @@ from app.agent.kernel.events import AgentEventType as E
 from app.agent.kernel.model import ModelEvent, ModelEventType as M, ModelToolCall
 from app.agent.kernel.persistence import SQLiteKernelStore
 from app.agent.kernel.pipeline import ToolPipeline
+from app.agent.kernel.ports.resource_presentation import ResourcePresentation
+from app.agent.kernel.references import ResultSnapshotReader
 from app.agent.kernel.session import AgentSession
 from app.agent.kernel.state_types import AgentInput
 from app.agent.kernel.tool_calls import PreparedEffect, RUN_CODE_TOOL
@@ -117,7 +119,7 @@ def publication_runtime(tmp_path, monkeypatch, agent_llm_enabled):
             catalog.register(sandbox.run_code_tool(pipeline))
             frozen = []
 
-            async def execute_workspace(_root, _arguments, context, effects):
+            async def execute_workspace(_root, _arguments, context, effects, *, lock_fd: int):
                 proposal = await effects.prepare(tool.name, arguments, context=context)
                 assert proposal.effect_plan is not None
                 frozen.append(proposal.effect_plan)
@@ -128,9 +130,10 @@ def publication_runtime(tmp_path, monkeypatch, agent_llm_enabled):
                     "stdout_path": "/output/" + "0" * 32 + ".stdout",
                     "stderr_path": "/output/" + "0" * 32 + ".stderr",
                 }
+                presentation = ResourcePresentation(context, effects, ResultSnapshotReader(effects.reference_store))
                 return data, SimpleNamespace(
                     proposal=proposal, calls=calls, read_retry=None, refused_reads={}, quota_stop_request=None,
-                    presentation=SimpleNamespace(changed=False), task_observations=lambda: None,
+                    presentation=presentation, task_observations=lambda: None,
                 )
 
             monkeypatch.setattr(sandbox, "_execute", execute_workspace)

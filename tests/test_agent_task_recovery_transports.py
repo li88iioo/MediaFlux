@@ -123,15 +123,18 @@ def test_resume_validates_id_lengths_before_starting_the_response(recovery_clien
 
 
 def test_rejected_resume_preserves_sqlite_conversation_generation_and_events(recovery_client):
+    from app.agent.confirmation import SQLiteConfirmationStore
     from app.agent.feature_gate import initialize_runtime_fence
     from app.agent.kernel.bootstrap import _capture_creation_binding
-    from app.agent.kernel.capabilities import ToolCatalog
+    from app.agent.kernel.capabilities import ToolCatalog, ToolEffect
     from app.agent.kernel.continuation import _ContinuationAction
+    from app.agent.kernel.effects import ConfirmationEffectPlanStore
     from app.agent.kernel.persistence import SQLiteKernelStore
     from app.agent.kernel.pipeline import ToolPipeline
     from app.agent.kernel.session import AgentSession, SessionLimits
     from app.agent.kernel.state_types import _PendingEffectTransition
     from app.agent.kernel.task_state import identity, proposal
+    from app.agent.kernel.tool_calls import PreparedEffect
     from tests.support import isolated_test_database
     from tests.test_agent_kernel_core import ScriptedModel
 
@@ -144,7 +147,9 @@ def test_rejected_resume_preserves_sqlite_conversation_generation_and_events(rec
         catalog = ToolCatalog([])
         model = ScriptedModel([])
         limits = SessionLimits(max_model_rounds=1)
-        session = AgentSession(model=model, catalog=catalog, pipeline=ToolPipeline(catalog=catalog, state_store=store),
+        effect_store = ConfirmationEffectPlanStore(SQLiteConfirmationStore())
+        pipeline = ToolPipeline(catalog=catalog, state_store=store, effect_store=effect_store)
+        session = AgentSession(model=model, catalog=catalog, pipeline=pipeline,
                                state_store=store, journal=store, limits=limits)
         session.continuation_binding = binding
         lease, _ = asyncio.run(store.begin_turn(request_id="original-request", **scope))
@@ -188,8 +193,10 @@ def test_rejected_resume_preserves_sqlite_conversation_generation_and_events(rec
                 "", {"operation": "reserve", "model_spent": 1, "stop": True}, binding=binding,
             ),)))
             rejection("task_budget_exceeded", grant=False)
+            plan = effect_store.freeze(**scope, generation=lease.generation, tool_name="fixture.update",
+                effect=ToolEffect.WRITE, arguments={}, prepared=PreparedEffect({}, "fixture-snapshot"))
             asyncio.run(store.commit(lease, updates=(_PendingEffectTransition(
-                "pending_effect_plan_id", "original-plan", plan_generation=lease.generation,
+                "pending_effect_plan_id", plan.plan_id, plan_generation=lease.generation,
                 goal={"role": "user", "content": "核对目录"},
             ),)))
             rejection("task_confirmation_pending")
@@ -222,7 +229,9 @@ def test_web_controls_show_explicit_grant_for_exhaustion_and_never_on_telegram_m
              {"task": task, "mirror": True}, {"task": {**task, "status": "complete"}},
              {"task": {**task, "budget": {"used": {"token": 1_000_000, "active": 900},
                         "limit": {"model": None, "tool": None, "token": 1_000_000, "active": 900}},
-                       "grant": {**task["grant"], "increment": {"model": None, "tool": None, "token": 1_000_000, "active": 900}}}}]
+                       "grant": {**task["grant"], "increment": {"model": None, "tool": None, "token": 1_000_000, "active": 900}}}},
+             {"task": {**task, "reason": "confirmation_unavailable", "budget_exhausted": False,
+                       "grant": {"available": False}}}]
     result = subprocess.run([node, "--input-type=module", "-e", program], input=json.dumps(cases),
                             text=True, capture_output=True, check=True, timeout=15)
     output = json.loads(result.stdout)
@@ -232,6 +241,8 @@ def test_web_controls_show_explicit_grant_for_exhaustion_and_never_on_telegram_m
     assert "估算 Token 额度 1000000" in output[4][0]
     assert "活跃执行秒 900" in output[4][0]
     assert "不代表实际计费用量" in output[4][0]
+    assert "暂时无法核对确认计划" in output[5][0]
+    assert all("继续" not in text and "追加" not in text for text in output[5])
 
 
 def test_web_recovery_reads_coalesce_inflight_and_reject_cancelled_or_foreign_results():

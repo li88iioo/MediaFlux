@@ -307,6 +307,9 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
             identifier, staging_id="staging-dir", parent_id="receive-dir",
             staging_name="MF-《示例》（第一季）", target_name="下载 / MF-《示例》（第一季）",
         ))
+        data = sdk.activity.timeline("download", identifier)["data"]
+        self.assertEqual(data["request"]["library_verification_result"], "unknown")
+        self.assertTrue(any("是否归档未知" in gap for gap in data["gaps"]))
         staging = guangya()
         self.assertEqual(staging["status"], "submitting")
         self.assertEqual(staging["receiving"], {
@@ -319,6 +322,8 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
             identifier, status="completed", gy_status="completed", organize_status="requires_manual",
             gy_staging_cleanup_status="retained",
         )
+        gaps = sdk.activity.timeline("download", identifier)["data"]["gaps"]
+        self.assertFalse(any("未记录本单的光鸭整理阶段" in gap for gap in gaps))
         pending = guangya()
         self.assertEqual(pending["organize_status"], "requires_manual")
         self.assertEqual(pending["receiving"]["state"], "retained")
@@ -528,6 +533,7 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
         ))
         db.init_db()
         result = timeline_snapshot("download", identifier)
+        self.assertEqual(result["data"]["request"]["library_verification_result"], "missing")
         stage = next(stage for stage in result["data"]["stages"] if stage["stage"] == "媒体库可见性复核")
         self.assertEqual(stage["status"], "attention")
         self.assertEqual(stage["targets"], [{
