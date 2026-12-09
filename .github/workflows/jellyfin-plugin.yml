@@ -24,7 +24,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
       - name: Select pinned SDK
-        run: printf '%s\n' '{"sdk":{"version":"10.0.404","rollForward":"disable"}}' > global.json
+        run: printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' > global.json
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
@@ -49,7 +49,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
       - name: Select pinned SDK
-        run: printf '%s\n' '{"sdk":{"version":"10.0.404","rollForward":"disable"}}' > global.json
+        run: printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' > global.json
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
