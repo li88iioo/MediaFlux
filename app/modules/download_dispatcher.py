@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import sqlite3
 import unicodedata
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -440,21 +441,65 @@ def _backend_submission_status(source: str, result: dict[str, Any]) -> str:
     return "failed"
 
 
-def _submission_has_unknown(results: dict[str, dict[str, Any]]) -> bool:
-    return any(
-        _backend_submission_status(source, result) == "outcome_unknown"
-        for source, result in results.items()
-    )
+def _submission_unknown_targets(results: Any) -> list[str]:
+    if not isinstance(results, dict):
+        return []
+    return [source for source in ("qb", "guangya")
+            if isinstance(receipt := results.get(source), dict) and receipt.get("ok") is False
+            and _backend_submission_status(source, receipt) == "outcome_unknown"]
+
+
+def _commit_accepted_guangya_receipt(
+    request_id: int,
+    updates: dict[str, Any],
+    submission_log: download_requests_repo.DownloadSubmissionLog,
+) -> str | None:
+    targets = ("guangya",)
+    try:
+        try:
+            return download_requests_repo.finalize_download_request_submission(
+                request_id, targets, submission_log, **updates,
+            )
+        except sqlite3.OperationalError:
+            # 云盘已返回任务编号，此处只重试同一份 SQLite 回执。
+            logger.warning("光鸭已受理，重试写入下载回执 request=%s", request_id)
+        status = download_requests_repo.finalize_download_request_submission(
+            request_id, targets, submission_log, **updates,
+        )
+    except Exception:
+        try:
+            download_requests_repo.finalize_download_request_submission(
+                request_id, targets, gy_status="manual_review", gy_task_id=updates["gy_task_id"],
+                gy_task_ids=updates["gy_task_ids"], gy_batch_count=updates["gy_batch_count"],
+                error="guangya: 光鸭已返回任务编号，完整回执保存失败，请先核对任务",
+            )
+        except Exception as persist_exc:
+            logger.error("光鸭回执身份持久化失败 request=%s type=%s", request_id, type(persist_exc).__name__)
+        raise
+    if status is None:
+        # 首次事务可能已经提交。只有当前请求仍持有这份已受理回执时才按成功返回。
+        current = download_requests_repo.get_download_request(request_id)
+        if (current is not None and current["status"] not in {"cancelled", "resubmitted"}
+                and current["gy_status"] in {"submitted", "downloading", "completed"}
+                and current["gy_task_id"] == updates["gy_task_id"]
+                and current["gy_task_ids"] == updates["gy_task_ids"]):
+            return str(current["status"])
+    return status
 
 
 def _finalize_submission_state(
     request_id: int,
     claimed_targets: tuple[str, ...] | list[str],
     updates: dict[str, Any],
+    submission_log: download_requests_repo.DownloadSubmissionLog,
 ) -> tuple[str, str]:
-    committed_status = download_requests_repo.finalize_download_request_submission(
-        request_id, claimed_targets, **updates
-    )
+    if (submission_log["source"] == "guangya" and updates.get("gy_status") == "submitted"
+            and updates.get("gy_task_id")):
+        committed_status = _commit_accepted_guangya_receipt(request_id, updates, submission_log)
+    else:
+        committed_status = download_requests_repo.finalize_download_request_submission(
+            request_id, claimed_targets, submission_log, **updates
+        )
     if committed_status is not None:
         return committed_status, ""
 
@@ -483,7 +528,7 @@ def _submission_log_error(result: dict[str, Any], late_notice: str) -> str:
 def _public_dispatch_targets(value: Any) -> list[str]:
     if not isinstance(value, (list, tuple, set, frozenset)):
         return []
-    targets = set(value)
+    targets = {item for item in value if isinstance(item, str)}
     return [target for target in ("qb", "guangya") if target in targets]
 
 
@@ -530,6 +575,12 @@ def public_download_error(
     """把提交结果或持久化请求行归一为安全的公共错误原因。"""
     succeeded_targets = _public_dispatch_targets(succeeded)
     failed_targets = _public_dispatch_targets(failed)
+    if review_required:
+        review_messages = (
+            "下载后端提交结果未知，请先核对下载器，勿直接重复提交",
+            "部分下载后端已提交，其余结果待核对，请先核对下载器，勿直接重复提交",
+        )
+        return review_messages[bool(succeeded_targets)]
     if duplicate:
         normalized_status = str(existing_status or "").strip().lower()
         if can_resubmit:
@@ -539,12 +590,6 @@ def public_download_error(
         return {"manual_review": "等待核对"}.get(
             normalized_status, "该下载请求已提交或正在处理"
         )
-    if review_required:
-        review_messages = (
-            "下载后端提交结果未知，请先核对下载器，勿直接重复提交",
-            "部分下载后端已提交，其余结果待核对，请先核对下载器，勿直接重复提交",
-        )
-        return review_messages[bool(succeeded_targets)]
     if failed_targets == ["guangya"]:
         return _public_guangya_failure(str(error or ""))
     return {
@@ -559,11 +604,9 @@ def public_dispatch_summary(result: dict[str, Any]) -> dict[str, Any]:
     duplicate = bool(result.get("duplicate"))
     succeeded = _public_dispatch_targets(result.get("succeeded"))
     failed = _public_dispatch_targets(result.get("failed"))
-    review_required = bool(
-        result.get("review_required")
-        or result.get("outcome_unknown")
-        or str(result.get("status") or "") == "manual_review"
-    )
+    # 目标级发起已经给出本次核验事实，根状态只为旧回执补缺。
+    review_required = bool(result.get("outcome_unknown")
+                           or result.get("review_required", result.get("status") == "manual_review"))
 
     if duplicate:
         status = "duplicate"
@@ -579,7 +622,7 @@ def public_dispatch_summary(result: dict[str, Any]) -> dict[str, Any]:
         succeeded=succeeded,
         failed=failed,
         duplicate=duplicate,
-        existing_status=result.get("existing_status"),
+        existing_status=result.get("existing_target_status") or result.get("existing_status"),
         can_resubmit=bool(result.get("can_resubmit")),
         review_required=review_required,
         error=result.get("error"),
@@ -599,6 +642,13 @@ def public_dispatch_summary(result: dict[str, Any]) -> dict[str, Any]:
             "can_resubmit": bool(result.get("can_resubmit")),
             "resubmit_target": str(result.get("resubmit_target") or ""),
         })
+    if review_required:
+        summary["review_required"] = True
+    recorded_unknown = result.get("unknown_targets")
+    unknown = (_public_dispatch_targets(recorded_unknown) if recorded_unknown is not None
+               else _submission_unknown_targets(result.get("results")))
+    if unknown_targets := [source for source in unknown if source not in succeeded]:
+        summary["unknown_targets"] = unknown_targets
     return summary
 
 
@@ -1356,6 +1406,7 @@ def _dispatch_claimed_targets(
     qb_identity = (torrent_identity(row) or qb_task_id_hint).strip().lower()
     if not _QB_TORRENT_ID_RE.fullmatch(qb_identity):
         qb_identity = ""
+    # 已知 hash 共享控制锁后再取任务锁。未知身份沿用排他控制锁。
     qb_lease = qb_submission_write_lease([qb_identity]) if qb_identity else qb_control_write_lease()
 
     cancelled: asyncio.CancelledError | None = None
@@ -1400,19 +1451,20 @@ def _dispatch_claimed_targets(
                     "error": "下载提交回执无法确认，请先核对下载器，勿重复提交",
                 }
             results[source] = result
+            backend_status = _backend_submission_status(source, result)
             updates: dict[str, Any] = {}
-            if (cancelled is not None and _backend_submission_status(source, result) == "failed"
+            if (cancelled is not None and backend_status == "failed"
                     and not (result.get("staging") or {}).get("id")):
                 # 未发出也未新建目录时只结算目标状态，保留已有任务/隔离身份。
                 updates["qb_status" if source == "qb" else "gy_status"] = "failed"
                 result["error"] = "操作已取消，未提交下载后端"
             elif source == "qb":
-                updates["qb_status"] = _backend_submission_status(source, result)
+                updates["qb_status"] = backend_status
                 updates["qb_task_id"] = result.get("task_id") or (
                     torrent_identity(row) if updates["qb_status"] == "outcome_unknown" else ""
                 )
             else:
-                updates["gy_status"] = _backend_submission_status(source, result)
+                updates["gy_status"] = backend_status
                 task_ids = [str(item) for item in (result.get("task_ids") or []) if str(item)]
                 updates["gy_task_ids"] = json.dumps(task_ids, ensure_ascii=False)
                 updates["gy_task_id"] = task_ids[0] if task_ids else str(result.get("task_id") or "")
@@ -1443,8 +1495,13 @@ def _dispatch_claimed_targets(
                 updates["gy_selection_mode"] = str(result.get("selection_mode") or "")
                 updates["gy_unverified_manifest"] = 1 if result.get("unverified_manifest") else 0
             updates["error"] = "" if result.get("ok") else f"{source}: {result.get('error', '提交失败')}"
+            submission_log: download_requests_repo.DownloadSubmissionLog = {
+                "source": source, "title": title, "path": source_value if log_path is None else log_path,
+                "rss_item_id": rss_item_id, "backend_task_id": str(result.get("task_id") or ""),
+                "status": backend_status, "error": _submission_log_error(result, ""),
+            }
             try:
-                status, late_notice = _finalize_submission_state(request_id, (source,), updates)
+                status, late_notice = _finalize_submission_state(request_id, (source,), updates, submission_log)
             except Exception:
                 # 回执事务失败也要在原 lease 内保留已知身份，供用户精确取消。
                 # 沿原目标 CAS 保存核验状态；已取消/已收尾的目标不得被覆盖。
@@ -1462,28 +1519,19 @@ def _dispatch_claimed_targets(
                 raise
             if late_notice:
                 late_notices.append(late_notice)
-            # 先写 qB 日志再释放 writer，随后用户移除才能同时取消该日志。
-            # 请求与订阅受理已原子收尾；展示日志失败不能反转事实或阻断跟踪。
-            try:
-                download_requests_repo.add_download_log(
-                    source=source,
-                    title=title,
-                    path=source_value if log_path is None else log_path,
-                    rss_item_id=rss_item_id,
-                    request_id=request_id,
-                    backend_task_id=str(result.get("task_id") or ""),
-                    status=_backend_submission_status(source, result),
-                    error=_submission_log_error(result, late_notice),
-                )
-            except Exception as exc:
-                logger.warning("下载日志写入失败，保留已持久化请求 request=%s backend=%s type=%s",
-                               request_id, source, type(exc).__name__)
+                submission_log["error"] = _submission_log_error(result, late_notice)
+                try:
+                    download_requests_repo.add_download_log(request_id=request_id, **submission_log)
+                except Exception as exc:
+                    logger.warning("迟到下载回执日志写入失败 request=%s backend=%s type=%s",
+                                   request_id, source, type(exc).__name__)
 
     if cancelled is not None:
         raise cancelled
     succeeded = [name for name, result in results.items() if result.get("ok")]
     failed = [name for name, result in results.items() if not result.get("ok")]
-    has_unknown = _submission_has_unknown(results)
+    unknown_targets = _submission_unknown_targets(results)
+    has_unknown = bool(unknown_targets)
     error = "; ".join(
         f"{name}: {results[name].get('error', '提交失败')}" for name in failed
     )
@@ -1493,13 +1541,13 @@ def _dispatch_claimed_targets(
             "ok": False, "request_id": request_id, "status": status,
             "succeeded": succeeded, "failed": failed, "results": results,
             "error": late_notice, "outcome_unknown": True,
-            "review_required": True, "stale_result": True,
+            "review_required": True, "stale_result": True, "unknown_targets": unknown_targets,
         }
     return {
         "ok": bool(succeeded), "request_id": request_id, "status": status,
         "succeeded": succeeded, "failed": failed, "results": results,
         "error": error, "outcome_unknown": has_unknown,
-        "review_required": has_unknown,
+        "review_required": has_unknown, "unknown_targets": unknown_targets,
     }
 
 

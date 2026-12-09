@@ -11,6 +11,7 @@ from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
 from app.clients.qbittorrent import QBittorrentClient, close_qbittorrent_client
 from app.logger import get_logger
+from app.modules.local_media_models import qb_torrent_identity
 from app.modules.process_lock import CrossProcessLock
 from app.modules.web_secret import signed_context_fingerprint
 
@@ -104,19 +105,23 @@ def execute_qb_control(snapshot: dict[str, Any], *,
                 cancel_check()
             try:
                 if operation == "delete":
-                    accepted = remove_qb_tasks(client, hashes)
+                    receipt["tracking_stopped"] = remove_qb_tasks(client, hashes, observed_tasks=tasks)
+                    accepted = True
                 else:
                     method = client.pause_torrents if operation == "pause" else client.resume_torrents
                     accepted = method("|".join(hashes))
             except QBControlSafetyUnavailable:
                 raise  # remove 的本地取消意图未能落盘，尚未向 qB 发出写请求。
+            except QBTaskRemovalUnconfirmed as exc:
+                return {**receipt, "ok": False, "status": "outcome_unknown", "accepted": None,
+                        "summary": str(exc), "tracking_stopped": exc.tracking_stopped}
             except Exception as exc:
                 logger.warning("qBittorrent 写请求结果未知 type=%s", type(exc).__name__)
                 accepted = None
             if not accepted:
                 return {**receipt, "ok": False, "status": "outcome_unknown", "accepted": None,
                         "summary": f"qBittorrent {action}结果未知，请核对实时任务，勿重复提交",
-                        "tracking_stopped": operation == "delete"}
+                        "tracking_stopped": False}
             try:
                 after = _selected_tasks(client, hashes)
             except Exception as exc:
@@ -140,10 +145,10 @@ def execute_qb_control(snapshot: dict[str, Any], *,
         finally:
             close_qbittorrent_client(client)
 
-# 锁序固定为：local-media-pipeline-write -> qb-control-write。
-# 本地整理已经持有前者，只在实际 qB 状态转换时短暂持有后者；独立 qB
-# 控制入口只能持有后者，禁止反向进入本地媒体 writer，避免跨进程死锁。
-_QB_CONTROL_WRITE_LOCK = CrossProcessLock("qb-control-write")
+# 本地整理先取 local-media-pipeline-write，再排他取得 qb-control-write。
+# 派发和移除按 qb-control-write -> qb-submit-<hash> 的顺序取得锁。
+_QB_CONTROL_LOCK_NAME = "qb-control-write"
+_QB_CONTROL_WRITE_LOCK = CrossProcessLock(_QB_CONTROL_LOCK_NAME)
 
 
 class QBControlConflict(RuntimeError):
@@ -155,14 +160,14 @@ class QBControlSafetyUnavailable(QBControlConflict):
 
 
 @contextmanager
-def qb_control_write_lease() -> Generator[None, None, None]:
-    """串行化控制入口与本地整理的 qB 状态转换。
+def qb_control_write_lease(*, shared: bool = False) -> Generator[None, None, None]:
+    """共用 qB 写入闸门。已知身份的派发可共享，控制和本地文件写入排他。
 
-    调用方必须在 lease 内完成安全检查和真实 qB 请求，不能只保护其中一段。
-    不同任务的提交可并发，提交与移除另由同一任务身份锁协调。
+    安全检查、qB 请求与对应的文件操作或受理落库都在各自的 lease 内完成。
     """
+    lock = CrossProcessLock(_QB_CONTROL_LOCK_NAME, shared=True) if shared else _QB_CONTROL_WRITE_LOCK
     try:
-        acquired = _QB_CONTROL_WRITE_LOCK.acquire(blocking=True)
+        acquired = lock.acquire(blocking=True)
     except OSError as exc:
         raise QBControlSafetyUnavailable("qB 控制写入队列暂不可用，请稍后重试") from exc
     if not acquired:  # blocking=True 正常不会返回 False，仅作防御。
@@ -170,16 +175,19 @@ def qb_control_write_lease() -> Generator[None, None, None]:
     try:
         yield
     finally:
-        _QB_CONTROL_WRITE_LOCK.release()
+        lock.release()
 
 
 @contextmanager
 def qb_submission_write_lease(hashes: Iterable[str]) -> Generator[None, None, None]:
-    """同一任务的受理与移除互斥，不串行化不同资源的批量提交。
+    """既与本地文件写入互斥，也保留不同 hash 的派发并发。"""
+    with qb_control_write_lease(shared=True), _qb_task_write_lease(hashes):
+        yield
 
-    控制入口先持有全局控制锁，再按稳定顺序取得任务锁；提交只持有任务锁。
-    未知身份的历史 HTTP 提交仍由调用方使用全局控制锁保护。
-    """
+
+@contextmanager
+def _qb_task_write_lease(hashes: Iterable[str]) -> Generator[None, None, None]:
+    """调用方已持有共享或排他控制锁，按稳定顺序取得任务锁。"""
     with ExitStack() as held:
         for task_id in sorted({value.strip().lower() for value in hashes}):
             lock = CrossProcessLock(f"qb-submit-{task_id}")
@@ -222,29 +230,49 @@ def assert_qb_control_allowed(hashes: Iterable[str], *, operation: str) -> None:
 
 
 class QBTaskRemovalUnconfirmed(RuntimeError):
-    """跟踪已按用户意图停止，但远端移除未确认。"""
+    """远端移除未确认，携带实际落盘的本地停止结果。"""
+
+    def __init__(self, tracking_stopped: bool) -> None:
+        self.tracking_stopped = tracking_stopped
+        local_result = "相关下载或待入库任务的本地跟踪已停止，但 " if tracking_stopped else ""
+        super().__init__(
+            f"{local_result}qB 任务移除未确认；请核对 qB 实时任务。"
+            "不会删除已下载文件，也不会重新提交下载。"
+        )
 
 
-def remove_qb_tasks(client, hashes: Iterable[str]) -> bool:
+def remove_qb_tasks(client, hashes: Iterable[str], *, observed_tasks: list[Any] | None = None) -> bool:
     """Web / Agent 的用户移除共用入口；调用方必须持有 qB writer lease。
 
     本地入库完成后的自动删种不能走此入口：那是成功收尾，不是用户取消。
     先落盘停止跟踪意图，防止远端成功、回包丢失或重启后旧请求再次告警。
+    正常返回表示 qB 已受理移除，布尔值表示本次是否停止了本地跟踪。
     """
     normalized = list(dict.fromkeys((value or "").strip().lower() for value in hashes))
-    with qb_submission_write_lease(normalized):
+    with _qb_task_write_lease(normalized):
+        identities = None
+        if observed_tasks is None:
+            try:
+                observed_tasks = _selected_tasks(client, normalized)
+            except Exception as exc:
+                logger.info("移除前无法读取 qB 任务身份 type=%s", type(exc).__name__)
+        if observed_tasks is not None:
+            url = getattr(client, "url", "")
+            identities = {
+                task.hash.strip().lower(): qb_torrent_identity(task, url) if url and hasattr(task, "content_path") else ""
+                for task in observed_tasks
+            }
         try:
-            changed = download_requests_repo.cancel_qb_download_tracking(normalized)
+            changed = download_requests_repo.cancel_qb_download_tracking(normalized, observed_identities=identities)
+        except download_requests_repo.QBRemovalIdentityUnavailable as exc:
+            raise QBControlSafetyUnavailable(str(exc)) from exc
         except Exception as exc:
             raise QBControlSafetyUnavailable("下载跟踪状态暂不可用，未执行 qB 任务移除") from exc
         if changed:
-            logger.info("用户移除 qB 任务，已停止 %s 条未完成下载请求的跟踪", len(changed))
+            logger.info("用户移除 qB 任务，已停止 %s 条下载或待入库请求的跟踪", len(changed))
         try:
             if not client.delete_torrents("|".join(normalized), delete_files=False):
                 raise RuntimeError("qB 未确认接收任务移除")
         except Exception as exc:
-            raise QBTaskRemovalUnconfirmed(
-                "相关未完成下载的本地跟踪已停止，但 qB 任务移除未确认；"
-                "请核对 qB 实时任务。不会删除已下载文件，也不会重新提交下载。"
-            ) from exc
-    return True
+            raise QBTaskRemovalUnconfirmed(bool(changed)) from exc
+    return bool(changed)

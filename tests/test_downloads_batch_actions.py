@@ -255,6 +255,7 @@ class DownloadBatchActionApiTests(LoggedInDownloadsApiCase):
             )
 
         self.assertEqual(response.status_code, 200)
+        self.assertIs(response.json()["tracking_stopped"], False)
         client.delete_torrents.assert_called_once_with(torrent_hash, delete_files=False)
 
     def test_batch_resume_rejects_active_local_media_write(self):
@@ -335,6 +336,7 @@ class DownloadBatchActionApiTests(LoggedInDownloadsApiCase):
                 self.assertEqual(persisted["qb_status"], "downloading")
                 removed = self.client.post("/api/downloads/qb/delete", headers=headers, json={"hashes": [torrent_hash]})
                 self.assertEqual(removed.status_code, 200, removed.text)
+                self.assertIs(removed.json()["tracking_stopped"], True)
                 return persisted
 
             tracker = DownloadTracker()
@@ -362,6 +364,8 @@ class DownloadBatchActionApiTests(LoggedInDownloadsApiCase):
                 response = self.client.post("/api/downloads/qb/delete", headers=headers, json={"hashes": [torrent_hash]})
         self.assertEqual(response.status_code, 502)
         self.assertIn("qB 任务移除未确认", response.json()["error"])
+        self.assertIs(response.json()["tracking_stopped"], False)
+        self.assertNotIn("本地跟踪已停止", response.json()["error"])
         self.assertNotIn("success", response.json())
 
 

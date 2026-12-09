@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from app import database as db
 from app.repositories import download_requests as download_requests_repo
 from app import sdk
-from app.clients.qbittorrent import TorrentAddResult
+from app.clients.qbittorrent import TorrentAddResult, TorrentTask
 from app.config import web_credentials
 from app.main import create_app
 from app.modules import download_dispatcher
@@ -226,8 +226,13 @@ class DownloadAttentionDatabaseTests(IsolatedDatabaseTestCase):
         self.assertIn(request_id, active_ids)
 
         tracker = DownloadTracker()
-        completed_task = SimpleNamespace(hash="qb-active", progress=1.0, state="uploading")
-        download_requests_repo.update_download_request(request_id, qb_task_id="qb-active")
+        completed_task = TorrentTask(
+            hash="0123456789abcdef0123456789abcdef01234567", name="Recovered request",
+            progress=1.0, state="uploading", save_path="/downloads",
+            content_path="/downloads/Recovered request", size=1024, downloaded=1024,
+            dlspeed=0, upspeed=0, eta=0, ratio=0.0, category="", added_on=1730000000,
+        )
+        download_requests_repo.update_download_request(request_id, qb_task_id=completed_task.hash)
         with (
             patch.object(tracker, "_match_qb", return_value=completed_task),
             patch.object(tracker, "_start_local_import"),

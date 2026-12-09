@@ -5,13 +5,13 @@ import base64
 import hashlib
 import json
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app.clients.qbittorrent import (
     QBittorrentClient,
     QBTorrentExportError,
     TorrentAddResult,
+    TorrentTask,
 )
 from app.modules.download_dispatcher import (
     _submit_qb,
@@ -22,7 +22,8 @@ from app.modules.download_dispatcher import (
     torrent_download_input,
     torrent_identity,
 )
-from app.modules.download_tracker import DownloadTracker
+from app.modules.download_tracker import DownloadTracker, _QBTaskIndex
+from app.modules.local_media_models import qb_torrent_identity
 
 
 class _Response:
@@ -294,6 +295,11 @@ class QBittorrent523IdentityTests(unittest.TestCase):
 
 class QBittorrent523CompletionTests(unittest.TestCase):
     @staticmethod
+    def _task(state: str) -> TorrentTask:
+        return TorrentTask("a" * 40, "Demo", 1.0, state, "/downloads", "/downloads/Demo",
+                           1, 1, 0, 0, 0, 0, "", 1)
+
+    @staticmethod
     def _row() -> dict:
         return {
             "id": 1,
@@ -309,13 +315,7 @@ class QBittorrent523CompletionTests(unittest.TestCase):
         for state in ("checkingDL", "checkingUP", "checkingResumeData", "moving"):
             with self.subTest(state=state):
                 tracker = DownloadTracker()
-                task = SimpleNamespace(
-                    hash="a" * 40,
-                    name="Demo",
-                    progress=1.0,
-                    state=state,
-                    content_path="/downloads/Demo",
-                )
+                task = self._task(state)
                 with patch.object(tracker, "_update_backend_log"), patch.object(
                     tracker, "_start_local_import"
                 ) as start_import, patch.object(
@@ -332,13 +332,7 @@ class QBittorrent523CompletionTests(unittest.TestCase):
 
     def test_completed_upload_state_starts_local_import(self):
         tracker = DownloadTracker()
-        task = SimpleNamespace(
-            hash="a" * 40,
-            name="Demo",
-            progress=1.0,
-            state="stalledUP",
-            content_path="/downloads/Demo",
-        )
+        task = self._task("stalledUP")
         with patch.object(tracker, "_update_backend_log"), patch.object(
             tracker, "_start_local_import"
         ) as start_import, patch.object(
@@ -346,27 +340,24 @@ class QBittorrent523CompletionTests(unittest.TestCase):
         ), patch(
             "app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}
         ) as update:
+            observed = _QBTaskIndex([task], downloader_url="http://qb-observed.test")
             tracker._update_request(
-                self._row(), [task], [], qb_available=True, gy_available=False,
+                self._row(), observed, [], qb_available=True, gy_available=False,
             )
 
         self.assertEqual(update.call_args.kwargs["qb_status"], "completed")
-        start_import.assert_called_once_with({**self._row(), **update.call_args.kwargs}, task)
+        start_import.assert_called_once_with({**self._row(), **update.call_args.kwargs}, task, qb_url="http://qb-observed.test")
 
     def test_completed_request_reacquires_qb_task_until_local_import_finishes(self):
         tracker = DownloadTracker()
+        qb_url = "http://qb-observed.test"
+        task = self._task("stalledUP")
         row = {
             **self._row(),
             "qb_status": "completed",
             "local_import_status": "pending",
+            "qb_completion_identity": qb_torrent_identity(task, qb_url),
         }
-        task = SimpleNamespace(
-            hash="a" * 40,
-            name="Demo",
-            progress=1.0,
-            state="stalledUP",
-            content_path="/downloads/Demo",
-        )
         with patch.object(tracker, "_update_backend_log"), patch.object(
             tracker, "_start_local_import"
         ) as start_import, patch.object(
@@ -374,15 +365,16 @@ class QBittorrent523CompletionTests(unittest.TestCase):
         ), patch(
             "app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}
         ) as update:
+            observed = _QBTaskIndex([task], downloader_url=qb_url)
             tracker._update_request(
-                row, [task], [], qb_available=True, gy_available=False,
+                row, observed, [], qb_available=True, gy_available=False,
             )
 
-        start_import.assert_called_once_with({**row, **update.call_args.kwargs}, task)
+        start_import.assert_called_once_with({**row, **update.call_args.kwargs}, task, qb_url="http://qb-observed.test")
         if update.called:
             self.assertNotIn("qb_status", update.call_args.kwargs)
 
-    def test_completed_request_uses_persisted_path_after_qb_auto_deletes_task(self):
+    def test_completed_request_keeps_import_pending_when_qb_read_is_unavailable(self):
         tracker = DownloadTracker()
         row = {
             **self._row(),
@@ -401,12 +393,9 @@ class QBittorrent523CompletionTests(unittest.TestCase):
                 row, [], [], qb_available=False, gy_available=False,
             )
 
-        start_import.assert_called_once()
-        imported_row, task = start_import.call_args.args
-        self.assertEqual(imported_row, {**row, **persist.call_args.kwargs})
-        self.assertIsNot(imported_row, row)
-        self.assertEqual(task.content_path, "/downloads/Demo/Demo.mkv")
-        self.assertEqual(task.progress, 1.0)
+        start_import.assert_not_called()
+        self.assertNotIn("local_import_status", persist.call_args.kwargs)
+        self.assertNotIn("qb_content_path", persist.call_args.kwargs)
 
 
 if __name__ == "__main__":

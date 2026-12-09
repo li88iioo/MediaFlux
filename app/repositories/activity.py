@@ -386,7 +386,7 @@ def _download_organize_evidence(conn: sqlite3.Connection, stored: dict) -> dict:
     row = stored["record"]
     evidence: dict[str, Any] = {
         "status": "unavailable", "freshness": "persisted_snapshot",
-        "message": "未保存可独立归属此请求的整理明细；不能按标题猜测关联。",
+        "message": "缺少归属于本单的逐文件整理回执，具体文件是否归档未知。暂存文件仍在也不能排除另有归档副本。",
         "media": [], "files": [],
     }
     run = next((run for run in stored["runs"]
@@ -602,6 +602,8 @@ def timeline_snapshot(kind: str, identifier: int) -> dict[str, Any]:
                         run_id=row.get(prefix + "_run_id"),
                     )
                 )
+        if "guangya" in targets and not (row.get("organize_status") or row.get("organize_run_id")):
+            gaps.append("未记录本单的光鸭整理阶段，是否归档未知。")
         if row.get("local_import_status"):
             stages.append(
                 _stage(
@@ -651,13 +653,15 @@ def timeline_snapshot(kind: str, identifier: int) -> dict[str, Any]:
                 "仅展示最近20个关联本地任务；状态汇总覆盖全部同qB任务身份记录。"
             )
         verification = stored["verification"]
+        library_result = _status(verification["result"]) if verification else "unknown"
+        stored["request"]["library_verification_result"] = library_result
         if verification:
             stages.append(
                 _stage(
                     "媒体库可见性复核",
                     verification["status"],
                     stamp=verification["updated_at"],
-                    result=_status(verification["result"]),
+                    result=library_result,
                     attempts=verification["attempts"],
                     targets=[{
                         "tmdb_id": target["tmdb_id"], "season": target["season"], "episode": target["episode"],

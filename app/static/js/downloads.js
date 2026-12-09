@@ -456,6 +456,7 @@ function renderLogs(data) {
                     <div class="dl-task-main-title" title="${attr(r.title)}">${esc(parsed.mainTitle||'-')}</div>
                     ${parsed.tags.length ? `<div class="dl-task-tags">${parsed.tags.map(t=>`<span class="dl-task-tag">${esc(t)}</span>`).join('')}</div>` : ''}
                     ${meta ? `<div style="font-size:10px;color:var(--text-muted);margin-top:2px;">${esc(meta)}</div>` : ''}
+                    ${r.local_import_status==='cancelled'?'<div class="download-attention-meta">本地自动入库已停止</div>':''}
                     ${postprocess.length?`<div class="download-attention-meta">${postprocess.map(issue=>`${esc(issue.label)}：${esc(issue.error)}`).join('；')}</div>`:''}
                     ${r.retry_local_import&&requestId?`<button type="button" class="rss-btn download-attention-action" data-issue-local-retry data-request-id="${requestId}" onclick="retryLocalImport(${requestId})" ${localBusy?'disabled':''} aria-busy="${issueActionBusy.has(requestId)?'true':'false'}" title="仅重试本地整理，不会重新下载"><i data-lucide="folder-sync"></i><span>重试本地整理</span></button>`:''}
                     <div class="download-log-mobile-details">
@@ -907,8 +908,9 @@ async function runQbAction(action, hashes, clearSelection=false) {
 }
 
 function qbAction(action, hash){return runQbAction(action,[hash],false);}
+const qbRemovalMessage='从 qBittorrent 移除任务，并停止对应的本地下载跟踪或尚未执行的自动入库。已下载文件会保留。';
 async function qbDelete(hash){
-    const confirmed=await appConfirm({title:'移除 qB 任务',message:'从 qBittorrent 移除任务，并停止对应未完成下载的本地跟踪；不删除已经下载的文件。',confirmText:'移除任务',danger:true});
+    const confirmed=await appConfirm({title:'移除 qB 任务',message:qbRemovalMessage,confirmText:'移除任务',danger:true});
     if(!confirmed)return false;
     return runQbAction('delete',[hash],false);
 }
@@ -916,7 +918,7 @@ async function qbBulkAction(action){
     const hashes=[...selectedQbHashes];
     if(!hashes.length)return false;
     if(action==='delete'){
-        const confirmed=await appConfirm({title:`移除 ${hashes.length} 个 qB 任务`,message:'从 qBittorrent 移除任务，并停止对应未完成下载的本地跟踪；不删除已经下载的文件。',confirmText:`移除 ${hashes.length} 个任务`,danger:true});
+        const confirmed=await appConfirm({title:`移除 ${hashes.length} 个 qB 任务`,message:qbRemovalMessage,confirmText:`移除 ${hashes.length} 个任务`,danger:true});
         if(!confirmed)return false;
     }
     return runQbAction(action,hashes,true);

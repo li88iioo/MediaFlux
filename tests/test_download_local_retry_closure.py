@@ -12,9 +12,11 @@ import pytest
 from starlette.requests import Request
 
 from app import database as db
+from app.clients.qbittorrent import TorrentTask
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
-from app.modules.download_tracker import DownloadTracker
+from app.modules.download_tracker import DownloadTracker, _QBTaskIndex
+from app.modules.local_media_models import qb_torrent_identity
 from app.repositories.download_requests import (
     can_retry_download_local_import,
     retry_download_local_import,
@@ -39,6 +41,11 @@ def retry_case(tmp_path):
 
 def test_retry_rebinds_original_request_and_projects_completion(retry_case):
     rid, path = retry_case
+    torrent = TorrentTask('a' * 40, path.name, 1.0, 'stoppedUP', str(path.parent),
+                          str(path), 1, 1, 0, 0, 0, 0, '', 1)
+    qb_url = 'http://qb.invalid'
+    identity = qb_torrent_identity(torrent, qb_url)
+    download_requests_repo.update_download_request(rid, qb_completion_identity=identity)
     assert can_retry_download_local_import(download_requests_repo.get_download_request(rid))
     source = local_media_repo.create_local_media_source(name='fixed', qb_profile='', qb_path_prefix='',
                                          local_root=str(path.parent), owner='admin')
@@ -55,13 +62,20 @@ def test_retry_rebinds_original_request_and_projects_completion(retry_case):
     assert rid in [r['id'] for r in download_requests_repo.list_active_download_requests(include_local_import=True)]
     scheduler = Mock()
     def enqueue(task, **kwargs):
-        task_id, _created = local_media_repo.create_and_link_qb_local_media_task(rid, source, task.hash, task.content_path)
+        assert kwargs['qb_url'] == qb_url and kwargs['request_id'] == rid
+        task_id, _created = local_media_repo.create_and_link_qb_local_media_task(
+            rid, source, task.hash, task.content_path, qb_identity=qb_torrent_identity(task, qb_url),
+        )
         return task_id
     scheduler.enqueue_completed_torrent.side_effect = enqueue
     tracker = DownloadTracker()
     with patch('app.modules.local_media_scheduler.get_local_media_scheduler', return_value=scheduler), patch.object(tracker, '_notify_completion'):
-        # qB已自动删种也能使用持久的已完成路径，不调用下载提交。
         tracker._update_request(row, [], [], qb_available=False, gy_available=False)
+        pending = download_requests_repo.get_download_request(rid)
+        assert pending is not None and pending['local_import_status'] == 'pending'
+        assert not pending['local_import_target']
+        scheduler.enqueue_completed_torrent.assert_not_called()
+        tracker._update_request(pending, _QBTaskIndex([torrent], downloader_url=qb_url), [], gy_available=False)
     rebound = download_requests_repo.get_download_request(rid)
     assert rebound is not None
     task_id = int(rebound['local_import_target'].split(':')[1])

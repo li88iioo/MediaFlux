@@ -30,6 +30,7 @@ from app.defaults import (
     MAX_DOWNLOAD_TORRENT_RETENTION_DAYS,
 )
 from app.logger import get_logger, log_throttled
+from app.modules.local_media_models import qb_torrent_identity
 from app.modules.offline import DEFAULT_TARGET_DIR_NAME
 from app.modules.naming import sanitize_name
 from app.modules.organize import OrganizeRules
@@ -100,7 +101,8 @@ def resume_relocated_staging(client, stats: dict, *, source_ids: set[str], nsfw_
 class _QBTaskIndex:
     """一轮快照只建一次内容身份索引，名称不作为任务归属证据。"""
 
-    def __init__(self, tasks: list):
+    def __init__(self, tasks: list, downloader_url: str = ""):
+        self.downloader_url = downloader_url
         self.by_hash: dict[str, TorrentTask] = {}
         for task in tasks:
             self.by_hash.setdefault(str(getattr(task, "hash", "") or "").lower(), task)
@@ -241,15 +243,17 @@ class DownloadTracker:
             str(row["gy_status"] or "") in {"submitted", "downloading", "outcome_unknown"}
             for row in rows
         )
-        qb_available, qb_tasks = self._qb_tasks() if qb_needed else (False, [])
+        qb_url = get("QB_URL", "").strip() if qb_needed else ""
+        qb_available, qb_tasks = self._qb_tasks(qb_url) if qb_needed else (False, [])
         gy_available, gy_tasks = self._gy_tasks() if gy_needed else (False, [])
-        qb_index = _QBTaskIndex(qb_tasks)
+        qb_index = _QBTaskIndex(qb_tasks, qb_url)
         gy_index = _GYTaskIndex(gy_tasks)
         for row in rows:
             try:
                 self._update_request(
                     row, qb_index, gy_index,
                     qb_available=qb_available, gy_available=gy_available,
+                    local_import_enabled=local_media_enabled,
                 )
             except Exception as exc:  # noqa: BLE001 - 单条故障不能饿死整批下载。
                 # 不猜测失败/成功终态；保留原状态，由持久游标下一轮绕回重试。
@@ -354,7 +358,7 @@ class DownloadTracker:
 
     def _update_request(
         self, row, qb_tasks: list | _QBTaskIndex, gy_tasks: list[dict] | _GYTaskIndex, *,
-        qb_available: bool = True, gy_available: bool = True,
+        qb_available: bool = True, gy_available: bool = True, local_import_enabled: bool = True,
     ) -> None:
         qb_tasks = qb_tasks if isinstance(qb_tasks, _QBTaskIndex) else _QBTaskIndex(qb_tasks)
         gy_tasks = gy_tasks if isinstance(gy_tasks, _GYTaskIndex) else _GYTaskIndex(gy_tasks)
@@ -374,14 +378,8 @@ class DownloadTracker:
         ) in {"", "pending"}
         tracking_completed_qb = qb_status == "completed" and local_import_pending
         if qb_available and (qb_status in {"submitted", "downloading", "outcome_unknown"} or tracking_completed_qb):
-            from app.modules.download_dispatcher import torrent_identity
-
-            identity = str(row_value(row, "qb_task_id", "") or torrent_identity(row)).lower()
-            if identity and not row_value(row, "qb_task_id", ""):
-                updates["qb_task_id"] = identity
-            task = qb_tasks.by_hash.get(identity) if identity else None
-            matched_qb_task = task
-            if task:
+            matched_qb_task = self._match_qb(row, qb_tasks)
+            if task := matched_qb_task:
                 qb_progress = max(0.0, min(float(task.progress or 0), 1.0))
                 state = (task.state or "").strip().lower()
                 updates["qb_task_id"] = task.hash
@@ -396,6 +394,11 @@ class DownloadTracker:
                             else "downloading"
                         )
             elif not tracking_completed_qb:
+                from app.modules.download_dispatcher import torrent_identity
+
+                identity = str(row_value(row, "qb_task_id", "") or torrent_identity(row)).lower()
+                if identity and not row_value(row, "qb_task_id", ""):
+                    updates["qb_task_id"] = identity
                 if not identity:
                     qb_error = (
                         "qB 未返回可跟踪任务标识，且无法从原始资源恢复身份；"
@@ -476,11 +479,13 @@ class DownloadTracker:
 
         effective_qb = updates.get("qb_status", qb_status)
         effective_gy = updates.get("gy_status", gy_status)
-        if effective_qb == "completed" and matched_qb_task is None:
-            if qb_available:
-                matched_qb_task = self._match_qb(row, qb_tasks)
-            if matched_qb_task is None:
-                matched_qb_task = self._persisted_qb_import_task(row)
+        local_import_ready = False
+        if effective_qb == "completed":
+            local_import_ready = self._prepare_completed_qb_import(
+                row, updates, matched_qb_task, qb_tasks.downloader_url,
+                qb_available=qb_available, local_import_enabled=local_import_enabled,
+                local_import_pending=local_import_pending,
+            )
         statuses = {effective_qb, effective_gy} - {""}
         # successor 只接管用户明确重提的后端；旧请求仍需跟踪另一个活动后端，
         # 但不得再把审计根状态从 resubmitted 改回 downloading/completed。
@@ -551,8 +556,8 @@ class DownloadTracker:
                 gy_log_task_id or row_value(row, "gy_task_id", "") or None, error=gy_error,
             )
 
-        if effective_qb == "completed" and matched_qb_task is not None:
-            self._start_local_import(row, matched_qb_task)
+        if effective_qb == "completed" and local_import_ready:
+            self._start_local_import(row, matched_qb_task, qb_url=qb_tasks.downloader_url)
         if (
             effective_gy == "completed"
             and not int(row["organize_started"] or 0)
@@ -564,27 +569,40 @@ class DownloadTracker:
 
 
     @classmethod
-    def _persisted_qb_import_task(cls, row) -> TorrentTask | None:
-        """qB 自动删种后，继续用已持久化的完成路径重试本地入库。"""
-        content_path = str(row_value(row, "qb_content_path", "") or "").strip()
-        if not content_path:
-            return None
-        return TorrentTask(
-            hash=str(row_value(row, "qb_task_id", "") or ""),
-            name=str(row_value(row, "title", "") or ""),
-            progress=1.0,
-            state="completed",
-            save_path="",
-            content_path=content_path,
-            size=0,
-            downloaded=0,
-            dlspeed=0,
-            upspeed=0,
-            eta=0,
-            ratio=0.0,
-            category="",
-            added_on=0,
-        )
+    def _prepare_completed_qb_import(
+        cls, row, updates: dict[str, Any], task: TorrentTask | None, qb_url: str, *,
+        qb_available: bool, local_import_enabled: bool, local_import_pending: bool,
+    ) -> bool:
+        observed_identity = qb_torrent_identity(task, qb_url) if task is not None and qb_url else ""
+        frozen_identity = str(row_value(row, "qb_completion_identity", "") or "")
+        if updates.get("qb_status") == "completed" and task is not None and not frozen_identity:
+            # 与第一次完成一起落盘。已完成的历史请求不从当前同哈希种子补认身份。
+            frozen_identity = observed_identity
+            updates["qb_completion_identity"] = frozen_identity
+            updates["qb_content_path"] = (task.content_path or "").strip()
+        if not local_import_pending:
+            return False
+        if cls._linked_local_media_task_id(row) is not None:
+            return True
+        if not qb_available:
+            return False
+        if task is not None and observed_identity and observed_identity == frozen_identity:
+            return is_qb_torrent_complete(task.state, task.progress)
+        if local_import_enabled:
+            if not frozen_identity:
+                reason = "完成记录缺少原 qB 下载任务的身份"
+            elif task is None:
+                reason = "下载器中已查不到原 qB 下载任务"
+            else:
+                reason = "无法确认当前种子仍是原 qB 下载任务（下载器、添加时间或路径已变化或缺失）"
+            timestamp = db.now()
+            updates.update(
+                local_import_status="failed",
+                local_import_error=f"{reason}；可在本地整理中逐项预览确认",
+                local_import_started_at=row_value(row, "local_import_started_at") or timestamp,
+                local_import_completed_at=timestamp,
+            )
+        return False
 
     @staticmethod
     def _linked_local_media_task_id(row) -> int | None:
@@ -598,7 +616,7 @@ class DownloadTracker:
             return None
         return task_id if task_id > 0 else None
 
-    def _start_local_import(self, row, task) -> None:
+    def _start_local_import(self, row, task: TorrentTask | None, *, qb_url: str = "") -> None:
         # 新来源配置优先走持久化调度器；此处只上报完成事件，不执行文件写入。
         from app.modules.local_media_scheduler import (
             LocalMediaProbeRetryable,
@@ -622,9 +640,11 @@ class DownloadTracker:
                 scheduler.reload()
             return
 
+        if task is None:
+            return
         try:
             local_task_id = scheduler.enqueue_completed_torrent(
-                task, wake=False, request_id=int(row["id"]),
+                task, wake=False, request_id=int(row["id"]), qb_url=qb_url,
             )
         except (
             LocalMediaSourceMappingRequired,
@@ -634,6 +654,11 @@ class DownloadTracker:
             return
         except LocalMediaProbeRetryable as exc:
             self._record_local_import_probe_retry(row, task, exc)
+            return
+        except local_media_repo.LocalMediaQBPathBusy:
+            message = "同目录已有本地整理任务，等待其结束后自动继续"
+            if row["local_import_status"] != "pending" or row["local_import_error"] != message:
+                apply_download_tracker_update(row, local_import_status="pending", local_import_error=message)
             return
         except (LookupError, ValueError) as exc:
             # 原子绑定可能因请求已进入终态、来源被删除或历史路径冲突而拒绝。
@@ -650,45 +675,48 @@ class DownloadTracker:
                 return
             return
         content_path = str(getattr(task, "content_path", "") or "")
-        download_requests_repo.mark_download_request_local_media_skipped(
-            int(row["id"]), content_path, "未命中可整理的本地媒体内容"
-        )
-        logger.info(
-            "qB 完成任务未命中可整理的本地媒体内容 request=%s path=%s",
-            int(row["id"]), content_path,
-        )
+        if apply_download_tracker_update(
+            row, qb_content_path=content_path, local_import_status="skipped",
+            local_import_error="未命中可整理的本地媒体内容", local_import_completed_at=db.now(),
+        ) is not None:
+            logger.info(
+                "qB 完成任务未命中可整理的本地媒体内容 request=%s path=%s",
+                int(row["id"]), content_path,
+            )
 
     def _record_local_import_configuration_failure(self, row, task, error: Exception) -> None:
         request_id = int(row["id"])
         message = str(error or "本地媒体来源配置无效")[:1000]
-        updated = download_requests_repo.mark_download_request_local_media_failed(
-            request_id,
-            str(getattr(task, "content_path", "") or ""),
-            message,
+        content_path = str(getattr(task, "content_path", "") or row_value(row, "qb_content_path") or "")
+        timestamp = db.now()
+        updated = apply_download_tracker_update(
+            row, qb_content_path=content_path, local_import_status="failed", local_import_error=message,
+            local_import_started_at=row_value(row, "local_import_started_at") or timestamp,
+            local_import_completed_at=timestamp,
         )
-        if updated:
+        if updated is not None:
             logger.warning(
                 "qB 本地媒体来源配置异常 request=%s path=%s error=%s",
-                request_id,
-                str(getattr(task, "content_path", "") or ""),
-                message,
+                request_id, content_path, message,
             )
 
-    def _record_local_import_probe_retry(self, row, task, error: Exception) -> None:
+    def _record_local_import_probe_retry(self, row, task: TorrentTask, error: Exception) -> None:
         request_id = int(row["id"])
         attempts = int(row_value(row, "local_import_attempts", 0) or 0) + 1
         exhausted = attempts >= _MAX_LOCAL_IMPORT_PROBE_ATTEMPTS
         timestamp = db.now()
         message = str(error or "本地媒体路径暂时不可读")[:1000]
-        download_requests_repo.update_download_request(
-            request_id,
-            qb_content_path=str(getattr(task, "content_path", "") or ""),
+        updated = apply_download_tracker_update(
+            row,
+            qb_content_path=task.content_path or "",
             local_import_status="failed" if exhausted else "pending",
             local_import_attempts=attempts,
             local_import_error=message,
             local_import_started_at=row_value(row, "local_import_started_at", "") or timestamp,
             local_import_completed_at=timestamp if exhausted else None,
         )
+        if updated is None:
+            return
         if exhausted:
             logger.error(
                 "qB 本地媒体路径连续 %s 次不可读，停止自动重试 request=%s error=%s",
@@ -1242,13 +1270,13 @@ class DownloadTracker:
             )
 
     @staticmethod
-    def _qb_tasks() -> tuple[bool, list]:
+    def _qb_tasks(qb_url: str) -> tuple[bool, list]:
         client = None
         try:
-            if not get("QB_URL", "").strip():
+            if not qb_url:
                 return False, []
             client = QBittorrentClient(
-                url=get("QB_URL"), username=get("QB_USERNAME"),
+                url=qb_url, username=get("QB_USERNAME"),
                 password=get("QB_PASSWORD"), api_key=get("QB_API_KEY"),
             )
             return True, client.list_torrents()

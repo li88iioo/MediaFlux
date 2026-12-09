@@ -389,6 +389,43 @@ class DownloadSubmissionLogFailureTests(unittest.TestCase):
                 "BEGIN SELECT RAISE(ABORT,'injected download log failure'); END"
             )
 
+    def test_fast_qb_terminal_before_submit_returns_has_a_terminal_log(self):
+        finalize = download_requests_repo.finalize_download_request_submission
+        tracker = DownloadTracker()
+        for state, progress, terminal, log_status in (
+            ("uploading", 1.0, "completed", "success"),
+            ("error", 0.4, "failed", "failed"),
+        ):
+            with self.subTest(state=state):
+                item = self.item()
+
+                def finalize_then_track(request_id, claimed_targets, *receipt_log, **fields):
+                    submitted = finalize(request_id, claimed_targets, *receipt_log, **fields)
+                    request = assert_present(download_requests_repo.get_download_request(request_id))
+                    task = TorrentTask(
+                        hash=request["qb_task_id"], name="Episode", progress=progress, state=state,
+                        save_path="/downloads", content_path="/downloads/Episode.mkv", size=100,
+                        downloaded=int(progress * 100), dlspeed=0, upspeed=0, eta=0,
+                        ratio=0.0, category="", added_on=0,
+                    )
+                    tracker._update_request(request, [task], [], gy_available=False)
+                    return submitted
+
+                with (
+                    patch.object(download_requests_repo, "finalize_download_request_submission", side_effect=finalize_then_track),
+                    patch.object(tracker, "_start_local_import"),
+                    patch.object(DownloadTracker, "_publish_lifecycle", return_value=True),
+                ):
+                    receipt = submit_download_input(item, "qb", origin="fast-log")
+                self.assertTrue(receipt["dispatch"]["ok"], receipt)
+                request_id = receipt["request_id"]
+                current = assert_present(download_requests_repo.get_download_request(request_id))
+                self.assertEqual((current["status"], current["qb_status"]), (terminal, terminal))
+                logs = download_requests_repo.download_log_page(source="qb", status=log_status)
+                self.assertEqual([row["request_id"] for row in logs["items"]], [request_id])
+                self.assertEqual(logs["items"][0]["progress"], progress)
+                self.assertTrue(logs["items"][0]["completed_at"])
+
     def test_rss_log_failure_preserves_receipt_and_tracker_completion(self):
         eid, item = self.pending_rss_entry()
         self.reject_log_writes()
@@ -411,18 +448,19 @@ class DownloadSubmissionLogFailureTests(unittest.TestCase):
         task = TorrentTask(
             hash=dispatcher.torrent_identity(request), name=item.title,
             progress=1.0, state="uploading", save_path="/downloads", content_path="/downloads/Episode.mkv",
-            size=1024, downloaded=1024, dlspeed=0, upspeed=0, eta=0, ratio=0.0, category="", added_on=0,
+            size=1024, downloaded=1024, dlspeed=0, upspeed=0, eta=0, ratio=0.0, category="", added_on=1,
         )
         tracker = DownloadTracker()
         with (
             patch.object(tracker, "_run_staging_reconciliation_if_due", return_value=0),
             patch.object(tracker, "_run_torrent_data_cleanup_if_due", return_value=0),
+            patch("app.modules.download_tracker.get", side_effect=dispatcher.get),
             patch.object(tracker, "_qb_tasks", return_value=(True, [task])) as scan,
             patch.object(tracker, "_start_local_import") as local_import,
             patch.object(DownloadTracker, "_publish_lifecycle", return_value=False),
         ):
             self.assertEqual(tracker.run_once(), 1)
-        scan.assert_called_once()
+        scan.assert_called_once_with("http://qb.invalid")
         local_import.assert_called_once()
         self.assertEqual(local_import.call_args.args[0]["qb_status"], "completed")
         request = download_requests_repo.get_download_request(request_id)

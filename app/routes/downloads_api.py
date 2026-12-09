@@ -465,8 +465,11 @@ def clear_issues_batch(request: Request, data: dict | None = Body(default=None))
 def retry_local_import_issue(request_id: int, request: Request):
     """修正来源配置后只恢复本地整理，不创建第二个下载请求。"""
     require_api_login(request)
-    if download_requests_repo.get_download_request(request_id) is None:
+    row = download_requests_repo.get_download_request(request_id)
+    if row is None:
         return api_error("下载请求不存在", 404)
+    if row["local_import_status"] == "cancelled":
+        return api_error("该请求的自动入库已停止。如需整理，请在本地媒体中重新检查并预览。", 409)
     if not local_media_repo.list_local_media_sources(owner="admin", enabled_only=True):
         return api_error("请先配置并启用本地媒体来源，再重试整理", 400)
     if not retry_download_local_import(request_id):
@@ -556,6 +559,7 @@ def _logs(source: str | None, status: str | None, keyword: str = "",
         "backend_task_id": row["backend_task_id"] if "backend_task_id" in row.keys() else "",
         "progress": row["progress"] if "progress" in row.keys() else 0,
         "error": row["error"] if "error" in row.keys() else "",
+        "local_import_status": row["local_import_status"],
         "postprocess_issues": row["postprocess_issues"],
         "retry_local_import": row["retry_local_import"],
         "created_at": row["created_at"],
@@ -575,6 +579,7 @@ def qb_action(action: str, request: Request, data: dict | None = Body(default=No
     except ValueError as exc:
         return api_error(str(exc), 400)
     joined_hashes = "|".join(hashes)
+    receipt = {"success": True, "action": action, "accepted": len(hashes)}
     client = None
     try:
         # 安全检查与真实 qB 写请求必须共享同一个跨进程 lease，避免检查后、
@@ -590,14 +595,10 @@ def qb_action(action: str, request: Request, data: dict | None = Body(default=No
                 client.resume_torrents(joined_hashes)
             else:
                 # 下载页删除始终只移除 qB 任务，不允许客户端请求删除媒体文件。
-                remove_qb_tasks(client, hashes)
-        return api_response({
-            "success": True,
-            "action": action,
-            "accepted": len(hashes),
-        })
+                receipt["tracking_stopped"] = remove_qb_tasks(client, hashes)
+        return api_response(receipt)
     except QBTaskRemovalUnconfirmed as exc:
-        return api_error(str(exc), 502)
+        return api_response({"error": str(exc), "tracking_stopped": exc.tracking_stopped}, 502)
     except QBControlSafetyUnavailable as exc:
         return api_error(str(exc), 503)
     except QBControlConflict as exc:

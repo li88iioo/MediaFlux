@@ -512,10 +512,10 @@ class DownloadSubmissionCancellationTests(unittest.TestCase):
                                 pause()
                             return TorrentAddResult(True, task_ids=(torrent_hash,))
 
-                        def finalize(request_id, targets, updates):
+                        def finalize(request_id, targets, updates, submission_log):
                             if boundary == "before_commit":
                                 pause()
-                            return real_finalize(request_id, targets, updates)
+                            return real_finalize(request_id, targets, updates, submission_log)
 
                         def remove():
                             cancelling.set()
@@ -795,8 +795,8 @@ class DownloadSubmissionCancellationTests(unittest.TestCase):
                 observed = []
                 finalize = download_requests_repo.finalize_download_request_submission
 
-                def observe_finalize(request_id, targets, **fields):
-                    status = finalize(request_id, targets, **fields)
+                def observe_finalize(request_id, targets, *receipt_log, **fields):
+                    status = finalize(request_id, targets, *receipt_log, **fields)
                     if status is not None and fields.get("qb_status") == "manual_review":
                         contender = CrossProcessLock(lock_name)
                         acquired = contender.acquire(blocking=False)
@@ -841,9 +841,11 @@ class DownloadSubmissionCancellationTests(unittest.TestCase):
                 original_error = RuntimeError("original receipt acknowledgement failure")
                 committed = {}
 
-                def commit_then_fault(request_id, targets, updates):
+                def commit_then_fault(request_id, targets, updates, submission_log):
                     # 模拟事务已经结算/被接管，随后调用方才收到异常。
-                    self.assertIsNotNone(download_requests_repo.finalize_download_request_submission(request_id, targets, **updates))
+                    self.assertIsNotNone(download_requests_repo.finalize_download_request_submission(
+                        request_id, targets, submission_log, **updates,
+                    ))
                     if status == "cancelled":
                         download_requests_repo.cancel_qb_download_tracking([torrent_hash])
                     elif status == "completed":

@@ -111,7 +111,8 @@ class DownloadBatchUiContractTests(unittest.TestCase):
             "qbBulkAction('resume')",
             "qbBulkAction('pause')",
             "qbBulkAction('delete')",
-            "从 qBittorrent 移除任务，并停止对应未完成下载的本地跟踪；不删除已经下载的文件。",
+            "停止对应的本地下载跟踪或尚未执行的自动入库",
+            "已下载文件会保留",
             "selectedQbHashes.clear()",
         ):
             self.assertIn(contract, self.template)

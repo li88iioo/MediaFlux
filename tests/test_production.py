@@ -39,7 +39,7 @@ from app.clients.base import DashboardData
 from app.clients.emby import EmbyClient
 from app.clients.guangya import GuangYaFile
 from app.clients.jellyfin import JellyfinClient
-from app.clients.qbittorrent import TorrentTask
+from app.clients.qbittorrent import TorrentAddResult, TorrentTask
 from app.main import create_app
 from app.modules.download_dispatcher import (
     create_request,
@@ -55,6 +55,7 @@ from app.modules.gcid_manifest import (
     export_manifest,
     validate_manifest,
 )
+from app.modules.local_media_models import qb_torrent_identity
 from app.modules.local_media_scheduler import (
     LocalMediaProbeRetryable,
     LocalMediaScheduler,
@@ -746,7 +747,8 @@ class DownloadRequestLocalMediaTests(unittest.TestCase):
                 tracker = DownloadTracker()
                 scheduler = Mock()
 
-                def enqueue(_task, *, wake, request_id):
+                def enqueue(_task, *, wake, request_id, qb_url):
+                    self.assertEqual(qb_url, "http://observed-qb.test")
                     self.assertFalse(wake)
                     download_requests_repo.link_download_request_to_local_media_task(
                         request_id,
@@ -768,7 +770,7 @@ class DownloadRequestLocalMediaTests(unittest.TestCase):
                 ):
                     tracker._start_local_import(
                         {"id": request_id},
-                        self._task("/downloads/Movie.mkv", "/downloads"),
+                        self._task("/downloads/Movie.mkv", "/downloads"), qb_url="http://observed-qb.test",
                     )
                 row = download_requests_repo.get_download_request(request_id)
                 assert row is not None
@@ -856,41 +858,44 @@ class DownloadRequestLocalMediaTests(unittest.TestCase):
     def test_retryable_local_media_probe_recovers_without_becoming_skipped(self):
         with tempfile.TemporaryDirectory() as root:
             test_db = Path(root) / "downloads.db"
+            local_path = Path(root) / "Movie.mkv"
+            local_path.write_bytes(b"movie")
             with patch("app.database.DB_PATH", test_db):
                 db.init_db()
+                source_id = local_media_repo.create_local_media_source(
+                    name="retryable", qb_profile="configured:qb", qb_path_prefix="/downloads",
+                    local_root=root, stable_seconds=0, owner="admin",
+                )
+                task = self._task("/downloads/Movie.mkv", "/downloads")
+                task.added_on = 1
+                observed_url = "http://observed-qb.test"
                 request_id, _ = download_requests_repo.create_download_request("retryable-key", "magnet")
                 download_requests_repo.update_download_request(
-                    request_id, qb_status="completed", status="completed"
+                    request_id, qb_status="completed", status="completed", qb_task_id=task.hash,
+                    qb_completion_identity=qb_torrent_identity(task, observed_url),
                 )
                 tracker = DownloadTracker()
                 scheduler = Mock()
                 attempts = iter(("retry", "linked"))
 
-                def enqueue(_task, *, wake, request_id):
+                def enqueue(observed, *, wake, request_id, qb_url):
+                    self.assertEqual(qb_url, observed_url)
                     self.assertFalse(wake)
                     if next(attempts) == "retry":
                         raise LocalMediaProbeRetryable("扫描路径不存在: Movie.mkv")
-                    download_requests_repo.link_download_request_to_local_media_task(
-                        request_id,
-                        77,
-                        "/downloads/Movie.mkv",
+                    task_id, _ = local_media_repo.create_and_link_qb_local_media_task(
+                        request_id, source_id, observed.hash, str(local_path),
+                        qb_identity=qb_torrent_identity(observed, qb_url),
                     )
-                    return 77
+                    return task_id
 
                 scheduler.enqueue_completed_torrent.side_effect = enqueue
-                task = self._task("/downloads/Movie.mkv", "/downloads")
-                linked_task = SimpleNamespace(id=77, status="waiting_stable", error="")
-                with (
-                    patch(
-                        "app.modules.local_media_scheduler.get_local_media_scheduler",
-                        return_value=scheduler,
-                    ),
-                    patch(
-                        "app.repositories.local_media.get_local_media_task", return_value=linked_task
-                    ),
+                with patch(
+                    "app.modules.local_media_scheduler.get_local_media_scheduler",
+                    return_value=scheduler,
                 ):
                     tracker._start_local_import(
-                        download_requests_repo.get_download_request(request_id), task
+                        download_requests_repo.get_download_request(request_id), task, qb_url=observed_url,
                     )
                     waiting = download_requests_repo.get_download_request(request_id)
                     assert waiting is not None
@@ -901,13 +906,14 @@ class DownloadRequestLocalMediaTests(unittest.TestCase):
                         download_requests_repo.list_active_download_requests(include_local_import=True)
                     )
 
-                    tracker._start_local_import(waiting, task)
+                    tracker._start_local_import(waiting, task, qb_url=observed_url)
 
                 recovered = download_requests_repo.get_download_request(request_id)
                 assert recovered is not None
                 self.assertEqual(recovered["local_import_status"], "pending")
+                linked_task, = local_media_repo.list_local_media_tasks()
                 self.assertEqual(
-                    recovered["local_import_target"], "local-media-task:77"
+                    recovered["local_import_target"], f"local-media-task:{linked_task.id}"
                 )
                 self.assertEqual(recovered["local_import_error"], "")
 
@@ -1046,13 +1052,16 @@ class DownloadRequestLocalMediaTests(unittest.TestCase):
                 request_id, _ = download_requests_repo.create_download_request(
                     "implicit-qb-save-path", "magnet"
                 )
+                qb_root = "/vol3/1000/下载"
+                qb_url = "http://observed-qb.test"
+                task = self._task(f"{qb_root}/{media_name}", qb_root)
+                task.added_on = 1
                 download_requests_repo.update_download_request(
-                    request_id, qb_status="completed", status="completed"
+                    request_id, qb_status="completed", status="completed", qb_task_id=task.hash,
+                    qb_completion_identity=qb_torrent_identity(task, qb_url),
                 )
                 tracker = DownloadTracker()
                 scheduler = LocalMediaScheduler(service=Mock())
-                qb_root = "/vol3/1000/下载"
-                qb_path = f"{qb_root}/{media_name}"
 
                 with patch(
                     "app.modules.local_media_scheduler.get_local_media_scheduler",
@@ -1060,7 +1069,7 @@ class DownloadRequestLocalMediaTests(unittest.TestCase):
                 ):
                     tracker._start_local_import(
                         download_requests_repo.get_download_request(request_id),
-                        self._task(qb_path, qb_root),
+                        task, qb_url=qb_url,
                     )
 
                 row = download_requests_repo.get_download_request(request_id)
@@ -1134,7 +1143,7 @@ class DownloadRequestLocalMediaTests(unittest.TestCase):
                     return_value=scheduler,
                 ):
                     tracker._start_local_import(
-                        {"id": request_id},
+                        download_requests_repo.get_download_request(request_id),
                         self._task("/downloads/Movie.mkv", "/downloads"),
                     )
                 row = download_requests_repo.get_download_request(request_id)
@@ -6176,96 +6185,89 @@ class SecurityTests(InitializedWebTestCase):
         self.assertEqual(first["id"], second["id"])
 
     def test_download_dispatcher_partial_success_and_claim(self):
-        row = {
-            "id": 31,
-            "title": "Demo",
-            "source_value": "magnet:?xt=urn:btih:abc",
-            "kind": "magnet",
-            "torrent_data": None,
-        }
+        self.enterContext(isolated_test_database())
+        infohash = "a" * 40
+        item = normalize_download_url(f"magnet:?xt=urn:btih:{infohash}&dn=Demo")
+        request_id = create_request(item, "", "", origin="web")["id"]
+        qb_runtime = {"url": "http://qb.invalid"}
         with (
-            patch("app.repositories.download_requests.get_download_request", return_value=row),
-            patch("app.repositories.download_requests.claim_download_request", side_effect=[True, False]),
-            patch("app.repositories.download_requests.get_download_request_qb_save_path", return_value=""),
             patch(
-                "app.modules.download_dispatcher._submit_qb",
-                return_value={"ok": True, "task_id": "abc", "error": ""},
-            ),
+                "app.modules.download_dispatcher.QBittorrentClient.add_torrent_detailed",
+                return_value=TorrentAddResult(True, task_ids=(infohash,)),
+            ) as add_torrent,
             patch(
-                "app.modules.download_dispatcher._submit_guangya",
-                return_value={
-                    "ok": False,
-                    "task_id": "",
-                    "error": "光鸭未登录",
-                    "decision": {},
-                },
-            ),
-            patch(
-                "app.repositories.download_requests.finalize_download_request_submission",
-                return_value="submitted",
-            ) as finalize,
-            patch("app.repositories.download_requests.add_download_log") as add_log,
+                "app.modules.download_dispatcher.submit_offline",
+                return_value={"ok": False, "error": "光鸭未登录"},
+            ) as submit_offline,
         ):
-            first = dispatch_request(31, "both")
-            second = dispatch_request(31, "both")
+            first = dispatch_request(request_id, "both", qb_runtime_config=qb_runtime)
+            second = dispatch_request(request_id, "both", qb_runtime_config=qb_runtime)
         self.assertTrue(first["ok"])
+        self.assertEqual(first["status"], "submitted")
         self.assertEqual(first["succeeded"], ["qb"])
         self.assertEqual(first["failed"], ["guangya"])
+        self.assertFalse(first["review_required"])
         self.assertFalse(second["ok"])
         self.assertTrue(second["duplicate"])
-        self.assertEqual([call.args[1] for call in finalize.call_args_list], [("qb",), ("guangya",)])
-        self.assertEqual(add_log.call_count, 2)
+        add_torrent.assert_called_once()
+        submit_offline.assert_called_once()
+        saved = download_requests_repo.get_download_request(request_id)
+        assert saved is not None
+        self.assertEqual((saved["status"], saved["qb_status"], saved["gy_status"], saved["qb_task_id"]),
+                         ("submitted", "submitted", "failed", infohash))
+        self.assertIn("光鸭未登录", saved["error"])
+        logs = download_requests_repo.download_log_page()["items"]
+        self.assertCountEqual(
+            [(log["request_id"], log["source"], log["status"], log["backend_task_id"]) for log in logs],
+            [(request_id, "qb", "submitted", infohash), (request_id, "guangya", "failed", "")],
+        )
 
     def test_download_dispatcher_contains_backend_exception(self):
-        row = {
-            "id": 32,
-            "title": "Demo",
-            "source_value": "magnet:?xt=urn:btih:def",
-            "kind": "magnet",
-            "torrent_data": None,
-        }
+        self.enterContext(isolated_test_database())
+        infohash = "b" * 40
+        item = normalize_download_url(f"magnet:?xt=urn:btih:{infohash}&dn=Demo")
+        request_id = create_request(item, "", "", origin="web")["id"]
         with (
-            patch("app.repositories.download_requests.get_download_request", return_value=row),
-            patch("app.repositories.download_requests.claim_download_request", return_value=True),
-            patch("app.repositories.download_requests.get_download_request_qb_save_path", return_value=""),
             patch(
-                "app.modules.download_dispatcher._submit_qb",
+                "app.modules.download_dispatcher.QBittorrentClient.add_torrent_detailed",
                 side_effect=RuntimeError("qB unavailable"),
-            ),
+            ) as add_torrent,
             patch(
-                "app.modules.download_dispatcher._submit_guangya",
+                "app.modules.download_dispatcher.submit_offline",
                 return_value={
                     "ok": True,
-                    "task_id": "",
-                    "error": "",
+                    "task_ids": ["gy-accepted"],
                     "decision": {
                         "target_dir_id": "source",
                         "target_dir_name": "下载目录",
                     },
                 },
-            ),
-            patch(
-                "app.repositories.download_requests.finalize_download_request_submission",
-                return_value="submitted",
-            ) as finalize,
-            patch("app.repositories.download_requests.add_download_log") as add_log,
+            ) as submit_offline,
         ):
-            result = dispatch_request(32, "both")
+            result = dispatch_request(request_id, "both", qb_runtime_config={"url": "http://qb.invalid"})
         self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "submitted")
         self.assertEqual(result["succeeded"], ["guangya"])
         self.assertEqual(result["failed"], ["qb"])
         self.assertTrue(result["outcome_unknown"])
-        self.assertIn("下载提交回执无法确认", result["error"])
-        self.assertNotIn("qB unavailable", result["error"])
-        # 根状态由真实仓储在事务中归并，执行器不再传入另一份推导结果。
-        qb_receipt, gy_receipt = finalize.call_args_list
-        self.assertNotIn("status", qb_receipt.kwargs)
-        self.assertNotIn("status", gy_receipt.kwargs)
-        self.assertEqual(gy_receipt.kwargs["gy_status"], "submitted")
-        self.assertEqual(qb_receipt.kwargs["qb_status"], "outcome_unknown")
-        self.assertNotIn("qb_status", gy_receipt.kwargs)
-        self.assertNotIn("gy_status", qb_receipt.kwargs)
-        self.assertEqual(add_log.call_count, 2)
+        self.assertTrue(result["review_required"])
+        add_torrent.assert_called_once()
+        submit_offline.assert_called_once()
+        saved = download_requests_repo.get_download_request(request_id)
+        assert saved is not None
+        self.assertEqual((saved["status"], saved["qb_status"], saved["gy_status"]),
+                         ("submitted", "outcome_unknown", "submitted"))
+        self.assertEqual((saved["qb_task_id"], saved["gy_task_id"], saved["gy_target_dir"]),
+                         (infohash, "gy-accepted", "source"))
+        logs = download_requests_repo.download_log_page()["items"]
+        self.assertCountEqual(
+            [(log["request_id"], log["source"], log["status"]) for log in logs],
+            [(request_id, "qb", "outcome_unknown"), (request_id, "guangya", "submitted")],
+        )
+        qb_log = next(log for log in logs if log["source"] == "qb")
+        for error in (result["error"], saved["error"], qb_log["error"]):
+            self.assertIn("下载提交回执无法确认", error)
+            self.assertNotIn("qB unavailable", error)
 
     def test_download_tracker_marks_qb_error_state_failed(self):
         self.enterContext(isolated_test_database())

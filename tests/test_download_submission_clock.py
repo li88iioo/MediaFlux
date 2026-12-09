@@ -111,6 +111,22 @@ class DownloadSubmissionClockTests(unittest.TestCase):
         self.assertEqual((self.row(atomic)["qb_submitting_at"], self.row(atomic)["gy_submitting_at"]),
                          (self.stamp(), self.stamp()))
 
+    def test_manual_review_only_claims_a_proven_unstarted_backend(self):
+        for targets, qb_status, gy_status, expected in (
+            ("qb", "manual_review", "", ("guangya",)),
+            ("guangya", "", "manual_review", ("qb",)),
+            ("both", "manual_review", "", ()),
+            ("qb", "submitted", "", ()),
+            ("qb", "manual_review", "failed", ()),
+        ):
+            with self.subTest(targets=targets, qb_status=qb_status, gy_status=gy_status):
+                request_id = self.request()
+                download_requests_repo.update_download_request(
+                    request_id, status="manual_review", targets=targets, qb_status=qb_status, gy_status=gy_status,
+                )
+                self.assertEqual(download_requests_repo.claim_download_request_targets(request_id, "both"), expected)
+                self.assertEqual(download_requests_repo.claim_download_request_targets(request_id, "both"), ())
+
     def test_expired_backend_does_not_expire_fresh_peer_or_reject_its_receipt(self):
         for first, peer, prefix, peer_prefix in (
             ("qb", "guangya", "qb", "gy"), ("guangya", "qb", "gy", "qb"),

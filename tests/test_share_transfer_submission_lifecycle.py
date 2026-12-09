@@ -462,9 +462,7 @@ class ShareTransferSubmissionLifecycleTests(unittest.TestCase):
             )
         self.assertEqual(self.client.restore_calls, [])
 
-    def test_log_insert_failure_rolls_back_finalization_and_allows_only_same_claim_finish(
-        self,
-    ):
+    def test_log_insert_failure_preserves_finalization_and_prevents_repeat_finish(self):
         request_id, _ = download_requests_repo.create_share_transfer_request("atomic-log", title="atomic")
         fields = dict(
             success=True,
@@ -476,18 +474,16 @@ class ShareTransferSubmissionLifecycleTests(unittest.TestCase):
             conn.execute(
                 "CREATE TRIGGER reject_share_log BEFORE INSERT ON download_log BEGIN SELECT RAISE(ABORT,'injected log failure'); END"
             )
-        import sqlite3
-
-        with self.assertRaisesRegex(sqlite3.IntegrityError, "injected log failure"):
-            download_requests_repo.finish_share_transfer_request(request_id, **fields)
+        self.assertTrue(download_requests_repo.finish_share_transfer_request(request_id, **fields))
         get_download_request_result = download_requests_repo.get_download_request(request_id)
         assert get_download_request_result is not None
-        self.assertEqual(get_download_request_result["status"], "submitting")
+        self.assertEqual(get_download_request_result["status"], "completed")
+        self.assertEqual(get_download_request_result["gy_status"], "completed")
+        self.assertEqual(get_download_request_result["gy_target_dir"], "target")
         with db.get_conn() as conn:
             conn.execute("DROP TRIGGER reject_share_log")
-        self.assertTrue(download_requests_repo.finish_share_transfer_request(request_id, **fields))
         self.assertFalse(download_requests_repo.finish_share_transfer_request(request_id, **fields))
-        self.assertEqual(len(download_requests_repo.list_download_logs(source="guangya_share")), 1)
+        self.assertEqual(download_requests_repo.list_download_logs(source="guangya_share"), [])
 
     def test_legacy_pending_duplicate_and_boot_recovery_do_not_replay(self):
         legacy_identity = {"chat": "chat\x1fuser", "files": ["file-1"], "share": "demo123", "target": "target"}

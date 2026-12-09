@@ -24,9 +24,9 @@ from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
 from app.clients.qbittorrent import TorrentAddResult
 from app.modules.download_dispatcher import (
-    _submit_qb,
     dispatch_missing_targets,
     dispatch_request,
+    resubmit_download_request,
 )
 from app.modules.download_tracker import DownloadTracker
 from app.modules.local_media_service import LocalMediaService
@@ -433,36 +433,39 @@ class PipelineResilienceIncrementalTests(IsolatedDatabaseTestCase):
         self.assertEqual(preview["status"], "planned")
 
     def test_qb_unknown_outcome_is_persisted_without_becoming_retryable_failure(self):
-        row = {
-            "id": 91, "title": "Unknown", "source_value": "magnet:?xt=urn:btih:abcdef",
-            "kind": "magnet", "torrent_data": None,
-        }
-        with patch("app.modules.download_dispatcher.get", side_effect=lambda key, default="": {
-            "QB_URL": "http://qb", "QB_USERNAME": "", "QB_PASSWORD": "",
-            "QB_API_KEY": "", "TG_QB_CATEGORY": "", "TG_QB_SAVE_PATH": "",
-        }.get(key, default)), patch(
+        infohash = "a" * 40
+        request_id, _ = download_requests_repo.create_download_request(
+            "qb-unknown-outcome", "magnet", title="Unknown", source_value=f"magnet:?xt=urn:btih:{infohash}",
+        )
+        qb_runtime = {"url": "http://qb.invalid"}
+        with patch(
             "app.modules.download_dispatcher.QBittorrentClient.add_torrent_detailed",
             return_value=TorrentAddResult(False, "qb_outcome_unknown", False),
-        ):
-            backend = _submit_qb(row)
+        ) as add_torrent:
+            result = dispatch_request(request_id, "qb", qb_runtime_config=qb_runtime)
+            retry = resubmit_download_request(request_id, "qb", qb_runtime_config=qb_runtime)
+
+        self.assertEqual(result["status"], "submitted")
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["review_required"])
+        backend = result["results"]["qb"]
         self.assertFalse(backend["ok"])
         self.assertFalse(backend["retryable"])
         self.assertEqual(backend["failure_code"], "qb_outcome_unknown")
         self.assertIn("勿直接重复提交", backend["error"])
-
-        with patch("app.repositories.download_requests.get_download_request", return_value=row), patch(
-            "app.repositories.download_requests.claim_download_request", return_value=True,
-        ), patch(
-            "app.repositories.download_requests.get_download_request_qb_save_path", return_value="",
-        ), patch("app.modules.download_dispatcher._submit_qb", return_value=backend), patch(
-            "app.repositories.download_requests.finalize_download_request_submission", return_value="submitted",
-        ) as finalize, patch("app.repositories.download_requests.add_download_log") as add_log:
-            result = dispatch_request(91, "qb")
-
-        self.assertEqual(result["status"], "submitted")
-        self.assertFalse(result["ok"])
-        self.assertEqual(finalize.call_args.kwargs["qb_status"], "outcome_unknown")
-        self.assertEqual(add_log.call_args.kwargs["status"], "outcome_unknown")
+        self.assertFalse(retry["ok"])
+        self.assertIn("请勿重复提交", retry["error"])
+        add_torrent.assert_called_once()
+        saved = download_requests_repo.get_download_request(request_id)
+        assert saved is not None
+        self.assertEqual((saved["status"], saved["qb_status"], saved["qb_task_id"]),
+                         ("submitted", "outcome_unknown", infohash))
+        self.assertIsNone(saved["completed_at"])
+        logs = download_requests_repo.download_log_page(source="qb", keyword="Unknown")["items"]
+        self.assertEqual(
+            [(log["request_id"], log["status"], log["backend_task_id"]) for log in logs],
+            [(request_id, "outcome_unknown", infohash)],
+        )
 
     def test_tracker_does_not_age_missing_task_while_backend_is_unavailable(self):
         tracker = DownloadTracker()

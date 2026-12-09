@@ -6,19 +6,30 @@ import re
 import sqlite3
 import unicodedata
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, TypedDict
 
-from app.logger import redact_sensitive_text
+from app.logger import get_logger, redact_sensitive_text
 from app.modules.local_media_models import LOCAL_TASK_STATUSES
 from app import database as db
 from app.repositories import local_media as local_media_repo
 
+logger = get_logger(__name__)
+
 _PLACEHOLDER_TITLES = ("", "磁力任务", "链接任务", "ED2K 任务", "未命名任务", "未命名下载请求", "离线下载", "torrent", "resource")
 
 DOWNLOAD_TARGETS = frozenset({"qb", "guangya", "both"})
+ACTIVE_MEDIA_ADMISSIONS_SQL = "('claimed','dispatching','submitted','downloading','processing')"
+_UNSETTLED_DOWNLOAD_BACKEND_SQL = "('submitting','submitted','downloading','outcome_unknown','manual_review')"
 RSS_QB_SAVE_PATH_UNKNOWN = "无法确认原 RSS 下载的 qBittorrent 保存目录，请核对原目录后手动提交"
+
+
+def download_target_backends(target: str) -> tuple[str, ...]:
+    if target == "both":
+        return ("qb", "guangya")
+    return (target,) if target in DOWNLOAD_TARGETS else ()
 
 
 def usable_download_title(value: object) -> bool:
@@ -63,23 +74,57 @@ class DownloadRequestRetryFenceError(RuntimeError):
     """重试源或媒体准入已变化，禁止创建 successor 并提交后端。"""
 
 
+class DownloadSubmissionLog(TypedDict):
+    source: str
+    title: str
+    path: str
+    rss_item_id: int | None
+    status: str
+    backend_task_id: str
+    error: str
+
+
+@contextmanager
+def _submission_log_savepoint(conn: sqlite3.Connection, request_id: int, source: str) -> Generator[None, None, None]:
+    """日志和回执一起可见。日志行单独失败时仍保留已知提交结果。"""
+    conn.execute("SAVEPOINT submission_log")
+    try:
+        yield
+    except sqlite3.Error as exc:
+        if not conn.in_transaction:
+            raise
+        conn.execute("ROLLBACK TO submission_log")
+        logger.warning("下载日志写入失败，保留提交结果 request=%s backend=%s type=%s",
+                       request_id, source, type(exc).__name__)
+    conn.execute("RELEASE submission_log")
+
+
+def _insert_download_log(conn: sqlite3.Connection, source: str, title: str = "", path: str = "",
+                         rss_item_id: int | None = None, status: str = "submitted",
+                         request_id: int | None = None, backend_task_id: str = "",
+                         progress: float = 0, error: str = "") -> int:
+    if request_id and not usable_download_title(title):
+        row = conn.execute("SELECT title,display_title FROM download_requests WHERE id=?", (request_id,)).fetchone()
+        if row is not None and row["display_title"]:
+            title = download_display_title(row)
+    timestamp = db.now()
+    cur = conn.execute(
+        "INSERT INTO download_log(source,title,path,status,rss_item_id,request_id,"
+        "backend_task_id,progress,error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (source, title, path, status, rss_item_id, request_id, backend_task_id,
+         max(0.0, min(float(progress or 0), 1.0)), error, timestamp, timestamp),
+    )
+    assert cur.lastrowid is not None
+    return cur.lastrowid
+
+
 def add_download_log(source: str, title: str = "", path: str = "",
                      rss_item_id: int | None = None, status: str = "submitted",
                      request_id: int | None = None, backend_task_id: str = "",
                      progress: float = 0, error: str = "") -> int:
     with db.get_conn() as conn:
-        if request_id and not usable_download_title(title):
-            row = conn.execute("SELECT title,display_title FROM download_requests WHERE id=?", (request_id,)).fetchone()
-            if row is not None and row["display_title"]:
-                title = download_display_title(row)
-        cur = conn.execute(
-            "INSERT INTO download_log(source,title,path,status,rss_item_id,request_id,"
-            "backend_task_id,progress,error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (source, title, path, status, rss_item_id, request_id, backend_task_id,
-             max(0.0, min(float(progress or 0), 1.0)), error, db.now(), db.now()),
-        )
-        assert cur.lastrowid is not None
-        return cur.lastrowid
+        return _insert_download_log(conn, source, title, path, rss_item_id, status,
+                                    request_id, backend_task_id, progress, error)
 
 
 def _download_log_filters(source: str | None = None, status: str | None = None,
@@ -145,6 +190,8 @@ def download_log_page(source: str | None = None, status: str | None = None,
         for row in rows:
             request = requests.get(row["request_id"])
             items.append({**dict(row),
+                          "local_import_status": str(request["local_import_status"] or "")
+                          if request is not None and row["source"] == "qb" else "",
                           "postprocess_issues": _public_postprocess_issues(request)
                           if request is not None else [],
                           "retry_local_import": request is not None and can_retry_download_local_import(request)})
@@ -265,6 +312,89 @@ def download_request_attention_stages(row) -> list[dict[str, str]]:
         stages.append({"key": key, "label": label, "status": status, "error": error[:500]})
     # 总状态通常汇总具体后端的异常，不重复展示同一错误。
     return [stage for stage in stages if stage["key"] != "request"] if len(stages) > 1 else stages
+
+
+def download_request_review_stages(row, *, target: str = "") -> list[dict[str, str]]:
+    """目标受理未核实是交付事实，移出告警不会改变它。"""
+    values = dict(row)
+    values.pop("attention_cleared_at", None)
+    review = [stage for stage in download_request_attention_stages(values)
+              if stage["status"] in {"manual_review", "outcome_unknown"}]
+    if target in {"qb", "guangya"}:
+        selected = [stage for stage in review if stage["key"] == target]
+        field = "qb_status" if target == "qb" else "gy_status"
+        if selected or values.get(field) or any(stage["key"] != "request" for stage in review):
+            return selected
+    if not review and values.get("status") == "manual_review":
+        return download_request_attention_stages({"status": "manual_review", "error": values.get("error")})
+    return review
+
+
+def download_target_unsettled_sql(target: str) -> str:
+    """下载及后处理未结束的选定目标。调用方使用 r 库行。"""
+    return (
+        f"CASE {target} WHEN 'qb' THEN "
+        f"r.qb_status IN {_UNSETTLED_DOWNLOAD_BACKEND_SQL} OR "
+        "(r.qb_status='completed' AND r.local_import_status IN ('pending','queued','running')) "
+        "WHEN 'guangya' THEN "
+        f"r.gy_status IN {_UNSETTLED_DOWNLOAD_BACKEND_SQL} OR "
+        "(r.gy_status='completed' AND (r.organize_status IN ('settling','queued','starting','running') "
+        "OR (r.organize_status='' AND r.organize_started=0) "
+        "OR r.strm_status IN ('pending','queued','running'))) ELSE 0 END"
+    )
+
+
+def list_media_download_owners(
+    media_keys: Iterable[str], target: str, *, source: str, connection: sqlite3.Connection | None = None,
+) -> list[sqlite3.Row]:
+    """共享读取同季集、同后端的实际请求与已落盘的提交意图。
+
+    领取方传入现有 SQLite 写事务，确保核对和记录归属按同一 writer 顺序完成。
+    """
+    keys = tuple(dict.fromkeys(key for key in media_keys if key))
+    if not keys or target not in DOWNLOAD_TARGETS:
+        return []
+    if connection is None:
+        with db.get_conn() as conn:
+            return list_media_download_owners(keys, target, source=source, connection=conn)
+    key_scope = " IN (SELECT value FROM json_each(:keys))"
+    request_columns = "r.id AS request_id,r.status,r.qb_status,r.gy_status,r.error,r.attention_cleared_at"
+    backend_status = "(CASE b.target WHEN 'qb' THEN r.qb_status ELSE r.gy_status END)"
+    backend_active = (
+        f"({backend_status} IN {_UNSETTLED_DOWNLOAD_BACKEND_SQL} OR {backend_status}='completed' "
+        "OR (r.status='manual_review' AND COALESCE(" + backend_status + ",'')=''))"
+    )
+    if source == "rss":
+        query = (
+            f"SELECT m.media_key,b.target,{request_columns} "
+            "FROM rss_entry_media m JOIN rss_entries e ON e.id=m.rss_entry_id "
+            "JOIN backends b ON b.target=e.download_backend "
+            "LEFT JOIN download_requests r ON r.id=e.download_request_id "
+            "WHERE m.media_key" + key_scope + " AND e.download_request_key!='' "
+            "AND e.status IN ('submitting','downloaded','failed') AND COALESCE(r.status,'') NOT IN ('cancelled','failed') "
+            "AND NOT (b.target='guangya' AND COALESCE(r.gy_status,'')='completed' "
+            "AND COALESCE(r.organize_status,'')='failed') "
+            "AND (" + backend_active + " OR ((r.id IS NULL OR r.status='pending') AND (e.status='submitting' "
+            "OR e.failure_code IN ('qb_outcome_unknown','guangya_outcome_unknown','submission_outcome_unknown'))))"
+        )
+    elif source == "subscription":
+        query = (
+            f"SELECT a.media_key,b.target,{request_columns} "
+            "FROM media_download_admissions a "
+            "CROSS JOIN backends b LEFT JOIN download_requests r ON r.id=a.request_id "
+            "WHERE a.media_key" + key_scope + f" AND a.status IN {ACTIVE_MEDIA_ADMISSIONS_SQL} "
+            "AND a.target_scope IN ('','both',b.target) "
+            "AND COALESCE(r.status,'') NOT IN ('cancelled','failed') "
+            "AND ((" + backend_active + " AND (r.targets IN (b.target,'both') OR " + backend_status + "!='')) "
+            "OR (r.id IS NULL OR r.status='pending'))"
+        )
+    else:
+        raise ValueError("未知媒体下载来源")
+    return connection.execute(
+        "WITH backends(target) AS (SELECT 'qb' WHERE :target IN ('qb','both') "
+        "UNION ALL SELECT 'guangya' WHERE :target IN ('guangya','both')) " + query,
+        {"keys": json.dumps(keys), "target": target},
+    ).fetchall()
 
 
 _DOWNLOAD_REQUEST_SCOPE_NOTE = (
@@ -679,15 +809,16 @@ def create_download_request(request_key: str, kind: str, title: str = "",
                 conn, request_id, initial_targets, timestamp, qb_save_path=qb_save_path,
             ):
                 raise RuntimeError("新下载请求未能认领")
-            if created and admission_source_ids:
+            if created and retry_source_request_id is not None:
                 from app.repositories.media_subscriptions import (
-                    _transfer_failed_media_download_admissions_conn,
+                    _transfer_media_download_admissions_conn,
                 )
 
-                _transfer_failed_media_download_admissions_conn(
+                _transfer_media_download_admissions_conn(
                     conn,
-                    source_request_ids=admission_source_ids,
+                    source_request_ids=(retry_source_request_id, *admission_source_ids),
                     successor_request_id=request_id,
+                    targets=initial_targets,
                     timestamp=timestamp,
                 )
             _bind_media_download_admission_conn(
@@ -832,11 +963,9 @@ def create_download_request(request_key: str, kind: str, title: str = "",
         request_id = insert_request()
         admission_source_ids = ()
         if retry_source_request_id is not None:
-            admission_source_ids = tuple(dict.fromkeys((
-                retry_source_request_id,
-                *(int(row["id"]) for row in rows_to_archive
-                  if str(row["status"] or "") in {"failed", "manual_review"}),
-            )))
+            admission_source_ids = tuple(
+                int(row["id"]) for row in rows_to_archive if row["status"] in {"failed", "manual_review"}
+            )
         return finish(request_id, True, admission_source_ids)
 
 
@@ -940,15 +1069,16 @@ def finish_share_transfer_request(
         )
         if status is None:
             return False
-        conn.execute(
-            "INSERT INTO download_log(source,title,path,status,request_id,progress,error,"
-            "created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (
-                "guangya_share", (title or f"分享转存 {max(0, count)} 项"),
-                (target_dir_name or "根目录"), log_status, request_id,
-                1.0 if success else 0.0, safe_error, timestamp, timestamp, timestamp,
-            ),
-        )
+        with _submission_log_savepoint(conn, request_id, "guangya_share"):
+            conn.execute(
+                "INSERT INTO download_log(source,title,path,status,request_id,progress,error,"
+                "created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "guangya_share", (title or f"分享转存 {max(0, count)} 项"),
+                    (target_dir_name or "根目录"), log_status, request_id,
+                    1.0 if success else 0.0, safe_error, timestamp, timestamp, timestamp,
+                ),
+            )
 
         return True
 
@@ -1171,10 +1301,24 @@ def get_download_request_by_request_keys(
     return _preferred_request_row(active or rows, keys[0])
 
 
+def unsubmitted_download_targets(row, target: str, *, retry_failed: bool = True) -> tuple[str, ...]:
+    """给提交预判和写事务使用同一目标边界。"""
+    values = dict(row)
+    desired = download_target_backends(target)
+    statuses = {"qb": values.get("qb_status") or "", "guangya": values.get("gy_status") or ""}
+    if values.get("status") == "manual_review":
+        # 只有原请求明确限于待核验的一端时，空白的另一端才表示从未提交。
+        original = values.get("targets")
+        if original not in statuses or statuses[original] not in {"manual_review", "outcome_unknown"}:
+            return ()
+        return tuple(name for name in desired if name != original and not statuses[name])
+    allowed = {"", "failed"} if retry_failed else {""}
+    return tuple(name for name in desired if statuses[name] in allowed)
+
+
 def claim_download_request_targets(request_id: int, targets: str, *, qb_save_path: str = "") -> tuple[str, ...]:
     """原子认领已有请求中尚未提交（或可安全重试）的后端目标。"""
-    desired = {"qb", "guangya"} if targets == "both" else {targets}
-    if not desired or desired - {"qb", "guangya"}:
+    if targets not in DOWNLOAD_TARGETS:
         return ()
     timestamp = db.now()
     with db.get_conn() as conn:
@@ -1191,19 +1335,13 @@ def claim_download_request_targets(request_id: int, targets: str, *, qb_save_pat
             return ()
         if row["gy_offline_selection"] and targets != "guangya":
             return ()
-        qb_status = str(row["qb_status"] or "")
-        gy_status = str(row["gy_status"] or "")
         active_existing = any(
-            status not in {"", "failed"} for status in (qb_status, gy_status)
+            (row[field] or "") not in {"", "failed"} for field in ("qb_status", "gy_status")
         )
         if not active_existing:
             return ()
-        missing: list[str] = []
-        if ("qb" in desired and qb_status in {"", "failed"}
-                and not rss_qb_save_path_is_missing(row, connection=conn)):
-            missing.append("qb")
-        if "guangya" in desired and gy_status in {"", "failed"}:
-            missing.append("guangya")
+        missing = tuple(name for name in unsubmitted_download_targets(row, targets)
+                        if name != "qb" or not rss_qb_save_path_is_missing(row, connection=conn))
         if not missing:
             return ()
 
@@ -1215,15 +1353,18 @@ def claim_download_request_targets(request_id: int, targets: str, *, qb_save_pat
         existing_targets.update(missing)
         merged_targets = "both" if existing_targets == {"qb", "guangya"} else next(iter(existing_targets))
         sets = [
-            "targets=?", "status='submitting'", "completed_at=NULL", "error=''",
+            "targets=?", "status='submitting'", "completed_at=NULL",
             "attention_cleared_at=NULL", "attention_clear_note=''", "updated_at=?",
         ]
+        if not any(stage["key"] in {"qb", "guangya"} and stage["key"] not in missing
+                   for stage in download_request_review_stages(row)):
+            sets.append("error=''")
         values: list[object] = [merged_targets, timestamp]
         if "qb" in missing:
             sets.extend([
                 "qb_status='submitting'", "qb_submitting_at=?", "qb_task_id=''", "qb_task_missing_since=NULL",
                 "qb_save_path=COALESCE(qb_save_path,?)",
-                "qb_content_path=''",
+                "qb_content_path=''", "qb_completion_identity=''",
                 "local_import_status=''", "local_import_attempts=0", "local_import_error=''",
                 "local_import_target=''", "local_import_started_at=NULL", "local_import_completed_at=NULL",
             ])
@@ -1246,7 +1387,7 @@ def claim_download_request_targets(request_id: int, targets: str, *, qb_save_pat
             f"UPDATE download_requests SET {','.join(sets)} WHERE id=?",
             (*values, request_id),
         )
-        return tuple(missing)
+        return missing
 
 
 def bind_download_request_guangya_staging(
@@ -1463,7 +1604,7 @@ _DOWNLOAD_REQUEST_UPDATE_FIELDS = {
     "organize_next_retry_at", "organize_task_id",
     "organize_run_id", "organize_status", "organize_error", "organize_finished_at",
     "strm_run_id", "strm_status", "strm_error", "strm_finished_at",
-    "qb_content_path", "local_import_status", "local_import_attempts",
+    "qb_content_path", "qb_completion_identity", "local_import_status", "local_import_attempts",
     "local_import_error", "local_import_target", "local_import_started_at",
     "local_import_completed_at", "error", "completed_at",
     "notification_event_status", "notification_delivery_status",
@@ -1635,8 +1776,14 @@ def request_download_notification_refresh(request_id: int) -> bool:
         )
 
 
-def cancel_qb_download_tracking(hashes: Iterable[str]) -> list[int]:
-    """持久化用户移除意图，只停止精确绑定的未完成 qB 分支。
+class QBRemovalIdentityUnavailable(RuntimeError):
+    """数据库中有待入库请求，但无法核对要移除的种子实例。"""
+
+
+def cancel_qb_download_tracking(
+    hashes: Iterable[str], *, observed_identities: Mapping[str, str] | None = None,
+) -> list[int]:
+    """持久化用户移除意图，停止精确绑定的下载或待入库分支。
 
     必须在用户控制入口的 qB writer lease 内、远端删除之前调用。这里的
     cancelled 表示用户已停止跟踪，不是远端删除成功的凭据；即使随后超时
@@ -1656,12 +1803,26 @@ def cancel_qb_download_tracking(hashes: Iterable[str]) -> list[int]:
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         # 只认请求当前绑定的 hash；历史日志可能属于上一次尝试，不用它或标题猜测身份。
-        rows = conn.execute(
+        candidates = conn.execute(
             "SELECT * FROM download_requests WHERE status!='cancelled' "
-            "AND qb_status IN ('submitting','submitted','downloading','outcome_unknown','manual_review') "
+            f"AND (qb_status IN {_UNSETTLED_DOWNLOAD_BACKEND_SQL} OR "
+            "(qb_status='completed' AND COALESCE(local_import_status,'') IN ('','pending','planned'))) "
             f"AND lower(trim(qb_task_id)) IN ({placeholders})",
             tuple(normalized),
         ).fetchall()
+        rows = []
+        for row in candidates:
+            if row["qb_status"] == "completed":
+                qb_hash = str(row["qb_task_id"]).strip().lower()
+                if observed_identities is None or observed_identities.get(qb_hash) == "":
+                    raise QBRemovalIdentityUnavailable("无法核对待入库的原 qB 种子，尚未执行移除")
+                identity = observed_identities.get(qb_hash)
+                if not identity or (row["qb_completion_identity"] and row["qb_completion_identity"] != identity):
+                    continue
+                target = str(row["local_import_target"] or "")
+                if target and not local_media_repo.retire_queued_qb_import_conn(conn, target, qb_hash, identity):
+                    continue
+            rows.append(row)
         from app.repositories.telegram_notifications import (
             invalidate_pending_download_notifications_conn,
         )
@@ -1671,6 +1832,17 @@ def cancel_qb_download_tracking(hashes: Iterable[str]) -> list[int]:
         )
         for row in rows:
             request_id = int(row["id"])
+            if row["qb_status"] == "completed":
+                updates = {
+                    "local_import_status": "cancelled", "local_import_target": "",
+                    "local_import_error": "用户移除 qB 任务，已停止自动入库",
+                    "local_import_completed_at": timestamp,
+                }
+                if request_id in notification_requests and row["status"] != "resubmitted":
+                    updates.update(_download_notification_refresh_fields(str(row["status"]), timestamp))
+                _update_download_request_conn(conn, request_id, updates, timestamp)
+                changed.append(request_id)
+                continue
             gy_status = str(row["gy_status"] or "")
             if row["status"] == "resubmitted":
                 root_status = "resubmitted"
@@ -1838,27 +2010,37 @@ def _finalize_download_request_submission_conn(
 def finalize_download_request_submission(
     request_id: int,
     claimed_targets: Iterable[str],
+    submission_log: DownloadSubmissionLog | None = None,
+    /,
     **fields,
 ) -> str | None:
-    """按持久认领原子收尾；分享与普通下载共用同一迟到结果栅栏。"""
+    """跟踪器看到已受理状态时，同一轮提交的日志也已可见。"""
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        return _finalize_download_request_submission_conn(
+        status = _finalize_download_request_submission_conn(
             conn, request_id, claimed_targets, **fields
         )
+        if status is not None and submission_log is not None:
+            with _submission_log_savepoint(conn, request_id, submission_log["source"]):
+                _insert_download_log(conn, request_id=request_id, **submission_log)
+        return status
 
 
 def link_local_media_task_conn(
     conn: sqlite3.Connection, request_id: int, task_id: int, content_path: str, *, timestamp: str,
 ) -> bool:
-    """在调用方事务内把未终结的下载请求关联到本地媒体任务。"""
+    """事务内绑定，冻结过的下载完成身份必须与本地任务一致。"""
     cur = conn.execute(
         "UPDATE download_requests SET local_import_status='pending',local_import_target=?,"
         "qb_content_path=?,local_import_error='',local_import_started_at="
         "COALESCE(NULLIF(local_import_started_at,''),?),"
         "local_import_completed_at=NULL,updated_at=? "
-        "WHERE id=? AND COALESCE(local_import_status,'') IN ('','pending')",
-        (f"local-media-task:{task_id}", (content_path or ""), timestamp, timestamp, request_id),
+        "WHERE id=? AND status<>'cancelled' AND COALESCE(local_import_status,'') IN ('','pending') "
+        "AND EXISTS (SELECT 1 FROM local_media_tasks AS task WHERE task.id=? AND ("
+        "(qb_completion_identity='' AND (task.qb_identity='' OR local_import_target='local-media-task:' || task.id)) OR "
+        "(qb_status='completed' AND LOWER(COALESCE(qb_task_id,''))=task.qb_hash "
+        "AND qb_completion_identity=task.qb_identity)))",
+        (f"local-media-task:{task_id}", (content_path or ""), timestamp, timestamp, request_id, task_id),
     )
     return cur.rowcount == 1
 
@@ -1872,17 +2054,6 @@ def link_download_request_to_local_media_task(
         if linked:
             local_media_repo.reconcile_local_media_downloads(conn, task_id=task_id)
         return linked
-
-
-def mark_download_request_local_media_skipped(request_id: int, content_path: str, error: str) -> bool:
-    with db.get_conn() as conn:
-        cur = conn.execute(
-            "UPDATE download_requests SET local_import_status='skipped',qb_content_path=?,"
-            "local_import_error=?,local_import_completed_at=?,updated_at=? "
-            "WHERE id=? AND COALESCE(local_import_status,'') IN ('','pending')",
-            ((content_path or ""), (error or "")[:1000], db.now(), db.now(), request_id),
-        )
-        return cur.rowcount == 1
 
 
 def can_retry_download_local_import(row) -> bool:
@@ -1914,26 +2085,6 @@ def retry_download_local_import(request_id: int) -> bool:
             _download_notification_refresh_fields(str(row["status"]), timestamp), timestamp,
         )
         return True
-
-
-def mark_download_request_local_media_failed(
-    request_id: int, content_path: str, error: str
-) -> bool:
-    """仅将未进入终态的本地入库请求标记为配置失败。"""
-    timestamp = db.now()
-    with db.get_conn() as conn:
-        cur = conn.execute(
-            "UPDATE download_requests SET local_import_status='failed',qb_content_path=?,"
-            "local_import_error=?,local_import_started_at="
-            "COALESCE(NULLIF(local_import_started_at,''),?),"
-            "local_import_completed_at=?,updated_at=? "
-            "WHERE id=? AND COALESCE(local_import_status,'') IN ('','pending')",
-            (
-                (content_path or ""), (error or "")[:1000], timestamp,
-                timestamp, timestamp, request_id,
-            ),
-        )
-        return cur.rowcount == 1
 
 
 def _recover_legacy_pending_cancellations_conn(

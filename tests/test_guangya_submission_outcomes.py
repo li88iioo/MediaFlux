@@ -12,6 +12,8 @@ from app.modules.download_dispatcher import (
     public_dispatch_summary,
 )
 from app.modules.download_tracker import DownloadTracker
+from app.repositories import download_requests as download_requests_repo
+from tests.support import assert_present, isolated_test_database
 
 
 class GuangYaSubmissionOutcomeTests(unittest.TestCase):
@@ -41,47 +43,57 @@ class GuangYaSubmissionOutcomeTests(unittest.TestCase):
             "staging": {"isolated": True, "parent_id": "parent", "name": "MF-91"},
         }
 
-    def test_dispatch_request_preserves_partial_submission_as_outcome_unknown(self):
-        row = self._request_row()
-        partial = self._partial_result()
-        with patch("app.repositories.download_requests.get_download_request", return_value=row), patch(
-            "app.repositories.download_requests.claim_download_request", return_value=True
-        ), patch(
-            "app.modules.download_dispatcher._submit_guangya", return_value=partial
-        ), patch(
-            "app.repositories.download_requests.finalize_download_request_submission", return_value="submitted"
-        ) as finalize, patch("app.repositories.download_requests.add_download_log") as add_log:
-            result = dispatch_request(91, "guangya")
+    def _create_partial_request(self) -> int:
+        self.enterContext(isolated_test_database())
+        request_id, _ = download_requests_repo.create_download_request(
+            "partial-batch", "magnet", "Partial Batch", "magnet:?xt=urn:btih:" + "a" * 40,
+        )
+        return request_id
 
+    def _assert_partial_outcome(self, request_id: int, result: dict) -> None:
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], "submitted")
         self.assertTrue(result["outcome_unknown"])
         self.assertTrue(result["review_required"])
-        self.assertEqual(finalize.call_args.kwargs["gy_status"], "outcome_unknown")
-        # 执行器只提交后端事实，根状态由仓储事务中的唯一归并逻辑返回。
-        self.assertNotIn("status", finalize.call_args.kwargs)
-        self.assertNotIn("completed_at", finalize.call_args.kwargs)
-        self.assertEqual(json.loads(finalize.call_args.kwargs["gy_task_ids"]), ["gy-accepted"])
-        self.assertEqual(add_log.call_args.kwargs["status"], "outcome_unknown")
+        saved = assert_present(download_requests_repo.get_download_request(request_id))
+        self.assertEqual((saved["status"], saved["gy_status"]), ("submitted", "outcome_unknown"))
+        self.assertIsNone(saved["completed_at"])
+        self.assertEqual(saved["gy_task_id"], "gy-accepted")
+        self.assertEqual(json.loads(saved["gy_task_ids"]), ["gy-accepted"])
+        self.assertEqual(saved["gy_batch_count"], 2)
+        logs = download_requests_repo.download_log_page(source="guangya")["items"]
+        self.assertEqual(
+            [(row["request_id"], row["status"], row["backend_task_id"]) for row in logs],
+            [(request_id, "outcome_unknown", "gy-accepted")],
+        )
+
+    def test_dispatch_request_preserves_partial_submission_as_outcome_unknown(self):
+        request_id = self._create_partial_request()
+        with patch("app.modules.download_dispatcher.submit_offline", return_value=self._partial_result()) as submit:
+            result = dispatch_request(request_id, "guangya")
+            replay = dispatch_request(request_id, "guangya")
+
+        self.assertTrue(replay["duplicate"])
+        submit.assert_called_once()
+        self._assert_partial_outcome(request_id, result)
 
     def test_dispatch_missing_target_preserves_partial_submission_as_outcome_unknown(self):
-        row = self._request_row(92)
-        partial = self._partial_result()
-        with patch("app.repositories.download_requests.get_download_request", return_value=row), patch(
-            "app.repositories.download_requests.claim_download_request_targets", return_value=["guangya"]
-        ), patch(
-            "app.modules.download_dispatcher._submit_guangya", return_value=partial
-        ), patch(
-            "app.repositories.download_requests.finalize_download_request_submission", return_value="submitted"
-        ) as finalize, patch("app.repositories.download_requests.add_download_log") as add_log:
-            result = dispatch_missing_targets(92, "guangya")
+        request_id = self._create_partial_request()
+        qb_task_id = "a" * 40
+        self.assertTrue(download_requests_repo.claim_download_request(request_id, "qb", qb_save_path="/downloads"))
+        self.assertEqual(download_requests_repo.finalize_download_request_submission(
+            request_id, ("qb",), qb_status="submitted", qb_task_id=qb_task_id,
+        ), "submitted")
+        with patch("app.modules.download_dispatcher.submit_offline", return_value=self._partial_result()) as submit:
+            result = dispatch_missing_targets(request_id, "guangya", qb_runtime_config={})
+            replay = dispatch_missing_targets(request_id, "guangya", qb_runtime_config={})
 
         self.assertTrue(result["handled"])
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["status"], "submitted")
-        self.assertTrue(result["outcome_unknown"])
-        self.assertEqual(finalize.call_args.kwargs["gy_status"], "outcome_unknown")
-        self.assertEqual(add_log.call_args.kwargs["status"], "outcome_unknown")
+        self.assertTrue(replay["duplicate"])
+        submit.assert_called_once()
+        self._assert_partial_outcome(request_id, result)
+        saved = assert_present(download_requests_repo.get_download_request(request_id))
+        self.assertEqual((saved["qb_status"], saved["qb_task_id"]), ("submitted", qb_task_id))
 
     def test_torrent_submission_passes_original_bytes_to_guangya_resolver(self):
         torrent_data = b"private-torrent-bytes"
@@ -187,9 +199,25 @@ class GuangYaSubmissionOutcomeTests(unittest.TestCase):
                     "error": "guangya: 文件违规", **outcome,
                 })
                 self.assertEqual(summary["status"], "duplicate" if outcome.get("duplicate") else "manual_review")
+                self.assertNotIn("unknown_targets", summary)
                 self.assertNotIn("文件违规", summary["error"])
                 if not outcome.get("duplicate"):
                     self.assertIn("勿直接重复提交", summary["error"])
+
+    def test_public_unknown_targets_requires_per_target_evidence_and_filters_backend_names(self):
+        raw = {"status": "manual_review", "succeeded": ["qb"], "failed": ["guangya"],
+               "unknown_targets": ["qb", "guangya", "guangya", "both", ["fake"], {"private": "value"}]}
+        filtered = public_dispatch_summary(raw)
+        self.assertEqual(filtered["unknown_targets"], ["guangya"])
+        self.assertEqual(public_dispatch_summary(filtered), filtered)
+
+        # 旧的原始结果可能仍有目标证据；仅有根状态或文本的回执无法指认目标。
+        legacy = {key: value for key, value in raw.items() if key != "unknown_targets"}
+        self.assertNotIn("unknown_targets", public_dispatch_summary({**legacy, "results": {"guangya": True}}))
+        self.assertEqual(public_dispatch_summary({**legacy, "results": {
+            "guangya": {"ok": False, "partial_success": True, "task_ids": ["private-id"]},
+            "other": {"ok": False, "outcome_unknown": True},
+        }}), filtered)
 
     def test_public_failure_distinguishes_torrent_from_magnet_resolution(self):
         summary = public_dispatch_summary({

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from app import database as db
 from app.repositories import download_requests as download_requests_repo
-from app.clients.qbittorrent import TorrentAddResult
+from app.clients.qbittorrent import TorrentAddResult, TorrentTask
 from app.indexers import downloads
 from app.modules import download_dispatcher as dispatcher
 from tests.support import isolated_test_database
@@ -451,17 +451,18 @@ class DownloadDispatchSingleTrackTests(unittest.TestCase):
         self.assertIn('未返回可跟踪任务标识', row['error'])
 
     def test_qb_unknown_receipt_recovers_completion_from_exact_identity(self):
-        from types import SimpleNamespace
-        from app.modules.download_tracker import DownloadTracker
+        from app.modules.download_tracker import DownloadTracker, _QBTaskIndex
 
         tracker = DownloadTracker()
         request_id = self.request()
         with patch.object(dispatcher, '_submit_qb', side_effect=RuntimeError('lost receipt')):
             dispatcher.dispatch_request(request_id, 'qb')
         download_requests_repo.update_download_request(request_id, targets='both', gy_status='downloading', gy_task_id='peer')
-        task = SimpleNamespace(hash='a' * 40, name='Downloader renamed title', progress=1, state='pausedUP')
+        task = TorrentTask('a' * 40, 'Downloader renamed title', 1.0, 'pausedUP',
+                           '/downloads', '/downloads/Movie.mkv', 1, 1, 0, 0, 0, 0.0, '', 1)
+        observed = _QBTaskIndex([task], downloader_url='http://qb.invalid')
         with patch.object(tracker, '_notify_completion'), patch.object(tracker, '_start_local_import') as organize:
-            tracker._update_request(download_requests_repo.get_download_request(request_id), [task], [], gy_available=False)
+            tracker._update_request(download_requests_repo.get_download_request(request_id), observed, [], gy_available=False)
         row = download_requests_repo.get_download_request(request_id)
         assert row is not None
         self.assertEqual((row['qb_status'], row['gy_status'], row['gy_task_id']), ('completed', 'downloading', 'peer'))

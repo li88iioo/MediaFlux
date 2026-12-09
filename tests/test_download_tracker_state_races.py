@@ -15,7 +15,7 @@ from app.repositories import download_requests as download_requests_repo
 from app.repositories import media_subscriptions as media_subscriptions_repo
 from app.clients.guangya import GuangYaClient
 from app.modules import download_dispatcher
-from app.modules.download_tracker import DownloadTracker
+from app.modules.download_tracker import DownloadTracker, _QBTaskIndex
 from app.modules.telegram_download_lifecycle import build_download_lifecycle_event
 from app.repositories.download_requests import apply_download_tracker_update
 from tests.support import isolated_test_database
@@ -46,6 +46,7 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
             progress=progress,
             state="uploading" if progress == 1.0 else "downloading",
             content_path="/isolated-download/Tracker race.mkv",
+            added_on=1,
         )
 
     @staticmethod
@@ -565,7 +566,7 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
         # 冲突只丢弃旧观察；下一轮必须继续跟踪没有被接管的 qB，不能一刀切停掉旧请求。
         self.tracker._update_request(
             download_requests_repo.get_download_request(request_id),
-            [self._qb_task()],
+            _QBTaskIndex([self._qb_task()], downloader_url="http://qb.invalid"),
             [],
             gy_available=False,
         )
@@ -609,7 +610,7 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
         request_id = self._request(targets="qb", gy_status="")
         self.tracker._update_request(
             download_requests_repo.get_download_request(request_id),
-            [self._qb_task()],
+            _QBTaskIndex([self._qb_task()], downloader_url="http://qb.invalid"),
             [],
             gy_available=False,
         )
@@ -622,6 +623,8 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
             (handed_off["status"], handed_off["qb_status"]), ("completed", "completed")
         )
         self.assertEqual(handed_off["notification_event_status"], "completed")
+        self.assertTrue(row["qb_completion_identity"])
+        self.assertEqual(handed_off["qb_completion_identity"], row["qb_completion_identity"])
 
     def test_provider_status_is_authoritative_without_progress_fallback(self) -> None:
         for state, progress, expected in (

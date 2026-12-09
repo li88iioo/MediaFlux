@@ -10,7 +10,7 @@ import hashlib
 import threading
 import weakref
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any, TypedDict
@@ -22,7 +22,7 @@ from app.repositories import agent_download_verification as agent_download_verif
 from app.clients.guangya import GuangYaClient, close_guangya_client
 from app.clients.http import HttpError, HttpInvalidResponse, HttpResponseTooLarge
 from app.indexers.config import AIPAN_URL, DYGANG_URL, YS5266_URL, SENSITIVE_INDEXER_SITE_IDS
-from app.indexers.errors import IndexerResultExpired, IndexerUnavailable, IndexerValidationError
+from app.indexers.errors import IndexerResultExpired, IndexerResultNotFound, IndexerUnavailable, IndexerValidationError
 from app.indexers.models import ResolvedDownload
 from app.logger import get_logger
 from app.modules import episode_audit
@@ -38,6 +38,7 @@ from app.modules.download_dispatcher import (
     normalize_download_url,
     prepare_download_input,
     public_dispatch_summary,
+    public_download_error,
     request_key,
     request_keys,
     request_source_alias_key,
@@ -514,27 +515,22 @@ def _failed_download_result(result_id: str, target: str, error: str) -> dict[str
     }
 
 
-def _requested_targets(target: str) -> tuple[str, ...]:
-    return ("qb", "guangya") if target == "both" else (target,)
-
-
 def _target_name(targets: tuple[str, ...]) -> str:
     return "both" if set(targets) == {"qb", "guangya"} else targets[0]
 
 
-def _missing_terminal_targets(existing, target: str) -> tuple[str, ...]:
-    # manual_review 表示远端结果未知，只能由待处理页显式创建 successor 请求。
-    retryable_statuses = {"", "failed"}
-    statuses = {
-        "qb": str(existing["qb_status"] or ""),
-        "guangya": str(existing["gy_status"] or ""),
-    }
-    return tuple(name for name in _requested_targets(target) if statuses[name] in retryable_statuses)
+def _recorded_unknown_targets(stages: Iterable[Mapping[str, str]]) -> list[str]:
+    return [stage["key"] for stage in stages
+            if stage["key"] in ("qb", "guangya") and stage["status"] == "outcome_unknown"]
 
 
 def _duplicate_dispatch_result(existing, target: str) -> dict[str, Any]:
     request_id = int(existing["id"] or 0)
     existing_status = str(existing["status"] or "").strip().lower()
+    backend_field = {"qb": "qb_status", "guangya": "gy_status"}.get(target)
+    target_status = str(existing[backend_field] or existing_status) if backend_field else existing_status
+    review_stages = download_requests_repo.download_request_review_stages(existing, target=target)
+    review_required = bool(review_stages)
     can_resubmit = False
     if existing_status in INDEXER_RESUBMITTABLE_STATUSES:
         try:
@@ -546,14 +542,6 @@ def _duplicate_dispatch_result(existing, target: str) -> dict[str, Any]:
         except (IndexError, KeyError, TypeError, ValueError):
             # 兼容迁移期残缺记录；重复保护本身不能因展示能力判断而失效。
             can_resubmit = False
-    if can_resubmit:
-        error = "已有历史任务"
-    elif existing_status in {"pending", "submitting", "submitted", "downloading"}:
-        error = "任务正在处理"
-    elif existing_status == "manual_review":
-        error = "等待核对"
-    else:
-        error = "该资源已提交"
     return {
         "handled": False,
         "ok": False,
@@ -562,8 +550,12 @@ def _duplicate_dispatch_result(existing, target: str) -> dict[str, Any]:
         "succeeded": [],
         "failed": [],
         "duplicate": True,
-        "error": error,
+        "error": public_download_error(duplicate=True, existing_status=target_status,
+                                       review_required=review_required, can_resubmit=can_resubmit),
         "existing_status": existing_status,
+        "existing_target_status": target_status,
+        "review_required": review_required,
+        "unknown_targets": _recorded_unknown_targets(review_stages),
         "can_resubmit": can_resubmit,
         "resubmit_target": target if can_resubmit else "",
     }
@@ -628,6 +620,7 @@ def _persist_and_dispatch(
     qb_task_id_hint: str = "",
     rss_item_id: int | None = None,
     rss_entry_id: int | None = None,
+    automatic_rss: bool = False,
     log_path: str | None = None,
     verification_targets: list[dict] | None = None,
     verification_owner: str = "",
@@ -663,7 +656,7 @@ def _persist_and_dispatch(
     keys = request_keys(item)
     if rss_entry_id is not None:
         from app.repositories.rss import bind_rss_entry_download
-        bind_rss_entry_download(rss_entry_id, keys[0], target)
+        bind_rss_entry_download(rss_entry_id, keys[0], target, automatic=automatic_rss)
     existing = _existing_download_request(item, keys)
     if (existing is not None and existing["status"] == "pending"
             and item.kind == existing["kind"] == "http" and item.torrent_data
@@ -678,71 +671,37 @@ def _persist_and_dispatch(
         existing = download_requests_repo.get_download_request(owner)
     dispatch_target = target
     created: dict[str, Any] | None = None
+    append_to = None
     request_id = 0
     if existing is not None:
         existing_id = int(existing["id"] or 0)
         existing_status = str(existing["status"] or "")
-        missing = (_missing_terminal_targets(existing, target)
-                   if existing_status in {"completed", "failed", "cancelled"} else ())
-        if verification_targets and not missing:
+        terminal = existing_status in {"completed", "failed", "cancelled"}
+        unsubmitted = download_requests_repo.unsubmitted_download_targets(existing, target)
+        if verification_targets and not (terminal and unsubmitted):
             # pending 恢复、补后端以及纯去重都绑定原请求；绑定先于任何远端提交。
             # 同源请求可能属于其他会话，仓库负责保留原 owner，不能改通知归属。
             registration = agent_download_verification_repo.enqueue_agent_download_verification(
                 existing_id, targets=verification_targets, owner=verification_owner, chat_id=chat_id,
             )
-            if registration not in {"queued", "existing"} and (
-                existing_status == "pending" or
-                (existing_status not in INDEXER_RESUBMITTABLE_STATUSES and _missing_terminal_targets(existing, target))
-            ):
+            if registration not in {"queued", "existing"} and (existing_status == "pending" or unsubmitted):
                 raise IndexerValidationError(public_message="复核目标未能登记，未提交下载")
         if (usable_download_title(item.display_title)
                 and not usable_download_title(download_display_title(existing))):
             enrich_download_display_title(existing_id, item.display_title)
-        if existing_status == "manual_review":
-            if admission_id is not None:
-                download_requests_repo.bind_media_download_admission_request(admission_id, existing_id)
-            return (
-                {"id": existing_id, "created": False},
-                existing_id,
-                _duplicate_dispatch_result(existing, target),
-            )
-        if existing_status in {"completed", "failed", "cancelled"}:
-            if not missing:
-                if admission_id is not None:
-                    download_requests_repo.bind_media_download_admission_request(admission_id, existing_id)
-                return {
-                    "id": existing_id,
-                    "created": False,
-                }, existing_id, _duplicate_dispatch_result(existing, target)
-            dispatch_target = _target_name(missing)
-        elif existing_status == "pending":
-            # 请求已持久化但尚未被任何后端认领（常见于创建后进程中断）。
-            # 复用原请求并走 dispatch_request 的原子 pending -> submitting CAS，
-            # 不能把它误判成已经提交的重复请求。
+        if terminal and unsubmitted:
+            dispatch_target = _target_name(unsubmitted)
+        else:
             if admission_id is not None:
                 download_requests_repo.bind_media_download_admission_request(admission_id, existing_id)
             created = {"id": existing_id, "created": False}
             request_id = existing_id
-        else:
-            if admission_id is not None:
-                download_requests_repo.bind_media_download_admission_request(admission_id, existing_id)
-            if (item.kind == existing["kind"] == "http" and item.torrent_data
-                    and existing["torrent_data"] is None
-                    and item.source_value == existing["source_value"]
-                    and target in {"guangya", "both"}):
-                # 只补同来源历史 HTTP 请求缺失的 bytes；已持久化内容和其他协议保持原语义。
-                dispatch_kwargs["prepared_input"] = item
-            appended = dispatch_missing_targets(
-                existing_id,
-                target,
-                **dispatch_kwargs,
-            )
-            if appended.get("handled"):
-                return {"id": existing_id, "created": False}, existing_id, appended
-            return {
-                "id": existing_id,
-                "created": False,
-            }, existing_id, _duplicate_dispatch_result(existing, target)
+            # pending 走原请求首次认领；补投只接管尚未受理的目标。
+            if existing_status != "pending":
+                if not unsubmitted:
+                    return created, request_id, _duplicate_dispatch_result(existing, target)
+                append_to = existing
+                dispatch_target = _target_name(unsubmitted)
     if created is None:
         if check_cancelled is not None:
             check_cancelled()
@@ -768,11 +727,38 @@ def _persist_and_dispatch(
             if registration not in {"queued", "existing"}:
                 raise IndexerValidationError(public_message="复核目标未能登记，未提交下载")
     try:
-        result = dispatch_request(
-            request_id,
-            dispatch_target,
-            **dispatch_kwargs,
-        )
+        result = None
+        if append_to is None:
+            result = dispatch_request(request_id, dispatch_target, **dispatch_kwargs)
+            if result.get("duplicate"):
+                # 相同资源的另一个目标可能先认领刚建好的请求。重读实际后端，
+                # 沿统一补投入口认领尚未开始的目标，避免把整单当作重复。
+                current = download_requests_repo.get_download_request(request_id)
+                if current is not None:
+                    unstarted = (download_requests_repo.unsubmitted_download_targets(current, dispatch_target, retry_failed=False)
+                                 if current["status"] in {"submitting", "submitted", "downloading", "manual_review"} else ())
+                    if unstarted:
+                        append_to = current
+                        dispatch_target = _target_name(unstarted)
+                    else:
+                        result = _duplicate_dispatch_result(current, target)
+        if append_to is not None:
+            if (dispatch_target in {"guangya", "both"} and item.kind == append_to["kind"] == "http"
+                    and item.torrent_data and append_to["torrent_data"] is None
+                    and item.source_value == append_to["source_value"]):
+                dispatch_kwargs["prepared_input"] = item
+            result = dispatch_missing_targets(request_id, dispatch_target, **dispatch_kwargs)
+            if not result.get("handled") or target != dispatch_target:
+                current = download_requests_repo.get_download_request(request_id)
+                if not result.get("handled"):
+                    result = _duplicate_dispatch_result(current if current is not None else append_to, target)
+                elif current is not None:
+                    review_stages = download_requests_repo.download_request_review_stages(current, target=target)
+                    if review_stages:
+                        # 保留本次结果及原请求另一端已确认的未知事实。
+                        result["review_required"] = True
+                        result["unknown_targets"] = [*(result.get("unknown_targets") or ()),
+                                                     *_recorded_unknown_targets(review_stages)]
     except asyncio.CancelledError:
         if created.get("created"):
             download_requests_repo.cancel_pending_download_request(request_id, error="操作已取消，未提交下载后端")
@@ -817,12 +803,16 @@ def _persist_and_dispatch(
             "failed": [],
             "duplicate": False,
             "error": unknown_error,
+            "unknown_targets": _recorded_unknown_targets(
+                download_requests_repo.download_request_review_stages(current, target=target)
+            ) if current is not None else [],
             "review_required": current is None or any(
                 current[f"{prefix}_status"] in {"submitting", "outcome_unknown", "manual_review"}
                 for source, prefix in (("qb", "qb"), ("guangya", "gy"))
                 if dispatch_target in {source, "both"}
             ),
         }
+    assert result is not None
     return created, request_id, result
 
 
@@ -843,6 +833,7 @@ def submit_download_input(
     qb_task_id_hint: str = "",
     rss_item_id: int | None = None,
     rss_entry_id: int | None = None,
+    automatic_rss: bool = False,
     log_path: str | None = None,
     verification_targets: list[dict] | None = None,
     verification_owner: str = "",
@@ -874,6 +865,7 @@ def submit_download_input(
         qb_task_id_hint=(qb_task_id_hint or ""),
         rss_item_id=rss_item_id,
         rss_entry_id=rss_entry_id,
+        automatic_rss=automatic_rss,
         log_path=log_path,
         verification_targets=verification_targets,
         verification_owner=verification_owner,
@@ -1095,6 +1087,10 @@ async def _submit_indexer_download(
             "can_resubmit": bool(public.get("can_resubmit")),
             "resubmit_target": public.get("resubmit_target", ""),
         })
+    if public.get("review_required"):
+        response["review_required"] = True
+    if unknown_targets := [source for source in public.get("unknown_targets", ()) if target in (source, "both")]:
+        response["unknown_targets"] = unknown_targets
     return response
 
 
@@ -1129,6 +1125,8 @@ def _indexer_download_error(result_id: str, target: str, exc: BaseException) -> 
     else:
         error = "下载处理失败"
     result = _failed_download_result(result_id, target, error)
+    if isinstance(exc, (IndexerResultExpired, IndexerResultNotFound)):
+        result["code"] = exc.code
     if isinstance(exc, DownloadSnapshotChanged):
         result["pre_submission_failure"] = True
     return result
@@ -1252,12 +1250,23 @@ def _converge_batch_duplicates(items: list[dict[str, Any]]) -> int:
             key: final.get(key)
             for key in ("result_id", "status", "succeeded", "failed", "error")
         }
+        if final.get("unknown_targets"):
+            item["batch_result"]["unknown_targets"] = list(final["unknown_targets"])
         item["existing_status"] = final["status"]
         item["can_resubmit"] = False
         item["resubmit_target"] = ""
+        if final["status"] == "manual_review":
+            item["review_required"] = True
+        else:
+            item.pop("review_required", None)
         item["error"] = f"已合并到同批下载请求，未新增任务；{outcomes[final['status']]}"
         merged += 1
     return merged
+
+
+def count_indexer_downloads_requiring_review(items: Iterable[Mapping[str, Any]]) -> int:
+    return len({(item.get("request_id") or item.get("result_id"), item.get("target")) for item in items
+                if item.get("status") == "manual_review" or item.get("review_required") is True})
 
 
 async def submit_indexer_download_batch(
@@ -1346,7 +1355,7 @@ async def submit_indexer_download_batch(
     _attach_download_verification([item for index, item in enumerate(items) if index in goals], verification_owner)
     counts = Counter(item.get("status") for item in items)
     accepted = counts["submitted"] + counts["partial"]
-    review_required = counts["manual_review"]
+    review_required = count_indexer_downloads_requiring_review(items)
     unaccepted = len(items) - merged - accepted
     if (
         accepted
