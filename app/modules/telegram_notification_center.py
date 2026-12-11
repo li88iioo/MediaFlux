@@ -131,6 +131,9 @@ def serialize_notification_event(event: NotificationEvent) -> str:
         "field_emojis": event.field_emojis,
         "state": (event.state or ""),
     }
+    # Outbox 通过 JSON 等值去重，默认布局沿用既有序列化格式。
+    if event.action_columns == 2:
+        payload["action_columns"] = 2
     if event.lifecycle:
         payload["lifecycle"] = event.lifecycle
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -181,6 +184,7 @@ def deserialize_notification_event(payload: str) -> NotificationEvent:
         field_emojis=bool(data.get("field_emojis", True)),
         state=str(data.get("state") or ""),
         lifecycle=dict(data["lifecycle"]) if isinstance(data.get("lifecycle"), dict) else {},
+        action_columns=2 if data.get("action_columns") == 2 else 1,
     )
 
 

@@ -260,6 +260,7 @@ class NotificationEvent:
     state: str = ""
     # 生命周期投影依据，仅持久化，不渲染为消息正文。
     lifecycle: dict[str, Any] = field(default_factory=dict)
+    action_columns: int = 1
 
 
 @dataclass(frozen=True)
@@ -805,7 +806,7 @@ def _event_markup(event: NotificationEvent):
     try:
         from telebot import types
 
-        markup = types.InlineKeyboardMarkup(row_width=1)
+        buttons = []
         for action in actions:
             label = truncate_telegram_text(str(action.label or "").strip(), 64)
             callback_data = (action.callback_data or "").strip()
@@ -816,10 +817,13 @@ def _event_markup(event: NotificationEvent):
             ):
                 logger.warning("忽略无效 Telegram 通知操作按钮")
                 continue
-            markup.add(types.InlineKeyboardButton(
+            buttons.append(types.InlineKeyboardButton(
                 text=label, callback_data=callback_data,
             ))
-        return markup if getattr(markup, "keyboard", None) else None
+        if not buttons:
+            return None
+        row_width = 2 if event.action_columns == 2 else 1
+        return types.InlineKeyboardMarkup(row_width=row_width).add(*buttons)
     except Exception as exc:
         logger.warning("Telegram 操作按钮构造失败 type=%s", type(exc).__name__)
         return None

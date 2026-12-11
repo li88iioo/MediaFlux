@@ -6,6 +6,7 @@ import json
 import threading
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from telebot.types import InlineKeyboardMarkup
 
 from app import database as db
 from app.repositories import organize_confirmations as organize_confirmations_repo
@@ -126,6 +128,52 @@ class TelegramNotificationCenterTests(IsolatedDatabaseTestCase):
         restored = deserialize_notification_event(serialize_notification_event(event))
         self.assertEqual(restored, event)
         self.assertEqual(restored.actions[0].callback_data, "orgc:token:0")
+
+    @patch("app.notifier.get_bot")
+    def test_thread_replays_button_layout_from_outbox(self, get_bot) -> None:
+        bot = get_bot.return_value
+        bot.send_message.return_value = SimpleNamespace(message_id=93)
+        event = NotificationEvent(
+            "待确认",
+            actions=(
+                NotificationAction("候选一", "orgc:token:0"),
+                NotificationAction("候选二", "orgc:token:1"),
+            ),
+        )
+        options = {"topic": NotificationTopic.CONFIRMATION, "chat_id": "100"}
+        thread_key = "confirmation:button-layout"
+        initial = publish_notification_thread(thread_key, event, **options, deliver_now=False)
+        self.assertTrue(initial.accepted)
+        row = get_notification(initial.event_key)
+        assert row is not None
+        self.assertNotIn("action_columns", json.loads(row["event_json"]))
+        bot.send_message.assert_not_called()
+
+        self.assertTrue(drain_telegram_notifications(event_key=initial.event_key))
+        bot.send_message.assert_called_once()
+        first_markup = bot.send_message.call_args.kwargs["reply_markup"]
+        assert isinstance(first_markup, InlineKeyboardMarkup)
+        first_button = {"text": "候选一", "callback_data": "orgc:token:0"}
+        second_button = {"text": "候选二", "callback_data": "orgc:token:1"}
+        self.assertEqual(first_markup.to_dict()["inline_keyboard"], [[first_button], [second_button]])
+
+        updated = publish_notification_thread(
+            thread_key, replace(event, action_columns=2), **options, deliver_now=False,
+        )
+        self.assertTrue(updated.accepted)
+        self.assertEqual(updated.event_key, initial.event_key)
+        row = get_notification(updated.event_key)
+        assert row is not None
+        self.assertEqual(json.loads(row["event_json"])["action_columns"], 2)
+        bot.edit_message_text.assert_not_called()
+
+        self.assertTrue(drain_telegram_notifications(event_key=updated.event_key))
+        bot.send_message.assert_called_once()
+        bot.edit_message_text.assert_called_once()
+        self.assertEqual(bot.edit_message_text.call_args.args[1:], ("100", 93))
+        updated_markup = bot.edit_message_text.call_args.kwargs["reply_markup"]
+        assert isinstance(updated_markup, InlineKeyboardMarkup)
+        self.assertEqual(updated_markup.to_dict()["inline_keyboard"], [[first_button, second_button]])
 
     def test_agent_interaction_requires_both_agent_switches(self) -> None:
         key, delivery = self._effect_delivery("plan-1", chat_id="-100123")

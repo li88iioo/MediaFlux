@@ -179,14 +179,22 @@ class NotificationSendingTests(unittest.TestCase):
         self._install_bot(bot, "configured-chat")
         event = notifier.NotificationEvent(
             "确认整理失败",
-            actions=(notifier.NotificationAction("重试", "orgc:token:0"),),
+            actions=(
+                notifier.NotificationAction("候选一", "orgc:token:0"),
+                notifier.NotificationAction("无效候选", ""),
+                notifier.NotificationAction("候选二", "orgc:token:1"),
+            ),
+            action_columns=2,
         )
 
         self.assertTrue(notifier.edit_event_result(event, chat_id="-100", message_id="77").ok)
         self.assertEqual(bot.edits[0][1:3], ("-100", 77))
         markup = bot.edits[0][3]
         assert isinstance(markup, InlineKeyboardMarkup)
-        self.assertEqual(markup.keyboard[0][0].callback_data, "orgc:token:0")
+        self.assertEqual(markup.to_dict()["inline_keyboard"], [[
+            {"text": "候选一", "callback_data": "orgc:token:0"},
+            {"text": "候选二", "callback_data": "orgc:token:1"},
+        ]])
 
     def test_edit_event_treats_unchanged_message_as_idempotent_success(self):
         bot = FakeBot(message_error=RuntimeError(

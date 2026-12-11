@@ -29,6 +29,7 @@ from app.modules.local_media_service import LocalMediaService
 from app.modules.naming import build_context, movie_part_position
 from app.modules.nsfw import (
     MetaTubeClient,
+    MetaTubeDetailError,
     MetaTubeError,
     MetaTubeMetadata,
     NsfwRecognizer,
@@ -474,6 +475,26 @@ class MetaTubeClientTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(MetaTubeError, "重定向"):
             redirect_client.search_exact("SSIS-001")
+
+    def test_detail_failure_names_source_without_exposing_upstream_text(self):
+        private = "https://private.invalid/item?token=secret"
+        for reply, reason in (
+            (FakeResponse({}, status_code=429), "HTTP 429"),
+            (FakeResponse({}, status_code=404), "HTTP 404"),
+            (requests.Timeout(private), "请求超时"),
+            (requests.ConnectionError(private), "连接失败"),
+            (FakeResponse(ValueError(private)), "无效数据"),
+            (FakeResponse({"error": {"message": private}}), "查询错误"),
+        ):
+            with self.subTest(reason=reason):
+                session = FakeSession(reply)
+                client = MetaTubeClient("http://meta.invalid", session=cast(Session, session))
+                with self.assertRaises(MetaTubeDetailError) as caught:
+                    client.get_movie("DUGA", "sodcreate-7530")
+                self.assertIn("DUGA 详情核验失败", str(caught.exception))
+                self.assertIn(reason, str(caught.exception))
+                self.assertNotIn(private, str(caught.exception))
+                self.assertEqual(len(session.calls), 1)
 
     def test_recognizer_cache_avoids_duplicate_requests(self):
         session = FakeSession(FakeResponse({"data": [self._item()], "error": None}))

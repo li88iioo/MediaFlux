@@ -456,6 +456,10 @@ class MetaTubeError(RuntimeError):
     """MetaTube 可恢复错误；调用方应回退既有识别链路。"""
 
 
+class MetaTubeDetailError(MetaTubeError):
+    """所选来源的详情读取失败，尚未授予其他候选的整理权限。"""
+
+
 class MetaTubeClient:
     def __init__(
         self,
@@ -509,22 +513,23 @@ class MetaTubeClient:
                 timeout=self.timeout,
                 allow_redirects=False,
             )
-            if 300 <= int(getattr(response, "status_code", 0) or 0) < 400:
+            status = response.status_code
+            if 300 <= status < 400:
                 raise MetaTubeError("MetaTube 服务不允许 HTTP 重定向")
-            response.raise_for_status()
+            if status >= 400:
+                raise MetaTubeError(f"HTTP {status}")
             payload = response.json()
         except requests.Timeout as exc:
             raise MetaTubeError("MetaTube 请求超时") from exc
-        except requests.RequestException as exc:
-            raise MetaTubeError("MetaTube 服务暂时不可用") from exc
         except (TypeError, ValueError) as exc:
             raise MetaTubeError("MetaTube 返回了无效数据") from exc
+        except requests.RequestException as exc:
+            raise MetaTubeError("MetaTube 连接失败") from exc
         if not isinstance(payload, dict):
             raise MetaTubeError("MetaTube 返回格式无效")
-        error = payload.get("error")
-        if error:
-            message = error.get("message") if isinstance(error, dict) else str(error)
-            raise MetaTubeError(str(message or "MetaTube 查询失败")[:160])
+        if payload.get("error"):
+            # 上游错误正文可能带有地址或凭据，不直接放入日志和确认卡。
+            raise MetaTubeError("MetaTube 返回查询错误")
         if "data" not in payload:
             raise MetaTubeError("MetaTube 返回缺少 data 字段")
         return payload.get("data")
@@ -601,10 +606,13 @@ class MetaTubeClient:
         safe_id = quote((external_id or "").strip(), safe="")
         if not safe_provider or not safe_id:
             raise MetaTubeError("MetaTube 媒体身份不完整")
-        data = self._get(f"/v1/movies/{safe_provider}/{safe_id}", params={"lazy": "true"})
-        metadata = self._metadata(data) if isinstance(data, dict) else None
-        if metadata is None:
-            raise MetaTubeError("MetaTube 详情格式无效")
+        try:
+            data = self._get(f"/v1/movies/{safe_provider}/{safe_id}", params={"lazy": "true"})
+            metadata = self._metadata(data) if isinstance(data, dict) else None
+            if metadata is None:
+                raise MetaTubeError("MetaTube 详情格式无效")
+        except MetaTubeError as exc:
+            raise MetaTubeDetailError(f"{provider} 详情核验失败（{exc}）") from exc
         return metadata
 
 

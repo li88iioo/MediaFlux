@@ -30,7 +30,7 @@ from app.sensitive_data import redact_sensitive_text
 from app.modules.directory_scrape import FixedMatchScraper
 from app.modules.directory_scrape_errors import DirectoryScrapeConflictError, OrganizeWriteOutcomeUnknown
 from app.modules.nsfw import (
-    MetaTubeError,
+    MetaTubeDetailError,
     NsfwRecognizer,
     build_clean_title_candidate,
     extract_nsfw_identifier,
@@ -555,23 +555,38 @@ def _prepare_confirmation_retry(
     *,
     selected_index: int,
     manual_handoff: bool,
+    detail_failure: bool,
 ) -> tuple[tuple[str, dict, str], tuple[NotificationAction, ...]]:
-    """准备一张新票；人工交接沿用整组候选，显式重试沿用原选择。"""
+    """保留原文件快照；只有明确交给人工重选时才解除候选绑定。"""
     candidates = list(payload.get("candidates") or [])
     retry_payload = dict(payload)
     had_batch_authorization = retry_payload.pop("_batch_auto_confirm", None)
+    manual_handoff = manual_handoff or (detail_failure and len(candidates) > 1)
     if manual_handoff or had_batch_authorization:
         retry_payload["review_only"] = True
+        retry_payload.pop("_explicit_approval", None)
     retry_token = secrets.token_urlsafe(12)
     if manual_handoff:
         retry_payload.pop(organize_confirmations_repo.RETRY_SELECTED_INDEX_KEY, None)
-        actions = _confirmation_actions(retry_token, candidates, bool(retry_payload.get("allow_skip_terminal")))
     else:
         retry_payload[organize_confirmations_repo.RETRY_SELECTED_INDEX_KEY] = selected_index
-        actions = (NotificationAction(
-            f"重新尝试 · {_safe_label(candidates[selected_index], selected_index)}",
-            f"orgc:{retry_token}:{selected_index}",
-        ),)
+    actions = _confirmation_actions(retry_token, candidates, bool(retry_payload.get("allow_skip_terminal")))
+    if detail_failure:
+        labels = [
+            " ".join(filter(None, (_candidate_external_id(c).partition(":")[0], str(c.get("year") or ""))))
+            if _candidate_provider(c) == "metatube" else str(actions[i].label)
+            for i, c in enumerate(candidates)
+        ]
+        choices = []
+        for i in sorted(range(len(labels)), key=lambda i: i != selected_index):
+            label = labels[i]
+            if labels.count(label) > 1:
+                label += f" · 候选 {i + 1}"
+            verb = "重试" if i == selected_index else "改选"
+            choices.append(replace(actions[i], label=f"{verb} {label}"))
+        actions = (*choices, actions[-1])
+    elif not manual_handoff:
+        actions = (replace(actions[selected_index], label=f"重新尝试 · {actions[selected_index].label}"),)
     expires_at = _timestamp(datetime.now().astimezone() + timedelta(hours=_CONFIRMATION_TTL_HOURS))
     return (retry_token, retry_payload, expires_at), actions
 
@@ -2309,10 +2324,6 @@ def _resolve_guangya_confirmation_candidate(
                     timeout=rules.nsfw_timeout_seconds,
                 )
                 match, detail = recognizer.resolve(external_id)
-            except MetaTubeError as exc:
-                raise ConfirmationRetryableError(
-                    "MetaTube 服务暂时不可用，请稍后重试"
-                ) from exc
             finally:
                 close = getattr(recognizer, "close", None)
                 if callable(close):
@@ -3416,13 +3427,17 @@ def _execute_guangya_confirmation(
         message_id = _confirmation_message_id(payload)
         if manual_retry or (clean_boundary is None and not batch_automatic and retryable and delivery_enabled):
             try:
+                detail_failure = isinstance(exc, MetaTubeDetailError) and not automatic_handoff
                 retry, actions = _prepare_confirmation_retry(
                     payload, selected_index=selected_index, manual_handoff=manual_retry,
+                    detail_failure=detail_failure,
                 )
                 title = ("⚠️ Agent 批量复核转人工" if batch_handoff else "⚠️ Agent 清洗复核转人工"
                          if clean_handoff else terminal_failure_event.title)
                 event = replace(terminal_failure_event, title=title, actions=actions,
-                                footer="旧确认已失效；请点击下方新按钮重新确认。")
+                                action_columns=2 if detail_failure and len(payload["candidates"]) == 2 else 1,
+                                footer=("文件未移动。请选择下方来源重新确认。"
+                                        if detail_failure else "旧确认已失效；请点击下方新按钮重新确认。"))
                 organize_confirmations_repo.fail_organize_confirmation_with_delivery(
                     token, error=message, event_json=serialize_notification_event(event), chat_id=chat_id,
                     message_id=message_id, enqueue_delivery=delivery_enabled, retry=retry,

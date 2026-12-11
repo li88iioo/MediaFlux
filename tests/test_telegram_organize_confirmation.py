@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from telebot import TeleBot
 
@@ -47,7 +47,7 @@ from app.modules.telegram_notification_center import (
 from app.modules.telegram_notification_policy import NotificationTopic
 from app.notifier import TelegramSendResult
 from app.repositories.telegram_notifications import get_notification
-from tests.support import IsolatedDatabaseTestCase
+from tests.support import FakeJsonResponse, IsolatedDatabaseTestCase
 
 
 class _PositionScraper:
@@ -1437,6 +1437,152 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         get_organize_confirmation_result_16 = organize_confirmations_repo.get_organize_confirmation(retry_token)
         assert get_organize_confirmation_result_16 is not None
         self.assertEqual(get_organize_confirmation_result_16["status"], "pending")
+
+    def test_metatube_detail_failure_allows_manual_provider_retry(self):
+        for retry_index, provider in enumerate(("DUGA", "JavBus")):
+            with self.subTest(provider=provider):
+                self._assert_metatube_detail_failure_retry(retry_index)
+
+    def _assert_metatube_detail_failure_retry(self, retry_index: int):
+        from app.bot.handlers import _handle_organize_confirmation_callback
+
+        sources = (("DUGA", "sodcreate-7530", "2024"), ("JavBus", "STARS-979", "2023"))
+        message_id = 77 + retry_index
+        group = self._group()
+        source_file = GuangYaFile(
+            f"stars-979-{retry_index}", "STARS-979-LiX.mp4", False,
+            size=104, etag="stars-979-etag", parent_id="parent",
+        )
+        title = "STARS-979 同一番号的两个元数据来源，需要人工区分的长标题"
+        group.update(
+            source_dir_id="adult-source", directory="STARS-979", identity="STARS-979",
+            files=[{
+                "file_id": source_file.file_id, "name": source_file.name,
+                "size": source_file.size, "etag": source_file.etag,
+                "parent_id": source_file.parent_id,
+            }],
+            candidates=[{
+                "provider": "metatube", "external_id": f"{provider}:{item_id}",
+                "media_type": "movie", "title": title, "year": year,
+                "score": 1.0, "support": 1,
+            } for provider, item_id, year in sources],
+        )
+        rules = OrganizeRules(
+            nsfw_enabled=True, nsfw_source_ids='["adult-source"]',
+            nsfw_metatube_endpoint="https://meta.example",
+        )
+        actions = create_confirmation_actions(
+            group, rules.for_source("adult-source"), source_name="下载", chat_id="100",
+        )
+        old_callback = actions[0].callback_data
+        old_token = old_callback.split(":")[1]
+        bot = Mock(spec=TeleBot)
+        bot.edit_message_text.return_value = True
+        start_worker = Mock(return_value={"ok": True, "task_id": "worker"})
+        client = Mock(spec=GuangYaClient)
+        client.file_info.return_value = source_file
+        failed_detail = FakeJsonResponse({}, status_code=502)
+        javbus_detail = FakeJsonResponse({"data": {
+            "provider": "JavBus", "id": "STARS-979", "number": "STARS-979", "title": title,
+        }})
+        preview_organizer = Mock(spec=Organizer)
+        preview_organizer.organize.return_value = ([], {})
+
+        def click(callback_data: str) -> None:
+            _handle_organize_confirmation_callback(bot, SimpleNamespace(
+                id="callback", data=callback_data, from_user=SimpleNamespace(id=9),
+                message=SimpleNamespace(chat=SimpleNamespace(id=100), message_id=message_id),
+            ))
+
+        with (
+            patch.object(notifier, "get_bot", return_value=bot),
+            patch.object(OrganizeRules, "from_config", return_value=rules),
+            patch.object(confirmation_module, "GuangYaClient", return_value=client),
+            patch.object(confirmation_module, "Organizer", return_value=preview_organizer) as organizer,
+            patch("app.modules.nsfw.requests.Session.get", side_effect=[
+                failed_detail, javbus_detail if retry_index == 1 else failed_detail,
+            ]) as http_get,
+            patch("app.modules.organize_tasks.get_organize_manager", return_value=SimpleNamespace(
+                start_operation=start_worker,
+            )),
+        ):
+            click(old_callback)
+            start_worker.assert_called_once()
+            callback = start_worker.call_args.args[2]
+            with self.assertRaises(RuntimeError) as failure:
+                callback()
+
+            http_get.assert_called_once()
+            self.assertEqual(http_get.call_args.args[0], "https://meta.example/v1/movies/DUGA/sodcreate-7530")
+            organizer.assert_not_called()
+            old_row = organize_confirmations_repo.get_organize_confirmation(old_token)
+            assert old_row is not None
+            self.assertEqual(old_row["status"], "failed")
+
+            bot.edit_message_text.assert_called_once()
+            edit = bot.edit_message_text.call_args
+            self.assertEqual(edit.args[1:], ("100", message_id))
+            with self.subTest(check="failure details"):
+                self.assertIn("DUGA", edit.args[0])
+                self.assertIn("HTTP 502", edit.args[0])
+            with self.subTest(check="detail exception type"):
+                self.assertEqual(type(failure.exception).__name__, "MetaTubeDetailError")
+
+            markup = edit.kwargs["reply_markup"]
+            self.assertIsNotNone(markup, "详情失败后应在原消息显示新票")
+            keyboard = markup.keyboard
+            self.assertEqual([len(row) for row in keyboard], [2, 1])
+            for button, (provider, _, year) in zip(keyboard[0], sources, strict=True):
+                self.assertIn(provider, button.text)
+                self.assertIn(year, button.text)
+                self.assertLess(len(button.text), len(title))
+            retry_callbacks = [button.callback_data for button in keyboard[0]]
+            retry_token = retry_callbacks[0].split(":")[1]
+            self.assertNotEqual(retry_token, old_token)
+            self.assertEqual(retry_callbacks, [f"orgc:{retry_token}:0", f"orgc:{retry_token}:1"])
+            self.assertEqual(keyboard[-1][0].callback_data, f"orgc:{retry_token}:skip")
+            self.assertIn("跳过", keyboard[-1][0].text)
+
+            click(old_callback)
+            self.assertIn("已处理", bot.answer_callback_query.call_args.args[1])
+            self.assertTrue(bot.answer_callback_query.call_args.kwargs["show_alert"])
+            start_worker.assert_called_once()
+
+            click(retry_callbacks[retry_index])
+            row = organize_confirmations_repo.get_organize_confirmation(retry_token)
+            assert row is not None
+            self.assertEqual(row["status"], "running")
+            self.assertEqual(row["selected_index"], retry_index)
+            self.assertEqual(start_worker.call_count, 2)
+
+            click(retry_callbacks[retry_index])
+            self.assertEqual(bot.answer_callback_query.call_args.args[1], "该任务正在执行")
+            click(retry_callbacks[1 - retry_index])
+            self.assertIn("已选择其他候选", bot.answer_callback_query.call_args.args[1])
+            self.assertTrue(bot.answer_callback_query.call_args.kwargs["show_alert"])
+            retained = organize_confirmations_repo.get_organize_confirmation(retry_token)
+            assert retained is not None
+            self.assertEqual(retained["selected_index"], retry_index)
+            self.assertEqual(retained["task_id"], row["task_id"])
+            self.assertEqual(start_worker.call_count, 2)
+            self.assertIsNone(organize_confirmations_repo.get_next_queued_organize_confirmation())
+
+            retry_worker = start_worker.call_args.args[2]
+            if retry_index == 1:
+                # JavBus 详情真实通过解析和番号校验，在空预演计划处停止。
+                with self.assertRaisesRegex(DirectoryScrapeConflictError, "待确认文件集合已变化"):
+                    retry_worker()
+                preview_organizer.organize.assert_called_once()
+                self.assertTrue(preview_organizer.organize.call_args.kwargs["dry_run"])
+            else:
+                with self.assertRaisesRegex(RuntimeError, "DUGA.*HTTP 502"):
+                    retry_worker()
+                organizer.assert_not_called()
+            provider, item_id, _ = sources[retry_index]
+            self.assertEqual(http_get.call_count, 2)
+            self.assertEqual(http_get.call_args.args[0], f"https://meta.example/v1/movies/{provider}/{item_id}")
+            write_methods = {"move", "copy", "rename", "delete", "create_dir", "delete_empty_directory"}
+            self.assertFalse(write_methods.intersection(call[0] for call in client.mock_calls))
 
     def test_failure_after_write_boundary_does_not_issue_retry(self):
         token, callback = self._capture_confirmation_worker()
