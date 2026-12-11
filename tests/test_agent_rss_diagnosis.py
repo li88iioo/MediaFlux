@@ -7,8 +7,9 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from app import database as db
-from app.repositories import rss as rss_repo
 from app import sdk
+from app.modules.rss import RSSEngine
+from app.repositories import rss as rss_repo
 from tests.support import IsolatedDatabaseTestCase
 
 _SNAPSHOT = "2026-08-01 12:00:00"
@@ -190,6 +191,72 @@ class RssDiagnosisUnitTests(IsolatedDatabaseTestCase):
         self.assertEqual(result["data"]["subscriptions"]["disabled"], 1)
         attention = result["data"]["attention"]["subscriptions"]
         self.assertEqual(attention[0]["schedule_state"], "disabled")
+
+    def test_schedule_diagnoses_follow_the_scheduler_during_refresh_backoff(self):
+        subscriptions = {}
+        for name, last_refreshed_at in (
+            ("eligible", ""),
+            ("waiting-for-retry", "2026-08-01 11:50:00"),
+            ("waiting-for-interval", "2026-08-01 11:58:00"),
+            ("invalid-refresh-time", "not-a-time"),
+        ):
+            sub_id = rss_repo.add_rss_subscription(
+                name=name,
+                urls=f"https://example.invalid/{name}",
+                refresh_interval_minutes=10,
+            )
+            subscriptions[name] = sub_id
+            rss_repo.update_rss_subscription(sub_id, {"last_refreshed_at": last_refreshed_at})
+            entry_id = rss_repo.add_rss_entry_with_media(sub_id, "failed", name)["id"]
+            assert entry_id is not None
+            _set_entry(entry_id, status="failed")
+
+        eligible = subscriptions["eligible"]
+        retry = subscriptions["waiting-for-retry"]
+        interval = subscriptions["waiting-for-interval"]
+        invalid = subscriptions["invalid-refresh-time"]
+        engine = RSSEngine()
+        engine.parser.last_error_code = "fetch_failed"
+        with patch.object(db, "now", return_value=_SNAPSHOT), patch.object(
+            engine.parser, "parse", return_value=[]
+        ):
+            for sub_id in (retry, interval, invalid):
+                self.assertEqual(engine.refresh(sub_id)["error_code"], "all_sources_failed")
+
+        for snapshot, due_ids in (
+            ("2026-08-01 12:04:59", {eligible}),
+            ("2026-08-01 12:05:00", {eligible, retry, invalid}),
+            ("2026-08-01 12:08:00", {eligible, retry, interval, invalid}),
+        ):
+            with self.subTest(snapshot=snapshot), patch.object(db, "now", return_value=snapshot):
+                self.assertEqual({row["id"] for row in rss_repo.list_due_rss_subscriptions()}, due_ids)
+                expected_states = {
+                    sub_id: "scheduled_due" if sub_id in due_ids else "scheduled"
+                    for sub_id in subscriptions.values()
+                }
+                expected_states[invalid] = "scheduled_invalid"
+
+                diagnosis = sdk.rss.diagnose()
+                self.assertTrue(diagnosis["ok"])
+                data = diagnosis["data"]
+                self.assertEqual(data["subscriptions"]["due_now"], len(due_ids))
+                self.assertEqual(data["subscriptions"]["scheduled"], len(subscriptions))
+                self.assertEqual(
+                    {item["subscription_id"]: item["schedule_state"] for item in data["attention"]["subscriptions"]},
+                    expected_states,
+                )
+                listed = sdk.rss.subscriptions()
+                self.assertTrue(listed["ok"])
+                self.assertEqual(
+                    {item["id"]: item["schedule_state"] for item in listed["data"]["items"]},
+                    expected_states,
+                )
+                detail = sdk.rss.subscription(retry)
+                self.assertTrue(detail["ok"])
+                self.assertEqual(detail["data"]["schedule_state"], expected_states[retry])
+                with sdk.call_owner("webk:v1:rss-diagnosis"):
+                    pipeline = sdk.diagnostics.pipeline()
+                self.assertEqual(pipeline["data"]["sources"]["rss"], diagnosis)
 
     def test_sensitive_subscription_and_entry_fields_never_leave_projection(self):
         secrets = [

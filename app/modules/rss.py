@@ -704,14 +704,6 @@ class RSSEngine:
                 parsed_entries.extend(entries)
             if check_cancelled is not None:
                 check_cancelled()
-            if failed_sources == len(urls):
-                logger.warning("RSS 刷新失败 sub#%s: 全部 %s 个源不可用", sub_id, failed_sources)
-                return {
-                    "error": "RSS 源暂时不可用，请稍后重试",
-                    "error_code": "all_sources_failed",
-                    "failed_sources": failed_sources,
-                }
-
             series = [self._series_identity_key(entry.series_title) for entry in parsed_entries if entry.episode]
             series_keys = set(series) - {""}
             unresolved_series_count = series.count("")
@@ -761,6 +753,19 @@ class RSSEngine:
                     rss_subscription_refresh_revision(current), revision
                 ):
                     return {"error": RSS_REFRESH_CONFLICT_ERROR, "conflict": True}
+                if failed_sources == len(urls):
+                    if current["refresh_interval_minutes"] != sub["refresh_interval_minutes"]:
+                        return {"error": RSS_REFRESH_CONFLICT_ERROR, "conflict": True}
+                    if current["enabled"] and (current["refresh_interval_minutes"] or 0) > 0:
+                        rss_repo.defer_failed_rss_refresh(conn, sub_id)
+                    if check_cancelled is not None:
+                        check_cancelled()
+                    logger.warning("RSS 刷新失败 sub#%s: 全部 %s 个源不可用", sub_id, failed_sources)
+                    return {
+                        "error": "RSS 源暂时不可用，请稍后重试",
+                        "error_code": "all_sources_failed",
+                        "failed_sources": failed_sources,
+                    }
                 for entry in parsed_entries:
                     if check_cancelled is not None:
                         check_cancelled()

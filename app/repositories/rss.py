@@ -13,6 +13,28 @@ from app import database as db
 from app.repositories.download_requests import download_target_unsettled_sql, list_media_download_owners
 
 
+_RSS_RETRY_PREFIX = "rss.scheduler.retry."
+_RSS_RETRY_JOIN = f" LEFT JOIN settings_kv retry ON retry.key='{_RSS_RETRY_PREFIX}' || i.id "
+# last_refreshed_at 始终表示成功刷新。失败后的等待与正常周期分别计算，取较晚者。
+_RSS_DUE = """i.enabled=1 AND i.refresh_interval_minutes>0 AND MAX(
+    CASE WHEN datetime(i.last_refreshed_at) IS NULL THEN ''
+         ELSE datetime(i.last_refreshed_at, '+' || i.refresh_interval_minutes || ' minutes') END,
+    COALESCE(datetime(retry.updated_at, '+' || retry.value || ' minutes'), '')
+) <= datetime(?)"""
+
+
+def defer_failed_rss_refresh(conn: sqlite3.Connection, sub_id: int) -> None:
+    """调用方已持有写锁并核对订阅版本；仅为启用了周期刷新的订阅调用。"""
+    key = f"{_RSS_RETRY_PREFIX}{sub_id}"
+    previous = conn.execute("SELECT value FROM settings_kv WHERE key=?", (key,)).fetchone()
+    minutes = min(60, int(previous["value"]) * 2) if previous else 5
+    db.kv_set_conn(conn, key, str(minutes))
+
+
+def _clear_rss_refresh_delay(conn: sqlite3.Connection, sub_id: int) -> None:
+    conn.execute("DELETE FROM settings_kv WHERE key=?", (f"{_RSS_RETRY_PREFIX}{sub_id}",))
+
+
 def add_rss_subscription(name: str, urls: str, exclude_keywords: str = "",
                          refresh_cron: str = "", parser: str = "mikan",
                          action: str = "subscribe", enabled: int = 1,
@@ -123,6 +145,8 @@ def _update_rss_subscription_in_connection(
     binding_keys = {
         "media_tmdb_id", "media_default_season", "skip_existing_episodes",
     }
+    if fields.keys() & (base_allowed | binding_keys):
+        _clear_rss_refresh_delay(conn, sub_id)
     sets: list[str] = []
     vals: list[object] = []
     for key, value in fields.items():
@@ -191,6 +215,7 @@ def update_rss_subscription(
 
 def delete_rss_subscription(sub_id: int, *, connection: sqlite3.Connection | None = None) -> None:
     with nullcontext(connection) if connection is not None else db.get_conn() as conn:
+        _clear_rss_refresh_delay(conn, sub_id)
         conn.execute("DELETE FROM rss_entries WHERE rss_item_id=?", (sub_id,))
         conn.execute("DELETE FROM rss_items WHERE id=?", (sub_id,))
 
@@ -1254,6 +1279,17 @@ _VALID_ENTRY = (
     "OR (e.status IN ('downloaded','skipped') AND COALESCE(e.processed,0)=1))"
 )
 _INVALID_ENTRY = f"COALESCE(({_VALID_ENTRY}),0)=0"
+_RSS_DIAGNOSTIC_SCHEDULE_STATE = f"""
+    CASE
+        WHEN COALESCE(i.enabled,0)<>1 THEN 'disabled'
+        WHEN i.refresh_interval_minutes>0
+            AND COALESCE(i.last_refreshed_at,'')<>''
+            AND datetime(i.last_refreshed_at) IS NULL THEN 'scheduled_invalid'
+        WHEN {_RSS_DUE} THEN 'scheduled_due'
+        WHEN i.refresh_interval_minutes>0 THEN 'scheduled'
+        ELSE 'manual_only'
+    END
+"""
 
 
 def get_rss_diagnostic_summary(
@@ -1272,25 +1308,21 @@ def get_rss_diagnostic_summary(
     stale_modifier = f"-{stale_minutes} minutes"
     backlog_modifier = f"-{backlog_hours} hours"
 
-
     with db.get_conn() as conn:
         subscription_row = conn.execute(
             "SELECT "
             "COUNT(*) AS total,"
-            "SUM(CASE WHEN enabled=1 THEN 1 ELSE 0 END) AS enabled,"
-            "SUM(CASE WHEN enabled=1 THEN 0 ELSE 1 END) AS disabled,"
-            "SUM(CASE WHEN enabled=1 AND refresh_interval_minutes>0 THEN 1 ELSE 0 END) AS scheduled,"
-            "SUM(CASE WHEN enabled=1 AND refresh_interval_minutes<=0 THEN 1 ELSE 0 END) AS manual_only,"
-            "SUM(CASE WHEN enabled=1 AND COALESCE(last_refreshed_at,'')='' THEN 1 ELSE 0 END) AS never_refreshed,"
-            "SUM(CASE WHEN enabled=1 AND COALESCE(last_refreshed_at,'')<>'' "
-            "AND datetime(last_refreshed_at) IS NULL THEN 1 ELSE 0 END) AS invalid_last_refreshed_at,"
-            "SUM(CASE WHEN enabled=1 AND refresh_interval_minutes>0 AND ("
-            "COALESCE(last_refreshed_at,'')='' OR datetime(last_refreshed_at) IS NULL OR "
-            "datetime(last_refreshed_at, '+' || refresh_interval_minutes || ' minutes')<=datetime(?)"
-            ") THEN 1 ELSE 0 END) AS due_now,"
-            "SUM(CASE WHEN enabled=1 AND refresh_interval_minutes<=0 "
-            "AND TRIM(COALESCE(refresh_cron,''))<>'' THEN 1 ELSE 0 END) AS cron_not_active "
-            "FROM rss_items",
+            "SUM(CASE WHEN i.enabled=1 THEN 1 ELSE 0 END) AS enabled,"
+            "SUM(CASE WHEN i.enabled=1 THEN 0 ELSE 1 END) AS disabled,"
+            "SUM(CASE WHEN i.enabled=1 AND i.refresh_interval_minutes>0 THEN 1 ELSE 0 END) AS scheduled,"
+            "SUM(CASE WHEN i.enabled=1 AND i.refresh_interval_minutes<=0 THEN 1 ELSE 0 END) AS manual_only,"
+            "SUM(CASE WHEN i.enabled=1 AND COALESCE(i.last_refreshed_at,'')='' THEN 1 ELSE 0 END) AS never_refreshed,"
+            "SUM(CASE WHEN i.enabled=1 AND COALESCE(i.last_refreshed_at,'')<>'' "
+            "AND datetime(i.last_refreshed_at) IS NULL THEN 1 ELSE 0 END) AS invalid_last_refreshed_at,"
+            f"SUM(CASE WHEN {_RSS_DUE} THEN 1 ELSE 0 END) AS due_now,"
+            "SUM(CASE WHEN i.enabled=1 AND i.refresh_interval_minutes<=0 "
+            "AND TRIM(COALESCE(i.refresh_cron,''))<>'' THEN 1 ELSE 0 END) AS cron_not_active "
+            "FROM rss_items i" + _RSS_RETRY_JOIN,
             (snapshot,),
         ).fetchone()
         entry_row = conn.execute(
@@ -1316,18 +1348,7 @@ def get_rss_diagnostic_summary(
             WITH per_subscription AS (
                 SELECT
                     i.id AS subscription_id,
-                    CASE
-                        WHEN COALESCE(i.enabled,0)<>1 THEN 'disabled'
-                        WHEN i.refresh_interval_minutes>0
-                            AND COALESCE(i.last_refreshed_at,'')<>''
-                            AND datetime(i.last_refreshed_at) IS NULL THEN 'scheduled_invalid'
-                        WHEN i.refresh_interval_minutes>0 AND (
-                            COALESCE(i.last_refreshed_at,'')='' OR
-                            datetime(i.last_refreshed_at, '+' || i.refresh_interval_minutes || ' minutes')<=datetime(?)
-                        ) THEN 'scheduled_due'
-                        WHEN i.refresh_interval_minutes>0 THEN 'scheduled'
-                        ELSE 'manual_only'
-                    END AS schedule_state,
+                    {_RSS_DIAGNOSTIC_SCHEDULE_STATE} AS schedule_state,
                     CASE WHEN i.enabled=1 AND i.refresh_interval_minutes<=0
                         AND TRIM(COALESCE(i.refresh_cron,''))<>'' THEN 1 ELSE 0 END AS cron_not_active,
                     CASE WHEN i.enabled=1 AND COALESCE(i.last_refreshed_at,'')<>''
@@ -1337,6 +1358,7 @@ def get_rss_diagnostic_summary(
                     SUM(CASE WHEN e.status='failed' AND COALESCE(e.processed,0)=0 THEN 1 ELSE 0 END) AS failed_entries,
                     SUM(CASE WHEN e.id IS NOT NULL AND {_INVALID_ENTRY} THEN 1 ELSE 0 END) AS unknown_or_inconsistent
                 FROM rss_items i
+                {_RSS_RETRY_JOIN}
                 LEFT JOIN rss_entries e ON e.rss_item_id=i.id
                 GROUP BY i.id
             )
@@ -1466,18 +1488,7 @@ def _query_rss_subscription_safe_summaries(
                 i.name AS subscription_name,
                 ? AS subscription_total,
                 CASE WHEN COALESCE(i.enabled,0)=1 THEN 1 ELSE 0 END AS enabled,
-                CASE
-                    WHEN COALESCE(i.enabled,0)<>1 THEN 'disabled'
-                    WHEN i.refresh_interval_minutes>0
-                        AND COALESCE(i.last_refreshed_at,'')<>''
-                        AND datetime(i.last_refreshed_at) IS NULL THEN 'scheduled_invalid'
-                    WHEN i.refresh_interval_minutes>0 AND (
-                        COALESCE(i.last_refreshed_at,'')='' OR
-                        datetime(i.last_refreshed_at, '+' || i.refresh_interval_minutes || ' minutes')<=datetime(?)
-                    ) THEN 'scheduled_due'
-                    WHEN i.refresh_interval_minutes>0 THEN 'scheduled'
-                    ELSE 'manual_only'
-                END AS schedule_state,
+                {_RSS_DIAGNOSTIC_SCHEDULE_STATE} AS schedule_state,
                 MAX(0, COALESCE(i.refresh_interval_minutes,0)) AS refresh_interval_minutes,
                 CASE WHEN i.enabled=1 AND COALESCE(i.refresh_interval_minutes,0)<=0
                     AND TRIM(COALESCE(i.refresh_cron,''))<>'' THEN 1 ELSE 0 END AS cron_not_active,
@@ -1497,6 +1508,7 @@ def _query_rss_subscription_safe_summaries(
                 SUM(CASE WHEN e.status='skipped' AND COALESCE(e.processed,0)=1 THEN 1 ELSE 0 END) AS skipped,
                 SUM(CASE WHEN e.id IS NOT NULL AND {_INVALID_ENTRY} THEN 1 ELSE 0 END) AS unknown_or_inconsistent
             FROM selected_items i
+            {_RSS_RETRY_JOIN}
             LEFT JOIN rss_entries e ON e.rss_item_id=i.id
             GROUP BY i.id
             ORDER BY i.id ASC
@@ -1624,10 +1636,7 @@ def list_due_rss_subscriptions(current_time: str | None = None) -> list[sqlite3.
     current_time = current_time or db.now()
     with db.get_conn() as conn:
         return conn.execute(
-            _rss_subscription_select() + " WHERE i.enabled=1 AND i.refresh_interval_minutes>0 AND ("
-            "i.last_refreshed_at IS NULL OR i.last_refreshed_at='' OR datetime(i.last_refreshed_at) IS NULL OR "
-            "datetime(i.last_refreshed_at, '+' || i.refresh_interval_minutes || ' minutes') <= datetime(?)"
-            ") ORDER BY i.id",
+            _rss_subscription_select() + _RSS_RETRY_JOIN + f" WHERE {_RSS_DUE} ORDER BY i.id",
             (current_time,),
         ).fetchall()
 

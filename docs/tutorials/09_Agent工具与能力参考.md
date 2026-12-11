@@ -218,7 +218,7 @@ RSS 规则订阅和影视追更订阅是不同对象；本组也维护观看/下
 
 | 工具 | Kernel 风险 | 用途 |
 |---|---|---|
-| `rss.diagnose` | READ | 原生 SDK 本地诊断调度、积压、失败和不一致状态；`attention.next` 可续页，不访问订阅源。 |
+| `rss.diagnose` | READ | 原生 SDK 本地诊断调度、积压、失败和不一致状态。`due_now` 只统计已达到自动刷新条件的订阅，退避期间仍计入 `scheduled`。`attention.next` 可续页，诊断不访问订阅源。 |
 | `rss.subscriptions` | READ | 原生 SDK 读取完整 RSS 配置及条目计数；`limit/after_id` 与 `next` 真实分页，URL 凭据脱敏。 |
 | `rss.subscription` | READ | 按真实 `subscription_id` 读取完整配置、调度及条目聚合；保留长字段，URL 凭据脱敏。 |
 | `rss.create(*, name, urls, ...)` | WRITE | 必须传订阅名称和订阅地址，`urls` 可传字符串或字符串数组；CLI 必须同时提供 `--name` 与 `--urls`。沿 Web 规则校验配置，工作区先确认，保存后不立即刷新或下载。 |

@@ -578,7 +578,7 @@ def diagnose(limit: int = 20, offset: int = 0) -> dict:
         suggestions.append("发现状态不一致的 RSS 条目，建议先在管理页核对。")
     if categories["invalid_last_refreshed_at"]:
         suggestions.append(
-            "发现无法解析的上次刷新时间；系统会将其视为到期并在下次刷新后修复。"
+            "上次刷新时间无效，下次刷新成功后会更新。如果正在等待重试，可以手动提前刷新。"
         )
     if categories["cron_configured_but_not_scheduled"]:
         suggestions.append(
