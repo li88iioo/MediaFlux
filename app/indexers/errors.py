@@ -3,6 +3,19 @@ from __future__ import annotations
 from app.clients.http import HttpError
 
 
+INDEXER_ACCESS_COOLDOWN_MESSAGE = "此前检索遇到访问限制或验证提示，站点暂时冷却，本次未发起请求"
+BTBTLA_TAB_COVERAGE_MESSAGE = "默认范围未包含 720p、480p 和 Other 分栏，可指定 720p 或 480p 检索"
+
+KPKUANG_SEARCH_CHALLENGE_MESSAGE = "搜索接口要求人机验证，本次未完成检索"
+KPKUANG_RESOURCE_CHALLENGE_MESSAGE = "作品详情或资源页要求人机验证，本次未完成资源核验"
+KPKUANG_SEARCH_RESTRICTED_MESSAGE = "搜索接口访问受限，本次未完成检索"
+KPKUANG_RESOURCE_RESTRICTED_MESSAGE = "作品详情或资源页访问受限，本次未完成资源核验"
+KPKUANG_SEARCH_POSSIBLE_CHALLENGE_MESSAGE = "搜索接口出现疑似访问验证特征，本次未完成检索"
+KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE = "作品详情或资源页出现疑似访问验证特征，本次未完成资源核验"
+KPKUANG_RESOURCE_STRUCTURE_MESSAGE = "作品详情或资源页缺少可识别的正文结构，本次未完成资源核验"
+KPKUANG_SEARCH_INCONCLUSIVE_MESSAGE = "站点暂未返回可核验的搜索结果，请稍后重试"
+
+
 class IndexerError(HttpError):
     """Indexer domain error with a stable public code and safe message."""
 

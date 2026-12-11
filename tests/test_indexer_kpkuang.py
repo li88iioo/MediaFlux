@@ -7,6 +7,7 @@ import unittest
 from urllib.parse import urljoin
 
 from app.clients.http import (
+    HttpError,
     HttpInvalidResponse,
     HttpResponse,
     HttpResponseTooLarge,
@@ -33,10 +34,10 @@ DETAIL = str(KPKUANG_HOST_CONFIG["detail_path_prefix"])
 VODDOWN = str(KPKUANG_HOST_CONFIG["voddown_path_prefix"])
 
 
-def response(url, body, status=200, content_type="text/html"):
+def response(url, body, status=200, content_type="text/html", *, headers=None):
     if isinstance(body, str):
         body = body.encode()
-    return HttpResponse(url, status, {"content-type": content_type}, body)
+    return HttpResponse(url, status, {"content-type": content_type, **(headers or {})}, body)
 
 
 def candidate(id, title, year, score=10):
@@ -309,6 +310,42 @@ class KPkuangTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HttpInvalidResponse):
             await KPkuangAdapter(http=FakeHttp({API: response(API, b"not jsonp")})).search(IndexerSearchRequest.create("三体"))
 
+    async def test_verification_messages_distinguish_phase_and_evidence(self):
+        detail = detail_url(80)
+        private_body = "<html><title>Just a moment</title><p>private-upstream-marker</p></html>"
+        cases = (
+            (API, api([]), 200, {"cf-mitigated": "challenge"}, "搜索接口要求人机验证，本次未完成检索"),
+            (API, "private-upstream-marker", 401, {}, "搜索接口访问受限，本次未完成检索"),
+            (API, private_body, 200, {}, "搜索接口出现疑似访问验证特征，本次未完成检索"),
+            (detail, detail_html(80), 200, {"cf-mitigated": "challenge"},
+             "作品详情或资源页要求人机验证，本次未完成资源核验"),
+            (detail, "private-upstream-marker", 403, {}, "作品详情或资源页访问受限，本次未完成资源核验"),
+            (detail, private_body, 200, {}, "作品详情或资源页出现疑似访问验证特征，本次未完成资源核验"),
+        )
+        for url, body, status, headers, message in cases:
+            with self.subTest(message=message):
+                http = FakeHttp({
+                    API: response(API, api([candidate(id, "三体", 2023) for id in (80, 81)])),
+                    url: response(url, body, status=status, headers=headers),
+                })
+                with self.assertRaises(IndexerChallengeRequired) as caught:
+                    await KPkuangAdapter(http=http).search(IndexerSearchRequest.create("三体", year=2023))
+
+                self.assertEqual(caught.exception.public_message, message)
+                self.assertEqual(http.calls, [API] if url == API else [API, detail])
+
+    async def test_unrecognized_detail_reports_structure_failure_without_claiming_verification(self):
+        detail = detail_url(80)
+        http = FakeHttp({
+            API: response(API, api([candidate(80, "三体", 2023)])),
+            detail: response(detail, "<main>private-upstream-marker</main>"),
+        })
+        with self.assertRaises(HttpInvalidResponse) as caught:
+            await KPkuangAdapter(http=http).search(IndexerSearchRequest.create("三体", year=2023))
+
+        self.assertEqual(caught.exception.public_message, "作品详情或资源页缺少可识别的正文结构，本次未完成资源核验")
+        self.assertEqual(http.calls, [API, detail])
+
     async def test_partial_detail_timeout_keeps_collected_items(self):
         first, second = 91, 92
         routes = {
@@ -351,27 +388,33 @@ class KPkuangTests(unittest.IsolatedAsyncioTestCase):
             for error_type in (IndexerRateLimited, IndexerChallengeRequired, HttpSecurityError):
                 with self.subTest(stage=stage, error=error_type.code):
                     values = [candidate(id, "边界测试剧集", 2024) for id in (801, 802, 803)]
-                    routes = {
+                    routes: dict[str, HttpResponse | HttpError] = {
                         API: response(API, api(values), content_type="application/javascript"),
                         detail_url(801): response(detail_url(801), detail_html(801)),
                         down_url(801): response(down_url(801), download_html([("主资源", magnet(first_hash))])),
                         detail_url(802): response(detail_url(802), detail_html(802)),
-                        down_url(802): error_type("upstream stop") if stage == "download" else response(
-                            down_url(802), download_html([])
-                        ),
                         detail_url(803): response(detail_url(803), detail_html(803)),
                         down_url(803): response(down_url(803), download_html([])),
                     }
-                    if stage == "detail":
-                        routes[detail_url(802)] = error_type("upstream stop")
+                    stop_url = detail_url(802) if stage == "detail" else down_url(802)
+                    routes[stop_url] = (
+                        response(stop_url, "<title>Just a moment</title>")
+                        if error_type is IndexerChallengeRequired else error_type("upstream stop")
+                    )
 
                     http = FakeHttp(routes)
                     page = await KPkuangAdapter(http=http).search(
                         IndexerSearchRequest.create("边界测试剧集", year=2024)
                     )
                     self.assertEqual([magnet_infohash(item.magnet) for item in page.items], [first_hash])
-                    self.assertIn(error_type.code, [error.code for error in page.errors])
-                    self.assertNotIn(detail_url(803), http.calls)
+                    self.assertFalse(page.complete)
+                    self.assertEqual([error.code for error in page.errors], [error_type.code])
+                    if error_type is IndexerChallengeRequired:
+                        self.assertEqual(
+                            page.errors[0].message, "作品详情或资源页出现疑似访问验证特征，本次未完成资源核验"
+                        )
+                    calls = [API, detail_url(801), down_url(801), detail_url(802)]
+                    self.assertEqual(http.calls, calls if stage == "detail" else [*calls, stop_url])
 
     async def test_reported_partial_items_survive_cancellation_during_next_candidate(self):
         first_hash = "2222222222222222222222222222222222222222"

@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from bs4 import BeautifulSoup
 from curl_cffi.requests.exceptions import CertificateVerifyError, Timeout as CurlTimeout
 
 from app.clients.http import HttpSecurityError
@@ -445,11 +444,34 @@ class BTBtlaRecallTests(unittest.IsolatedAsyncioTestCase):
     async def test_site_category_filter_is_not_a_title_keyword_filter(self):
         tabs = ''.join(f'<div class="downtab-item"><span data-dropdown-value="{label}">{label}</span></div>' for label in ('1080p','720p','480p','Other','2160p'))
         panels = ''.join(f'<div class="module-downlist"><div class="module-row-one"><div class="module-row-info"><a class="module-row-text" title="《演示》English Release" href="/tdown/{i}.html">The Other Side S01E01 [1.5GiB] [纯净版]</a></div></div></div>' for i in range(5))
-        adapter = BTBtlaAdapter(http=FakeHttpClient(b''))
-        items = adapter._parse_resource_items(BeautifulSoup('<div id="download-list">'+tabs+panels+'</div>','lxml'), category='Drama', base_url=adapter.base_url)
-        self.assertEqual([item.detail_url for item in items], ['https://www.btbtlb.com/tdown/0.html','https://www.btbtlb.com/tdown/4.html'])
-        self.assertTrue(all(item.size_bytes == int(1.5 * 1024**3) for item in items))
-        self.assertTrue(all(item.title == '演示 / The Other Side S01E01  [纯净版]' for item in items))
+        detail = ('<meta charset="utf-8"><div id="download-list">'+tabs+panels+'</div>').encode()
+        search, _ = self.catalog_html(1)
+        http = FakeHttpClient(search)
+        http.responses = [search, detail, search, detail, search, detail]
+        adapter = BTBtlaAdapter(http=http, page_size=1)
+        service = IndexerService(registry=IndexerRegistry({'btbtla': adapter}), result_store=IndexerResultStore())
+        try:
+            request = IndexerMediaSearchRequest.create(title='Demo')
+            first, last = [await service.search_media(replace(request, page=i)) for i in (1, 2)]
+            items = first.items + last.items
+            self.assertEqual({item.detail_url for item in items}, {'https://www.btbtlb.com/tdown/0.html','https://www.btbtlb.com/tdown/4.html'})
+            self.assertTrue(all(item.size_bytes == int(1.5 * 1024**3) for item in items))
+            self.assertEqual({' '.join(item.title.split()) for item in items}, {'演示 / The Other Side S01E01 [纯净版]'})
+            self.assertTrue(first.has_more)
+            self.assertFalse(last.has_more)
+            self.assertTrue(last.partial)
+            self.assertIn('720p', next(row['message'] for row in search_site_statuses(service, last) if row['site_id'] == 'btbtla'))
+            for resolution, path in [('720p', '1'), ('480p', '2')]:
+                low = await service.search_media(replace(request, resolution=resolution))
+                self.assertEqual([item.detail_url for item in low.items], [f'https://www.btbtlb.com/tdown/{path}.html'])
+                self.assertFalse(low.errors)
+                self.assertFalse(low.has_more)
+            # 手工关键词和同规格结构化查询共用同一详情快照。
+            manual = await service.search('Demo 720P')
+            self.assertEqual(manual.items[0].detail_url, 'https://www.btbtlb.com/tdown/1.html')
+            self.assertEqual(len(http.calls), 6)
+        finally:
+            await service.aclose()
 
     async def test_service_can_continue_catalog_with_fresh_execution_references(self):
         search, detail = self.catalog_html(5)

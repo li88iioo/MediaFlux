@@ -383,6 +383,7 @@ def test_resource_request_roundtrip_preserves_scope_and_filters():
             assert calls[-1][1:] == (expected["sites"], "agent")
             assert calls[-1][0].season == expected["season"]
             assert calls[-1][0].page == expected["page"]
+            assert calls[-1][0].resolution == expected["resolution"]
             assert {item["title"] for item in result["items"]} == {
                 f"Demo S{expected['season']:02d}E01 {fmt}" for fmt in matching}
             assert result["recommendation"]["matched_count"] == len(matching)

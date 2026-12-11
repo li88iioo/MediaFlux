@@ -12,22 +12,11 @@ from typing import Any, Callable
 from app import config
 from app.indexers.models import IndexerMediaSearchRequest, indexer_site_status
 from app.indexers.runtime import build_indexer_service
+from app.indexers.service import search_site_status_reason
 from app.logger import get_logger
 from app.indexers.downloads import download_indexer_result_public
 
 logger = get_logger(__name__)
-
-_SITE_ERROR_MESSAGES = {
-    "timeout": "响应超时",
-    "unavailable": "暂不可用",
-    "rate_limited": "请求过于频繁",
-    "invalid_response": "返回数据异常",
-    "query_rejected": "关键词长度或字符不受支持，请换用片名或别名",
-    "challenge_required": "需要人机验证，本次未完成检索",
-    "response_too_large": "响应内容异常",
-    "security_error": "安全校验失败",
-    "coverage_limited": "仅检索部分作品候选，未覆盖范围仍未知；可细化片名、年份或季集",
-}
 
 
 class TelegramResourceSearchError(RuntimeError):
@@ -358,25 +347,15 @@ def _search_snapshot(service, result) -> dict[str, Any]:
     for item in items:
         site_id = str(item.get("site_id") or "")
         counts[site_id] = counts.get(site_id, 0) + 1
-    errors = {str(error.site_id): str(error.code or "unavailable") for error in result.errors}
-    errors.update((str(error.site_id), str(error.code or "unavailable"))
-                  for error in result.errors if error.code != "coverage_limited")
     attempted = set(result.sites_attempted)
     sites = []
     for site_id in service.registry.ids():
         if site_id not in attempted and site_id not in counts:
             continue
         adapter = service.registry.get(site_id)
-        code = errors.get(site_id, "")
         count = result.site_item_counts.get(site_id, counts.get(site_id, 0))
         status = indexer_site_status(result, site_id, count) or "error"
-        message = ""
-        if status == "partial" and not count and code != "coverage_limited":
-            message = "本轮未找到匹配资源，部分来源未完成"
-        elif status == "searching":
-            message = "正在补充检索"
-        elif status in {"error", "partial"}:
-            message = _SITE_ERROR_MESSAGES.get(code, "未返回有效状态")
+        _, message, _ = search_site_status_reason(result, site_id, status, count, compact=True)
         sites.append(
             {
                 "site_id": site_id,

@@ -246,6 +246,7 @@ def _season(
         original_title=" ".join(str(detail.get("original_name") or "").split())[:120],
         aliases=[item["query"]],
         year=first_air_year,
+        resolution=quality.get("resolution", ""),
         media_type="tv",
         season=item["season"],
         page=page,

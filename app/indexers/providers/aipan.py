@@ -5,14 +5,15 @@ import html
 import json
 import re
 import unicodedata
+from itertools import islice
 from urllib.parse import quote
 
 import httpx
 
-from app.clients.http import HttpError, HttpInvalidResponse
+from app.clients.http import HttpError, HttpInvalidResponse, HttpResponse
 
 from ..config import AIPAN_SEARCH_URL, AIPAN_URL
-from ..errors import IndexerRateLimited, IndexerTimeout, IndexerUnavailable
+from ..errors import IndexerChallengeRequired, IndexerRateLimited, IndexerTimeout, IndexerUnavailable
 from ..models import (
     IndexerCapabilities,
     IndexerItem,
@@ -45,35 +46,31 @@ class AipanAdapter(DirectResultAdapter):
 
     async def search(self, request: IndexerSearchRequest) -> IndexerPage:
         if request.page > 1:
-            return IndexerPage(items=[], page=request.page, has_more=False, pagination_supported=False)
+            return self._page(request, [])
 
         response = await self._get(
             self.search_url,
             params={"q": request.query},
             headers={"Referer": self.base_url},
         )
-        self._validate_response(response, json_response=True)
+        self._validate_response(response)
         payload = self._parse_json(response.body, "Aipan search")
         movies = payload.get("movies") if isinstance(payload, dict) else None
         if not isinstance(movies, list):
             raise HttpInvalidResponse("Aipan search response omitted movies")
-        if not movies:
-            return self._page(request, [])
-
-        candidates = []
+        candidates: dict[str, str] = {}
         for movie in movies:
             if not isinstance(movie, dict):
                 continue
             movie_id = str(movie.get("id") or "").strip()
             title = str(movie.get("title") or "").strip()
             if _MOVIE_ID.fullmatch(movie_id) and title:
-                candidates.append((movie_id, title))
-            if len(candidates) == _MAX_DETAIL_CANDIDATES:
-                break
-        if not candidates:
+                candidates.setdefault(movie_id, title)
+        if movies and not candidates:
             raise HttpInvalidResponse("Aipan search response contained no valid movie candidates")
 
-        outcomes = await self._load_details(candidates)
+        selected = list(islice(candidates.items(), _MAX_DETAIL_CANDIDATES))
+        outcomes = await self._load_details(selected)
         items: list[IndexerItem] = []
         failures: list[HttpError] = []
         successes = 0
@@ -90,15 +87,25 @@ class AipanAdapter(DirectResultAdapter):
             items.extend(outcome)
 
         if failures and successes == 0:
-            raise failures[0]
+            raise next((error for error in failures if isinstance(error, IndexerChallengeRequired)), failures[0])
+        # 站点状态展示最后一个详情错误，明确的人机挑战优先于普通请求失败。
+        failures.sort(key=lambda error: isinstance(error, IndexerChallengeRequired))
         errors = tuple(
             IndexerProviderError(self.site_id, error.code, "Aipan 部分资源获取失败")
             for error in failures
         )
+        total = payload.get("total")
+        upstream_truncated = type(total) is int and total > len(movies)
+        if len(selected) < len(candidates) or upstream_truncated:
+            # 剩余的上游条目无法校验和去重，不能用目录原始总数作为分母。
+            errors += (IndexerProviderError(
+                self.site_id, "coverage_limited", "本轮仅检索部分爱盼作品候选",
+                checked_candidates=len(selected), total_candidates=None if upstream_truncated else len(candidates),
+            ),)
         return self._page(request, items, errors=errors)
 
     async def _load_details(self, candidates: list[tuple[str, str]]) -> list[list[IndexerItem] | BaseException]:
-        tasks = [asyncio.create_task(self._load_detail(*candidate)) for candidate in candidates[:_MAX_DETAIL_CANDIDATES]]
+        tasks = [asyncio.create_task(self._load_detail(*candidate)) for candidate in candidates]
         try:
             return await asyncio.gather(*tasks, return_exceptions=True)
         finally:
@@ -112,7 +119,7 @@ class AipanAdapter(DirectResultAdapter):
         try:
             detail_url = fixed_host_join(self.base_url, f"/api/movies/{quote(movie_id, safe='')}/magnet-links")
             response = await self._get(detail_url, headers={"Referer": self.base_url})
-            self._validate_response(response, json_response=True)
+            self._validate_response(response)
             payload = self._parse_json(response.body, "Aipan detail")
             resources = payload.get("items") if isinstance(payload, dict) else None
             if not isinstance(resources, list):
@@ -177,21 +184,22 @@ class AipanAdapter(DirectResultAdapter):
             raise HttpInvalidResponse(f"Aipan {stage} response was malformed") from exc
 
     @staticmethod
-    def _validate_response(response, *, json_response: bool) -> None:
-        body = response.body
-        if str(response.headers.get("cf-mitigated") or "").lower() == "challenge" or is_likely_challenge_page(body):
-            raise IndexerUnavailable("Aipan returned a verification challenge")
-        status = int(response.status_code)
+    def _validate_response(response: HttpResponse) -> None:
+        status = response.status_code
         if status == 429:
             raise IndexerRateLimited("Aipan returned HTTP 429")
+        if (
+            response.headers.get("cf-mitigated", "").strip().lower() == "challenge"
+            or is_likely_challenge_page(response.body)
+        ):
+            raise IndexerChallengeRequired("Aipan returned a verification challenge")
         if status >= 500 or status in {403, 404}:
             raise IndexerUnavailable(f"Aipan returned HTTP {status}")
         if status != 200:
             raise HttpInvalidResponse(f"Aipan returned HTTP {status}")
-        if json_response:
-            content_type = str(response.headers.get("content-type") or "").split(";", 1)[0].lower()
-            if content_type != "application/json" and not content_type.endswith("+json"):
-                raise HttpInvalidResponse("Aipan returned a non-JSON response")
+        content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if content_type != "application/json" and not content_type.endswith("+json"):
+            raise HttpInvalidResponse("Aipan returned a non-JSON response")
 
     @staticmethod
     def _page(
@@ -206,4 +214,5 @@ class AipanAdapter(DirectResultAdapter):
             has_more=False,
             pagination_supported=False,
             errors=errors,
+            complete=not errors,
         )

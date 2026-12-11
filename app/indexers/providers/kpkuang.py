@@ -22,6 +22,14 @@ from app.clients.http import (
 from app.concurrency import CrossLoopAsyncLock
 
 from ..errors import (
+    KPKUANG_RESOURCE_CHALLENGE_MESSAGE,
+    KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE,
+    KPKUANG_RESOURCE_RESTRICTED_MESSAGE,
+    KPKUANG_RESOURCE_STRUCTURE_MESSAGE,
+    KPKUANG_SEARCH_CHALLENGE_MESSAGE,
+    KPKUANG_SEARCH_INCONCLUSIVE_MESSAGE,
+    KPKUANG_SEARCH_POSSIBLE_CHALLENGE_MESSAGE,
+    KPKUANG_SEARCH_RESTRICTED_MESSAGE,
     IndexerChallengeRequired,
     IndexerQueryRejected,
     IndexerRateLimited,
@@ -118,7 +126,10 @@ class KPkuangAdapter(DirectResultAdapter):
             if candidates is not None:
                 break
         if candidates is None:
-            raise IndexerUnavailable("KPkuang returned an inconclusive search response", public_message="站点暂未返回可核验的搜索结果，请稍后重试")
+            raise IndexerUnavailable(
+                "KPkuang returned an inconclusive search response",
+                public_message=KPKUANG_SEARCH_INCONCLUSIVE_MESSAGE,
+            )
         media = IndexerMediaSearchRequest.create(
             title=request.query,
             year=None,  # 目录年份取API字段，不能把数字片名误判为发行年份。
@@ -172,7 +183,7 @@ class KPkuangAdapter(DirectResultAdapter):
             detail_url = fixed_host_join(self.base_url, f"{_CONFIG['detail_path_prefix']}{candidate['id']}/")
             try:
                 detail = await self._get(detail_url, headers={"Referer": self.base_url})
-                self._check_status(detail)
+                self._check_status(detail, checking_resources=True)
                 self._check_page_url(detail.url, candidate["id"], _CONFIG["detail_path_prefix"])
                 detail_soup = self._parse_main_page(self._body(detail.body), "detail")
                 successful_details += 1
@@ -187,7 +198,7 @@ class KPkuangAdapter(DirectResultAdapter):
             if download_url:
                 try:
                     download = await self._get(download_url, headers={"Referer": detail_url})
-                    self._check_status(download)
+                    self._check_status(download, checking_resources=True)
                     self._check_download_url(download.url, candidate["id"])
                     download_soup = self._parse_main_page(self._body(download.body), "download")
                     items.extend(self._parse_magnets(download_soup, candidate, detail_url, seen_hashes))
@@ -201,10 +212,7 @@ class KPkuangAdapter(DirectResultAdapter):
                 report_page(self.site_id, self._page(
                     request,
                     list(items),
-                    errors=tuple(
-                        IndexerProviderError(self.site_id, error.code, "KPkuang 部分详情暂不可用")
-                        for error in errors
-                    ),
+                    errors=self._provider_errors(errors),
                     complete=False,
                 ))
                 if request.episode is not None and any(
@@ -217,10 +225,7 @@ class KPkuangAdapter(DirectResultAdapter):
 
         if errors and successful_details == 0:
             raise fatal_error or errors[0]
-        provider_errors = tuple(
-            IndexerProviderError(self.site_id, error.code, "KPkuang 部分详情暂不可用")
-            for error in errors
-        )
+        provider_errors = self._provider_errors(errors)
         if candidate_limit_reached:
             provider_errors += (IndexerProviderError(
                 self.site_id, "coverage_limited",
@@ -233,6 +238,9 @@ class KPkuangAdapter(DirectResultAdapter):
             complete=not provider_errors,
         )
 
+    def _provider_errors(self, errors: list[HttpError]) -> tuple[IndexerProviderError, ...]:
+        return tuple(IndexerProviderError(self.site_id, error.code, error.public_message) for error in errors)
+
     async def _get(self, url: str, **kwargs):
         try:
             return await self.http.get(url, **kwargs)
@@ -244,10 +252,22 @@ class KPkuangAdapter(DirectResultAdapter):
             raise IndexerUnavailable("KPkuang request failed") from exc
 
     @staticmethod
-    def _check_status(response) -> None:
+    def _check_status(response, *, checking_resources: bool = False) -> None:
         status = int(response.status_code)
-        if str(response.headers.get("cf-mitigated") or "").lower() == "challenge" or status in {401, 403}:
-            raise IndexerChallengeRequired("KPkuang requires verification")
+        if str(response.headers.get("cf-mitigated") or "").lower() == "challenge":
+            raise IndexerChallengeRequired(
+                "KPkuang explicitly requires verification",
+                public_message=(
+                    KPKUANG_RESOURCE_CHALLENGE_MESSAGE if checking_resources else KPKUANG_SEARCH_CHALLENGE_MESSAGE
+                ),
+            )
+        if status in {401, 403}:
+            raise IndexerChallengeRequired(
+                f"KPkuang access restricted (HTTP {status})",
+                public_message=(
+                    KPKUANG_RESOURCE_RESTRICTED_MESSAGE if checking_resources else KPKUANG_SEARCH_RESTRICTED_MESSAGE
+                ),
+            )
         if status == 429:
             raise IndexerRateLimited("KPkuang returned HTTP 429")
         if status == 404 or status >= 500:
@@ -276,7 +296,10 @@ class KPkuangAdapter(DirectResultAdapter):
             values = json.loads(decoded.decode("utf-8-sig"))
         except (KeyError, TypeError, ValueError) as exc:
             if is_likely_challenge_page(body, usable_markers=("fed-main-info", "fed-part-case")):
-                raise IndexerChallengeRequired("KPkuang search requires verification") from exc
+                raise IndexerChallengeRequired(
+                    "KPkuang search response showed possible verification markers",
+                    public_message=KPKUANG_SEARCH_POSSIBLE_CHALLENGE_MESSAGE,
+                ) from exc
             raise HttpInvalidResponse("KPkuang search response was malformed") from exc
         if not isinstance(values, list):
             raise HttpInvalidResponse("KPkuang search results were not a list")
@@ -305,8 +328,14 @@ class KPkuangAdapter(DirectResultAdapter):
         soup = BeautifulSoup(body, "lxml")
         if soup.select_one(".fed-main-info > .fed-part-case") is None:
             if is_likely_challenge_page(body, usable_markers=("fed-main-info", "fed-part-case")):
-                raise IndexerChallengeRequired(f"KPkuang {stage} requires verification")
-            raise HttpInvalidResponse(f"KPkuang {stage} page omitted main content")
+                raise IndexerChallengeRequired(
+                    f"KPkuang {stage} page showed possible verification markers",
+                    public_message=KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE,
+                )
+            raise HttpInvalidResponse(
+                f"KPkuang {stage} page omitted main content",
+                public_message=KPKUANG_RESOURCE_STRUCTURE_MESSAGE,
+            )
         return soup
 
     @staticmethod

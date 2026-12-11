@@ -10,7 +10,7 @@ from app.indexers.providers.base import magnet_infohash, report_page
 from app.indexers.providers.kpkuang import KPkuangAdapter
 from app.indexers.registry import IndexerRegistry
 from app.indexers.result_store import IndexerResultStore
-from app.indexers.service import IndexerService
+from app.indexers.service import IndexerService, search_site_statuses
 from tests.test_indexer_kpkuang import (
     API,
     FakeHttp,
@@ -45,6 +45,29 @@ class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(service.aclose)
         return service
+
+    async def test_detail_verification_evidence_survives_aggregation_and_stops_aliases(self):
+        http = FakeHttp({
+            API: response(API, api([candidate(id, "三体", 2023) for id in (80, 81)])),
+            detail_url(80): response(detail_url(80), "<title>Just a moment</title>"),
+        })
+        service = self.service(http)
+        request = IndexerMediaSearchRequest.create(title="三体", aliases=["Three Body"], year=2023)
+
+        result = await service.search_media(request, scope="agent")
+
+        self.assertEqual(result.items, [])
+        self.assertTrue(result.partial)
+        self.assertFalse(result.site_page_states["kpkuang"].coverage_complete)
+        self.assertEqual([(error.code, error.message) for error in result.errors], [
+            ("challenge_required", "作品详情或资源页出现疑似访问验证特征，本次未完成资源核验"),
+        ])
+
+        cooled = await service.search_media(request, scope="agent")
+        status, = search_site_statuses(service, cooled)
+        self.assertEqual((status["code"], status["attempts"], status["retryable"]), ("challenge_required", 0, False))
+        self.assertIn("本次未发起请求", status["message"])
+        self.assertEqual(http.calls, [API, detail_url(80)])
 
     async def test_candidate_limit_keeps_coverage_warning_through_merge_and_cache(self):
         for found in (True, False):

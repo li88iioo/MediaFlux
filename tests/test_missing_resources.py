@@ -645,6 +645,7 @@ def test_hard_quality_rejects_season_pack_before_exact_fallback(backend, hard, k
 
     async def search(request, *_args, **_kwargs):
         episode = request.episode
+        assert request.resolution == "1080p"
         versions = [("pack", "S01E02-E03.2160p.HDR10")] if episode is None else [
             ("hdr", f"S01E{episode:02d}.1080p.HDR10.HEVC"),
             ("unmarked", f"S01E{episode:02d}.1080p.AVC"),

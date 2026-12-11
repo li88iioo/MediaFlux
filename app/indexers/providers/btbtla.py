@@ -15,9 +15,16 @@ from bs4 import BeautifulSoup
 
 from app.clients.http import HttpError, HttpInvalidResponse, HttpSecurityError
 from app.concurrency import CrossLoopAsyncLock
+from app.modules.media_probe import infer_media_profile
 
 from ..config import BTBTLA_MIRROR_URL, BTBTLA_URL
-from ..errors import IndexerRateLimited, IndexerResultExpired, IndexerTimeout, IndexerUnavailable
+from ..errors import (
+    BTBTLA_TAB_COVERAGE_MESSAGE,
+    IndexerRateLimited,
+    IndexerResultExpired,
+    IndexerTimeout,
+    IndexerUnavailable,
+)
 from ..models import (
     IndexerCapabilities,
     IndexerItem,
@@ -42,6 +49,8 @@ from .base import (
 _MAGNET_CANDIDATE = re.compile(r"magnet:\?[^\"'\s<>]+", re.IGNORECASE)
 _RESOURCE_SIZE = re.compile(r"\[\s*([0-9]+(?:\.[0-9]+)?\s*[KMGTPE]?i?B)\s*\]", re.IGNORECASE)
 _EXCLUDED_RESOURCE_TABS = frozenset({"720p", "480p", "other"})
+_TAB_COVERAGE = IndexerProviderError("btbtla", "coverage_limited", BTBTLA_TAB_COVERAGE_MESSAGE)
+_TRAILING_RESOLUTION = re.compile(r"(.+?)\s+(720p|480p)$", re.I)
 _MAX_CATALOG_PAGES = 100  # 与公共搜索page上限一致；不缓存无法请求的页面。
 _TRAILING_YEAR = re.compile(r"^(.+?)[ ._\-(（]*((?:18|19|20|21)\d{2}|2200)[)）]?(?:年)?$")
 _SEARCH_TOKEN = re.compile(r"[^0-9a-z\u3400-\u9fff]+", re.IGNORECASE)
@@ -64,6 +73,7 @@ class _ResourcePages:
     pages: list[IndexerPage]
     next_native_page: int | None = 1
     truncated_count: int = 0
+    filtered_tabs: bool = False
     pending_details: tuple[_DetailCandidate, ...] = ()
 
 
@@ -111,6 +121,8 @@ class BTBtlaAdapter(IndexerAdapter):
     async def search(self, request: IndexerSearchRequest) -> IndexerPage:
         # 详情按请求预算分批展开，批内资源排序后分页；消费完当前搜索页的
         # 详情与资源窗口才请求下一搜索页，不因详情预算耗尽丢失候选。
+        if not request.resolution and (match := _TRAILING_RESOLUTION.fullmatch(request.query)):
+            request = replace(request, query=match[1], resolution=match[2].lower())
         key = replace(request, page=1)
         # 同键分页共享读取；不同作品不能拿着全站缓存锁等待网络。
         # 调用者持有强引用，进行中的锁不会随缓存淘汰；结束后弱引用自动释放。
@@ -140,6 +152,8 @@ class BTBtlaAdapter(IndexerAdapter):
                         replace(request, page=native_page), progressive=request.page == 1,
                     )
                     next_native_page = native_page + 1 if native.has_more else None
+                catalog.filtered_tabs |= _TAB_COVERAGE in native.errors
+                failed = any(error != _TAB_COVERAGE for error in native.errors)
                 ranked = self._rank_items(request, native.items)
                 known = {item.detail_url for resource_page in catalog.pages for item in resource_page.items if item.detail_url}
                 ranked = [item for item in ranked if not item.detail_url or item.detail_url not in known]
@@ -149,9 +163,9 @@ class BTBtlaAdapter(IndexerAdapter):
                 ranked = ranked[:room]
                 catalog.pages.extend(replace(native, items=ranked[offset:offset + self.page_size]) for offset in range(0, len(ranked), self.page_size))
                 # 含错误的空页直接交付；仅无错误空页在两次读取预算内补取下一原生页。
-                if not ranked and (native.errors or not (pending or next_native_page) or fetches == 2):
+                if not ranked and (failed or not (pending or next_native_page) or fetches == 2):
                     catalog.pages.append(replace(native, items=[]))
-                if native.errors:
+                if failed:
                     catalog.expires_at = min(catalog.expires_at, self._monotonic() + 15)
                 elif not any(resource_page.items for resource_page in catalog.pages):
                     catalog.expires_at = min(catalog.expires_at, self._monotonic() + 8)
@@ -162,16 +176,18 @@ class BTBtlaAdapter(IndexerAdapter):
                     self._catalogs.move_to_end(key)
                     while len(self._catalogs) > 16:
                         self._catalogs.popitem(last=False)
-            if request.page > len(catalog.pages):
-                return IndexerPage([], request.page, False, True)
-            resource_page = catalog.pages[request.page - 1]
+            resource_page = (catalog.pages[request.page - 1] if request.page <= len(catalog.pages)
+                             else IndexerPage([], request.page, False, True))
+            errors = resource_page.errors
+            if catalog.filtered_tabs and _TAB_COVERAGE not in errors:
+                errors = (*errors, _TAB_COVERAGE)
             return replace(
-                resource_page, items=[replace(item) for item in resource_page.items],
+                resource_page, errors=errors, items=[replace(item) for item in resource_page.items],
                 page=request.page,
                 has_more=request.page < _MAX_CATALOG_PAGES and bool(
                     request.page < len(catalog.pages) or catalog.pending_details or catalog.next_native_page is not None
                 ),
-                complete=resource_page.complete and not (
+                complete=resource_page.complete and not catalog.filtered_tabs and not (
                     request.page == _MAX_CATALOG_PAGES and (catalog.pending_details or catalog.next_native_page is not None)
                 ),
                 total_items=(len(resource_page.items) + catalog.truncated_count)
@@ -270,6 +286,7 @@ class BTBtlaAdapter(IndexerAdapter):
     ) -> tuple[IndexerPage, tuple[_DetailCandidate, ...]]:
         items: dict[str | None, IndexerItem] = {}
         errors: list[HttpError] = []
+        filtered_tabs = False
         matched_tier = None
         remaining = candidates
         for index, (tier, detail_url, category) in enumerate(candidates[:self.max_detail_candidates]):
@@ -282,11 +299,12 @@ class BTBtlaAdapter(IndexerAdapter):
                 require_html_response(detail)
                 detail_base_url = self._base_for_url(detail.url)
                 detail_soup = BeautifulSoup(detail.body, "lxml")
-                detail_items = self._parse_resource_items(
+                detail_items, omitted = self._parse_resource_items(
                     detail_soup,
                     category=category,
-                    base_url=detail_base_url,
+                    base_url=detail_base_url, resolution=request.resolution,
                 )
+                filtered_tabs |= omitted
                 if (
                     not detail_items
                     and detail_soup.select_one("#download-list") is None
@@ -320,9 +338,10 @@ class BTBtlaAdapter(IndexerAdapter):
             raise errors[0]
         if items and matched_tier is not None:
             remaining = tuple(candidate for candidate in remaining if candidate[0] >= matched_tier)
+        notices = tuple(IndexerProviderError(self.site_id, error.code, error.public_message) for error in errors)
         return IndexerPage(
             list(items.values()), request.page, has_more, True,
-            errors=tuple(IndexerProviderError(self.site_id, error.code, error.public_message) for error in errors),
+            errors=(*notices, _TAB_COVERAGE) if filtered_tabs else notices,
         ), remaining
 
     async def resolve(self, stored_result: IndexerItem) -> ResolvedDownload:
@@ -419,19 +438,21 @@ class BTBtlaAdapter(IndexerAdapter):
         *,
         category: str | None,
         base_url: str,
-    ) -> list[IndexerItem]:
+        resolution: str,
+    ) -> tuple[list[IndexerItem], bool]:
         items: list[IndexerItem] = []
         seen_urls: set[str] = set()
+        excluded_urls: set[str] = set()
         download_list = soup.select_one("#download-list")
         scope = download_list if download_list is not None else soup
         tabs = scope.select(".downtab-item [data-dropdown-value]")
         if len(tabs) == 0:
             tabs = soup.select(".downtab-item [data-dropdown-value]")
         panels = scope.select(".module-downlist")
-        excluded = {
-            id(panel) for tab, panel in zip(tabs, panels)
-            if str(tab.get("data-dropdown-value") or tab.get_text(strip=True)).strip().casefold() in _EXCLUDED_RESOURCE_TABS
-        } if len(tabs) == len(panels) else set()
+        panel_labels = {
+            id(panel): str(tab.get("data-dropdown-value") or tab.get_text(strip=True)).strip().casefold()
+            for tab, panel in zip(tabs, panels)
+        } if len(tabs) == len(panels) else {}
         modern_rows = scope.select(".module-row-info")
         legacy_rows = scope.select(".module-row-one")
         # 线上页面会同时保留少量旧 Tab 容器和全部现代资源行。旧实现用
@@ -440,8 +461,6 @@ class BTBtlaAdapter(IndexerAdapter):
         # 元数据块、把真正的下载链接放在外层；两类节点都扫描并由 URL 去重。
         rows = [*modern_rows, *legacy_rows]
         for row in rows:
-            if any(id(parent) in excluded for parent in row.parents):
-                continue
             resource_anchor = None
             resource_url = ""
             anchors = row.select("a.module-row-text[href]")
@@ -461,7 +480,6 @@ class BTBtlaAdapter(IndexerAdapter):
                     break
             if resource_anchor is None or resource_url in seen_urls:
                 continue
-            seen_urls.add(resource_url)
 
             visible_title = resource_anchor.get_text(" ", strip=True)
             if not visible_title:
@@ -480,6 +498,16 @@ class BTBtlaAdapter(IndexerAdapter):
             if canonical := re.match(r"《([^》]+)》", str(resource_anchor.get("title") or "")):
                 if canonical[1] not in title:
                     title = f"{canonical[1]} / {title}"
+
+            tab = next((panel_labels[id(parent)] for parent in row.parents if id(parent) in panel_labels), "")
+            if resolution:
+                # 片名有画质时优先；对应分栏中未标画质的资源仍交给 SDK 按原契约计为未知。
+                if (infer_media_profile(title).resolution or tab) != resolution:
+                    continue
+            elif tab in _EXCLUDED_RESOURCE_TABS:
+                excluded_urls.add(resource_url)
+                continue
+            seen_urls.add(resource_url)
 
             downloads = None
             download_counters = list(row.select("a.btn-down[href]"))
@@ -515,7 +543,7 @@ class BTBtlaAdapter(IndexerAdapter):
                     download_kinds=("magnet", "torrent"),
                 )
             )
-        return items
+        return items, bool(excluded_urls - seen_urls)
 
     def _has_search_page_link(
         self,

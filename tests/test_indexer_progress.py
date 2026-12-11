@@ -146,7 +146,8 @@ class SearchProgressTests(unittest.IsolatedAsyncioTestCase):
                     web = search_payload(service, result)
                     telegram = _search_snapshot(service, result)
                     self.assertEqual(web["site_statuses"][0]["code"], "timeout")
-                    self.assertEqual(telegram["sites"][0]["message"], "响应超时")
+                    self.assertTrue(telegram["sites"][0]["message"].startswith("响应超时"))
+                    self.assertIn("未覆盖范围仍未知", telegram["sites"][0]["message"])
                 finally:
                     await service.aclose()
 

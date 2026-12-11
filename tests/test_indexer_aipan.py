@@ -3,11 +3,17 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
+from unittest.mock import patch
 
 from app.clients.http import HttpInvalidResponse, HttpResponse
+from app.indexers import runtime
 from app.indexers.errors import IndexerUnavailable
-from app.indexers.models import IndexerSearchRequest
+from app.indexers.models import IndexerMediaSearchRequest, IndexerSearchRequest
 from app.indexers.providers.aipan import AipanAdapter
+from app.indexers.registry import IndexerRegistry
+from app.indexers.result_store import IndexerResultStore
+from app.indexers.service import IndexerService
+from app.sdk import resources
 
 AIPAN_SEARCH = "https://www.aipan.me/api/movies/search"
 HASH_ONE = "0123456789abcdef0123456789abcdef01234567"
@@ -25,9 +31,9 @@ def response(url: str, body: bytes | str, *, status: int = 200, content_type: st
 
 
 class FakeHttp:
-    allowed_hosts: set[str]
     def __init__(self, routes):
         self.routes = routes
+        self.allowed_hosts = {"www.aipan.me"}
         self.calls = []
 
     async def get(self, url, **kwargs):
@@ -118,22 +124,11 @@ class AipanAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(later.page, 2)
         self.assertEqual(len(http.calls), 1)
 
-    async def test_malformed_json_and_challenge_raise_instead_of_becoming_empty(self):
+    async def test_malformed_json_does_not_become_empty(self):
         adapter = AipanAdapter(http=FakeHttp({
             AIPAN_SEARCH: response(AIPAN_SEARCH, "not-json"),
         }))
         with self.assertRaises(HttpInvalidResponse):
-            await adapter.search(IndexerSearchRequest.create("三体"))
-
-        adapter = AipanAdapter(http=FakeHttp({
-            AIPAN_SEARCH: response(
-                AIPAN_SEARCH,
-                "<html>Just a moment</html>",
-                content_type="text/html",
-                headers={"cf-mitigated": "challenge"},
-            ),
-        }))
-        with self.assertRaises(IndexerUnavailable):
             await adapter.search(IndexerSearchRequest.create("三体"))
 
     async def test_partial_detail_failure_is_safe_and_total_failure_raises(self):
@@ -189,3 +184,130 @@ class AipanAdapterTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertEqual(tracker["active"], 0)
         self.assertLessEqual(tracker["max"], 3)
+
+
+class AipanSdkTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        loop = asyncio.get_running_loop()
+        runtime.bind_indexer_event_loop(loop)
+        self.addCleanup(runtime.unbind_indexer_event_loop, loop)
+
+    def service(self, http: FakeHttp) -> IndexerService:
+        service = IndexerService(
+            registry=IndexerRegistry({"aipan": AipanAdapter(http=http)}),
+            result_store=IndexerResultStore(),
+        )
+        self.addAsyncCleanup(service.aclose)
+        return service
+
+    async def search(self, service: IndexerService, title: str = "三体", **kwargs) -> dict:
+        with patch.object(runtime, "get_indexer_service", return_value=service):
+            return await asyncio.to_thread(resources.search, title, sites=["aipan"], **kwargs)
+
+    async def test_sdk_distinguishes_limited_coverage_from_confirmed_empty(self):
+        for count, total, found, expected_status in (
+            (9, 9, True, "partial"),  # 实测形状，详情请求只取前三个。
+            (4, None, False, "partial"),
+            (2, 7, False, "partial"),  # 搜索响应只包含部分目录。
+            (0, 7, False, "partial"),
+            (3, 3, False, "empty"),
+            (0, 0, False, "empty"),
+        ):
+            with self.subTest(count=count, total=total, found=found):
+                movies = [{"id": index, "title": "三体"} for index in range(1, count + 1)]
+                if found:
+                    movies[1:1] = [{"id": "1", "title": "同一作品"}, {"id": "bad/id", "title": "不可用"}]
+                routes = {AIPAN_SEARCH: response(AIPAN_SEARCH, json.dumps({"movies": movies, "total": total}))}
+                for index in range(1, min(count, 3) + 1):
+                    url = f"https://www.aipan.me/api/movies/{index}/magnet-links"
+                    items = [{"name": f"三体 1080p {index}", "url": f"magnet:?xt=urn:btih:{index:040x}"}] if found else []
+                    routes[url] = response(url, json.dumps({"items": items}))
+                http = FakeHttp(routes)
+                service = self.service(http)
+
+                result = await self.search(service)
+                status, = result["site_statuses"]
+                limited = expected_status == "partial"
+                expected_count = min(count, 3) if found else 0
+                self.assertEqual((status["status"], status["count"]), (expected_status, expected_count))
+                self.assertEqual(len(result["items"]), expected_count)
+                self.assertEqual(result["sites_succeeded"], ["aipan"])
+                self.assertEqual(result["partial"], limited)
+                self.assertTrue(result["complete"])  # SDK 已结束本轮，覆盖范围另外报告。
+                self.assertFalse(status["pagination_supported"])
+                self.assertFalse(status["has_more"])
+                self.assertIsNone(status["next_page"])
+                self.assertEqual([error["code"] for error in result["errors"]], ["coverage_limited"] if limited else [])
+                self.assertEqual([url for url, _ in http.calls], list(routes))
+
+                repeated = await self.search(service)
+                cached = found or not limited
+                self.assertEqual(repeated["cached"], cached)
+                self.assertEqual(repeated["partial"], limited)
+                self.assertEqual(len(repeated["items"]), expected_count)
+                self.assertEqual([url for url, _ in http.calls], list(routes) * (1 if cached else 2))
+
+                if found:
+                    self.assertIn("3/9", status["message"])
+                    self.assertIn("3/9", result["errors"][0]["message"])
+                if limited:
+                    aggregate = await service.search_media(IndexerMediaSearchRequest.create(title="三体"), scope="agent")
+                    coverage, = aggregate.errors
+                    expected_total = None if total is not None and total > count else count
+                    self.assertEqual((coverage.checked_candidates, coverage.total_candidates), (min(count, 3), expected_total))
+
+    async def test_sdk_distinguishes_challenges_from_rate_limit_and_plain_http_failure(self):
+        for status_code, body, headers, code, retryable in (
+            (403, "<html>private marker</html>", {"cf-mitigated": "challenge"}, "challenge_required", False),
+            (200, "<html>Just a moment</html>", {}, "challenge_required", False),
+            (429, "<html>Too many requests</html>", {}, "rate_limited", True),
+            (403, "<html>Forbidden</html>", {}, "unavailable", True),
+        ):
+            with self.subTest(status_code=status_code, code=code):
+                http = FakeHttp({AIPAN_SEARCH: response(
+                    AIPAN_SEARCH, body, status=status_code, content_type="text/html", headers=headers,
+                )})
+                service = self.service(http)
+
+                result = await self.search(service, aliases=["另一个片名"])
+                status, = result["site_statuses"]
+                self.assertEqual((status["status"], status["code"], status["retryable"]), ("error", code, retryable))
+                self.assertEqual(result["items"], [])
+                self.assertEqual([error["code"] for error in result["errors"]], [code])
+                self.assertNotIn(body, json.dumps(result))
+                self.assertEqual([url for url, _ in http.calls], [AIPAN_SEARCH])
+
+                if code == "challenge_required":
+                    second = await self.search(service, "另一部电影")
+                    cooldown, = second["site_statuses"]
+                    self.assertEqual((cooldown["code"], cooldown["attempts"]), (code, 0))
+                    self.assertEqual(len(http.calls), 1)
+
+    async def test_sdk_detail_challenge_is_visible_with_or_without_successful_siblings(self):
+        for found in (True, False):
+            with self.subTest(found=found):
+                first, challenged, failed = [f"https://www.aipan.me/api/movies/{index}/magnet-links" for index in (1, 2, 3)]
+                movies = [{"id": index, "title": "别的片"} for index in range(1, 5)]
+                detail = response(first, json.dumps({"items": [{"url": f"magnet:?xt=urn:btih:{HASH_ONE}"}]}))
+                http = FakeHttp({
+                    AIPAN_SEARCH: response(AIPAN_SEARCH, json.dumps({"movies": movies})),
+                    first: detail if found else OSError("connection failed"),
+                    challenged: response(challenged, "<html>Verify you are human</html>", status=403, content_type="text/html"),
+                    failed: OSError("connection failed"),
+                })
+                service = self.service(http)
+
+                result = await self.search(service, aliases=["另一个片名"])
+                status, = result["site_statuses"]
+                self.assertEqual(status["status"], "partial" if found else "error")
+                self.assertEqual((status["code"], status["retryable"], status["attempts"]), ("challenge_required", False, 1))
+                self.assertEqual([item["source_url"] for item in result["items"]], ["https://www.aipan.me/movie/1"] if found else [])
+                expected_codes = {"challenge_required", "unavailable", "coverage_limited"} if found else {"challenge_required"}
+                self.assertEqual({error["code"] for error in result["errors"]}, expected_codes)
+                if found:
+                    self.assertIn("3/4", status["message"])
+
+                second = await self.search(service, "另一部电影")
+                cooldown, = second["site_statuses"]
+                self.assertEqual((cooldown["code"], cooldown["attempts"]), ("challenge_required", 0))
+                self.assertEqual([url for url, _ in http.calls], [AIPAN_SEARCH, first, challenged, failed])

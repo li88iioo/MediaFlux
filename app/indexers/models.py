@@ -10,6 +10,7 @@ from typing import Any, Iterable
 
 from .errors import IndexerValidationError
 
+RESOLUTION_CHOICES = ("", "2160p", "1080p", "720p", "480p")
 MAX_SEARCH_TEXT_LENGTH = 120
 _QUERY_WHITESPACE = re.compile(r"\s+")
 _DOWNLOAD_STATES = frozenset({"ready", "resolvable", "unavailable"})
@@ -34,6 +35,7 @@ class IndexerSearchRequest:
     season: int | None = None
     episode: int | None = None
     year: int | None = None
+    resolution: str = ""
 
     @classmethod
     def create(
@@ -46,14 +48,18 @@ class IndexerSearchRequest:
         season: int | str | None = None,
         episode: int | str | None = None,
         year: int | str | None = None,
+        resolution: str = "",
     ) -> "IndexerSearchRequest":
         normalized = _normalize_search_text(query, required=True)
         normalized_media_type = _normalize_media_type(media_type)
         normalized_sort_mode = _normalize_sort_mode(sort_mode)
         normalized_season = _normalize_season(season)
         normalized_episode = _normalize_episode(episode)
+        if resolution not in RESOLUTION_CHOICES:
+            raise IndexerValidationError("resolution 不在允许范围内")
         _validate_page(page)
         return cls(
+            resolution=resolution,
             query=normalized,
             page=page,
             media_type=normalized_media_type,
@@ -78,6 +84,7 @@ class IndexerMediaSearchRequest:
     episode: int | None = None
     auto_download: bool = False
     season_year: int | None = None
+    resolution: str = ""
 
     @classmethod
     def create(
@@ -93,6 +100,7 @@ class IndexerMediaSearchRequest:
         sort_mode: str = "relevance_desc",
         season: int | str | None = None,
         episode: int | str | None = None,
+        resolution: str = "",
     ) -> "IndexerMediaSearchRequest":
         normalized_title = _normalize_search_text(title, required=True)
         normalized_original = _normalize_search_text(original_title)
@@ -119,8 +127,11 @@ class IndexerMediaSearchRequest:
         normalized_sort_mode = _normalize_sort_mode(sort_mode)
         normalized_season = _normalize_season(season)
         normalized_episode = _normalize_episode(episode)
+        if resolution not in RESOLUTION_CHOICES:
+            raise IndexerValidationError("resolution 不在允许范围内")
         _validate_page(page)
         return cls(
+            resolution=resolution,
             title=normalized_title,
             original_title=normalized_original,
             english_title=normalized_english,
@@ -147,6 +158,7 @@ class IndexerMediaSearchRequest:
         int | None,
         bool,
         int | None,
+        str,
     ]:
         return (
             self.title,
@@ -160,6 +172,7 @@ class IndexerMediaSearchRequest:
             self.episode,
             self.auto_download,
             self.season_year,
+            self.resolution,
         )
 
 
@@ -373,6 +386,8 @@ class IndexerProviderError:
     site_id: str
     code: str
     message: str
+    checked_candidates: int | None = None
+    total_candidates: int | None = None
 
     def to_dict(self) -> dict[str, str]:
         return {"site_id": self.site_id, "code": self.code, "message": self.message}

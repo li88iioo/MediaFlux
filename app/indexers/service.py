@@ -22,7 +22,21 @@ from .config import (
     RETIRED_INDEXER_SITE_IDS,
     SENSITIVE_INDEXER_SITE_IDS,
 )
-from .errors import IndexerTimeout, IndexerUnavailable, IndexerValidationError
+from .errors import (
+    BTBTLA_TAB_COVERAGE_MESSAGE,
+    INDEXER_ACCESS_COOLDOWN_MESSAGE,
+    KPKUANG_RESOURCE_CHALLENGE_MESSAGE,
+    KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE,
+    KPKUANG_RESOURCE_RESTRICTED_MESSAGE,
+    KPKUANG_RESOURCE_STRUCTURE_MESSAGE,
+    KPKUANG_SEARCH_CHALLENGE_MESSAGE,
+    KPKUANG_SEARCH_INCONCLUSIVE_MESSAGE,
+    KPKUANG_SEARCH_POSSIBLE_CHALLENGE_MESSAGE,
+    KPKUANG_SEARCH_RESTRICTED_MESSAGE,
+    IndexerTimeout,
+    IndexerUnavailable,
+    IndexerValidationError,
+)
 from .models import (
     AggregatedIndexerResult,
     IndexerItem,
@@ -1033,6 +1047,7 @@ class IndexerService:
                     page,
                     media_type=media_type,
                     year=ranking_context.year if ranking_context is not None else None,
+                    resolution=ranking_context.resolution if ranking_context is not None else "",
                     sort_mode=sort_mode,
                     season=season,
                     episode=episode,
@@ -1217,7 +1232,7 @@ class IndexerService:
                 if state.code == "challenge_required":
                     return IndexerProviderError(
                         site_id=site_id, code="challenge_required",
-                        message="站点要求人机验证，已暂缓自动查询",
+                        message=INDEXER_ACCESS_COOLDOWN_MESSAGE,
                     )
                 if state.code == "security_error":
                     return IndexerProviderError(
@@ -1404,30 +1419,85 @@ class IndexerService:
                 self._cache.popitem(last=False)
 
 
-_SITE_ERROR_CATALOG: dict[str, tuple[str, bool]] = {
-    "timeout": ("站点响应超时，请稍后重试", True),
-    "unavailable": ("站点暂不可用，请稍后重试", True),
-    "rate_limited": ("站点请求过于频繁，请稍后再试", True),
-    "invalid_response": ("站点返回异常数据，请稍后重试", True),
-    "query_rejected": ("关键词长度或字符不受该站点支持，请换用完整片名或别名", False),
-    "challenge_required": ("站点要求人机验证，本次未完成检索", False),
-    "response_too_large": ("站点响应异常，暂无法处理", False),
-    "security_error": ("站点连接未通过安全校验", False),
-    "coverage_limited": ("仅检索部分作品候选，未覆盖范围仍未知；可细化片名、年份或季集", False),
+_SITE_ERROR_CATALOG: dict[str, tuple[str, str, bool]] = {
+    "timeout": ("站点响应超时，请稍后重试", "响应超时", True),
+    "unavailable": ("站点暂不可用，请稍后重试", "暂不可用", True),
+    "rate_limited": ("站点请求过于频繁，请稍后再试", "请求过于频繁", True),
+    "invalid_response": ("站点返回异常数据，请稍后重试", "返回数据异常", True),
+    "query_rejected": (
+        "关键词长度或字符不受该站点支持，请换用完整片名或别名", "关键词长度或字符不受支持，请换用片名或别名", False,
+    ),
+    "challenge_required": ("站点要求人机验证，本次未完成检索", "需要人机验证，本次未完成检索", False),
+    "response_too_large": ("站点响应异常，暂无法处理", "响应内容异常", False),
+    "security_error": ("站点连接未通过安全校验", "安全校验失败", False),
+    "coverage_limited": ("仅检索部分作品候选，未覆盖范围仍未知；可细化片名、年份或季集", "", False),
+}
+
+_SITE_ERROR_DETAILS = {
+    ("btbtla", "coverage_limited"): (BTBTLA_TAB_COVERAGE_MESSAGE,),
+    ("kpkuang", "challenge_required"): (
+        KPKUANG_SEARCH_CHALLENGE_MESSAGE,
+        KPKUANG_RESOURCE_CHALLENGE_MESSAGE,
+        KPKUANG_SEARCH_RESTRICTED_MESSAGE,
+        KPKUANG_RESOURCE_RESTRICTED_MESSAGE,
+        KPKUANG_SEARCH_POSSIBLE_CHALLENGE_MESSAGE,
+        KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE,
+    ),
+    ("kpkuang", "invalid_response"): (KPKUANG_RESOURCE_STRUCTURE_MESSAGE,),
+    ("kpkuang", "unavailable"): (KPKUANG_SEARCH_INCONCLUSIVE_MESSAGE,),
 }
 
 
-def _safe_site_error(error) -> tuple[str, str, bool]:
-    code = str(getattr(error, "code", "") or "unavailable")
-    message, retryable = _SITE_ERROR_CATALOG.get(
-        code, ("站点检索失败，请稍后重试", True)
+def _safe_site_error(error: IndexerProviderError, *, compact: bool = False) -> tuple[str, str, bool]:
+    code = str(error.code or "unavailable")
+    message, short_message, retryable = _SITE_ERROR_CATALOG.get(
+        code, ("站点检索失败，请稍后重试", "未返回有效状态", True)
     )
-    return code, message, retryable
+    if code == "challenge_required" and error.message == INDEXER_ACCESS_COOLDOWN_MESSAGE:
+        return code, INDEXER_ACCESS_COOLDOWN_MESSAGE, False
+    site_code = (error.site_id, code)
+    if error.message in _SITE_ERROR_DETAILS.get(site_code, ()):
+        return code, error.message, retryable
+    if site_code == ("aipan", "coverage_limited"):
+        checked, total = error.checked_candidates, error.total_candidates
+        if type(checked) is int and checked >= 0:
+            if total is None:
+                message = f"本轮已查 {checked} 个作品候选，上游目录不完整，候选总数未知；可细化片名、年份或季集"
+                return code, message, retryable
+            if type(total) is int and checked < total:
+                message = f"本轮已查 {checked}/{total} 个作品候选，未覆盖范围仍未知；可细化片名、年份或季集"
+                return code, message, retryable
+    return code, short_message if compact and short_message else message, retryable
 
 
-def _public_provider_error(error) -> dict[str, str]:
+def _public_provider_error(error: IndexerProviderError) -> dict[str, str]:
     code, message, _retryable = _safe_site_error(error)
     return {"site_id": str(error.site_id), "code": code, "message": message}
+
+
+def search_site_status_reason(
+    result: AggregatedIndexerResult, site_id: str, status: str, count: int, *, compact: bool = False,
+) -> tuple[str | None, str, bool]:
+    if status == "searching":
+        return None, "正在补充检索", False
+    if status not in {"partial", "error"}:
+        return None, "", False
+
+    site_errors = [error for error in result.errors if error.site_id == site_id]
+    coverage = next((error for error in reversed(site_errors) if error.code == "coverage_limited"), None)
+    failure = next((error for error in reversed(site_errors) if error.code != "coverage_limited"), None)
+    error = failure or coverage
+    if status == "partial" and not count and coverage is None:
+        return None, "本轮未找到匹配资源，部分来源未完成", True
+    if error is None:
+        return "unavailable", "未返回有效状态" if compact else "站点未返回有效状态", True
+
+    code, message, retryable = _safe_site_error(error, compact=compact)
+    if failure is not None and status == "partial" and count and not compact:
+        message = f"已保留取得的资源。{message}"
+    if failure is not None and coverage is not None:
+        message = f"{message}。{_safe_site_error(coverage, compact=compact)[1]}"
+    return code, message, retryable
 
 
 def _public_source_url(service, item) -> str | None:
@@ -1472,8 +1542,6 @@ def search_site_statuses(service, result) -> list[dict[str, Any]]:
         counts: dict[str, int] = {}
         for item in result.items:
             counts[item.site_id] = counts.get(item.site_id, 0) + 1
-    errors = {error.site_id: error for error in result.errors}
-    errors.update((error.site_id, error) for error in result.errors if error.code != "coverage_limited")
     site_queries = getattr(result, "site_queries", {}) or {}
     site_attempt_counts = getattr(result, "site_attempt_counts", {}) or {}
     visible_counts = getattr(result, "site_visible_counts", {}) or {}
@@ -1490,8 +1558,6 @@ def search_site_statuses(service, result) -> list[dict[str, Any]]:
         if site_id not in registered:
             continue
         adapter = service.registry.get(site_id)
-        code = None
-        retryable = False
         sources = (getattr(result, "source_statuses", {}) or {}).get(site_id, ())
         diagnostics = [{
             "site_id": row.site_id, "site_name": row.site_name, "status": row.status,
@@ -1499,29 +1565,14 @@ def search_site_statuses(service, result) -> list[dict[str, Any]]:
             "message": (
                 ("本轮未完整核验，暂保留缓存结果" if result.cached or row.cached else "部分结果未能取得，已保留成功结果")
                 if row.status == "partial" else
-                _SITE_ERROR_CATALOG.get(row.code, ("来源检索未完成", True))[0] if row.code else ""
+                _SITE_ERROR_CATALOG.get(row.code, ("来源检索未完成", "", True))[0] if row.code else ""
             ),
         } for row in sources]
         status = ("disabled" if site_id in manual_sites and site_id not in enabled_site_ids
                   else indexer_site_status(result, site_id, counts.get(site_id, 0)))
-        message = ""
         if status is None:
             continue
-        if status == "searching":
-            message = "正在补充检索"
-        elif status == "partial":
-            if site_id in errors and errors[site_id].code == "coverage_limited":
-                code, message, retryable = _safe_site_error(errors[site_id])
-            elif counts.get(site_id, 0) and site_id in errors:
-                code, reason, retryable = _safe_site_error(errors[site_id])
-                message = f"已保留取得的资源。{reason}"
-            else:
-                message, retryable = "本轮未找到匹配资源，部分来源未完成", True
-        elif status == "error":
-            if site_id in errors:
-                code, message, retryable = _safe_site_error(errors[site_id])
-            else:
-                code, message, retryable = "unavailable", "站点未返回有效状态", True
+        code, message, retryable = search_site_status_reason(result, site_id, status, counts.get(site_id, 0))
         if result.site_truncated_counts.get(site_id, 0):
             hint = "达到候选上限，可细化片名、年份或季集后重搜"
             message = f"{message}；{hint}" if message else hint

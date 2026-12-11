@@ -2532,7 +2532,7 @@ class Resources:
         request = IndexerMediaSearchRequest.create(
             title=title, original_title=original_title, english_title=english_title,
             aliases=aliases, year=year, media_type=media_type, season=season,
-            episode=episode, page=page, sort_mode=sort_mode,
+            episode=episode, page=page, sort_mode=sort_mode, resolution=resolution,
         )
         service = get_indexer_service()
         result = run_indexer_awaitable_sync(service.search_media(request, site_ids=sites, scope="agent"),

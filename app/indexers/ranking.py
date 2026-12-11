@@ -22,11 +22,11 @@ from app.modules.scraper import (
     _is_bracket_noise,
 )
 
-from .models import IndexerItem, IndexerMediaSearchRequest
+from .models import RESOLUTION_CHOICES, IndexerItem, IndexerMediaSearchRequest
 from .release import parse_indexer_release_position
 
 TECHNICAL_FILTER_CHOICES = {
-    "resolution": ("", "2160p", "1080p", "720p", "480p"),
+    "resolution": RESOLUTION_CHOICES,
     "dynamic_range": ("", "SDR", "HDR", "HDR10", "HDR10+", "DoVi", "HLG"),
     "exclude_hdr": (False, True),
 }
