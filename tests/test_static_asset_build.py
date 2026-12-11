@@ -83,7 +83,7 @@ class StaticAssetBuildTests(unittest.TestCase):
         self.assertEqual(package["packageManager"], "npm@12.2.3")
         self.assertEqual(package["devDependencies"]["terser"], "5.51.4")
         self.assertEqual(package["devDependencies"]["lightningcss"], "1.33.0")
-        self.assertEqual(package["devDependencies"]["lucide"], "1.89.0")
+        self.assertEqual(package["devDependencies"]["lucide"], "1.90.0")
         self.assertEqual(package["devDependencies"]["gsap"], "3.15.1")
         lock = json.loads((self.ROOT / "package-lock.json").read_text(encoding="utf-8"))
         for name, entry in lock["packages"].items():
@@ -197,7 +197,7 @@ class StaticAssetDockerContractTests(unittest.TestCase):
         dockerfile = (self.ROOT / "Dockerfile").read_text(encoding="utf-8")
         builder = (
             "FROM --platform=$BUILDPLATFORM "
-            "node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 "
+            "node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 "
             "AS static-builder"
         )
         runtime = (
