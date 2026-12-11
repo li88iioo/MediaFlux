@@ -57,7 +57,7 @@ class LocalMediaSourceHistoryTests(IsolatedDatabaseTestCase):
         def metatube_reply(_session, url, **kwargs):
             self.assertTrue(url.startswith(endpoint + "/v1/movies/"), url)
             data = [metadata] if url.endswith("/search") else metadata
-            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"data": data})
+            return SimpleNamespace(status_code=200, json=lambda: {"data": data})
 
         self.enterContext(patch("app.modules.nsfw.requests.Session.get", metatube_reply))
         self.enterContext(patch("app.modules.local_media_service.probe_local_media_profile", return_value=None))
