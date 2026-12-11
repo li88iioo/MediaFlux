@@ -1449,7 +1449,7 @@ _SITE_ERROR_DETAILS = {
 
 
 def _safe_site_error(error: IndexerProviderError, *, compact: bool = False) -> tuple[str, str, bool]:
-    code = str(error.code or "unavailable")
+    code = error.code or "unavailable"
     message, short_message, retryable = _SITE_ERROR_CATALOG.get(
         code, ("站点检索失败，请稍后重试", "未返回有效状态", True)
     )
@@ -1472,7 +1472,7 @@ def _safe_site_error(error: IndexerProviderError, *, compact: bool = False) -> t
 
 def _public_provider_error(error: IndexerProviderError) -> dict[str, str]:
     code, message, _retryable = _safe_site_error(error)
-    return {"site_id": str(error.site_id), "code": code, "message": message}
+    return {"site_id": error.site_id, "code": code, "message": message}
 
 
 def search_site_status_reason(
