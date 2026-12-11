@@ -219,8 +219,8 @@ def is_protocol_fallback_error(
             fields.append(error)
             error = error.get("message")
         for container in fields:
-            for field in ("code", "type"):
-                value = container.get(field, "")
+            for key in ("code", "type"):
+                value = container.get(key, "")
                 if not isinstance(value, str) or (value and value.casefold() not in _PROTOCOL_FALLBACK_CODES):
                     return False
         if not isinstance(error, str):

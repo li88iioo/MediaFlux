@@ -143,15 +143,15 @@ _QB_STOP_POLL_SECONDS = 0.25
 
 def public_local_media_rules_snapshot(snapshot: str) -> str:
     private_fields = (_LOCAL_PROBE_SNAPSHOT_FIELD, _LOCAL_ARCHIVE_RECEIPT_FIELD)
-    if not any(field in snapshot for field in private_fields):
+    if not any(key in snapshot for key in private_fields):
         return snapshot
     try:
         rules = json.loads(snapshot)
     except ValueError:
         return snapshot
     if isinstance(rules, dict):
-        for field in private_fields:
-            rules.pop(field, None)
+        for key in private_fields:
+            rules.pop(key, None)
         return json.dumps(rules, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return snapshot
 

@@ -62,6 +62,10 @@ class TavilySettingsBrowserTests(unittest.TestCase):
                 page.mouse.move(0, 0)
                 self.assertTrue(button.is_disabled())
                 self.assertEqual(button.get_attribute('aria-busy'), 'true')
+                page.wait_for_function("""() => {
+                    const button = document.getElementById('testTavilyBtn');
+                    return !button.matches(':hover') && getComputedStyle(button).transform === 'none';
+                }""")
                 self._assert_same_rect(before, self._rect(button))
                 self.assertEqual(page.evaluate('window.__tavilyCalls'), [{"api_key": "********", "timeout_seconds": "10"}])
                 self._reply(page)

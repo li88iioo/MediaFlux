@@ -622,10 +622,10 @@ async def _finalize_protocol_events(state: _ProtocolState) -> AsyncIterator[Mode
                 validate_repair_batch(parsed_calls, [(raw.get("call_id"), raw.get("name"))
                                                      for raw in state.calls.values()])
                 for key, raw in state.calls.items():
-                    for field in ("call_id", "name"):
+                    for identity_key in ("call_id", "name"):
                         # Ordinary Responses calls can already be emitted. A
                         # mixed turn cannot retroactively repair those events.
-                        if key in state.emitted_calls and raw[field] != raw[field].strip():
+                        if key in state.emitted_calls and raw[identity_key] != raw[identity_key].strip():
                             raise ValueError("Previously normalized identity")
                     if raw.get("identity_conflict"):
                         raise ValueError("Conflicting native identity")

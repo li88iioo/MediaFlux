@@ -172,8 +172,8 @@ class CalendarService:
                         for event in entry.events:
                             if event.date in days_by_date:
                                 by_date.setdefault(event.date, []).append(event)
-                        for date, events in by_date.items():
-                            day = days_by_date[date]
+                        for event_date, events in by_date.items():
+                            day = days_by_date[event_date]
                             # 同日既有会员也有非会员时，卡片主时刻优先非会员，完整分支仍保留。
                             displayed = [event for event in events if event.audience == "free"] or events
                             times = sorted({event.update_time for event in displayed if event.update_time})

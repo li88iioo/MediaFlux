@@ -167,9 +167,9 @@ class DockerWorkflowTests(unittest.TestCase):
         self.assertIn("npm ci --ignore-scripts --no-audit --no-fund", test_job)
         self.assertIn("--require-hashes -r requirements-release-runtime.lock", test_job)
         self.assertIn('python -m pip install "pytest==9.2.0"', test_job)
-        self.assertIn('python -m pip install "ruff==0.17.6"', test_job)
+        self.assertIn('python -m pip install "ruff==0.17.7"', test_job)
         self.assertIn('version("pytest") == "9.2.0"', test_job)
-        self.assertIn('version("ruff") == "0.17.6"', test_job)
+        self.assertIn('version("ruff") == "0.17.7"', test_job)
         self.assertIn(
             "ruff check app packaging tests --select F,E9",
             test_job,
