@@ -305,7 +305,7 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
         before = local_media_repo.get_local_media_task(task_id, owner="admin")
         request_id, _ = download_requests_repo.create_download_request("manual-qb-binding", "magnet")
 
-        linked_id, restarted = local_media_repo.create_and_link_qb_local_media_task(
+        linked_id, created = local_media_repo.create_and_link_qb_local_media_task(
             request_id,
             source_id,
             "HASH-MANUAL-BINDING",
@@ -314,7 +314,7 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
         )
 
         self.assertEqual(linked_id, task_id)
-        self.assertFalse(restarted)
+        self.assertFalse(created)
         after = local_media_repo.get_local_media_task(task_id, owner="admin")
         assert after is not None
         self.assertEqual(after.qb_hash, "hash-manual-binding")
@@ -372,7 +372,7 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
             qb_path_prefix="/downloads", local_root="/tmp/qb-manual", owner="admin",
         )
         request_id, _ = download_requests_repo.create_download_request("qb-manual-binding", "magnet")
-        qb_task_id, restarted = local_media_repo.create_and_link_qb_local_media_task(
+        qb_task_id, created = local_media_repo.create_and_link_qb_local_media_task(
             request_id,
             source_id,
             "HASH-QB-FIRST",
@@ -387,7 +387,7 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
             trigger="manual",
         )
 
-        self.assertFalse(restarted)
+        self.assertTrue(created)
         self.assertEqual(manual_task_id, qb_task_id)
         task = local_media_repo.get_local_media_task(qb_task_id, owner="admin")
         assert task is not None
@@ -477,18 +477,18 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
                     assert task is not None
                     self.assertEqual(request["updated_at"], task.updated_at)
 
-    def test_reused_task_does_not_rewrite_historical_completed_or_cancelled_requests(self):
+    def test_new_qb_instance_does_not_rewrite_historical_completed_or_cancelled_requests(self):
         source_id = local_media_repo.create_local_media_source(
             name="terminal-history", qb_profile="configured:qb",
             qb_path_prefix="/downloads", local_root="/tmp/terminal-history",
             owner="admin",
         )
         first_request, _ = download_requests_repo.create_download_request("terminal-history-first", "magnet")
-        task_id, restarted = local_media_repo.create_and_link_qb_local_media_task(
+        task_id, created = local_media_repo.create_and_link_qb_local_media_task(
             first_request, source_id, "HASH-TERMINAL-HISTORY",
             "/tmp/terminal-history/Movie.mkv", owner="admin",
         )
-        self.assertFalse(restarted)
+        self.assertTrue(created)
         first_completed_at = "2026-09-12 10:00:00"
         self.assertTrue(local_media_repo.update_local_media_task(
             task_id,
@@ -520,7 +520,7 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
         historical_before = {
             request_id: _request_snapshot(request_id, (
                 "status", "local_import_status", "local_import_error",
-                "local_import_completed_at", "completed_at", "updated_at",
+                "local_import_completed_at", "local_import_target", "completed_at", "updated_at",
             ))
             for request_id in (first_request, cancelled_request)
         }
@@ -528,14 +528,18 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
         successor_request, _ = download_requests_repo.create_download_request(
             "terminal-history-successor", "magnet",
         )
-        reused_id, restarted = local_media_repo.create_and_link_qb_local_media_task(
-            successor_request, source_id, "hash-terminal-history",
-            "/tmp/terminal-history/readded/Movie.mkv", owner="admin",
+        download_requests_repo.update_download_request(
+            successor_request, qb_status="completed", qb_task_id="hash-terminal-history",
+            qb_completion_identity="successor-instance",
         )
-        self.assertEqual(reused_id, task_id)
-        self.assertTrue(restarted)
+        successor_id, created = local_media_repo.create_and_link_qb_local_media_task(
+            successor_request, source_id, "hash-terminal-history",
+            "/tmp/terminal-history/readded/Movie.mkv", owner="admin", qb_identity="successor-instance",
+        )
+        self.assertNotEqual(successor_id, task_id)
+        self.assertTrue(created)
         self.assertTrue(local_media_repo.update_local_media_task(
-            task_id,
+            successor_id,
             owner="admin",
             status="completed",
             error="successor terminal result",
@@ -545,7 +549,7 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
         historical_after = {
             request_id: _request_snapshot(request_id, (
                 "status", "local_import_status", "local_import_error",
-                "local_import_completed_at", "completed_at", "updated_at",
+                "local_import_completed_at", "local_import_target", "completed_at", "updated_at",
             ))
             for request_id in (first_request, cancelled_request)
         }
@@ -742,7 +746,7 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
         }
         self.assertEqual(untouched_after_second, untouched_before)
 
-    def test_new_qb_request_transfers_hash_to_active_path_task(self):
+    def test_new_qb_instance_binds_the_existing_manual_task(self):
         source_id = local_media_repo.create_local_media_source(
             name="terminal-hash-transfer", qb_profile="configured:qb",
             qb_path_prefix="/downloads", local_root="/tmp/hash-transfer", owner="admin",
@@ -775,17 +779,21 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
         )
         before = local_media_repo.get_local_media_task(active_id, owner="admin")
         second_request, _ = download_requests_repo.create_download_request("hash-transfer-second", "magnet")
+        download_requests_repo.update_download_request(
+            second_request, qb_status="completed", qb_task_id="hash-transfer", qb_completion_identity="new-instance",
+        )
 
-        linked_id, restarted = local_media_repo.create_and_link_qb_local_media_task(
+        linked_id, created = local_media_repo.create_and_link_qb_local_media_task(
             second_request,
             source_id,
             "hash-transfer",
             "/tmp/hash-transfer/Movie.mkv",
             owner="admin",
+            qb_identity="new-instance",
         )
 
         self.assertEqual(linked_id, active_id)
-        self.assertFalse(restarted)
+        self.assertFalse(created)
         active = local_media_repo.get_local_media_task(active_id, owner="admin")
         terminal = local_media_repo.get_local_media_task(terminal_id, owner="admin")
         assert active is not None
@@ -796,7 +804,8 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
             (before.status, before.operation_token, before.tmdb_id, before.title, before.version),
         )
         assert terminal is not None
-        self.assertEqual(terminal.qb_hash, "")
+        self.assertEqual(terminal.qb_hash, "hash-transfer")
+        self.assertEqual(active.qb_identity, "new-instance")
         get_download_request_result_2 = download_requests_repo.get_download_request(second_request)
         assert get_download_request_result_2 is not None
         self.assertEqual(
@@ -905,16 +914,20 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
             "smb_user", "smb_pass", "stable_seconds", "scan_enabled", "scan_interval_minutes",
         }.issubset(columns))
 
-    def test_qb_task_link_is_atomic_and_new_request_restarts_terminal_attempt(self):
+    def test_qb_task_link_is_atomic_and_preserves_the_previous_instance(self):
         source_id = local_media_repo.create_local_media_source(
             name="qb-atomic", qb_profile="configured:qb", qb_path_prefix="/downloads",
             local_root="/mnt/downloads", owner="admin",
         )
         first_request, _ = download_requests_repo.create_download_request("qb-atomic-first", "magnet")
-        task_id, restarted = local_media_repo.create_and_link_qb_local_media_task(
-            first_request, source_id, "HASH-ATOMIC", "/mnt/downloads/Movie.mkv", owner="admin",
+        download_requests_repo.update_download_request(
+            first_request, qb_status="completed", qb_task_id="hash-atomic", qb_completion_identity="old-instance",
         )
-        self.assertFalse(restarted)
+        task_id, created = local_media_repo.create_and_link_qb_local_media_task(
+            first_request, source_id, "HASH-ATOMIC", "/mnt/downloads/Movie.mkv", owner="admin",
+            qb_identity="old-instance",
+        )
+        self.assertTrue(created)
         first_download = download_requests_repo.get_download_request(first_request)
         assert first_download is not None
         self.assertEqual(
@@ -922,7 +935,6 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
         )
         self.assertTrue(first_download["local_import_started_at"])
 
-        first_attempt = local_media_repo.get_local_media_task(task_id, owner="admin")
         local_media_repo.add_local_media_task_item(
             task_id, "/mnt/downloads/Movie.mkv", "/mnt/library/Movie.mkv",
             role="video", owner="admin",
@@ -930,43 +942,69 @@ class LocalMediaDatabaseTests(IsolatedDatabaseTestCase):
         local_media_repo.update_local_media_task(
             task_id, owner="admin", status="completed", completed_at=db.now(),
         )
+        first_attempt = local_media_repo.get_local_media_task(task_id, owner="admin")
+        first_items = local_media_repo.list_local_media_task_items(task_id, owner="admin")
+        assert first_attempt is not None
 
         second_request, _ = download_requests_repo.create_download_request("qb-atomic-second", "magnet")
-        reused_id, restarted = local_media_repo.create_and_link_qb_local_media_task(
-            second_request, source_id, "hash-atomic",
-            "/mnt/downloads/readded/Movie.mkv", owner="admin",
+        download_requests_repo.update_download_request(
+            second_request, qb_status="completed", qb_task_id="hash-atomic", qb_completion_identity="old-instance",
         )
-        self.assertEqual(reused_id, task_id)
-        self.assertTrue(restarted)
-        retried = local_media_repo.get_local_media_task(task_id, owner="admin")
+        with self.assertRaisesRegex(ValueError, "入库状态已变化"):
+            local_media_repo.create_and_link_qb_local_media_task(
+                second_request, source_id, "hash-atomic", "/mnt/downloads/readded/Movie.mkv",
+                qb_identity="new-instance",
+            )
+        self.assertEqual([task for task in local_media_repo.list_local_media_tasks() if task.source_id == source_id],
+                         [first_attempt])
+        pending = download_requests_repo.get_download_request(second_request)
+        assert pending is not None
+        self.assertFalse(pending["local_import_target"])
+
+        download_requests_repo.update_download_request(second_request, qb_completion_identity="new-instance")
+        successor_id, created = local_media_repo.create_and_link_qb_local_media_task(
+            second_request, source_id, "hash-atomic",
+            "/mnt/downloads/readded/Movie.mkv", owner="admin", qb_identity="new-instance",
+        )
+        self.assertNotEqual(successor_id, task_id)
+        self.assertTrue(created)
+        retried = local_media_repo.get_local_media_task(successor_id, owner="admin")
         assert retried is not None
         self.assertEqual(retried.status, "waiting_stable")
         self.assertEqual(retried.content_path, "/mnt/downloads/readded/Movie.mkv")
-        assert first_attempt is not None
         self.assertNotEqual(retried.operation_token, first_attempt.operation_token)
-        self.assertEqual(local_media_repo.list_local_media_task_items(task_id, owner="admin"), [])
+        self.assertEqual(local_media_repo.list_local_media_task_items(task_id, owner="admin"), first_items)
+        self.assertEqual(local_media_repo.list_local_media_task_items(successor_id, owner="admin"), [])
         get_download_request_result_4 = download_requests_repo.get_download_request(second_request)
         assert get_download_request_result_4 is not None
         self.assertEqual(
             get_download_request_result_4["local_import_target"],
-            f"local-media-task:{task_id}",
+            f"local-media-task:{successor_id}",
         )
         get_download_request_result_5 = download_requests_repo.get_download_request(first_request)
         assert get_download_request_result_5 is not None
         self.assertEqual(
             get_download_request_result_5["local_import_status"], "completed",
         )
+        replay, replay_created = local_media_repo.create_and_link_qb_local_media_task(
+            first_request, source_id, "hash-atomic", first_attempt.content_path, qb_identity="old-instance",
+        )
+        self.assertEqual((replay, replay_created), (task_id, False))
+        with self.assertRaisesRegex(ValueError, "已绑定其他本地整理任务或种子实例"):
+            local_media_repo.create_and_link_qb_local_media_task(
+                first_request, source_id, "hash-atomic", retried.content_path, qb_identity="new-instance",
+            )
 
         local_media_repo.update_local_media_task(
-            task_id, owner="admin", status="completed", completed_at=db.now(),
+            successor_id, owner="admin", status="completed", completed_at=db.now(),
         )
-        same_id, restarted = local_media_repo.create_and_link_qb_local_media_task(
+        same_id, created = local_media_repo.create_and_link_qb_local_media_task(
             second_request, source_id, "hash-atomic",
-            "/mnt/downloads/readded/Movie.mkv", owner="admin",
+            "/mnt/downloads/readded/Movie.mkv", owner="admin", qb_identity="new-instance",
         )
-        self.assertEqual(same_id, task_id)
-        self.assertFalse(restarted)
-        get_local_media_task_result_4 = local_media_repo.get_local_media_task(task_id, owner="admin")
+        self.assertEqual(same_id, successor_id)
+        self.assertFalse(created)
+        get_local_media_task_result_4 = local_media_repo.get_local_media_task(successor_id, owner="admin")
         assert get_local_media_task_result_4 is not None
         self.assertEqual(get_local_media_task_result_4.status, "completed")
 

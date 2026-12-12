@@ -47,7 +47,7 @@ from app.modules.local_path_mapping import (
     require_container_absolute_path,
     strongest_qb_source_mappings,
 )
-from app.modules.local_storage import LocalFilesystemAdapter, LocalStorageError
+from app.modules.local_storage import LocalContentChanged, LocalFilesystemAdapter, LocalStorageError
 
 logger = get_logger(__name__)
 
@@ -251,6 +251,7 @@ class LocalMediaScheduler:
             raise LocalMediaSourceMigrationRequired(strongest_matches[0][1])
         actual_matches: list[tuple[LocalMediaSource, Path]] = []
         probe_errors: list[str] = []
+        missing_paths: list[str] = []
         for candidate_source in valid_matches:
             candidate_mapping = mappings[candidate_source.id]
             candidate_path = assert_within(
@@ -268,6 +269,9 @@ class LocalMediaScheduler:
                 contains_video = LocalFilesystemAdapter(
                     candidate_mapping.local_root
                 ).contains_video(candidate_path)
+            except LocalContentChanged as exc:
+                missing_paths.append(f"{candidate_source.name or candidate_source.id}: {exc}")
+                continue
             except (LocalStorageError, OSError) as exc:
                 probe_errors.append(
                     f"{candidate_source.name or candidate_source.id}: {exc}"
@@ -283,11 +287,13 @@ class LocalMediaScheduler:
             raise LocalMediaSourceAmbiguous(
                 f"qB 路径同时命中多个本地媒体来源：{names}；请调整来源路径映射"
             )
+        # 一个可读来源并不能排除同优先级的读取故障；明确不存在的路径可排除。
+        unresolved = probe_errors or (missing_paths if not actual_matches else [])
+        if unresolved:
+            detail = "；".join(unresolved[:3])
+            logger.warning("qB 完成内容媒体检查暂时失败: %s", detail)
+            raise LocalMediaProbeRetryable(detail)
         if not actual_matches:
-            if probe_errors:
-                detail = "；".join(probe_errors[:3])
-                logger.warning("qB 完成内容媒体检查暂时失败: %s", detail)
-                raise LocalMediaProbeRetryable(detail)
             return None
         source, local_path = actual_matches[0]
         with db.get_conn() as conn:
@@ -312,7 +318,7 @@ class LocalMediaScheduler:
                 trigger="qb_completed", qb_identity=identity, expected_source_snapshot=expected_source,
             )
         else:
-            task_id, _restarted = local_media_repo.create_and_link_qb_local_media_task(
+            task_id, _created = local_media_repo.create_and_link_qb_local_media_task(
                 request_id, source.id, task.hash, str(local_path), owner=self.owner,
                 qb_identity=identity, expected_source_snapshot=expected_source,
             )

@@ -44,7 +44,10 @@ from app.database import row_value
 
 logger = get_logger(__name__)
 
-_QB_FAILED_STATES = {"error", "missingfiles"}
+_QB_FAILURE_REASONS = {
+    "error": "原 qB 下载任务处于错误状态",
+    "missingfiles": "原 qB 下载任务的文件缺失",
+}
 _TRACKER_CURSOR_KEY = "download_tracker.active_cursor_id"
 _DEFAULT_MISSING_GRACE_SECONDS = 900
 _MAX_LOCAL_IMPORT_PROBE_ATTEMPTS = 8
@@ -385,7 +388,7 @@ class DownloadTracker:
                 updates["qb_task_id"] = task.hash
                 updates["qb_task_missing_since"] = None
                 if not tracking_completed_qb:
-                    if state in _QB_FAILED_STATES:
+                    if state in _QB_FAILURE_REASONS:
                         updates["qb_status"] = "failed"
                     else:
                         updates["qb_status"] = (
@@ -587,14 +590,16 @@ class DownloadTracker:
         if not qb_available:
             return False
         if task is not None and observed_identity and observed_identity == frozen_identity:
-            return is_qb_torrent_complete(task.state, task.progress)
+            reason = _QB_FAILURE_REASONS.get((task.state or "").strip().casefold())
+            if reason is None:
+                return is_qb_torrent_complete(task.state, task.progress)
+        elif not frozen_identity:
+            reason = "完成记录缺少原 qB 下载任务的身份"
+        elif task is None:
+            reason = "下载器中已查不到原 qB 下载任务"
+        else:
+            reason = "无法确认当前种子仍是原 qB 下载任务（下载器、添加时间或路径已变化或缺失）"
         if local_import_enabled:
-            if not frozen_identity:
-                reason = "完成记录缺少原 qB 下载任务的身份"
-            elif task is None:
-                reason = "下载器中已查不到原 qB 下载任务"
-            else:
-                reason = "无法确认当前种子仍是原 qB 下载任务（下载器、添加时间或路径已变化或缺失）"
             timestamp = db.now()
             updates.update(
                 local_import_status="failed",
@@ -632,6 +637,12 @@ class DownloadTracker:
             if linked_task is None:
                 self._record_local_import_configuration_failure(
                     row, task, RuntimeError("已关联的本地整理任务不存在")
+                )
+                return
+            frozen_identity = str(row_value(row, "qb_completion_identity", "") or "")
+            if frozen_identity and linked_task.qb_identity != frozen_identity:
+                self._record_local_import_configuration_failure(
+                    row, task, RuntimeError("已关联的本地整理任务与原 qB 种子实例不一致")
                 )
                 return
             with db.get_conn() as conn:

@@ -276,33 +276,28 @@ class LocalFilesystemAdapter:
             raise LocalContentChanged(f"扫描路径不存在: {start.name}") from exc
         except OSError as exc:
             raise LocalStorageError(f"扫描路径暂时不可读: {start.name}") from exc
-        if stat_module.S_ISLNK(start_info.st_mode):
-            return False
-
-        def is_video(candidate: Path) -> bool:
-            if candidate.suffix.lower().lstrip(".") not in VIDEO_EXTS:
-                return False
-            if self.is_temporary(candidate) or candidate.is_symlink():
-                return False
-            try:
-                snapshot = self.snapshot(candidate)
-            except (LocalStorageError, OSError):
-                return False
-            return snapshot.size >= self.min_video_size and snapshot.size > 0
-
         if stat_module.S_ISREG(start_info.st_mode):
-            if self.is_temporary(start):
-                return False
-            snapshot = self.snapshot(start)
-            return (
-                snapshot.role == "video"
-                and snapshot.size >= self.min_video_size
-                and snapshot.size > 0
-            )
-        if not stat_module.S_ISDIR(start_info.st_mode):
+            files = (start,)
+        elif stat_module.S_ISDIR(start_info.st_mode):
+            files = self._walk_files(start, strict=False)
+        else:
             return False
 
-        return any(is_video(candidate) for candidate in self._walk_files(start, strict=False))
+        # 读到一个有效视频即可接管；只有所有候选均可核实才能判定无视频。
+        first_error = None
+        for candidate in files:
+            if self.role_for(candidate) != "video" or self.is_temporary(candidate):
+                continue
+            try:
+                if candidate.is_symlink():
+                    continue
+                if self.snapshot(candidate).size >= max(1, self.min_video_size):
+                    return True
+            except (LocalStorageError, OSError) as exc:
+                first_error = first_error or exc
+        if first_error is not None:
+            raise LocalStorageError(f"视频暂时不可完整读取: {start.name}") from first_error
+        return False
 
     def directory_entries(self, path: Path) -> tuple[Path, ...]:
         """默认现读名称；仅显式发现作用域内复用，并复核可观察的目录变化。"""

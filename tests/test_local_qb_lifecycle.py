@@ -37,6 +37,7 @@ class FakeQB:
     def __init__(self, delete_error=None, *, content_path: Path | str = "/downloads", local_content: Path | None = None):
         self.calls = []
         self.delete_error = delete_error
+        self.removed = False
         self.torrent = qb_torrent_at(content_path, "hash-1")
         if local_content is not None or content_path != "/downloads":
             self.files = qb_fixture_files(local_content or Path(content_path), self.torrent)
@@ -48,7 +49,7 @@ class FakeQB:
             ]
 
     def list_torrents(self):
-        return [self.torrent]
+        return [] if self.removed else [self.torrent]
 
     def get_torrent_files(self, torrent_hash):
         assert torrent_hash == self.torrent.hash
@@ -62,6 +63,7 @@ class FakeQB:
         self.calls.append(("delete", value, delete_files))
         if self.delete_error:
             raise self.delete_error
+        self.removed = True
 
 
 class LocalQBLifecycleTests(IsolatedDatabaseTestCase):

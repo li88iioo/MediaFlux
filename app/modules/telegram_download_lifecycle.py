@@ -9,6 +9,7 @@ from typing import Any
 
 from app import config
 from app.database import get_task_run
+from app.logger import get_logger
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
 from app.repositories import agent_download_verification as agent_download_verification_repo
@@ -18,12 +19,12 @@ from app.modules.agent_download_verification_notifications import (
 )
 from app.modules.local_media_outcomes import (
     LOCAL_REFRESH_LABELS,
-    QB_CLEANUP_WARNING,
     local_media_archive_stage,
-    local_media_qb_cleanup_pending,
+    local_media_qb_cleanup_warning,
     local_media_refresh_status,
     local_media_task_outcome,
 )
+from app.modules.local_media_models import LocalMediaTask
 from app.modules.organize_results import read_organize_result
 from app.modules.telegram_media_projection import (
     attach_bounded_media_details,
@@ -73,6 +74,7 @@ _STATUS_LABELS = {
 _ATTENTION_STATES = {"manual_review", "requires_manual"}
 _ERROR_STATES = {"failed", "partial", "stopped", "outcome_unknown"}
 _PROCESSING_STATES = {"pending", "submitting", "submitted", "downloading", "running", "queued", "settling", "planned"}
+logger = get_logger(__name__)
 
 
 def _value(row, key: str, default: Any = "") -> Any:
@@ -256,6 +258,17 @@ def _merge_probe_progress(
     return replace(event, fields=fields)
 
 
+def _local_archive_task(row) -> tuple[int, LocalMediaTask | None]:
+    reference = str(_value(row, "local_import_target"))
+    suffix = reference.removeprefix("local-media-task:")
+    if reference == suffix or len(suffix) > 19 or not suffix.isascii() or not suffix.isdigit():
+        return 0, None
+    task_id = int(suffix)
+    if not 0 < task_id < 2**63:
+        return 0, None
+    return task_id, local_media_repo.get_local_media_task(task_id)
+
+
 def build_download_lifecycle_event(
     row,
     *,
@@ -264,6 +277,7 @@ def build_download_lifecycle_event(
     verification_status: str = "",
     verification_result: str = "",
     probe_progress: Mapping[str, int] | None = None,
+    local_task_snapshot: tuple[int, LocalMediaTask | None] | None = None,
 ) -> NotificationEvent:
     request_id = int(_value(row, "id", 0) or 0)
     chat_id = _chat_id(row)
@@ -271,18 +285,15 @@ def build_download_lifecycle_event(
     previous = get_notification_thread_event(
         f"download:{request_id}", topic=NotificationTopic.DOWNLOAD, chat_id=chat_id,
     )
-    reference = str(_value(row, "local_import_target"))
-    suffix = reference.removeprefix("local-media-task:")
-    task_id = int(suffix) if reference.startswith("local-media-task:") and len(suffix) <= 19 and suffix.isascii() and suffix.isdigit() else 0
-    task = local_media_repo.get_local_media_task(task_id) if 0 < task_id < 2**63 else None
+    _, task = _local_archive_task(row) if local_task_snapshot is None else local_task_snapshot
     downloads = {_status(_value(row, key)) for key in ("qb_status", "gy_status")} - {""}
     downloads_failed = downloads == {"failed"} or (not downloads and _status(_value(row, "status")) == "failed")
     archive_name, archive_status, archive_value = _archive_stage(row, task, downloads)
     refresh_status = local_media_refresh_status(task, stats, archive_status=archive_status) if task is not None else ""
-    qb_cleanup_pending = task is not None and local_media_qb_cleanup_pending(task, stats)
+    qb_warning = local_media_qb_cleanup_warning(task) if task is not None else ""
     state = "error" if downloads_failed else _overall_state(
         row, archive_status=archive_status, verification_status=verification_status,
-        local_issue=qb_cleanup_pending or refresh_status == "failed",
+        local_issue=bool(qb_warning) or refresh_status == "failed",
     )
     strm_status = _status(_value(row, "strm_status"))
     strm_skip_reason = ""
@@ -322,8 +333,8 @@ def build_download_lifecycle_event(
         ("下载", _download_label(row)),
         (archive_name, archive_value),
     ]
-    if qb_cleanup_pending:
-        fields.append(("qB 收尾", QB_CLEANUP_WARNING))
+    if qb_warning:
+        fields.append(("qB 收尾", qb_warning))
     if strm_status:
         strm_label = _label(strm_status)
         if strm_skip_reason:
@@ -490,6 +501,8 @@ def publish_download_lifecycle(
                 }.get(verification_status, _label(verification_status))
             )
         # 冲突后仅重投影当前事实，不能继续套用迟到回调的阶段提示。
+        local_task_snapshot = _local_archive_task(row)
+        task_id, task = local_task_snapshot
         event = build_download_lifecycle_event(
             row,
             stats=stats if attempt == 0 else None,
@@ -497,6 +510,7 @@ def publish_download_lifecycle(
             verification_status=verification_status,
             verification_result=verification_result,
             probe_progress=_load_probe_progress(row),
+            local_task_snapshot=local_task_snapshot,
         )
         event = replace(event, lifecycle=snapshot.event.lifecycle if snapshot is not None else {})
         importance = {
@@ -519,7 +533,23 @@ def publish_download_lifecycle(
             expected_revision=snapshot.revision if snapshot is not None else 0,
             # 同内容发布不递增 revision；业务快照也必须在原 outbox 写事务内匹配。
             expected_download_state=(dict(row), dict(verification) if verification is not None else None),
+            expected_local_media_task=(task_id, task.version if task is not None else None) if task_id else None,
         )
         if result or result.status != "invalid":
             return result
     return result
+
+
+def refresh_local_archive_download_notifications(task_id: int) -> None:
+    """本地收尾已提交后，更新关联下载的原通知线程。"""
+    try:
+        linked = local_media_repo.list_download_requests_for_local_media_task(task_id)
+    except Exception:
+        logger.warning("读取本地整理关联下载失败 task=%s", task_id, exc_info=True)
+        return
+    for request in linked:
+        request_id = int(request["id"])
+        try:
+            publish_download_lifecycle(request_id, deliver_now=False)
+        except Exception:
+            logger.warning("重投影本地整理下载通知失败 request=%s", request_id, exc_info=True)

@@ -7,6 +7,7 @@ from unittest.mock import patch
 from app import database as db
 from app.repositories import local_media as local_media_repo
 from app.modules.local_media_notifications import build_local_media_event, notify_local_media_task
+from app.modules.local_media_outcomes import QB_REMOVAL_UNCONFIRMED
 from app.modules.telegram_download_lifecycle import build_download_lifecycle_event
 from app.modules.telegram_notification_center import NotificationPublishResult
 from app.notifier import render_event
@@ -109,6 +110,23 @@ class LocalMediaNotificationTests(IsolatedDatabaseTestCase):
         self.assertIn("媒体库刷新：</b> 刷新完成 🎯", rendered)
         self.assertIn("本地媒体整理部分完成", rendered)
         self.assertIn("手动移除", rendered)
+
+    def test_pending_qb_removal_is_not_reported_as_failed_on_either_channel(self):
+        self._record_archive()
+        local_media_repo.update_local_media_task(
+            self.task_id, owner="admin", status="completed", warning=QB_REMOVAL_UNCONFIRMED,
+        )
+        task = local_media_repo.get_local_media_task(self.task_id, owner="admin")
+        source = local_media_repo.get_local_media_source(self.source_id, owner="admin")
+        receipt = {"status": "completed", "moved": [], "qb_cleanup_pending": True, "media_refresh_status": "completed"}
+        single = build_local_media_event(task, source, receipt)
+        linked = build_download_lifecycle_event({
+            "id": 0, "status": "completed", "qb_status": "completed", "local_import_status": "completed",
+            "local_import_target": f"local-media-task:{self.task_id}",
+        }, stats=receipt, probe_progress={})
+        for event in (single, linked):
+            self.assertIn(("qB 收尾", QB_REMOVAL_UNCONFIRMED), event.fields)
+            self.assertNotIn("移除失败", render_event(event))
 
     def test_requires_manual_event_contains_reason_and_candidate(self):
         local_media_repo.update_local_media_task(

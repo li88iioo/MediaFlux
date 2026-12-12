@@ -5,10 +5,12 @@ from app.agent.kernel.tool_calls import RUN_CODE_TOOL
 import asyncio
 import importlib.util
 import json
+import subprocess
 import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -29,9 +31,12 @@ from app.agent.kernel.tool_calls import ToolCallContext
 from app.clients.base import SeriesCandidate, SeriesSearchResult, SeriesEpisodeInventory
 from app.modules import local_media_tasks as tasks, local_media_library as library
 from app.modules.local_media_scan_runs import record_local_media_scan
-from app.modules.local_media_service import LocalMediaServiceError
+from app.modules.local_media_service import LocalMediaService, LocalMediaServiceError
 from app.modules.media_server_path_mapping import MediaServerPathMapping
+from app.modules.organize import OrganizeRules
+from app.modules.scraper import MatchResult, TMDBScraper
 from app.repositories import local_media as repository
+from tests.test_local_media_service import FakeScraper
 from tests.test_local_sources_native import Backend, backend as backend, source
 
 OWNER = "webk:v1:" + "f" * 64
@@ -172,6 +177,101 @@ def test_cold_sqlite_retry_preserves_identity_qb_and_is_once_only(backend):
         assert current_task(unrelated).status == "failed"
         with pytest.raises(ToolPipelineError):
             await executor().execute_confirmed(plan.plan_id, context=context)
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("episodes,change", [
+    (24, ""), (26, ""), (26, "cold-cache"), (26, "source"), (26, "target"), (26, "rules"), (26, "expired"),
+])
+def test_cold_agent_retry_replays_multiepisode_preview(backend, monkeypatch, episodes, change):
+    source_id = source(backend, "incoming")
+    release = backend.directory / "incoming" / "紫川未整理"
+    release.mkdir()
+    for episode in range(1, episodes + 1):
+        (release / f"紫川.S01E{episode:02}.mkv").write_bytes(f"episode {episode}".encode())
+    scraper = cast(TMDBScraper, FakeScraper(MatchResult(
+        tmdb_id="153869", title="紫川", year="2021", media_type="tv", confidence=1.0,
+    )))
+    rules = OrganizeRules(region_split=False, year_split=False, small_file_mb=0, emby_refresh=False,
+                          nsfw_metatube_token="fixture-secret-retry")
+    monkeypatch.setattr(OrganizeRules, "from_config", lambda: rules)
+    probe_output = subprocess.CompletedProcess([], 0, stdout=json.dumps({
+        "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080}],
+    }))
+    probe = Mock(return_value=probe_output)
+    monkeypatch.setattr("app.modules.media_probe._run_ffprobe", probe)
+
+    async def check():
+        service = LocalMediaService(scraper=scraper)
+        try:
+            monkeypatch.setattr(tasks, "get_local_media_service", lambda: service)
+            selected, _ = repository.admit_local_media_task(source_id, "", str(release), trigger="scan")
+            digest = service.inspect_source("admin", source_id, release)["digest"]
+            repository.update_local_media_task(selected, status="requires_manual", snapshot_digest=digest, error="待选择")
+            before = current_task(selected)
+            with db.get_conn() as conn:
+                db.kv_set_conn(conn, "local_media.retry_preview.expired", "{}", timestamp="2000-01-01 00:00:00")
+            effects = executor()
+            context = await context_for(effects)
+            plan = (await effects.prepare("local.retry", {"task_id": selected, "tmdb_id": "153869", "media_type": "tv"},
+                                          context=context)).effect_plan
+            assert plan is not None and current_task(selected) == before
+            assert probe.call_count == 24
+            metadata = json.dumps(dict(plan.metadata), ensure_ascii=False)
+            assert "local_media_probe" not in metadata and len(metadata.encode()) < 4096
+            with db.get_conn() as conn:
+                (saved,) = conn.execute("SELECT key,value FROM settings_kv WHERE key GLOB 'local_media.retry_preview.*'").fetchall()
+            evidence_key, stored = saved
+            assert evidence_key != "local_media.retry_preview.expired"
+            assert "fixture-secret-retry" not in stored
+            evidence = json.loads(stored)
+            assert set(evidence) == {"source_digest", "profiles"}
+            assert evidence["source_digest"] == digest and len(evidence["profiles"]) == 24
+        finally:
+            service.close()
+
+        if change == "cold-cache":
+            with db.get_conn() as conn:
+                conn.execute("DELETE FROM media_probe_cache")
+        elif change == "source":
+            (release / "紫川.S01E27.mkv").write_bytes(b"new source")
+        elif change == "rules":
+            monkeypatch.setattr(OrganizeRules, "from_config", lambda: replace(rules, year_split=True))
+        elif change == "expired":
+            with db.get_conn() as conn:
+                conn.execute("UPDATE settings_kv SET updated_at='2000-01-01 00:00:00' WHERE key=?", (evidence_key,))
+
+        cold_service = LocalMediaService(scraper=scraper)
+        try:
+            monkeypatch.setattr(tasks, "get_local_media_service", lambda: cold_service)
+            if change == "target":
+                inspection = cold_service.inspect_source("admin", source_id, release)
+                preview = cold_service.preview("admin", inspection["inspection_id"], "153869", "tv")
+                occupied = Path(preview["plans"][0]["target_path"])
+                occupied.parent.mkdir(parents=True)
+                occupied.write_bytes(b"existing library file")
+
+            calls_before_confirm = probe.call_count
+            cold = executor()
+            pending = await cold.get_pending_plan(owner=OWNER, session_id=context.session_id)
+            assert pending is not None and pending.plan_id == plan.plan_id
+            if change in {"source", "target", "rules", "expired"}:
+                with pytest.raises(ToolPipelineError, match="过期" if change == "expired" else "变化|人工选择"):
+                    await cold.execute_confirmed(plan.plan_id, context=context)
+                assert current_task(selected) == before
+                assert repository.list_local_media_operation_steps(selected) == []
+                if change == "expired":
+                    assert db.kv_get(evidence_key) == ""
+            else:
+                result = await cold.execute_confirmed(plan.plan_id, context=context)
+                assert result.outcome.public_content["status"] == "accepted"
+                current = current_task(selected)
+                assert current.status == "waiting_stable" and current.version == before.version + 1
+                assert len(json.loads(current.rules_snapshot)["local_media_probe"]["profiles"]) == 24
+            assert probe.call_count == calls_before_confirm
+        finally:
+            cold_service.close()
+
     asyncio.run(check())
 
 

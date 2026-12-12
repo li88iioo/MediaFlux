@@ -65,6 +65,13 @@ LOCAL_MEDIA_CATEGORIES: frozenset[str] = frozenset(
     {"default", "movie", "tv", "anime", "documentary", "variety", "concert", "kids"}
 )
 LOCAL_MEDIA_TRIGGERS: frozenset[str] = frozenset({"qb_completed", "scan", "manual"})
+LOCAL_ARCHIVED_QB_HASH_FIELD = "local_media_archived_qb_hash"
+
+
+def archived_qb_hash(rules_snapshot: str) -> str:
+    if LOCAL_ARCHIVED_QB_HASH_FIELD in rules_snapshot:
+        return str(json.loads(rules_snapshot).get(LOCAL_ARCHIVED_QB_HASH_FIELD) or "")
+    return ""
 
 
 MANUAL_SCAN_TOKEN_PREFIX = "manual-scan:"
@@ -218,15 +225,19 @@ class LocalMediaTask:
     updated_at: str
     completed_at: str
     qb_identity: str = ""
+    qb_binding_released: bool = False
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "LocalMediaTask":
+        rules_snapshot = str(_value(row, "rules_snapshot"))
+        qb_hash = str(_value(row, "qb_hash"))
+        historical_hash = archived_qb_hash(rules_snapshot) if not qb_hash else ""
         return cls(
             id=int(row["id"]), owner=str(row["owner"]), source_id=int(row["source_id"]),
-            qb_hash=str(_value(row, "qb_hash")), content_path=str(row["content_path"]),
+            qb_hash=qb_hash or historical_hash, content_path=str(row["content_path"]),
             trigger=str(row["trigger"]), status=str(row["status"]),  # type: ignore[arg-type]
             operation_token=str(row["operation_token"]), snapshot_digest=str(_value(row, "snapshot_digest")),
-            rules_snapshot=str(_value(row, "rules_snapshot")),
+            rules_snapshot=rules_snapshot,
             recognition_summary=str(_value(row, "recognition_summary")),
             tmdb_id=str(_value(row, "tmdb_id")), media_type=str(_value(row, "media_type")),
             season_override=(
@@ -246,4 +257,5 @@ class LocalMediaTask:
             stable_since=str(_value(row, "stable_since")),
             created_at=str(row["created_at"]), updated_at=str(_value(row, "updated_at")),
             completed_at=str(_value(row, "completed_at")), qb_identity=str(_value(row, "qb_identity")),
+            qb_binding_released=bool(historical_hash),
         )

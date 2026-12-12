@@ -294,6 +294,9 @@
     }
 
     function taskWorkflowAction(task) {
+        if (task.qb_retirement_retryable) {
+            return `<button class="jump-btn" type="button" data-retry-qb-removal="${task.id}"><i data-lucide="rotate-ccw"></i>重试移除种子</button>`;
+        }
         if (task.interrupted_write && ['requires_manual', 'failed'].includes(task.status)) {
             return `<button class="jump-btn" type="button" data-retry="${task.id}"><i data-lucide="shield-check"></i>核验重试</button>`;
         }
@@ -357,6 +360,7 @@
         const signature = JSON.stringify(tasks.map((task) => [
             task.id, task.display_name, task.content_name, task.source_name, task.trigger, task.status,
             task.updated_at, task.created_at, task.error, task.warning, task.tmdb_id, task.clearable, task.interrupted_write,
+            task.qb_retirement_retryable,
         ]));
         const viewSignature = `${filter}\u0000${query}`;
         if (!force && signature === taskSignature && viewSignature === renderedFilter) return;
@@ -377,13 +381,13 @@
             ? `再显示 ${Math.min(60, remaining)} 条 · 剩余 ${remaining} 条`
             : '显示更多';
 
-        const review = tasks.filter((task) => task.status === 'requires_manual');
+        const review = tasks.filter((task) => task.status === 'requires_manual' || task.qb_retirement_retryable);
         const reviewList = $('lmReviewList');
         const releaseReviewHeight = animate ? lockElementHeight(reviewList) : () => {};
         reviewList.innerHTML = review.length
             ? review.slice(0, 30).map((task) => `
                 <article class="lm-review-item">
-                    <div><strong>${esc(taskDisplayName(task))}</strong><span>${esc(task.error || '需要重新指定 TMDB 信息')}</span></div>
+                    <div><strong>${esc(taskDisplayName(task))}</strong><span>${esc(task.error || (task.qb_retirement_retryable ? '文件已归档，qB 种子待移除' : '需要重新指定 TMDB 信息'))}</span></div>
                     ${taskWorkflowAction(task)}
                 </article>`).join('')
             : `<div class="lm-empty-state">
@@ -501,6 +505,23 @@
         };
     }
 
+    function renderTaskSteps(steps) {
+        const attempts = new Map();
+        const labels = {pending: '待执行', running: '执行中', completed: '已完成', failed: '失败', rolled_back: '已回滚'};
+        for (const step of steps) {
+            const attempt = step.attempt ?? 1;
+            if (!attempts.has(attempt)) attempts.set(attempt, []);
+            attempts.get(attempt).push(step);
+        }
+        return Array.from(attempts, ([attempt, members]) => `
+            <div class="lm-task-detail-section-head"><div><strong>第 ${esc(attempt)} 次执行</strong><span>${members[0].current_attempt === false ? '历史尝试' : '当前尝试'}</span></div></div>
+            <div class="lm-task-step-list">${members.map((step) => `
+                <article class="lm-task-step ${step.error ? 'is-failed' : step.status === 'completed' ? 'is-completed' : ''}">
+                    <span class="lm-task-step-index">${esc(step.step_index ?? '—')}</span>
+                    <div><strong>${esc(step.action || '操作')}</strong><span>${esc(labels[step.status] || step.status || '—')} · ${esc(formatItemDate(step.finished_at || step.started_at))}</span>${step.error ? `<p>${esc(step.error)}</p>` : ''}</div>
+                </article>`).join('')}</div>`).join('');
+    }
+
     function renderTaskDetail(data) {
         const task = data.task || {};
         const recognition = data.recognition || {};
@@ -544,12 +565,8 @@
                     </article>`).join('') : '<div class="lm-task-detail-empty">暂无文件成员记录</div>'}</div>
             </section>
             <section class="lm-task-detail-section">
-                <div class="lm-task-detail-section-head"><div><strong>执行步骤</strong><span>${steps.length} 步</span></div><small>按实际执行顺序记录</small></div>
-                <div class="lm-task-step-list">${steps.length ? steps.map((step, ordinal) => `
-                    <article class="lm-task-step ${step.error ? 'is-failed' : step.status === 'completed' ? 'is-completed' : ''}">
-                        <span class="lm-task-step-index">${ordinal + 1}</span>
-                        <div><strong>${esc(step.action || '操作')}</strong><span>${esc(step.status || '—')} · ${esc(formatItemDate(step.finished_at || step.started_at))}</span>${step.error ? `<p>${esc(step.error)}</p>` : ''}</div>
-                    </article>`).join('') : '<div class="lm-task-detail-empty">暂无执行步骤记录</div>'}</div>
+                <div class="lm-task-detail-section-head"><div><strong>执行步骤</strong><span>${steps.length} 步</span></div><small>按执行尝试查看步骤</small></div>
+                ${steps.length ? renderTaskSteps(steps) : '<div class="lm-task-detail-empty">暂无执行步骤记录</div>'}
             </section>
             ${task.rules_snapshot ? `<details class="lm-task-rules"><summary>查看规则快照</summary><pre>${esc(task.rules_snapshot)}</pre></details>` : ''}`;
         icons($('lmTaskDetailBody'));
@@ -976,14 +993,14 @@
         if (!ids.length) return;
         const ok = await appConfirm({
             title: '清除选中的整理日志',
-            message: `将清除 ${ids.length} 条已选日志。运行中或仍有待执行确认的记录会自动跳过；不会删除、移动或修改任何媒体文件。`,
+            message: `将清除 ${ids.length} 条已选日志。运行中、仍待确认或需核对 qB 移除的记录会保留。媒体文件不会受影响。`,
             confirmText: '清除日志',
             danger: true,
         });
         if (!ok) return;
         const button = $('lmClearTasksBtn');
         setBusy(button, true, '清除中');
-        let deleted = 0, skipped = 0, processed = 0;
+        let deleted = 0, skipped = 0, skippedQb = 0, processed = 0;
         try {
             for (let offset = 0; offset < ids.length; offset += 500) {
                 const batch = ids.slice(offset, offset + 500);
@@ -993,6 +1010,7 @@
                 });
                 deleted += Number(result.deleted || 0);
                 skipped += Number(result.skipped_busy || 0);
+                skippedQb += Number(result.skipped_qb_retirement || 0);
                 processed += batch.length;
                 batch.forEach((id) => selectedTaskIds.delete(id));
             }
@@ -1000,7 +1018,7 @@
             appAlert({
                 type: skipped ? 'warning' : 'success',
                 title: skipped ? '日志已部分清除' : '整理日志已清除',
-                message: `已清除 ${deleted} 条${skipped ? `，保留 ${skipped} 条运行中或仍有待执行确认的记录` : ''}。媒体文件未受影响。`,
+                message: `已清除 ${deleted} 条${skipped ? `，保留 ${skipped} 条仍需处理或核对的记录` : ''}。${skippedQb ? `其中 ${skippedQb} 条需先核对 qB 种子移除。` : ''}媒体文件未受影响。`,
             });
         } catch (error) {
             await loadAll();
@@ -2146,15 +2164,25 @@
             return;
         }
 
-        const retry = event.target.closest('[data-retry]');
+        const retry = event.target.closest('[data-retry], [data-retry-qb-removal]');
         if (retry) {
             if (retry.disabled) return;
-            const task = tasks.find((item) => String(item.id) === retry.dataset.retry);
+            const taskId = retry.dataset.retryQbRemoval || retry.dataset.retry;
+            const qbRemoval = Boolean(retry.dataset.retryQbRemoval);
+            const task = tasks.find((item) => String(item.id) === taskId);
             const interruptedWrite = Boolean(task?.interrupted_write);
-            const retryLabel = interruptedWrite ? '核验重试' : '重试';
+            const retryLabel = qbRemoval ? '重试移除种子' : interruptedWrite ? '核验重试' : '重试';
             retry.disabled = true;
             try {
-                if (interruptedWrite) {
+                if (qbRemoval) {
+                    const confirmed = await appConfirm({
+                        trigger: retry,
+                        title: '重试移除 qB 种子',
+                        message: '将核对原归档和 qB 种子。仅移除种子任务，保留文件。',
+                        confirmText: '移除种子',
+                    });
+                    if (!confirmed) return;
+                } else if (interruptedWrite) {
                     const confirmed = await appConfirm({
                         trigger: retry,
                         title: '核验中断写入后重试',
@@ -2167,11 +2195,15 @@
                     if (!confirmed) return;
                 }
                 setBusy(retry, true, retryLabel);
-                await api(`/api/local-media/tasks/${retry.dataset.retry}/retry`, {
+                const result = await api(`/api/local-media/tasks/${taskId}/${qbRemoval ? 'retry-qb-removal' : 'retry'}`, {
                     method: 'POST',
                     body: JSON.stringify(interruptedWrite ? {confirm_interrupted_write: true} : {}),
                 });
                 await loadAll();
+                if (qbRemoval && result.qb_removed === false) {
+                    appAlert({type: 'warning', title: 'qB 移除结果待核对',
+                        message: '移除请求已受理，暂未确认种子已离开列表。文件已归档，请稍后核对。'});
+                }
             } catch (error) {
                 appAlert({type: 'error', title: '重试失败', message: error.message});
             } finally {

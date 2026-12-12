@@ -523,6 +523,13 @@ class LocalMediaExecutionBrowserTests(unittest.TestCase):
                 const path = new URL(String(url), location.href).pathname;
                 const body = JSON.parse(options.body || '{}');
                 fixture.calls.push({path, body});
+                if (/^\/api\/local-media\/tasks\/\d+\/retry-qb-removal$/.test(path)) {
+                    fixture.retries.push({path, body});
+                    const task = resources.tasks.tasks.find(item => path.endsWith(`/${item.id}/retry-qb-removal`));
+                    if (fixture.retries.length === 1) return json({status: 'completed', qb_removed: false});
+                    if (task) { task.qb_retirement_retryable = false; }
+                    return json({status: 'completed', qb_removed: true});
+                }
                 if (/^\/api\/local-media\/tasks\/\d+\/retry$/.test(path)) {
                     fixture.retries.push({path, body});
                     const task = resources.tasks.tasks.find(item => path.endsWith(`/${item.id}/retry`));
@@ -805,6 +812,74 @@ class LocalMediaExecutionBrowserTests(unittest.TestCase):
                 self.assertEqual(page.evaluate('window.__lmFixture.retries[1].body'), {})
                 self.assertEqual(unexpected, [])
                 self.assertEqual(errors, [])
+
+    def test_task_detail_groups_rollback_and_replacement_by_attempt(self):
+        for width in (320, 1280):
+            with self.subTest(width=width), self.make_page(width) as (page, unexpected, errors):
+                page.evaluate("""() => {
+                    const task = {id: 9, status: 'completed', content_name: 'Archived.mkv'};
+                    const step = (attempt, step_index, status) => ({
+                        attempt, step_index, status, action: 'rename', current_attempt: attempt === 2,
+                    });
+                    const resources = window.__lmFixture.resources;
+                    resources.tasks.tasks = [task];
+                    resources['9'] = {task, items: [], steps: [
+                        step(1, 1, 'rolled_back'), step(1, 2, 'failed'),
+                        step(2, 1, 'completed'), step(2, 2, 'completed'),
+                    ]};
+                }""")
+                page.locator('#lmRefreshBtn').click()
+                page.locator('#appMessageClose').click()
+                page.locator('#lmTabTasksBtn').click()
+                page.locator('[data-task-detail="9"]').click()
+                modal = page.locator('#lmTaskDetailModal')
+                modal.get_by_text('第 2 次执行').wait_for()
+                self.assertIn('历史尝试', modal.inner_text())
+                self.assertIn('当前尝试', modal.inner_text())
+                groups = modal.locator('.lm-task-step-list')
+                self.assertEqual(groups.count(), 2)
+                self.assertIn('已回滚', groups.nth(0).inner_text())
+                self.assertIn('失败', groups.nth(0).inner_text())
+                self.assertEqual(groups.nth(1).get_by_text('已完成', exact=False).count(), 2)
+                for group in groups.all():
+                    self.assertEqual(group.locator('.lm-task-step-index').all_text_contents(), ['1', '2'])
+                    self.assertTrue(group.evaluate('node => node.scrollWidth <= node.clientWidth'))
+                self.assertEqual(unexpected, [])
+                self.assertEqual(errors, [])
+
+    def test_completed_qb_archive_retries_only_seed_removal(self):
+        for width in (320, 1280):
+            with self.subTest(width=width), self.make_page(width) as (page, unexpected, errors):
+                page.evaluate("""() => {
+                    window.__lmFixture.resources.tasks.tasks = [
+                        {id: 9, status: 'completed', qb_retirement_retryable: true, content_name: 'Archived.mkv'},
+                    ];
+                }""")
+                page.locator('#lmRefreshBtn').click()
+                page.locator('#appMessageClose').click()
+                page.locator('#lmTabReviewBtn').click()
+                retry = page.locator('#lmReviewList [data-retry-qb-removal="9"]')
+                retry.click()
+                self.assertIn('保留文件', page.locator('#appConfirmModal').inner_text())
+                page.locator('#appConfirmCancel').click()
+                self.assertEqual(page.evaluate('window.__lmFixture.retries'), [])
+                page.locator('#lmTabTasksBtn').click()
+                page.locator('#lmTaskList [data-retry-qb-removal="9"]').click()
+                page.locator('#appConfirmSubmit').click()
+                page.wait_for_function('window.__lmFixture.retries.length === 1')
+                self.assertEqual(page.evaluate('window.__lmFixture.retries'), [
+                    {'path': '/api/local-media/tasks/9/retry-qb-removal', 'body': {}},
+                ])
+                page.locator('#appMessageModal').wait_for(state='visible')
+                self.assertIn('待核对', page.locator('#appMessageTitle').inner_text())
+                page.locator('#appMessageClose').click()
+                page.locator('#lmTaskList [data-retry-qb-removal="9"]').click()
+                page.locator('#appConfirmSubmit').click()
+                page.locator('#lmTaskList [data-retry-qb-removal="9"]').wait_for(state='detached')
+                self.assertEqual(page.evaluate('window.__lmFixture.retries.length'), 2)
+                self.assertIn('已完成', page.locator('#lmTaskList [data-task-row="9"]').inner_text())
+                self.assertFalse(page.evaluate('document.documentElement.scrollWidth > innerWidth'))
+                self.assertEqual((unexpected, errors), ([], []))
 
     @staticmethod
     def start_execute(page, count=1):

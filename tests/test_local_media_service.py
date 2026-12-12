@@ -176,7 +176,7 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
 
                 qb = SimpleNamespace(
                     url=QB_FIXTURE_URL,
-                    list_torrents=lambda: [qb_state],
+                    list_torrents=lambda: [] if "delete" in calls else [qb_state],
                     get_torrent_files=lambda _: qb_fixture_files(source_root, qb_state),
                     pause_torrents=pause,
                     resume_torrents=lambda _: calls.append("resume"),
@@ -605,7 +605,7 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
 
                 def list_torrents(inner_self):
                     self.assertTrue(state["leased"])
-                    return [qb_state]
+                    return [] if state.get("retired") else [qb_state]
 
                 def get_torrent_files(inner_self, torrent_hash):
                     self.assertTrue(state["leased"])
@@ -628,6 +628,7 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                     del inner_self
                     self.assertTrue(state["leased"])
                     self.assertEqual((torrent_hash, delete_files), ("f" * 40, False))
+                    state["retired"] = True
                     get_local_media_task_result_2 = local_media_repo.get_local_media_task(task_id, owner="admin")
                     assert get_local_media_task_result_2 is not None
                     self.assertEqual(

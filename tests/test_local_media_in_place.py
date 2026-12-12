@@ -446,6 +446,7 @@ def test_explicit_repreview_retains_existing_qb_protection(library, already_plac
 
     def retire(_hash, *, delete_files):
         assert not delete_files and not video.exists()
+        qb.list_torrents.return_value = []
 
     qb.pause_torrents.side_effect = pause
     qb.delete_torrents.side_effect = retire

@@ -9,6 +9,7 @@ from typing import Any
 LOCAL_PREVIEW_WARNING = "仅预览模式：未移动文件"
 LOCAL_CONFLICT_SKIP_PREFIX = "按冲突策略保留现有文件，跳过 "
 LOCAL_REFRESH_NO_TARGET = "媒体库刷新未入队：无可用刷新目标"
+QB_REMOVAL_UNCONFIRMED = "qB 任务移除已受理，尚未确认种子已离开列表，请稍后核对"
 QB_CLEANUP_WARNING = (
     "qB 任务移除失败，请在 qB 中核对原种子、状态和文件路径，"
     "确认原任务已完成且暂停后可手动移除并保留文件"
@@ -130,12 +131,26 @@ def local_media_warning_count(task: Any, result: Any = None) -> int:
     )
 
 
-def local_media_qb_cleanup_pending(task: Any, result: Any = None) -> bool:
-    """兼容旧任务的移除失败警告，且保留已经提交的文件归档事实。"""
-    return bool(_field(result, "qb_cleanup_pending", False)) or any(
-        "qb任务移除失败" in "".join(str(warning).casefold().split())
-        for warning in (*_persisted_warnings(task), *(_field(result, "warnings", ()) or ()))
+def local_media_qb_cleanup_warning(task: Any, result: Any = None) -> str:
+    """任务重试和通知共用同一份收尾状态，区分请求失败和已受理待核对。"""
+    for warning in (*_persisted_warnings(task), *(_field(result, "warnings", ()) or ())):
+        if QB_REMOVAL_UNCONFIRMED in str(warning):
+            return QB_REMOVAL_UNCONFIRMED
+        if "qb任务移除失败" in "".join(str(warning).casefold().split()):
+            return QB_CLEANUP_WARNING
+    return QB_CLEANUP_WARNING if _field(result, "qb_cleanup_pending", False) else ""
+
+
+def can_retry_qb_retirement(task: Any) -> bool:
+    return (
+        has_pending_qb_retirement(_field(task, "status"), _field(task, "warning"))
+        and bool(_field(task, "qb_hash") and _field(task, "qb_identity"))
     )
+
+
+def has_pending_qb_retirement(status: str, warning: object) -> bool:
+    """归档终态仍可能需要保留清理凭据，包括缺少现代种子身份的旧记录。"""
+    return status == "completed" and bool(local_media_qb_cleanup_warning({"warning": warning}))
 
 
 def local_media_refresh_status(task: Any, result: Any = None, *, archive_status: str = "") -> str:

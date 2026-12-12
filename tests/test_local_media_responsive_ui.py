@@ -43,7 +43,9 @@ console.log('page loader: complete, failure, invalid cursor, malformed response 
         ):
             self.assertIn(marker, template)
         self.assertIn("全选当前筛选结果中可清除的整理日志", template)
-        self.assertIn("不会删除、移动或修改任何媒体文件", js)
+        confirmation = js[js.index("async function clearSelectedTasks()"):].split("if (!ok) return;", 1)[0]
+        self.assertIn("媒体文件不会受影响", confirmation)
+        self.assertIn("需核对 qB 移除的记录会保留", confirmation)
         self.assertIn("filteredTasks().filter((task) => task.clearable)", js)
         self.assertIn("new Promise((resolve) => window.setTimeout(resolve, 320))", js)
         self.assertIn("data-task-select", js)
@@ -272,15 +274,26 @@ console.log('page loader: complete, failure, invalid cursor, malformed response 
         self.assertNotIn('box-shadow: inset 3px 0 0 var(--accent);', css)
         self.assertNotRegex(css, r"\.lm-candidate:hover\s*\{[^}]*transform")
 
-    def test_task_detail_uses_sorted_ordinal_timeline_and_stable_modal_layout(self):
+    def test_task_detail_renders_persisted_step_numbers_per_attempt_and_stable_layout(self):
         template = Path("app/templates/local_media.html").read_text(encoding="utf-8")
         js = Path("app/static/js/local-media.js").read_text(encoding="utf-8")
         css = Path("app/static/css/local-media.css").read_text(encoding="utf-8")
 
         self.assertIn('id="lmTaskDetailModal"', template)
-        self.assertIn("steps.map((step, ordinal)", js)
-        self.assertIn('${ordinal + 1}</span>', js)
-        self.assertNotIn("Number(step.step_index) + 1", js)
+        # 编号来自实际步骤，跳过的操作可能留空，重试从新一组开始。
+        renderer = js[js.index("    function renderTaskSteps("):js.index("    function renderTaskDetail(")]
+        script = """
+const esc = String, formatItemDate = () => '';
+""" + renderer + """
+console.log(renderTaskSteps([
+    {attempt:1, step_index:1, current_attempt:false},
+    {attempt:1, step_index:3, current_attempt:false},
+    {attempt:2, step_index:1, current_attempt:true}
+]));
+"""
+        html = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=10, check=True).stdout
+        self.assertEqual(re.findall(r'第 (\d+) 次执行', html), ["1", "2"])
+        self.assertEqual(re.findall(r'lm-task-step-index">(\d+)</span>', html), ["1", "3", "1"])
         self.assertIn(".lm-task-step-list::before", css)
         self.assertIn(".lm-task-step > div > span", css)
         self.assertIn(".lm-task-step.is-completed .lm-task-step-index", css)

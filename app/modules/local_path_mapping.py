@@ -236,27 +236,27 @@ def _is_symlink_or_junction(path: Path) -> bool:
 
 def assert_within(path: Path, root: Path, *, reject_symlinks: bool = True) -> Path:
     """解析并确认 path 位于 root 内；默认拒绝路径链上的符号链接。"""
-    raw_path = Path(path).expanduser()
-    raw_root = Path(root).expanduser()
+    raw_path = Path(path).expanduser().absolute()
+    raw_root = Path(root).expanduser().absolute()
     _reject_unsafe_parts(raw_path)
     _reject_unsafe_parts(raw_root)
+    if reject_symlinks and _is_symlink_or_junction(raw_root):
+        raise PathMappingError("允许根目录不能是符号链接")
     resolved_root = raw_root.resolve(strict=False)
-    resolved_path = raw_path.resolve(strict=False)
-    try:
-        relative = resolved_path.relative_to(resolved_root)
-    except ValueError as exc:
-        raise PathMappingError("路径超出允许根目录") from exc
     if reject_symlinks:
-        current = resolved_root
-        if raw_root.exists() and _is_symlink_or_junction(raw_root):
-            raise PathMappingError("允许根目录不能是符号链接")
-        # 从声明根目录逐段检查，防止已存在的中间段经 symlink 逃逸或别名访问。
-        declared_current = raw_root.resolve(strict=False)
+        # 路径解析会抹去指向根内其他条目的链接，必须沿声明的路径逐段检查。
+        current = raw_root if raw_path.is_relative_to(raw_root) else resolved_root
+        try:
+            relative = raw_path.relative_to(current)
+        except ValueError as exc:
+            raise PathMappingError("路径超出允许根目录") from exc
         for part in relative.parts:
-            declared_current = declared_current / part
-            if declared_current.exists() and _is_symlink_or_junction(declared_current):
-                raise PathMappingError("路径链包含符号链接")
             current = current / part
+            if _is_symlink_or_junction(current):
+                raise PathMappingError("路径链包含符号链接")
+    resolved_path = raw_path.resolve(strict=False)
+    if not resolved_path.is_relative_to(resolved_root):
+        raise PathMappingError("路径超出允许根目录")
     return resolved_path
 
 

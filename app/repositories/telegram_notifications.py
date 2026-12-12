@@ -58,6 +58,7 @@ def upsert_notification(
     expected_confirmation_delivery: tuple[int, int] | None = None,
     expected_revision: int | None = None,
     expected_download_state: tuple[dict[str, Any], dict[str, Any] | None] | None = None,
+    expected_local_media_task: tuple[int, int | None] | None = None,
 ) -> dict[str, Any] | None:
     """登记一次性事件或更新消息线程。
 
@@ -125,6 +126,13 @@ def upsert_notification(
                 current_verification = dict(current_verification)
                 current_verification["targets"] = json.loads(current_verification.pop("targets_json"))
             if current_verification != verification:
+                return None
+        if expected_local_media_task is not None:
+            task_id, expected_version = expected_local_media_task
+            current_task = conn.execute(
+                "SELECT version FROM local_media_tasks WHERE id=? AND owner='admin'", (task_id,),
+            ).fetchone()
+            if (current_task["version"] if current_task is not None else None) != expected_version:
                 return None
         if row is None:
             conn.execute(

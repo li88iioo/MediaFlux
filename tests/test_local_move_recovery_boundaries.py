@@ -5,6 +5,8 @@ from typing import cast
 from app.modules.scraper import TMDBScraper
 
 import errno
+import os
+import stat
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +15,7 @@ from app.repositories import local_media as local_media_repo
 from app.modules.local_media_service import LocalMediaService
 from app.modules.local_move_transaction import LocalMoveError, LocalMoveTransaction
 from app.modules.local_storage import LocalFilesystemAdapter
+from app.modules.local_storage import move_entry_no_replace_at
 from app.modules.scraper import MatchResult
 from tests.support import IsolatedDatabaseTestCase
 from tests.test_local_media_service import FakeScraper
@@ -20,6 +23,74 @@ from tests.test_local_move_transaction import Plan
 
 
 class LocalMoveRecoveryBoundariesTests(IsolatedDatabaseTestCase):
+    def test_mount_boundary_falls_back_to_verified_copy_when_devices_match(self):
+        with tempfile.TemporaryDirectory() as raw:
+            src, dst = Path(raw) / "source", Path(raw) / "library"
+            src.mkdir()
+            dst.mkdir()
+            source, target = src / "Movie.mkv", dst / "Movie.mkv"
+            source.write_bytes(b"media across mount boundary")
+            plan = Plan(LocalFilesystemAdapter(src).snapshot(source), target)
+            task_source_id = local_media_repo.create_local_media_source(
+                name="mount-boundary", qb_profile="", qb_path_prefix="", local_root=str(src), owner="admin",
+            )
+            task_id, _ = local_media_repo.admit_local_media_task(
+                task_source_id, "", str(source), owner="admin", trigger="manual",
+            )
+            self.assertTrue(LocalFilesystemAdapter.same_filesystem(source, target))
+
+            def separate_mounts(origin, destination):
+                if origin.parent.resolve() != destination.parent.resolve():
+                    raise OSError(errno.EXDEV, "separate mounts of the same device")
+                return move_entry_no_replace_at(origin, destination)
+
+            with patch("app.modules.local_move_transaction.move_entry_no_replace_at", side_effect=separate_mounts):
+                result = LocalMoveTransaction([src], [dst], task_id=task_id).execute([plan])
+            self.assertTrue(result.moved[0].cross_filesystem)
+            self.assertFalse(source.exists())
+            self.assertEqual(target.read_bytes(), b"media across mount boundary")
+            self.assertEqual(
+                [(step["action"], step["status"]) for step in local_media_repo.list_local_media_operation_steps(task_id)],
+                [("copy_verify_delete", "completed")],
+            )
+
+    def test_cross_filesystem_rollback_preserves_source_metadata_and_earlier_artifacts(self):
+        for artifact in (False, True):
+            with self.subTest(previous_artifact=artifact), tempfile.TemporaryDirectory() as raw:
+                src, dst = Path(raw) / "source", Path(raw) / "library"
+                src.mkdir()
+                dst.mkdir()
+                source, second = src / "A.mkv", src / "B.mkv"
+                source.write_bytes(b"original")
+                second.write_bytes(b"second")
+                source.chmod(0o640)
+                os.utime(source, ns=(1_000_000_000, 2_000_000_000))
+                target = dst / source.name
+                (dst / second.name).write_bytes(b"occupied")
+                transaction = LocalMoveTransaction([src], [dst])
+                previous = transaction._temporary_path(source, "rollback")
+                if artifact:
+                    previous.write_bytes(b"previous recovery copy")
+                adapter = LocalFilesystemAdapter(src)
+                plans = [Plan(adapter.snapshot(item), dst / item.name) for item in (source, second)]
+
+                with patch.object(LocalFilesystemAdapter, "same_filesystem", return_value=False):
+                    with self.assertRaises(LocalMoveError) as caught:
+                        transaction.execute(plans)
+
+                if artifact:
+                    self.assertTrue(caught.exception.rollback_errors)
+                    self.assertEqual(previous.read_bytes(), b"previous recovery copy")
+                    self.assertEqual(target.read_bytes(), b"original")
+                    self.assertFalse(source.exists())
+                else:
+                    self.assertEqual(caught.exception.rollback_errors, [])
+                    self.assertEqual(source.read_bytes(), b"original")
+                    self.assertEqual(source.stat().st_mtime_ns, 2_000_000_000)
+                    self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o640)
+                    self.assertFalse(target.exists())
+                    self.assertFalse(previous.exists())
+
     def test_identity_read_after_publication_restores_new_and_old_media(self):
         for action in ('move', 'replace'):
             for persistent in (False, True):
@@ -133,6 +204,95 @@ class LocalMoveRecoveryBoundariesTests(IsolatedDatabaseTestCase):
                 self.assertEqual(target.read_bytes(), b'original')
                 self.assertTrue(caught.exception.rollback_errors)
                 self.assertEqual(list(src.glob('.*.mediaflux-rollback-*')), [])
+
+    def test_archive_and_rollback_preserve_entries_created_before_rename(self):
+        for phase in ('retire', 'backup', 'restore'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as raw:
+                src, dst = Path(raw) / 'source', Path(raw) / 'library'
+                src.mkdir()
+                dst.mkdir()
+                source, target, old = src / 'new.mkv', dst / 'new.mkv', dst / 'old.mkv'
+                second, occupied = src / 'second.mkv', dst / 'second.mkv'
+                source.write_bytes(b'new media')
+                old.write_bytes(b'original library media')
+                txn = LocalMoveTransaction([src], [dst])
+                backup = txn._temporary_path(old, 'replaced')
+                contended_path = {
+                    'retire': txn._temporary_path(source, 'retire'), 'backup': backup, 'restore': old,
+                }[phase]
+                storage = LocalFilesystemAdapter(src)
+                plans = [Plan(storage.snapshot(source), target)]
+                if phase != 'retire':
+                    plans = [Plan(storage.snapshot(source), target, action='replace', retire_target=old)]
+                if phase == 'restore':
+                    second.write_bytes(b'second source')
+                    occupied.write_bytes(b'existing destination')
+                    plans.append(Plan(storage.snapshot(second), occupied))
+
+                def occupy_before_move(move, origin, destination):
+                    if Path(destination).parent.resolve() / Path(destination).name == contended_path:
+                        if not contended_path.exists():
+                            contended_path.write_bytes(b'independent media')
+                    return move(origin, destination)
+
+                real_replace = os.replace
+                with patch.object(LocalFilesystemAdapter, 'same_filesystem', return_value=phase != 'retire'), \
+                     patch('app.modules.local_move_transaction.os.replace',
+                           side_effect=lambda a, b: occupy_before_move(real_replace, a, b)), \
+                     patch('app.modules.local_move_transaction.move_entry_no_replace_at',
+                           side_effect=lambda a, b: occupy_before_move(move_entry_no_replace_at, a, b)):
+                    with self.assertRaises(LocalMoveError) as caught:
+                        txn.execute(plans)
+                self.assertEqual(contended_path.read_bytes(), b'independent media')
+                self.assertEqual(source.read_bytes(), b'new media')
+                self.assertFalse(target.exists())
+                if phase == 'restore':
+                    self.assertTrue(caught.exception.rollback_errors)
+                    self.assertEqual(backup.read_bytes(), b'original library media')
+                    self.assertEqual(second.read_bytes(), b'second source')
+                    self.assertEqual(occupied.read_bytes(), b'existing destination')
+                else:
+                    self.assertFalse(caught.exception.rollback_errors)
+                    self.assertEqual(old.read_bytes(), b'original library media')
+
+    def test_rollback_requires_the_original_identity_when_target_is_missing(self):
+        for original_restored in (True, False):
+            with self.subTest(original_restored=original_restored), tempfile.TemporaryDirectory() as raw:
+                src, dst = Path(raw) / 'source', Path(raw) / 'library'
+                src.mkdir()
+                dst.mkdir()
+                source, second = src / 'first.mkv', src / 'second.mkv'
+                target, occupied = dst / source.name, dst / second.name
+                relocated = dst / 'relocated.mkv'
+                source.write_bytes(b'original media')
+                second.write_bytes(b'second source')
+                occupied.write_bytes(b'occupied')
+                task_source = local_media_repo.create_local_media_source(
+                    name=f'missing-rollback-target-{original_restored}',
+                    qb_profile='', qb_path_prefix='', local_root=str(src),
+                )
+                task_id, _ = local_media_repo.admit_local_media_task(task_source, '', str(src), trigger='manual')
+                txn = LocalMoveTransaction([src], [dst], task_id=task_id)
+                snapshot = LocalFilesystemAdapter(src).snapshot
+                move_one = txn._move_one
+
+                def move_with_external_change(plan, index):
+                    if index == 2:
+                        target.rename(source if original_restored else relocated)
+                        if not original_restored:
+                            source.write_bytes(b'new download')
+                    return move_one(plan, index)
+
+                with patch.object(txn, '_move_one', side_effect=move_with_external_change):
+                    with self.assertRaises(LocalMoveError) as caught:
+                        txn.execute([Plan(snapshot(source), target), Plan(snapshot(second), occupied)])
+                steps = local_media_repo.list_local_media_operation_steps(task_id)
+                self.assertFalse(target.exists())
+                self.assertEqual(source.read_bytes(), b'original media' if original_restored else b'new download')
+                self.assertEqual(steps[0]['status'], 'rolled_back' if original_restored else 'failed')
+                self.assertEqual(bool(caught.exception.rollback_errors), not original_restored)
+                if not original_restored:
+                    self.assertEqual(relocated.read_bytes(), b'original media')
 
     def test_cross_filesystem_identity_failure_keeps_source_and_restores_old_target(self):
         for action in ('move', 'replace'):

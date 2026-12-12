@@ -20,6 +20,7 @@ from app.modules.local_media_candidates import (
 )
 from app.repositories.local_media import can_clear_local_media_task
 from app.modules.local_media_notifications import notify_local_media_task
+from app.modules.local_media_outcomes import can_retry_qb_retirement
 from app.modules.local_media_recognition_summary import (
     merge_recognition_summaries,
     parse_recognition_summary,
@@ -119,6 +120,7 @@ def _task_payload(task, source_name: str, active_confirmations: set[str]) -> dic
         ),
         "error": task.error, "warning": task.warning,
         "interrupted_write": db.is_interrupted_local_media_write_error(task.error, task.warning),
+        "qb_retirement_retryable": can_retry_qb_retirement(task),
         "confirmation_actor": getattr(task, "confirmation_actor", "") or "",
         "created_at": task.created_at, "updated_at": task.updated_at,
         "completed_at": task.completed_at,
@@ -174,14 +176,22 @@ def _task_item_payload(row) -> dict:
     }
 
 
-def _task_step_payload(row) -> dict:
-    return {
-        key: row[key]
-        for key in (
-            "id", "step_index", "action", "source_path", "target_path", "status",
-            "error", "started_at", "finished_at",
-        )
-    }
+def _task_step_payloads(rows, current_token: str) -> list[dict]:
+    attempts: dict[str, int] = {}
+    steps = []
+    for row in rows:
+        token = row["operation_token"]
+        step = {
+            key: row[key]
+            for key in (
+                "id", "step_index", "action", "source_path", "target_path", "status",
+                "error", "started_at", "finished_at",
+            )
+        }
+        step["attempt"] = attempts.setdefault(token, len(attempts) + 1)
+        step["current_attempt"] = token == current_token
+        steps.append(step)
+    return steps
 
 
 def _safe_error(exc: Exception) -> JSONResponse:
@@ -447,10 +457,10 @@ def task_detail(task_id: int, request: Request):
             "task": _task_detail_payload(task),
             "recognition": _task_recognition_payload(task, item_rows),
             "items": [_task_item_payload(row) for row in item_rows],
-            "steps": [
-                _task_step_payload(row)
-                for row in local_media_repo.list_local_media_operation_steps(task_id, owner=_OWNER)
-            ],
+            "steps": _task_step_payloads(
+                local_media_repo.list_local_media_operation_steps(task_id, owner=_OWNER),
+                task.operation_token,
+            ),
         }
     except Exception as exc:
         return _safe_error(exc)
@@ -621,5 +631,26 @@ def retry_task(task_id: int, request: Request, data: dict | None = Body(default=
             return api_error("任务不存在或当前状态不可重试", 409)
         get_local_media_scheduler().reload()
         return {"queued": True, "task_id": task_id}
+    except local_media_repo.LocalMediaTaskChanged as exc:
+        return api_error(str(exc), 409)
     except Exception as exc:
         return _safe_error(exc)
+
+
+@router.post("/tasks/{task_id}/retry-qb-removal")
+def retry_task_qb_removal(task_id: int, request: Request):
+    require_api_login(request)
+    task = local_media_repo.get_local_media_task(task_id, owner=_OWNER)
+    if task is None or not can_retry_qb_retirement(task):
+        return api_error("任务当前无需重试移除 qB 种子", 409)
+    qb_client = None
+    try:
+        qb_client = get_local_media_scheduler().qb_factory()
+        if qb_client is None:
+            return api_error("qB 客户端不可用，请检查下载器配置后重试", 409)
+        result = get_local_media_service().retry_qb_retirement(_OWNER, task_id, qb_client=qb_client)
+        return result if result["qb_removed"] else JSONResponse(result, status_code=202)
+    except Exception as exc:
+        return _safe_error(exc)
+    finally:
+        close_qbittorrent_client(qb_client)

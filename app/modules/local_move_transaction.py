@@ -367,47 +367,51 @@ class LocalMoveTransaction:
             raise LocalMoveError(f"目标文件在校验期间发生变化: {target.name}")
         return after
 
+    @contextmanager
     def _copy_to_partial(
         self,
         snapshot: LocalFileSnapshot,
         source: Path,
         target: Path,
-    ) -> tuple[Path, str]:
+        *,
+        kind: str = "partial",
+    ) -> Generator[tuple[Path, str], None, None]:
         if LocalFilesystemAdapter.available_space(target.parent) < snapshot.size:
             raise LocalMoveError(f"目标磁盘空间不足: {target.parent}")
-        partial = self._temporary_path(target, "partial")
-        if partial.exists():
-            raise FileExistsError(f"发现未清理的移动临时文件: {partial}")
-        try:
-            with self._open_verified_source(snapshot, source) as (src, source_info):
-                source_fingerprint = self._quick_fingerprint_stream(src, snapshot.size)
-                src.seek(0)
-                with partial.open("xb") as dst:
+        partial = self._temporary_path(target, kind)
+        # 独占创建失败时，既有文件仍归原事务或人工恢复所有。
+        with partial.open("xb") as dst:
+            try:
+                with self._open_verified_source(snapshot, source) as (src, source_info):
+                    source_fingerprint = self._quick_fingerprint_stream(src, snapshot.size)
+                    src.seek(0)
                     shutil.copyfileobj(src, dst, length=self.chunk_size)
                     dst.flush()
                     os.fsync(dst.fileno())
+                    try:
+                        os.fchmod(dst.fileno(), stat_module.S_IMODE(source_info.st_mode))
+                        os.utime(
+                            dst.fileno(),
+                            ns=(source_info.st_atime_ns, source_info.st_mtime_ns),
+                        )
+                    except (OSError, NotImplementedError):
+                        # 部分 NAS 不支持完整 POSIX 元数据，内容与身份仍需校验。
+                        pass
+                identity = self._identity_from_stat(os.fstat(dst.fileno()))
+                if self._verify_target(source_fingerprint, partial, snapshot.size) != identity:
+                    raise LocalMoveError(f"移动临时文件被替换: {partial.name}")
+                self._require_identity(source, snapshot.identity, label="源文件")
+                yield partial, source_fingerprint
+            except Exception as exc:
                 try:
-                    os.chmod(partial, stat_module.S_IMODE(source_info.st_mode))
-                    if os.utime in getattr(os, "supports_follow_symlinks", set()):
-                        os.utime(
-                            partial,
-                            ns=(source_info.st_atime_ns, source_info.st_mtime_ns),
-                            follow_symlinks=False,
-                        )
-                    else:
-                        os.utime(
-                            partial,
-                            ns=(source_info.st_atime_ns, source_info.st_mtime_ns),
-                        )
-                except (OSError, NotImplementedError):
-                    # 部分 SMB/NAS/Windows 不支持完整 POSIX 元数据；内容与身份校验仍必须继续。
-                    pass
-            self._verify_target(source_fingerprint, partial, snapshot.size)
-            self._require_identity(source, snapshot.identity, label="源文件")
-            return partial, source_fingerprint
-        except Exception:
-            partial.unlink(missing_ok=True)
-            raise
+                    self._unlink_owned(
+                        partial, self._identity_from_stat(os.fstat(dst.fileno())), label="移动临时文件",
+                    )
+                except Exception as cleanup_exc:
+                    raise LocalMoveError(
+                        str(exc), rollback_errors=[*getattr(exc, "rollback_errors", ()), str(cleanup_exc)],
+                    ) from exc
+                raise
 
     def _retire_copied_source(
         self,
@@ -421,9 +425,10 @@ class LocalMoveTransaction:
                 f"源文件在处理期间发生变化: {snapshot.relative_path}"
             ) from exc
         retired = self._temporary_path(source, "retire")
-        if retired.exists():
-            raise FileExistsError(f"发现未清理的来源退役文件: {retired}")
-        os.replace(source, retired)
+        try:
+            move_entry_no_replace_at(source, retired)
+        except FileExistsError as exc:
+            raise FileExistsError(f"发现未清理的来源退役文件: {retired.name}") from exc
         try:
             self._require_identity(retired, snapshot.identity, label="来源退役文件")
             self._unlink_owned(retired, snapshot.identity, label="来源退役文件")
@@ -454,9 +459,10 @@ class LocalMoveTransaction:
             backup_display, self.target_roots,
         ) as (_backup_display, backup):
             self._require_identity(retire, expected_identity, label="待替换目标")
-            if self._identity_or_none(backup) is not None:
-                raise FileExistsError(f"发现未清理的替换备份: {backup_display}")
-            os.replace(retire, backup)
+            try:
+                move_entry_no_replace_at(retire, backup)
+            except FileExistsError as exc:
+                raise FileExistsError(f"发现未清理的替换备份: {backup_display}") from exc
             # rename 成功后先登记可恢复状态；后续身份读取即使瞬态失败，
             # 外层 rollback 仍能找到隐藏备份并尝试恢复原媒体库路径。
             self._replaced_backups[transaction_target] = (
@@ -498,9 +504,10 @@ class LocalMoveTransaction:
             restore_display, self.target_roots,
         ) as (_restore_display, restore):
             self._require_identity(backup, backup_identity, label="替换备份")
-            if self._identity_or_none(restore) is not None:
-                raise LocalMoveError(f"回滚目标路径已被占用: {restore_display}")
-            os.replace(backup, restore)
+            try:
+                move_entry_no_replace_at(backup, restore)
+            except FileExistsError as exc:
+                raise LocalMoveError(f"回滚目标路径已被占用: {restore_display}") from exc
             self._require_identity(
                 restore,
                 backup_identity,
@@ -563,7 +570,6 @@ class LocalMoveTransaction:
             with self._open_verified_source(plan.source, source) as (stream, _):
                 source_fingerprint = self._quick_fingerprint_stream(stream, plan.source.size)
             self._require_identity(source, plan.source.identity, label="源文件")
-            partial: Path | None = None
             target_created = False
             published_identity: tuple[int, int, int, int] | None = None
             moved: MovedItem | None = None
@@ -582,41 +588,46 @@ class LocalMoveTransaction:
                     if self._identity_or_none(target) is not None:
                         raise FileExistsError(f"本地媒体库已存在目标文件: {target_display}")
                 if same_fs:
-                    published_identity = self._publish_no_replace(source, target)
-                    target_created = True
-                    # 发布已消耗源目录项，先登记补偿，再进行任何可能失败的读取。
-                    # 此后失败必须恢复源文件，不能按复制失败清理唯一目标副本。
-                    moved = MovedItem(
-                        source=source_display,
-                        target=target_display,
-                        role=plan.role,
-                        cross_filesystem=False,
-                        published_identity=published_identity,
-                    )
-                    self._moved.append(moved)
-                    self._moved_steps[target_display] = index
-                    self._require_identity(target, published_identity, label="事务目标")
-                    if published_identity != plan.source.identity:
-                        raise LocalMoveError(
-                            f"源文件在最终移动前发生变化: {plan.source.relative_path}"
+                    try:
+                        published_identity = self._publish_no_replace(source, target)
+                    except OSError as exc:
+                        if exc.errno != errno.EXDEV:
+                            raise
+                        # 分开的挂载点可能共享设备号，实际重命名结果优先。
+                        same_fs = False
+                        if plan_action != "replace":
+                            self._record_step(index, "copy_verify_delete", source_display, target_display)
+                    else:
+                        target_created = True
+                        # 发布已消耗源目录项，先登记补偿，再进行任何可能失败的读取。
+                        moved = MovedItem(
+                            source=source_display,
+                            target=target_display,
+                            role=plan.role,
+                            cross_filesystem=False,
+                            published_identity=published_identity,
                         )
-                    self._verify_target(source_fingerprint, target, plan.source.size)
-                else:
-                    partial, copied_fingerprint = self._copy_to_partial(
+                        self._moved.append(moved)
+                        self._moved_steps[target_display] = index
+                        self._require_identity(target, published_identity, label="事务目标")
+                        if published_identity != plan.source.identity:
+                            raise LocalMoveError(
+                                f"源文件在最终移动前发生变化: {plan.source.relative_path}"
+                            )
+                        self._verify_target(source_fingerprint, target, plan.source.size)
+                if not same_fs:
+                    with self._copy_to_partial(
                         plan.source, source, target
-                    )
-                    if copied_fingerprint != source_fingerprint:
-                        raise LocalMoveError(
-                            f"源文件在复制准备期间发生变化: {plan.source.relative_path}"
-                        )
-                    if plan_action != "replace" and self._identity_or_none(target) is not None:
-                        raise FileExistsError(f"本地媒体库已存在目标文件: {target_display}")
-                    published_identity = self._publish_no_replace(partial, target)
-                    partial = None
-                    target_created = True
-                    self._require_identity(target, published_identity, label="事务目标")
-                    self._verify_target(source_fingerprint, target, plan.source.size)
-                    self._retire_copied_source(plan.source, source)
+                    ) as (partial, copied_fingerprint):
+                        if copied_fingerprint != source_fingerprint:
+                            raise LocalMoveError(
+                                f"源文件在复制准备期间发生变化: {plan.source.relative_path}"
+                            )
+                        published_identity = self._publish_no_replace(partial, target)
+                        target_created = True
+                        self._require_identity(target, published_identity, label="事务目标")
+                        self._verify_target(source_fingerprint, target, plan.source.size)
+                        self._retire_copied_source(plan.source, source)
                     moved = MovedItem(
                         source=source_display,
                         target=target_display,
@@ -626,15 +637,11 @@ class LocalMoveTransaction:
                     )
                     self._moved.append(moved)
                     self._moved_steps[target_display] = index
+                assert moved is not None
                 self._finish_step(index, "completed")
                 return moved
             except Exception as exc:
                 cleanup_errors = list(getattr(exc, "rollback_errors", ()))
-                if partial is not None:
-                    try:
-                        partial.unlink(missing_ok=True)
-                    except Exception as cleanup_exc:
-                        cleanup_errors.append(str(cleanup_exc))
                 if target_created and moved is None and published_identity is not None and not cleanup_errors:
                     try:
                         self._unlink_owned(target, published_identity, label="事务目标")
@@ -667,9 +674,12 @@ class LocalMoveTransaction:
             moved.source, self.source_roots, create_parent=True
         ) as (_source_display, source):
             if self._identity_or_none(target) is None:
-                if self._identity_or_none(source) is not None:
+                source_identity = self._identity_or_none(source)
+                if source_identity == moved.published_identity:
                     return
-                raise LocalMoveError(f"回滚时源和目标均不存在: {moved.source.name}")
+                if source_identity is None:
+                    raise LocalMoveError(f"回滚时源和目标均不存在: {moved.source.name}")
+                raise LocalMoveError(f"回滚目标已不存在且源路径中的文件不是原文件: {moved.source}")
             self._require_identity(
                 target,
                 moved.published_identity,
@@ -679,30 +689,26 @@ class LocalMoveTransaction:
                 raise FileExistsError(f"回滚源路径已被占用: {moved.source}")
             if LocalFilesystemAdapter.same_filesystem(target, source):
                 # 占用检查与恢复之间，下载器仍可能创建同名文件；原子拒绝覆盖。
-                self._publish_no_replace(target, source)
-                self._require_identity(
-                    source,
-                    moved.published_identity,
-                    label="回滚后的源文件",
-                )
-                return
-            size = moved.published_identity[0]
-            fingerprint = self._quick_fingerprint(target, size)
-            partial = self._temporary_path(source, "rollback")
-            try:
-                with target.open("rb") as src, partial.open("xb") as dst:
-                    shutil.copyfileobj(src, dst, length=self.chunk_size)
-                    dst.flush()
-                    os.fsync(dst.fileno())
-                self._verify_target(fingerprint, partial, size)
-                self._publish_no_replace(partial, source)
+                try:
+                    self._publish_no_replace(target, source)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                else:
+                    self._require_identity(source, moved.published_identity, label="回滚后的源文件")
+                    return
+            snapshot = LocalFileSnapshot(
+                moved.target, moved.target.name, *moved.published_identity, moved.role,
+            )
+            with self._copy_to_partial(snapshot, target, source, kind="rollback") as (partial, fingerprint):
+                restored = self._publish_no_replace(partial, source)
+                self._require_identity(source, restored, label="回滚后的源文件")
+                self._verify_target(fingerprint, source, snapshot.size)
                 self._unlink_owned(
                     target,
                     moved.published_identity,
                     label="回滚目标",
                 )
-            finally:
-                partial.unlink(missing_ok=True)
 
     def rollback(self) -> list[str]:
         errors: list[str] = []

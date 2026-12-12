@@ -12,6 +12,7 @@ from app.modules import local_media_scan_runs
 from app.modules.local_media_service import (
     LocalMediaServiceError,
     get_local_media_service,
+    local_media_probe_evidence,
     public_local_media_preview,
     public_local_media_rules_snapshot,
 )
@@ -22,6 +23,9 @@ from app.sensitive_data import is_sensitive_key, redact_sensitive_text
 _POSITION_FIELDS = {"season": "season_override", "episode": "episode_override"}
 RETRYABLE = frozenset({"failed", "requires_manual"})
 SCOPES = frozenset({"all", "attention", "active", "history", "skipped", "latest_scan", *LOCAL_TASK_STATUSES})
+_RETRY_PREVIEW_MARKER = "probe:"
+_RETRY_PREVIEW_KEY = "local_media.retry_preview."
+_RETRY_PREVIEW_TTL = "-1 hour"
 
 
 def _redacted(value):
@@ -150,7 +154,8 @@ def local_task(task_id: int, *, inspect: bool = False) -> dict:
     return _redacted(result)
 
 
-def _preview(task: dict, changes: dict, *, require_source_digest: bool = False) -> dict:
+def _preview(task: dict, changes: dict, *, require_source_digest: bool = False,
+             replay_probe_evidence: dict | None = None) -> dict:
     service = get_local_media_service()
     inspection = (service.inspect_task("admin", task["id"], include_failed=True) if task["qb_hash"]
                   else service.inspect_source("admin", task["source_id"], task["content_path"]))
@@ -166,7 +171,8 @@ def _preview(task: dict, changes: dict, *, require_source_digest: bool = False) 
             rules_snapshot=task["rules_snapshot"], automatic=False,
             season_override=changes.get("season", position.get("season_override")),
             episode_override=changes.get("episode", position.get("episode_override")),
-            numbering_mode=changes.get("numbering_mode", task["numbering_mode"]))
+            numbering_mode=changes.get("numbering_mode", task["numbering_mode"]),
+            replay_probe_evidence=replay_probe_evidence)
     finally:
         service.inspections.discard("admin", inspection["inspection_id"])
 
@@ -179,7 +185,8 @@ def preview_local_task(task_id: int, **changes) -> dict:
     return _redacted({"task_id": task_id, **public_local_media_preview(result)})
 
 
-def prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool = False, **changes) -> dict:
+def _prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool,
+                              replay_probe_evidence: dict | None = None, **changes) -> dict:
     if set(changes) - {"tmdb_id", "media_type", "numbering_mode", *_POSITION_FIELDS}:
         raise ValueError("本地任务重试参数无效")
     changes = {key: value for key, value in changes.items() if key not in _POSITION_FIELDS or value is not None}
@@ -206,7 +213,8 @@ def prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool = 
     fields = {_POSITION_FIELDS.get(key, key): value
               for key, value in changes.items()}
     if changes or (task["confirmation_actor"] and not interrupted):
-        raw = _preview(task, changes, require_source_digest=bool(task["snapshot_digest"]))
+        raw = _preview(task, changes, require_source_digest=bool(task["snapshot_digest"]),
+                       replay_probe_evidence=replay_probe_evidence)
         if raw.get("status") != "planned" or raw.get("pending_confirmations"):
             raise LocalMediaServiceError("重试计划仍需人工选择，请重新检查任务")
         fields.update(preview_digest=raw["preview_digest"], rules_snapshot=raw["rules_snapshot"])
@@ -223,12 +231,41 @@ def prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool = 
                     ]})}}
 
 
+def prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool = False, **changes) -> dict:
+    prepared = _prepare_local_task_retry(task_id, confirm_interrupted_write=confirm_interrupted_write, **changes)
+    evidence = local_media_probe_evidence(prepared["fields"].get("rules_snapshot", ""))
+    if evidence is not None:
+        fingerprint = prepared["fingerprint"]
+        # 确认票只携带已签名的指纹；媒体探测证据跨进程保存在 SQLite，保留时间覆盖确认票的有效期。
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM settings_kv WHERE key GLOB ? AND updated_at<datetime('now','localtime',?)",
+                         (_RETRY_PREVIEW_KEY + "*", _RETRY_PREVIEW_TTL))
+            db.kv_set_conn(conn, _RETRY_PREVIEW_KEY + fingerprint, json.dumps(evidence, ensure_ascii=False, separators=(",", ":")))
+        prepared["fingerprint"] = _RETRY_PREVIEW_MARKER + fingerprint
+    return prepared
+
+
 def retry_local_task(task_id: int, *, expected_fingerprint: str, cancelled=None, confirm_interrupted_write: bool = False, **changes) -> dict:
+    fingerprint = expected_fingerprint.removeprefix(_RETRY_PREVIEW_MARKER)
+    replay_probe_evidence = None
     try:
-        prepared = prepare_local_task_retry(task_id, confirm_interrupted_write=confirm_interrupted_write, **changes)
+        if fingerprint != expected_fingerprint:
+            with db.get_conn() as conn:
+                parameters = (_RETRY_PREVIEW_KEY + fingerprint, _RETRY_PREVIEW_TTL)
+                row = conn.execute("SELECT value FROM settings_kv WHERE key=? AND updated_at>=datetime('now','localtime',?)",
+                                   parameters).fetchone()
+                if row is None:
+                    conn.execute("DELETE FROM settings_kv WHERE key=? AND updated_at<datetime('now','localtime',?)", parameters)
+            if row is None:
+                raise LocalMediaServiceError("重试预览已过期，请重新预检")
+            replay_probe_evidence = json.loads(row["value"])
+            if not isinstance(replay_probe_evidence, dict):
+                raise LocalMediaServiceError("重试预览的探测证据无效，请重新预检")
+        prepared = _prepare_local_task_retry(task_id, confirm_interrupted_write=confirm_interrupted_write,
+                                             replay_probe_evidence=replay_probe_evidence, **changes)
     except (ValueError, LookupError, LocalMediaServiceError) as exc:
         raise repository.LocalMediaTaskChanged(str(exc)) from exc
-    if not secrets.compare_digest(prepared["fingerprint"], expected_fingerprint):
+    if not secrets.compare_digest(prepared["fingerprint"], fingerprint):
         raise repository.LocalMediaTaskChanged("任务、来源或整理预览已变化，请重新预检")
     task = prepared["snapshot"]["task"]
     try:

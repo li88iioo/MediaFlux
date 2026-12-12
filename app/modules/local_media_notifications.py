@@ -11,9 +11,8 @@ from app.agent.public_safety import sanitize_public_text
 from app.logger import get_logger
 from app.modules.local_media_outcomes import (
     LOCAL_REFRESH_LABELS,
-    QB_CLEANUP_WARNING,
     local_media_archive_stage,
-    local_media_qb_cleanup_pending,
+    local_media_qb_cleanup_warning,
     local_media_refresh_status,
     local_media_task_outcome,
     local_media_warning_count,
@@ -92,9 +91,9 @@ def build_local_media_event(
         ("目标文件", target_name),
     ]
     lines: list[str] = []
-    qb_cleanup_pending = local_media_qb_cleanup_pending(task, result)
-    if qb_cleanup_pending:
-        fields.append(("qB 收尾", QB_CLEANUP_WARNING))
+    qb_warning = local_media_qb_cleanup_warning(task, result)
+    if qb_warning:
+        fields.append(("qB 收尾", qb_warning))
 
     if status == "completed":
         items = local_media_repo.list_local_media_task_items(task.id, owner=task.owner)
@@ -126,7 +125,7 @@ def build_local_media_event(
             lines.append(f"…另有 {len(media) - 8} 个媒体未展示")
         if warning_count:
             lines.append(f"⚠️ 共有 {warning_count} 条警告，请到本地媒体任务详情查看。")
-        if qb_cleanup_pending or refresh_status == "failed":
+        if qb_warning or refresh_status == "failed":
             title = "⚠️ 本地媒体整理部分完成"
         elif outcome["file_outcome"] == "preview_only":
             title = "ℹ️ 本地媒体预览完成"

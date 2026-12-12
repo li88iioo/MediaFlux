@@ -883,6 +883,7 @@ def _publish(
     expected_confirmation_delivery: tuple[int, int] | None = None,
     expected_revision: int | None = None,
     expected_download_state: tuple[dict[str, Any], dict[str, Any] | None] | None = None,
+    expected_local_media_task: tuple[int, int | None] | None = None,
     update_existing_only: bool = False,
 ) -> NotificationPublishResult:
     normalized_importance = NotificationImportance(_importance(importance))
@@ -987,6 +988,7 @@ def _publish(
         expected_confirmation_delivery=expected_confirmation_delivery,
         expected_revision=expected_revision,
         expected_download_state=expected_download_state,
+        expected_local_media_task=expected_local_media_task,
     )
     if row is None:
         return NotificationPublishResult(False, status="invalid", event_key=key)
@@ -1211,6 +1213,7 @@ def publish_notification_thread(
     expected_confirmation_delivery: tuple[int, int] | None = None,
     expected_revision: int | None = None,
     expected_download_state: tuple[dict[str, Any], dict[str, Any] | None] | None = None,
+    expected_local_media_task: tuple[int, int | None] | None = None,
     update_existing_only: bool = False,
 ) -> NotificationPublishResult:
     return _publish(
@@ -1227,6 +1230,7 @@ def publish_notification_thread(
         expected_confirmation_delivery=expected_confirmation_delivery,
         expected_revision=expected_revision,
         expected_download_state=expected_download_state,
+        expected_local_media_task=expected_local_media_task,
         update_existing_only=update_existing_only,
     )
 
