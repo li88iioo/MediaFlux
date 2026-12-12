@@ -2342,6 +2342,9 @@ def list_active_download_requests(
         return rows
 
 
+LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY = "local_import_edit_only"
+
+
 def _recover_after_restart(conn, timestamp: str, default_notification_chat_id: str) -> None:
     """同事务恢复请求、STRM 归属凭据、提交意图与通知租约。"""
     # manager 必须先持久化 running 才启动执行线程；starting 尚未执行云端整理，
@@ -2428,3 +2431,29 @@ def _recover_after_restart(conn, timestamp: str, default_notification_chat_id: s
         "WHERE notification_delivery_status='sending'",
         (timestamp, timestamp),
     )
+
+    # 旧版漏登记的本地入库失败，只恢复已送达的原卡。冻结原收件人与消息 ID，
+    # 即使之后配置变化、消息被清理或已不可编辑，也不能转为首发。
+    stale_import_cards = conn.execute(
+        """
+        SELECT d.id, json_patch(
+            CASE WHEN json_valid(d.notification_payload_json) THEN d.notification_payload_json ELSE '{}' END,
+            json_object('chat_id', n.chat_id, 'local_import_message_id', n.message_id)
+        ) AS payload
+        FROM download_requests d JOIN telegram_notification_outbox n
+          ON n.thread_key='download:' || d.id AND n.topic='download'
+          AND n.chat_id=COALESCE(NULLIF(TRIM(COALESCE(
+              NULLIF(json_extract(CASE WHEN json_valid(d.notification_payload_json)
+                  THEN d.notification_payload_json END, '$.chat_id'), ''), d.chat_id, '')), ''), NULLIF(?, ''))
+        WHERE d.qb_status='completed' AND d.local_import_status='failed'
+          AND d.status NOT IN ('cancelled','resubmitted')
+          AND COALESCE(d.notification_delivery_status,'') NOT IN ('pending','retry_wait','sending')
+          AND n.status='sent' AND n.message_id>0 AND n.revision>0 AND n.delivered_revision=n.revision
+          AND json_extract(CASE WHEN json_valid(n.event_json) THEN n.event_json END, '$.state')='processing'
+        """,
+        (default_notification_chat_id,),
+    ).fetchall()
+    for card in stale_import_cards:
+        fields = _download_notification_refresh_fields(LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY, timestamp)
+        fields["notification_payload_json"] = card["payload"]
+        _update_download_request_conn(conn, card["id"], fields, timestamp)

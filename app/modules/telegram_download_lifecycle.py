@@ -431,6 +431,14 @@ def _historical_settlement(row) -> bool:
     return bool(settled_at) and settled_at < cutoff
 
 
+def _local_import_remains_failed(row) -> bool:
+    return (
+        _status(_value(row, "status")) not in {"cancelled", "resubmitted"}
+        and _status(_value(row, "qb_status")) == "completed"
+        and _status(_value(row, "local_import_status")) == "failed"
+    )
+
+
 def download_notification_obsolescence(thread_key: str, event: NotificationEvent) -> str:
     """用请求台账核对待投递的生命周期卡，包括重启前已排队的旧卡。"""
     prefix = "download:"
@@ -442,6 +450,8 @@ def download_notification_obsolescence(thread_key: str, event: NotificationEvent
     if not 0 < int(raw_id) < 2**63:
         return ""
     row = download_requests_repo.get_download_request(int(raw_id))
+    if event.lifecycle.get(download_requests_repo.LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY) is True:
+        return "edit_only" if row is not None and _local_import_remains_failed(row) else "cancelled"
     # 历史纯通知未必绑定请求，不凭记录缺失推断其业务已撤销。
     if row is None:
         return ""
@@ -478,6 +488,19 @@ def publish_download_lifecycle(
         snapshot = get_notification_thread_snapshot(
             thread_key, topic=NotificationTopic.DOWNLOAD, chat_id=chat_id,
         )
+        edit_only_key = download_requests_repo.LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY
+        import_edit_only = _value(row, "notification_event_status") == edit_only_key
+        if import_edit_only:
+            message_id = safe_int(_notification_payload(row).get("local_import_message_id"), 0)
+            if (
+                not _local_import_remains_failed(row) or not message_id or snapshot is None
+                or snapshot.message_id != message_id or not snapshot.delivered_revision
+            ):
+                return NotificationPublishResult(True, status="OriginalMessageUnavailable")
+            if snapshot.event.lifecycle.get(edit_only_key) is not True and (
+                not snapshot.current_revision_delivered or snapshot.event.state != "processing"
+            ):
+                return NotificationPublishResult(True, status="OriginalMessageSuperseded")
         verification_status = ""
         verification_result = ""
         verification = agent_download_verification_repo.get_agent_download_verification(request_id)
@@ -512,7 +535,12 @@ def publish_download_lifecycle(
             probe_progress=_load_probe_progress(row),
             local_task_snapshot=local_task_snapshot,
         )
-        event = replace(event, lifecycle=snapshot.event.lifecycle if snapshot is not None else {})
+        event_lifecycle = dict(snapshot.event.lifecycle) if snapshot is not None else {}
+        if import_edit_only:
+            event_lifecycle[edit_only_key] = True
+        else:
+            event_lifecycle.pop(edit_only_key, None)
+        event = replace(event, lifecycle=event_lifecycle)
         importance = {
             "attention": NotificationImportance.ACTION,
             "error": NotificationImportance.ERROR,
@@ -530,6 +558,7 @@ def publish_download_lifecycle(
             chat_id=chat_id,
             topic_enabled=topic_enabled,
             deliver_now=deliver_now,
+            update_existing_only=import_edit_only,
             expected_revision=snapshot.revision if snapshot is not None else 0,
             # 同内容发布不递增 revision；业务快照也必须在原 outbox 写事务内匹配。
             expected_download_state=(dict(row), dict(verification) if verification is not None else None),

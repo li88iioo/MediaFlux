@@ -1,12 +1,19 @@
 """下载撤销/后端状态变化必须收口独立通知队列；不调用真实下载器或 Telegram。"""
 from __future__ import annotations
 
+import errno
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from app import database as db
+from app.clients.qbittorrent import TorrentTask
+from app.modules import download_tracker as tracker_module
+from app.modules import local_media_scheduler
 from app.repositories import download_requests as download_requests_repo
+from app.repositories import local_media as local_media_repo
 from app.modules import telegram_notification_center as center
 from app.modules.download_tracker import DownloadTracker
 from app.modules.telegram_download_lifecycle import publish_download_lifecycle
@@ -93,6 +100,218 @@ class DownloadNotificationReconciliationTests(unittest.TestCase):
         self.assertNotIn(request_id, [r['id'] for r in download_requests_repo.list_active_download_requests()])
         self.sender.assert_called_once()
         self.editor.assert_called_once()
+
+    def test_local_import_read_failure_updates_original_message_once_across_restarts(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        incoming, library = folder / 'incoming', folder / 'library'
+        release = incoming / 'Movie.Release'
+        release.mkdir(parents=True)
+        library.mkdir()
+        video = release / 'Movie.2025.mkv'
+        video.write_bytes(b'isolated media')
+        source_id = local_media_repo.create_local_media_source('incoming', 'configured:qb', '/qb', str(incoming))
+        local_media_repo.upsert_local_library_target(source_id, 'default', str(library))
+        seed = TorrentTask(
+            'a' * 40, release.name, 1.0, 'uploading', '/qb', f'/qb/{release.name}', 1, 1, 0, 0, 0, 0, '', 1,
+        )
+        request_id, _ = download_requests_repo.create_download_request(seed.hash, 'magnet', title=seed.name, chat_id='100')
+        download_requests_repo.update_download_request(
+            request_id, status='downloading', targets='qb', qb_status='downloading', qb_task_id=seed.hash,
+        )
+        scheduler = local_media_scheduler.LocalMediaScheduler()
+        self.addCleanup(scheduler.shutdown)
+        tracker = DownloadTracker()
+        real_iterdir = Path.iterdir
+        reads = []
+
+        def unreadable_mount(path):
+            if path == release:
+                reads.append(path)
+                raise OSError(errno.EIO, 'isolated mount read failure')
+            return real_iterdir(path)
+
+        def tracker_config(key, default=''):
+            return 'http://qb.invalid' if key == 'QB_URL' else default
+
+        with (
+            patch.object(tracker_module, 'get', side_effect=tracker_config),
+            patch.object(DownloadTracker, '_run_staging_reconciliation_if_due', return_value=0),
+            patch.object(DownloadTracker, '_run_torrent_data_cleanup_if_due', return_value=0),
+            patch.object(DownloadTracker, '_qb_tasks', return_value=(True, [seed])) as qb,
+            patch.object(local_media_scheduler, 'get_local_media_scheduler', return_value=scheduler),
+            patch.object(Path, 'iterdir', unreadable_mount),
+        ):
+            self.assertEqual(tracker.run_once(), 1)
+            key = center.notification_thread_event_key(f'download:{request_id}', topic='download', chat_id='100')
+            original = get_notification(key)
+            assert original is not None
+            self.assertEqual((original['status'], original['revision'], original['message_id']), ('sent', 1, 81))
+            self.assertEqual(center.deserialize_notification_event(original['event_json']).state, 'processing')
+            self.sender.assert_called_once()
+
+            for _ in range(tracker_module._MAX_LOCAL_IMPORT_PROBE_ATTEMPTS - 2):
+                self.assertEqual(tracker.run_once(), 1)
+            self.assertEqual(get_notification(key), original)
+            self.editor.assert_not_called()
+
+            # 失败必须在进入通知发布前与恢复意图一起提交。
+            with patch.object(tracker, '_notify_completion', side_effect=SystemExit), self.assertRaises(SystemExit):
+                tracker.run_once()
+            failed = download_requests_repo.get_download_request(request_id)
+            assert failed is not None
+            self.assertEqual((failed['status'], failed['qb_status'], failed['local_import_status']), ('completed', 'completed', 'failed'))
+            self.assertEqual(failed['local_import_attempts'], tracker_module._MAX_LOCAL_IMPORT_PROBE_ATTEMPTS)
+            self.assertEqual(failed['notification_delivery_status'], 'pending')
+            self.assertTrue(download_requests_repo.can_retry_download_local_import(failed))
+            self.assertEqual(get_notification(key), original)
+
+            # 首次恢复交给 outbox，模拟编辑成功后、确认请求侧租约前再次中断。
+            qb.return_value = (False, [])
+            db.init_db()
+            with patch.object(download_requests_repo, 'finalize_download_request_notification', side_effect=SystemExit), self.assertRaises(SystemExit):
+                DownloadTracker().run_once()
+            published = get_notification(key)
+            assert published is not None
+            self.assertEqual((published['id'], published['message_id']), (original['id'], 81))
+            self.assertEqual((published['revision'], published['delivered_revision']), (2, 2))
+            self.editor.assert_called_once()
+            self.assertEqual(self.editor.call_args.kwargs, {'chat_id': '100', 'message_id': 81})
+            event = self.editor.call_args.args[0]
+            self.assertEqual(event.state, 'error')
+            self.assertEqual(dict(event.fields)['本地整理'], '失败')
+            self.assertIn('不可完整读取', event.footer)
+
+            db.init_db()
+            cold_tracker = DownloadTracker()
+            self.assertEqual(cold_tracker.run_once(), 1)
+            self.assertEqual(cold_tracker.run_once(), 0)
+            self.assertTrue(center.drain_telegram_notifications(event_key=key))
+
+        finished = get_notification(key)
+        assert finished is not None
+        self.assertEqual((finished['status'], finished['revision'], finished['message_id']), ('sent', 2, 81))
+        self.sender.assert_called_once()
+        self.editor.assert_called_once()
+        self.assertEqual(len(reads), tracker_module._MAX_LOCAL_IMPORT_PROBE_ATTEMPTS)
+        self.assertFalse(local_media_repo.list_local_media_tasks())
+        self.assertEqual(video.read_bytes(), b'isolated media')
+
+    def test_local_import_failure_replaces_an_old_lease_without_replaying_an_unknown_send(self):
+        request_id, _ = download_requests_repo.create_download_request('unknown-import-send', 'magnet', chat_id='100')
+        download_requests_repo.update_download_request(
+            request_id, status='completed', targets='qb', qb_status='completed', qb_completion_identity='original-seed',
+            local_import_status='pending', notification_event_status='completed', notification_delivery_status='pending',
+        )
+        tracker = DownloadTracker()
+        self.sender.return_value = TelegramSendResult(ok=False, error='ReadTimeout', status_code=408)
+        tracker._notify_completion(download_requests_repo.get_download_request(request_id), 'completed', '', {})
+        key = center.notification_thread_event_key(f'download:{request_id}', topic='download', chat_id='100')
+        original = get_notification(key)
+        assert original is not None
+        self.assertEqual((original['status'], original['message_id']), ('outcome_unknown', None))
+        self.assertEqual(center.deserialize_notification_event(original['event_json']).state, 'processing')
+
+        self.assertTrue(download_requests_repo.request_download_notification_refresh(request_id))
+        lease = download_requests_repo.claim_download_request_notification(request_id)
+        assert lease is not None
+        with patch.object(tracker, '_notify_completion'):
+            tracker._update_request(download_requests_repo.get_download_request(request_id), [], [], gy_available=False)
+        failed = download_requests_repo.get_download_request(request_id)
+        assert failed is not None
+        self.assertEqual((failed['local_import_status'], failed['notification_delivery_status']), ('failed', 'pending'))
+        self.assertFalse(download_requests_repo.finalize_download_request_notification(request_id, lease['token'], delivered=True))
+
+        db.init_db()
+        active, = download_requests_repo.list_active_download_requests()
+        DownloadTracker()._update_request(active, [], [], qb_available=False, gy_available=False)
+        self.assertFalse(center.drain_telegram_notifications(event_key=key))
+        current = get_notification(key)
+        assert current is not None
+        self.assertEqual((current['id'], current['status'], current['message_id']), (original['id'], 'outcome_unknown', None))
+        self.assertEqual(center.deserialize_notification_event(current['event_json']).state, 'error')
+        self.sender.assert_called_once()
+        self.editor.assert_not_called()
+
+    def _local_import_history_request(self, key, *, chat_id='100'):
+        request_id, _ = download_requests_repo.create_download_request(key, 'magnet', chat_id=chat_id)
+        download_requests_repo.update_download_request(
+            request_id, status='completed', targets='qb', qb_status='completed', local_import_status='pending',
+            notification_event_status='completed', notification_delivery_status='sent',
+        )
+        return request_id
+
+    def test_restart_repairs_only_the_delivered_processing_message_in_the_original_chat(self):
+        matching = self._local_import_history_request('history-matching', chat_id='')
+        unknown = self._local_import_history_request('history-unknown')
+        terminal = self._local_import_history_request('history-terminal')
+        pending = self._local_import_history_request('history-pending')
+        absent = self._local_import_history_request('history-absent')
+        with patch('app.notifier._init'):
+            with patch('app.notifier._chat_id', '100'):
+                original = publish_download_lifecycle(matching)
+                self.assertTrue(original.delivered)
+            with patch('app.notifier._chat_id', '200'):
+                wrong_chat = publish_download_lifecycle(matching)
+                self.assertTrue(wrong_chat.delivered)
+        self.sender.return_value = TelegramSendResult(ok=False, error='ReadTimeout', status_code=408)
+        lost = publish_download_lifecycle(unknown)
+        self.assertEqual(lost.status, 'outcome_unknown')
+        self.sender.return_value = TelegramSendResult(ok=True, message_id=81)
+        for request_id in (matching, unknown, terminal, absent):
+            download_requests_repo.update_download_request(
+                request_id, local_import_status='failed', local_import_error='历史挂载读取失败',
+            )
+        finished = publish_download_lifecycle(terminal)
+        waiting = publish_download_lifecycle(pending)
+        self.assertTrue(finished.delivered and waiting.delivered)
+        untouched_requests = {i: download_requests_repo.get_download_request(i) for i in (unknown, terminal, pending, absent)}
+        untouched_outbox = {notice.event_key: get_notification(notice.event_key) for notice in (wrong_chat, lost, finished, waiting)}
+
+        db.init_db(default_notification_chat_id='100')
+        db.init_db(default_notification_chat_id='200')
+        active, = download_requests_repo.list_active_download_requests()
+        self.assertEqual(active['id'], matching)
+        self.assertEqual(active['notification_delivery_status'], 'pending')
+        # 已验证的默认会话已冻结，即使配置变化仍只编辑原会话。
+        with patch('app.notifier._init'), patch('app.notifier._chat_id', '200'):
+            DownloadTracker()._update_request(active, [], [], qb_available=False, gy_available=False)
+        self.editor.assert_called_once()
+        self.assertEqual(self.editor.call_args.kwargs, {'chat_id': '100', 'message_id': 81})
+        self.assertEqual(self.editor.call_args.args[0].state, 'error')
+        self.assertEqual(self.sender.call_count, 5)
+
+        db.init_db(default_notification_chat_id='200')
+        self.assertFalse(download_requests_repo.list_active_download_requests())
+        for request_id, previous in untouched_requests.items():
+            self.assertEqual(download_requests_repo.get_download_request(request_id), previous)
+        for key, previous in untouched_outbox.items():
+            self.assertEqual(get_notification(key), previous)
+
+    def test_historical_recovery_never_falls_back_to_sending_a_new_message(self):
+        originals = {}
+        for case in ('purged', 'rejected'):
+            request_id = self._local_import_history_request('history-' + case)
+            notice = publish_download_lifecycle(request_id)
+            self.assertTrue(notice.delivered)
+            originals[case] = notice.event_key
+            download_requests_repo.update_download_request(request_id, local_import_status='failed')
+
+        db.init_db()
+        queued = download_requests_repo.list_active_download_requests()
+        self.assertEqual(len(queued), 2)
+        with db.get_conn() as conn:
+            conn.execute('DELETE FROM telegram_notification_outbox WHERE event_key=?', (originals['purged'],))
+        self.editor.return_value = TelegramSendResult(ok=False, error='message to edit not found', status_code=400)
+        for row in queued:
+            DownloadTracker()._update_request(row, [], [], qb_available=False, gy_available=False)
+        self.editor.assert_called_once()
+        self.assertEqual(self.sender.call_count, 2)
+        self.assertIsNone(get_notification(originals['purged']))
+        rejected = get_notification(originals['rejected'])
+        assert rejected is not None
+        self.assertEqual(rejected['status'], 'suppressed')
+        db.init_db()
+        self.assertFalse(download_requests_repo.list_active_download_requests())
 
     def test_restart_requeues_skipped_strm_notification_only_in_supplied_default_chat(self):
         default_chat, other_chat = '100', '200'

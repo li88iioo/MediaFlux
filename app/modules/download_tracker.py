@@ -554,7 +554,7 @@ class DownloadTracker:
                     separators=(",", ":"),
                 ),
             })
-        persisted = apply_download_tracker_update(row, **updates)
+        persisted = self._persist_request_update(row, **updates)
         if persisted is None:
             return
         # 日志、整理与通知只能消费本轮成功持久化的状态，不能消费旧快照。
@@ -585,6 +585,20 @@ class DownloadTracker:
                 self._start_organize(row)
         self._notify_completion(row, effective_qb, effective_gy, {})
 
+    def _persist_request_update(self, row, **updates):
+        refresh = (
+            updates.get("local_import_status") == "failed"
+            and row_value(row, "local_import_status") != "failed"
+            and "notification_delivery_status" not in updates
+            and row_value(row, "notification_delivery_status") in {"pending", "retry_wait", "sending", "sent"}
+        )
+        if refresh:
+            # 失败与通知交接意图一起提交，旧通知租约不能覆盖新交接。
+            updates.update(download_requests_repo._download_notification_refresh_fields("failed", db.now()))
+        persisted = apply_download_tracker_update(row, **updates)
+        if persisted is not None and refresh:
+            self.reload()
+        return persisted
 
     @classmethod
     def _prepare_completed_qb_import(
@@ -715,7 +729,7 @@ class DownloadTracker:
         message = str(error or "本地媒体来源配置无效")[:1000]
         content_path = str(getattr(task, "content_path", "") or row_value(row, "qb_content_path") or "")
         timestamp = db.now()
-        updated = apply_download_tracker_update(
+        updated = self._persist_request_update(
             row, qb_content_path=content_path, local_import_status="failed", local_import_error=message,
             local_import_started_at=row_value(row, "local_import_started_at") or timestamp,
             local_import_completed_at=timestamp,
@@ -732,7 +746,7 @@ class DownloadTracker:
         exhausted = attempts >= _MAX_LOCAL_IMPORT_PROBE_ATTEMPTS
         timestamp = db.now()
         message = str(error or "本地媒体路径暂时不可读")[:1000]
-        updated = apply_download_tracker_update(
+        updated = self._persist_request_update(
             row,
             qb_content_path=task.content_path or "",
             local_import_status="failed" if exhausted else "pending",
@@ -1322,7 +1336,10 @@ class DownloadTracker:
         request_id = int(row_value(row, "id", 0) or 0)
         if (
             delivery_status not in {"pending", "retry_wait", "sending"}
-            or event_status not in {"completed", "failed", "manual_review", "submitting", "submitted", "downloading"}
+            or event_status not in {
+                "completed", "failed", "manual_review", "submitting", "submitted", "downloading",
+                download_requests_repo.LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY,
+            }
             or request_id <= 0
         ):
             return
