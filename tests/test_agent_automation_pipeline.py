@@ -26,6 +26,20 @@ class AutomationPipelineTests(IsolatedDatabaseTestCase):
             conn.execute("DELETE FROM rss_entries")
             conn.execute("DELETE FROM rss_items")
 
+    def test_last_strm_run_without_file_failures_matches_dashboard_and_recovers(self):
+        for status in ("partial", "failed", "skipped", "success"):
+            with self.subTest(status=status):
+                db.finish_task_run(db.add_task_run("strm_sync", "manual"), status)
+                result = diag.pipeline()
+                summary = result["data"]["sources"]["automation_database"]
+                self.assertEqual(summary["strm_last_status"], status)
+                self.assertEqual(summary["strm_failures"], 0)
+                healthy = status == "success"
+                self.assertEqual(summary["healthy"], healthy)
+                self.assertEqual(summary["issues"], int(not healthy))
+                self.assertEqual(summary["issue_source"], "none" if healthy else "strm")
+                self.assertEqual(result["status"], "healthy" if healthy else "attention")
+
     def test_native_signatures_and_old_specs_are_retired(self):
         assert {"diagnostics.configuration", "diagnostics.component", "diagnostics.pipeline"} <= sdk.METHODS.keys()
         assert not {"config.diagnose", "config.explain_component", "automation.diagnose_pipeline"} & {spec.name for spec in build_tool_catalog().visible()}

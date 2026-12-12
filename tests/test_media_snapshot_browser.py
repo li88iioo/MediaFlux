@@ -178,6 +178,22 @@ class MediaSnapshotBrowserTests(unittest.TestCase):
     def assert_retained(self, page, selector):
         self.assertTrue(page.evaluate("selector => { const nodes = [...document.querySelectorAll(selector)]; return nodes.length === window.__originalCards.length && nodes.every((node, i) => node === window.__originalCards[i] && node.isConnected); }", selector))
 
+    def test_dashboard_distinguishes_unavailable_summary_from_failed_sync(self):
+        with patch("app.services.db.get_dashboard_automation_summary", side_effect=OSError("unavailable")):
+            page = self.open_page(self.dashboard_html(self.board()))
+        link = page.locator("[data-dashboard-issues-link]")
+        self.assertEqual(link.locator("b").inner_text(), "—")
+        self.assertEqual(link.get_attribute("title"), "自动化状态暂不可用")
+        self.assertNotIn("运行正常", page.locator(".dashboard-automation-status").inner_text())
+        self.assertNotIn("队列运行正常", page.locator("body").inner_text())
+        with patch("app.services.db.get_dashboard_automation_summary", return_value={
+            "strm_last_status": "partial", "strm_last_at": STAMP, "strm_failures": 0,
+        }):
+            page = self.open_page(self.dashboard_html(self.board()))
+        self.assertEqual(page.locator("[data-dashboard-issues-link]").get_attribute("href"), "/guangya/strm#diagnostics")
+        self.assertEqual(page.locator(".dashboard-automation-health").inner_text(), "1 项待处理")
+        self.assertIn("部分完成", page.locator(".dashboard-automation-status").inner_text())
+
     def test_dashboard_expired_snapshot_reads_once_and_keeps_unchanged_cards(self):
         board = self.board(stale=True)
         page = self.open_page(self.dashboard_html(board))

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from app import database as db
+from app.repositories.rss import RSS_SUMMARY_ROWS
 
 _DEFAULT_PREFERENCES = {
     "preferred_server": "any",
@@ -450,8 +451,9 @@ def list_notification_outbox(*, limit: int = 50) -> list[sqlite3.Row]:
         ).fetchall()
 
 
-def today_content_summary() -> dict[str, Any]:
-    local_now = datetime.now().astimezone()
+def today_content_summary(*, now: datetime | None = None) -> dict[str, Any]:
+    """定时摘要沿用领取时的本地日期，直接查询使用当前日期。"""
+    local_now = now or datetime.now().astimezone()
     day = local_now.strftime("%Y-%m-%d")
     next_day = (local_now.date() + timedelta(days=1)).isoformat()
     # 全量计数与有界标题分离；这些 SQL 片段均为固定业务来源，不接收外部输入。
@@ -461,16 +463,21 @@ def today_content_summary() -> dict[str, Any]:
              "missing": "missing", "satisfied": "satisfied", "failed": "failed",
              "inconclusive": "attention", "cancelled": "cancelled",
          }),
-        ("local_media_tasks", "local_media_tasks r", "r.completed_at", "r.title", {
+        # 待人工和移动前失败通常没有完成时间，按最后一次状态更新归日。
+        ("local_media_tasks", "local_media_tasks r",
+         "COALESCE(NULLIF(r.completed_at,''),CASE WHEN r.status IN ('requires_manual','failed') "
+         "THEN COALESCE(NULLIF(r.updated_at,''),r.created_at) END)", "r.title", {
             "completed": "completed", "failed": "failed", "requires_manual": "attention",
         }),
-        ("rss_entries", "rss_entries r",
-         "COALESCE(NULLIF(r.processed_at,''),NULLIF(r.submitted_at,''),r.created_at)", "r.title", {
+        ("rss_entries", RSS_SUMMARY_ROWS,
+         "COALESCE(NULLIF(r.processed_at,''),NULLIF(r.failed_at,''),NULLIF(r.submitted_at,''),r.created_at)", "r.title", {
+             "attention": "attention",
              "downloaded": "downloaded", "skipped": "skipped", "failed": "failed", "pending": "pending",
          }),
         ("downloads", "download_log r",
          "COALESCE(NULLIF(r.completed_at,''),NULLIF(r.updated_at,''),r.created_at)", "r.title", {
-             "success": "success", "failed": "failed", "submitted": "submitted",
+             "success": "success", "completed": "success", "failed": "failed", "submitted": "submitted",
+             "manual_review": "attention", "outcome_unknown": "attention", "cancelled": "cancelled",
          }),
     )
     totals: dict[str, dict[str, int]] = {}

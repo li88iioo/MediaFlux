@@ -52,7 +52,7 @@ def _empty_automation_summary(*, error: str = "") -> dict:
         "strm_last_at": "",
         "issues": 0,
         "issue_source": "none",
-        "healthy": True,
+        "healthy": not error,
         "error": error,
     }
 
@@ -67,15 +67,12 @@ def build_automation_summary() -> dict:
             "读取看板自动化状态失败 type=%s", type(exc).__name__,
         )
         return _empty_automation_summary(error="自动化状态暂不可用")
-    issue_fields = (
-        ("downloads", "downloads_review"),
-        ("rss", "rss_failed"),
-        ("organize", "organize_issues"),
-        ("strm", "strm_failures"),
-    )
+    strm_status = str(summary["strm_last_status"] or "").strip().lower()
     issue_counts = {
-        source: int(summary.get(field, 0) or 0)
-        for source, field in issue_fields
+        "downloads": int(summary["downloads_review"] or 0),
+        "rss": int(summary["rss_failed"] or 0),
+        "organize": int(summary["organize_issues"] or 0),
+        "strm": int(summary["strm_failures"] or (strm_status in db.STRM_RUN_ATTENTION)),
     }
     active_sources = [source for source, count in issue_counts.items() if count > 0]
     summary["issues"] = sum(issue_counts.values())

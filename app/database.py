@@ -3439,6 +3439,13 @@ def get_last_task_run(task_name: str) -> sqlite3.Row | None:
         ).fetchone()
 
 
+# 调度器在同步部分完成、停机中止时分别记录 partial、skipped，可能没有逐文件失败记录。
+STRM_RUN_ATTENTION = frozenset({
+    "partial", "skipped", "failed", "error", "interrupted", "partial_failed", "revert_failed", "cancelled",
+})
+STRM_RUN_ACTIVE = frozenset({"running", "started", "queued"})
+
+
 def get_dashboard_automation_summary() -> dict:
     """返回看板所需的本地自动化状态，不触发任何第三方请求。"""
     with get_conn() as conn:

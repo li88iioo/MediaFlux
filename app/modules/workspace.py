@@ -164,15 +164,8 @@ def _backlog() -> dict[str, Any]:
         strm_last_status = (
             str(automation.get("strm_last_status") or "").strip().casefold()
         )
-        strm_last_failed = strm_last_status in {
-            "failed",
-            "error",
-            "interrupted",
-            "partial_failed",
-            "revert_failed",
-            "cancelled",
-        }
-        strm_running = strm_last_status in {"running", "started", "queued"}
+        strm_last_failed = strm_last_status in db.STRM_RUN_ATTENTION
+        strm_running = strm_last_status in db.STRM_RUN_ACTIVE
         strm_attention = strm_failures or int(strm_last_failed)
         strm_reasons: list[str] = []
         if strm_failures:

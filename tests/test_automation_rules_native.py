@@ -295,7 +295,7 @@ def test_topic_route_is_host_bound_and_scheduled_notification_scope_is_unchanged
     assert row["settings"]["notification_message_thread_id"] == 99
     with sdk.call_owner(owner, delivery_route=route):
         sdk.automation.set_digest(True, rule_id=saved["rule_id"])
-    monkeypatch.setattr(service, "today_content_summary", dict)
+    monkeypatch.setattr(service, "today_content_summary", lambda *, now: {})
     row = rules.get_rule(agent_job_owner_digest(owner), saved["rule_id"])
     assert row is not None
     assert service.drain_automation_rules(now=datetime.fromisoformat(row["next_run_at"])) == 1
@@ -321,7 +321,7 @@ def test_web_administrator_rename_retires_claimed_digest_before_delivery(monkeyp
 
     started, release = threading.Event(), threading.Event()
 
-    def summary():
+    def summary(*, now):
         started.set()
         assert release.wait(10)
         return {}

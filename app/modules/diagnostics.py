@@ -431,7 +431,7 @@ def pipeline(limit: int = 20, offset: int = 0) -> dict[str, Any]:
                 "organize_issues", "strm_failures", "strm_last_status", "strm_last_at", "issues", "issue_source", "healthy", "error")
         sources["automation_database"] = {key: aggregate[key] for key in keys if key in aggregate}
         status = str(aggregate.get("strm_last_status") or "").strip().lower()
-        if status and status not in {"success", "completed", "failed", "error", "interrupted", "partial_failed", "revert_failed", "cancelled", "running", "started", "queued"}:
+        if status and status not in (db.STRM_RUN_ACTIVE | db.STRM_RUN_ATTENTION | {"success", "completed"}):
             sources["automation_database"]["strm_last_status"] = "unknown"
             errors.append({"source": "automation_database", "code": "invalid_status", "message": "最近STRM运行状态无法识别"})
         stamp = aggregate.get("strm_last_at")
@@ -442,7 +442,7 @@ def pipeline(limit: int = 20, offset: int = 0) -> dict[str, Any]:
                 sources["automation_database"]["strm_last_at"] = None
                 errors.append({"source": "automation_database", "code": "invalid_timestamp", "message": "最近STRM运行时间无效"})
     last_status = str((sources["automation_database"] or {}).get("strm_last_status") or "").strip().lower()
-    attention = bool(aggregate and (aggregate.get("issues") or last_status in {"failed", "error", "interrupted", "partial_failed", "revert_failed", "cancelled"})) or bool(sources["rss"] and sources["rss"].get("data", {}).get("attention", {}).get("total"))
+    attention = bool(aggregate and (aggregate.get("issues") or last_status in db.STRM_RUN_ATTENTION)) or bool(sources["rss"] and sources["rss"].get("data", {}).get("attention", {}).get("total"))
     observed = bool(aggregate and (aggregate.get("subscriptions_total") or aggregate.get("downloads_active") or aggregate.get("strm_last_status")))
     failed_sources = {row["source"] for row in errors if row["code"] == "source_unavailable"}
     status = "unavailable" if len(failed_sources) == len(sources) else "partial" if errors else "attention" if attention else "healthy" if observed else "not_configured"

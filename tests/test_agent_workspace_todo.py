@@ -366,6 +366,8 @@ class WorkspaceTodoUnitTests(IsolatedDatabaseTestCase):
     def test_strm_last_run_state_is_preserved_without_exposing_raw_status(self):
         scenarios = (
             ("failed", "attention", 1, 0, ["strm_last_run_failed"]),
+            ("partial", "attention", 1, 0, ["strm_last_run_failed"]),
+            ("skipped", "attention", 1, 0, ["strm_last_run_failed"]),
             ("running", "active", 0, 1, ["strm_running"]),
             ("completed", "empty", 0, 0, []),
         )

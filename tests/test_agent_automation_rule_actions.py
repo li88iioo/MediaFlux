@@ -340,7 +340,7 @@ class AutomationRuleTests(IsolatedDatabaseTestCase):
         )
         reading, release = threading.Event(), threading.Event()
 
-        def summary():
+        def summary(*, now):
             reading.set()
             release.wait(3)
             return {}

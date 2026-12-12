@@ -217,7 +217,7 @@ def set_digest(arguments: dict[str, Any], *, owner: str, expected_snapshot: dict
 
 def _daily_summary(rule: dict[str, Any], now: datetime) -> RuleDelivery:
     settings = rule["settings"]
-    summary = today_content_summary()
+    summary = today_content_summary(now=now)
     errors_only = bool(settings.get("errors_only", False))
     groups = (
         ("追更", "subscription_runs"),

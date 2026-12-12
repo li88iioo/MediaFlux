@@ -16,6 +16,10 @@
 </style>
 {% endblock %}
 
+{% macro automation_count(value) -%}
+    {% if automation.error %}<b>—</b>{% else %}<b data-count-target="{{ value }}">{{ value }}</b>{% endif %}
+{%- endmacro %}
+
 {% block workspace_bar %}
 <header class="dashboard-topbar">
     <button class="icon-btn workspace-menu-btn dashboard-mobile-menu" id="toggleSidebar" type="button" aria-label="打开导航" title="打开导航" aria-expanded="false"><i data-lucide="menu"></i></button>
@@ -26,12 +30,14 @@
     </form>
     <div class="dashboard-top-actions">
         <div class="dashboard-quick-status" aria-label="自动化概览">
-            <a class="dashboard-quick-status-item" href="{{ url_for('pages.downloads') }}" title="查看下载任务"><span class="dashboard-quick-status-icon"><i data-lucide="download"></i></span><span class="dashboard-quick-status-copy"><b data-count-target="{{ automation.downloads_active }}">{{ automation.downloads_active }}</b><small>下载</small></span></a>
-            <a class="dashboard-quick-status-item" href="{{ url_for('pages.rss') }}" title="RSS 订阅源与媒体追更订阅合计"><span class="dashboard-quick-status-icon"><i data-lucide="rss"></i></span><span class="dashboard-quick-status-copy"><b data-count-target="{{ automation.subscriptions_total }}">{{ automation.subscriptions_total }}</b><small>订阅</small></span></a>
+            <a class="dashboard-quick-status-item" href="{{ url_for('pages.downloads') }}" title="查看下载任务"><span class="dashboard-quick-status-icon"><i data-lucide="download"></i></span><span class="dashboard-quick-status-copy">{{ automation_count(automation.downloads_active) }}<small>下载</small></span></a>
+            <a class="dashboard-quick-status-item" href="{{ url_for('pages.rss') }}" title="RSS 订阅源与媒体追更订阅合计"><span class="dashboard-quick-status-icon"><i data-lucide="rss"></i></span><span class="dashboard-quick-status-copy">{{ automation_count(automation.subscriptions_total) }}<small>订阅</small></span></a>
             {% set issue_href = '#dashboardAutomationStatus' %}
             {% set issue_title = '当前无待处理问题，查看自动化状态' %}
             {% set issue_label = '待处理' %}
-            {% if automation.issue_source == 'downloads' %}
+            {% if automation.error %}
+                {% set issue_title = automation.error %}
+            {% elif automation.issue_source == 'downloads' %}
                 {% set issue_href = url_for('pages.downloads') ~ '?view=issues' %}
                 {% set issue_title = '查看 ' ~ automation.issues ~ ' 项下载及后处理异常' %}
                 {% set issue_label = '下载待处理' %}
@@ -45,12 +51,12 @@
                 {% set issue_label = '整理异常' %}
             {% elif automation.issue_source == 'strm' %}
                 {% set issue_href = url_for('pages.guangya_strm') ~ '#diagnostics' %}
-                {% set issue_title = '查看 ' ~ automation.issues ~ ' 项 STRM 失败任务' %}
+                {% set issue_title = '查看最近一次 STRM 同步' if automation.strm_last_status and not automation.strm_failures else '查看 ' ~ automation.issues ~ ' 项 STRM 失败任务' %}
                 {% set issue_label = 'STRM 待处理' %}
             {% elif automation.issue_source == 'mixed' %}
                 {% set issue_title = '查看 ' ~ automation.issues ~ ' 项跨模块待处理问题' %}
             {% endif %}
-            <a class="dashboard-quick-status-item {{ 'has-issues' if automation.issues else '' }}" href="{{ issue_href }}" title="{{ issue_title }}" aria-label="{{ issue_title }}" data-dashboard-issues-link><span class="dashboard-quick-status-icon"><i data-lucide="circle-alert"></i></span><span class="dashboard-quick-status-copy"><b data-count-target="{{ automation.issues }}">{{ automation.issues }}</b><small>{{ issue_label }}</small></span></a>
+            <a class="dashboard-quick-status-item {{ 'has-issues' if automation.issues else '' }}" href="{{ issue_href }}" title="{{ issue_title }}" aria-label="{{ issue_title }}" data-dashboard-issues-link><span class="dashboard-quick-status-icon"><i data-lucide="circle-alert"></i></span><span class="dashboard-quick-status-copy">{{ automation_count(automation.issues) }}<small>{{ issue_label }}</small></span></a>
         </div>
         {{ theme_toggle('dashboard') }}
         {% if dashboards %}
@@ -113,8 +119,8 @@
                 <span class="dashboard-metric-label">下载任务</span>
                 <span class="dashboard-metric-icon is-violet"><i data-lucide="download"></i></span>
             </div>
-            <div class="dashboard-metric-value"><span data-count-target="{{ automation.downloads_active }}">{{ automation.downloads_active }}</span><small>项进行中</small></div>
-            {% if automation.downloads_review %}<a class="dashboard-metric-foot dashboard-metric-foot-link is-orange" href="{{ url_for('pages.downloads') }}?view=issues">{{ automation.downloads_review }} 项需处理</a>{% else %}<div class="dashboard-metric-foot">队列运行正常</div>{% endif %}
+            <div class="dashboard-metric-value">{% if automation.error %}<span>—</span>{% else %}<span data-count-target="{{ automation.downloads_active }}">{{ automation.downloads_active }}</span>{% endif %}<small>项进行中</small></div>
+            {% if automation.error %}<div class="dashboard-metric-foot">{{ automation.error }}</div>{% elif automation.downloads_review %}<a class="dashboard-metric-foot dashboard-metric-foot-link is-orange" href="{{ url_for('pages.downloads') }}?view=issues">{{ automation.downloads_review }} 项需处理</a>{% else %}<div class="dashboard-metric-foot">队列运行正常</div>{% endif %}
         </article>
         <article class="dashboard-metric">
             <div class="dashboard-metric-head">
@@ -203,10 +209,10 @@
                 <span class="dashboard-automation-health{% if not automation.healthy %} has-issues{% endif %}">{% if automation.error %}暂不可用{% elif automation.healthy %}运行正常{% else %}{{ automation.issues }} 项待处理{% endif %}</span>
             </header>
             <div class="dashboard-fact-list">
-                <a class="dashboard-fact-item" href="{{ url_for('pages.downloads') }}{% if automation.downloads_review %}?view=issues{% endif %}"><span class="dashboard-fact-icon"><i data-lucide="download"></i></span><div><strong>下载处理中 {{ automation.downloads_active }} 项</strong><span>{% if automation.downloads_review %}{{ automation.downloads_review }} 项下载或后处理异常{% else %}队列提交与转存状态正常{% endif %}</span></div><small>任务</small></a>
-                <a class="dashboard-fact-item" href="{{ url_for('pages.rss') }}"><span class="dashboard-fact-icon is-blue"><i data-lucide="rss"></i></span><div><strong>RSS 待处理 {{ automation.rss_pending }} 项</strong><span>{% if automation.rss_failed %}{{ automation.rss_failed }} 项处理失败{% else %}订阅队列暂无失败{% endif %}</span></div><small>订阅</small></a>
-                <a class="dashboard-fact-item" href="{{ url_for('pages.logs') }}?origin=guangya&amp;status=issues#organize" title="查看光鸭历史失败、中断、部分失败或回退失败记录"><span class="dashboard-fact-icon is-orange"><i data-lucide="folder-check"></i></span><div><strong>光鸭整理异常 {{ automation.organize_issues }} 项</strong><span>{% if automation.organize_issues %}历史异常日志，不代表待确认队列{% else %}光鸭整理记录暂无异常{% endif %}</span></div><small>整理</small></a>
-                <a class="dashboard-fact-item" href="{{ url_for('pages.guangya_strm') }}#diagnostics"><span class="dashboard-fact-icon"><i data-lucide="refresh-cw"></i></span><div><strong>STRM 待重试 {{ automation.strm_failures }} 项</strong><span>{% if automation.strm_last_at %}最近运行 {{ automation.strm_last_at[:16]|replace('T', ' ') }} · {{ automation.strm_last_status or '未知' }}{% else %}尚无同步运行记录{% endif %}</span></div><small>同步</small></a>
+                <a class="dashboard-fact-item" href="{{ url_for('pages.downloads') }}{% if automation.downloads_review %}?view=issues{% endif %}"><span class="dashboard-fact-icon"><i data-lucide="download"></i></span><div><strong>下载处理中 {{ '—' if automation.error else automation.downloads_active }} 项</strong><span>{% if automation.error %}{{ automation.error }}{% elif automation.downloads_review %}{{ automation.downloads_review }} 项下载或后处理异常{% else %}队列提交与转存状态正常{% endif %}</span></div><small>任务</small></a>
+                <a class="dashboard-fact-item" href="{{ url_for('pages.rss') }}"><span class="dashboard-fact-icon is-blue"><i data-lucide="rss"></i></span><div><strong>RSS 待处理 {{ '—' if automation.error else automation.rss_pending }} 项</strong><span>{% if automation.error %}{{ automation.error }}{% elif automation.rss_failed %}{{ automation.rss_failed }} 项处理失败{% else %}订阅队列暂无失败{% endif %}</span></div><small>订阅</small></a>
+                <a class="dashboard-fact-item" href="{{ url_for('pages.logs') }}?origin=guangya&amp;status=issues#organize" title="查看光鸭历史失败、中断、部分失败或回退失败记录"><span class="dashboard-fact-icon is-orange"><i data-lucide="folder-check"></i></span><div><strong>光鸭整理异常 {{ '—' if automation.error else automation.organize_issues }} 项</strong><span>{% if automation.error %}{{ automation.error }}{% elif automation.organize_issues %}历史异常日志，不代表待确认队列{% else %}光鸭整理记录暂无异常{% endif %}</span></div><small>整理</small></a>
+                <a class="dashboard-fact-item" href="{{ url_for('pages.guangya_strm') }}#diagnostics"><span class="dashboard-fact-icon"><i data-lucide="refresh-cw"></i></span><div><strong>STRM 待重试 {{ '—' if automation.error else automation.strm_failures }} 项</strong><span>{% if automation.error %}{{ automation.error }}{% elif automation.strm_last_at %}最近运行 {{ automation.strm_last_at[:16]|replace('T', ' ') }} · {{ {'partial': '部分完成', 'skipped': '已中止', 'failed': '失败', 'success': '成功', 'running': '进行中'}.get(automation.strm_last_status, automation.strm_last_status or '未知') }}{% else %}尚无同步运行记录{% endif %}</span></div><small>同步</small></a>
             </div>
         </article>
     </section>

@@ -33,7 +33,7 @@ class DashboardAutomationSummaryTests(IsolatedDatabaseTestCase):
             ({"downloads_review": 2}, 2, "downloads"),
             ({"rss_failed": 3}, 3, "rss"),
             ({"organize_issues": 4}, 4, "organize"),
-            ({"strm_failures": 5}, 5, "strm"),
+            ({"strm_failures": 5, "strm_last_status": "partial"}, 5, "strm"),
             ({"downloads_review": 2, "strm_failures": 5}, 7, "mixed"),
         )
 
