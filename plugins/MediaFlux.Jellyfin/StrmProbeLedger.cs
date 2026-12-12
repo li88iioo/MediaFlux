@@ -12,7 +12,7 @@ namespace MediaFlux.Jellyfin;
 public sealed class StrmProbeLedger(IApplicationPaths paths)
 {
     // 旧记录可能把别次探测的媒体流算给当前指纹，升级后按需重新探测。
-    private const string Version = "3";
+    private const string Version = "4";
     private const string Unverified = "-";
     private readonly string _path = Path.Combine(paths.PluginConfigurationsPath, "MediaFlux.Jellyfin.strm-probe.tsv");
     private readonly object _gate = new();
@@ -62,8 +62,18 @@ public sealed class StrmProbeLedger(IApplicationPaths paths)
         }
     }
 
+    internal void Invalidate(Guid id)
+    {
+        lock (_gate)
+        {
+            if (_active.TryGetValue(id, out var active)) active.Ambiguous = true;
+            if (Entries().ContainsKey(id)) Record(id, Unverified);
+        }
+    }
+
     // 播放和后台共享每个条目的在途探测。重叠时保留原生调用，但两轮都失去登记资格。
-    internal ProbeAttempt? BeginProbe(BaseItem item, string path, string? fingerprint, Func<Guid, IReadOnlyList<MediaStream>> readStreams)
+    internal ProbeAttempt? BeginProbe(BaseItem item, string path, string? fingerprint,
+        Func<Guid, IReadOnlyList<MediaStream>> readStreams, CancellationToken? background = null)
     {
         var id = item.Id;
         var reusable = fingerprint is not null && Matches(id, fingerprint) && HasVideoAndAudio(readStreams(id));
@@ -78,7 +88,7 @@ public sealed class StrmProbeLedger(IApplicationPaths paths)
             active.Count++;
             // 原生刷新可能改写媒体流。先撤下旧证据，同时保留此条目可响应后续更新。
             if (Entries().ContainsKey(id)) Record(id, Unverified);
-            return new ProbeAttempt(this, id, item, path, fingerprint, item.DateLastRefreshed);
+            return new ProbeAttempt(this, id, item, path, fingerprint, item.DateLastRefreshed, background);
         }
     }
 
@@ -86,7 +96,7 @@ public sealed class StrmProbeLedger(IApplicationPaths paths)
         streams.Any(s => s.Type == MediaStreamType.Video) && streams.Any(s => s.Type == MediaStreamType.Audio);
 
     internal sealed class ProbeAttempt(StrmProbeLedger ledger, Guid id, BaseItem item, string path,
-        string? fingerprint, DateTime refreshedBefore) : IDisposable
+        string? fingerprint, DateTime refreshedBefore, CancellationToken? background) : IDisposable
     {
         public bool RecordCompletion(Func<Guid, IReadOnlyList<MediaStream>> readStreams, CancellationToken token)
         {
@@ -110,7 +120,11 @@ public sealed class StrmProbeLedger(IApplicationPaths paths)
         {
             lock (ledger._gate)
             {
-                if (--ledger._active[id].Count == 0) ledger._active.Remove(id);
+                var active = ledger._active[id];
+                // 首次后台探测失败也要识别后续换源。停机、移除或重叠的探测不补记。
+                if (background is { IsCancellationRequested: false } && !active.Ambiguous && !ledger.Contains(id))
+                    ledger.Record(id, Unverified);
+                if (--active.Count == 0) ledger._active.Remove(id);
             }
         }
     }

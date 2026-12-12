@@ -114,13 +114,13 @@ public sealed class StrmFastStartTests
         var id = Guid.NewGuid();
         var file = Path.Combine(h.F.Root, "config", "MediaFlux.Jellyfin.strm-probe.tsv");
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        File.WriteAllLines(file, Enumerable.Range(0, 1500).Select(i => $"3\t{id:N}\tOLD{i}")
-            .Append("3\tnot-a-guid\tX").Append("broken line").Append($"3\t{id:N}\tNEW")
+        File.WriteAllLines(file, Enumerable.Range(0, 1500).Select(i => $"4\t{id:N}\tOLD{i}")
+            .Append("4\tnot-a-guid\tX").Append("broken line").Append($"4\t{id:N}\tNEW")
             .Append($"2\t{id:N}\tLEGACY").Append($"{id:N}\t"));
 
         var ledger = h.NewLedger();
         Assert.True(ledger.Matches(id, "NEW"));
-        Assert.Equal([$"3\t{id:N}\tNEW"], File.ReadAllLines(file));
+        Assert.Equal([$"4\t{id:N}\tNEW"], File.ReadAllLines(file));
     }
 
     [Fact]
@@ -143,7 +143,7 @@ public sealed class StrmFastStartTests
         using var h = new Harness();
         var item = h.Strm();
         var file = Path.Combine(h.F.Root, "config", "MediaFlux.Jellyfin.strm-probe.tsv");
-        var line = $"3\t{item.Id:N}\t{StrmProbeLedger.Fingerprint(item.Path)}";
+        var line = $"4\t{item.Id:N}\t{StrmProbeLedger.Fingerprint(item.Path)}";
         File.WriteAllLines(file, [line]);
         h.Streams = PlayableStreams;
 
@@ -161,6 +161,7 @@ public sealed class StrmFastStartTests
     [Theory]
     [InlineData("")]
     [InlineData("2\t")]
+    [InlineData("3\t")]
     public async Task LegacyUnverifiedRecordsRequireASuccessfulProbeAndThenSurviveReload(string versionPrefix)
     {
         using var h = new Harness();
@@ -552,11 +553,13 @@ public sealed class StrmFastStartTests
     [InlineData("partial")]
     [InlineData("exception")]
     [InlineData("cancelled")]
+    [InlineData("new-item")]
     public async Task FailedPreProbeIgnoresItsOwnUpdateButAllowsALaterRetry(string failure)
     {
         using var p = new PreProbeHarness();
         var item = p.Add(p.H.Strm("changed.strm"));
-        p.H.Ledger.Record(item.Id, StrmProbeLedger.Fingerprint(item.Path)!);
+        var added = failure == "new-item";
+        if (!added) p.H.Ledger.Record(item.Id, StrmProbeLedger.Fingerprint(item.Path)!);
         p.H.WriteStrm("changed.strm", "http://mf.invalid/playgy/replacement");
         p.H.Streams = PlayableStreams;
         var barriers = new[] { p.Add(p.H.Strm("after-failure.strm")), p.Add(p.H.Strm("after-retry.strm")) };
@@ -577,17 +580,22 @@ public sealed class StrmFastStartTests
                 // 宿主即使部分提供方失败，仍会保存其它结果并发出 ItemUpdated。
                 if (attempt == 1) p.Raise("updated", refreshed);
                 p.Raise("added", barriers[Math.Min(attempt - 1, 1)]);
-                if (!recover && failure == "exception") throw new IOException("probe failed");
+                if (!recover && (added || failure == "exception")) throw new IOException("probe failed");
                 if (!recover && failure == "cancelled") throw new OperationCanceledException("provider timeout");
             })
             .ReturnsAsync(ItemUpdateType.MetadataImport);
 
-        p.Raise("updated", item);
+        p.Raise(added ? "added" : "updated", item);
         // 哨兵在自身更新事件之后入队，无需依赖睡眠来判断是否重复探测。
         await completed[0].Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(1, attempts);
         Assert.False(p.H.Ledger.Matches(item.Id, StrmProbeLedger.Fingerprint(item.Path)!));
 
+        if (added)
+        {
+            Assert.True(p.H.NewLedger().Contains(item.Id));
+            p.H.WriteStrm("changed.strm", "http://mf.invalid/playgy/recovered");
+        }
         recover = true;
         p.Raise("updated", item);
         await completed[1].Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -647,6 +655,78 @@ public sealed class StrmFastStartTests
 
         await p.H.Play(stale);
         Assert.Equal([true], p.H.Probes);
+    }
+
+    [Fact]
+    public async Task TargetThatChangesAwayAndBackIsReprobedBeforeFastPlayback()
+    {
+        using var p = new PreProbeHarness();
+        var item = p.Add(p.H.Strm("aba.strm"));
+        var barrier = p.Add(p.H.Strm("aba-barrier.strm"));
+        var initialPointer = File.ReadAllText(item.Path);
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var betweenAttempts = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wait = TimeSpan.FromSeconds(10);
+        var attempts = 0;
+
+        p.Providers.Setup(m => m.RefreshSingleItem(It.IsAny<BaseItem>(), It.IsAny<MetadataRefreshOptions>(), It.IsAny<CancellationToken>()))
+            .Returns(async (BaseItem refreshed, MetadataRefreshOptions _, CancellationToken token) =>
+            {
+                if (refreshed.Id == barrier.Id)
+                {
+                    betweenAttempts.SetResult();
+                    await nextReleased.Task.WaitAsync(token);
+                    return ItemUpdateType.None;
+                }
+
+                var codec = "h264";
+                if (Interlocked.Increment(ref attempts) == 1)
+                {
+                    firstEntered.SetResult();
+                    await firstReleased.Task.WaitAsync(token);
+                    p.H.WriteStrm("aba.strm", "http://mf.invalid/playgy/hevc");
+                    p.Raise("updated", item);
+                    codec = "hevc";
+                    File.WriteAllText(item.Path, initialPointer);
+                    p.Raise("updated", item);
+                }
+                else
+                {
+                    Assert.Equal(initialPointer, File.ReadAllText(item.Path));
+                }
+                p.H.Completed(refreshed);
+                p.H.Streams = [new() { Type = MediaStreamType.Video, Codec = codec },
+                               new() { Type = MediaStreamType.Audio, Codec = "aac" }];
+                return ItemUpdateType.MetadataImport;
+            });
+
+        try
+        {
+            p.Raise("added", item);
+            await firstEntered.Task.WaitAsync(wait);
+            p.Raise("added", barrier);
+            firstReleased.SetResult();
+            await betweenAttempts.Task.WaitAsync(wait);
+            var fingerprint = StrmProbeLedger.Fingerprint(item.Path)!;
+            Assert.False(p.H.NewLedger().Matches(item.Id, fingerprint));
+            nextReleased.SetResult();
+            using var deadline = new CancellationTokenSource(wait);
+            while (!p.H.Ledger.Matches(item.Id, fingerprint))
+                await Task.Delay(10, deadline.Token);
+
+            await p.H.Play(item);
+            Assert.Equal(2, attempts);
+            Assert.Equal([false], p.H.Probes);
+            Assert.Equal("h264", Assert.Single(p.H.Streams, s => s.Type == MediaStreamType.Video).Codec);
+            Assert.True(p.H.NewLedger().Matches(item.Id, fingerprint));
+        }
+        finally
+        {
+            firstReleased.TrySetResult();
+            nextReleased.TrySetResult();
+        }
     }
 
     [Theory]

@@ -59,28 +59,29 @@ public sealed class StrmPreProbeService(
     private void RequestProbe(BaseItem item, bool added)
     {
         if (!StrmProbeMediaSourceManager.Enabled || !IsStrmVideo(item)) return;
-        bool alreadyPending;
         lock (_pending)
         {
-            alreadyPending = _pending.ContainsKey(item.Id);
-            if (!alreadyPending && _pending.Count >= MaxPending) return;
-        }
-        // 未探测的存量条目不补探；新入库条目在第一次完成前也能接收后续换源。
-        if (!added && !alreadyPending && !ledger.Contains(item.Id)) return;
-        var fingerprint = StrmProbeLedger.Fingerprint(item.Path);
-        if (!added && (fingerprint is null || ledger.Matches(item.Id, fingerprint))) return;
-        lock (_pending)
-        {
-            if (_pending.TryGetValue(item.Id, out var pending))
+            var alreadyPending = _pending.TryGetValue(item.Id, out var pending);
+            // 未探测的存量条目不补探；新入库条目在第一次完成前也能接收后续换源。
+            if (!alreadyPending && (_pending.Count >= MaxPending || (!added && !ledger.Contains(item.Id)))) return;
+            var fingerprint = StrmProbeLedger.Fingerprint(item.Path);
+            if (alreadyPending)
             {
                 if (fingerprint is not null && fingerprint != pending.Fingerprint)
+                {
+                    // 即使下一次更新回到起始指纹，在途探测也可能已经读到中间片源。
+                    ledger.Invalidate(item.Id);
                     _pending[item.Id] = (fingerprint, pending.Revision + 1);
+                }
+                return;
             }
-            else if (_pending.Count < MaxPending)
+            if (!added)
             {
-                _pending.Add(item.Id, (fingerprint, 0));
-                _queue.Writer.TryWrite(item.Id);
+                if (fingerprint is null || ledger.Matches(item.Id, fingerprint)) return;
+                ledger.Invalidate(item.Id);
             }
+            _pending.Add(item.Id, (fingerprint, 0));
+            _queue.Writer.TryWrite(item.Id);
         }
     }
 
@@ -126,7 +127,9 @@ public sealed class StrmPreProbeService(
             if (library.GetItemById(id) is not Video { Path: { } path } item || !StrmProbeLedger.IsStrm(path)
                 || StrmProbeLedger.Fingerprint(path) is not { } fingerprint)
                 return false;
-            using var probe = ledger.BeginProbe(item, path, fingerprint, mediaSources.GetMediaStreams);
+            CancellationToken? background;
+            lock (_pending) background = _pending.ContainsKey(id) ? token : null;
+            using var probe = ledger.BeginProbe(item, path, fingerprint, mediaSources.GetMediaStreams, background);
             if (probe is null) return false;
             await item.RefreshMetadata(
                 new MetadataRefreshOptions(new DirectoryService(fileSystem))
