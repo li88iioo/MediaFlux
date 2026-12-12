@@ -271,10 +271,10 @@ class ConfirmationStore:
         owner_key = (owner or "").strip()
         ticket_id = normalize_action_plan_id(confirmation_id)
         with self._lock:
-            self._prune_locked(self._clock())
             ticket = self._tickets.get(ticket_id)
             current = self._owner_generations.get(owner_key)
-            if (ticket is None or current is None or ticket.owner_generation != current[0]
+            if (ticket is None or ticket.expires_at + self.ttl_seconds <= self._clock()
+                    or current is None or ticket.owner_generation != current[0]
                     or not secrets.compare_digest(ticket.owner, owner_key)):
                 return None
             return _copy_ticket(ticket)
@@ -802,14 +802,12 @@ class SQLiteConfirmationStore(ConfirmationStore):
             return None
         if conn is None:
             with db.get_conn() as connection:
-                connection.execute("BEGIN IMMEDIATE")
                 return self.inspect_ticket(owner=owner_key, confirmation_id=ticket_id, conn=connection)
-        self._prune(conn, self._clock())
         row = conn.execute(
             "SELECT c.* FROM agent_confirmations c JOIN agent_confirmation_epochs e "
             "ON c.owner_digest=e.owner_digest AND c.owner_generation=e.generation "
-            "WHERE c.confirmation_id=? AND c.owner_digest=?",
-            (ticket_id, self._owner_digest(owner_key)),
+            "WHERE c.confirmation_id=? AND c.owner_digest=? AND c.expires_at>?",
+            (ticket_id, self._owner_digest(owner_key), self._clock() - self.ttl_seconds),
         ).fetchone()
         if row is None:
             return None

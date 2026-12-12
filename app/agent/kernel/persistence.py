@@ -51,7 +51,7 @@ from .state import (
     _record_stop_request,
     cancelled_publication_matches,
 )
-from .state_ports import WithdrawEffect
+from .state_ports import PendingEffectLookup, WithdrawEffect
 from .state_types import (
     PublicationLease,
     SelectionInvalidError,
@@ -305,11 +305,11 @@ class SQLiteKernelStore:
             self._write_state(conn, state)
             return True
 
-    async def claim_continuation(self, candidate, binding):
+    async def claim_continuation(self, candidate, binding, *, pending_effect_evidence: PendingEffectLookup | None = None):
         return await guarded_state_call(candidate['owner'], candidate['session_id'],
-            self._claim_continuation_sync, candidate, binding, kind="commit")
+            self._claim_continuation_sync, candidate, binding, pending_effect_evidence, kind="commit")
 
-    def _claim_continuation_sync(self, candidate, binding):
+    def _claim_continuation_sync(self, candidate, binding, pending_effect_evidence: PendingEffectLookup | None):
         from .continuation import claim
         with session_scope_guard(candidate['owner'], candidate['session_id'], kind="commit"), db.get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -317,7 +317,7 @@ class SQLiteKernelStore:
             if conn.execute("SELECT 1 FROM agent_kernel_sessions WHERE owner_digest=? AND session_digest=?", scope).fetchone() is None:
                 return None  # A purge between scan and claim must never resurrect an empty session.
             state = self._load_row(conn, candidate['owner'], candidate['session_id'])
-            lease = claim(state, candidate, self._clock(), binding, conn)
+            lease = claim(state, candidate, self._clock(), binding, conn, pending_effect_evidence=pending_effect_evidence)
             self._write_state(conn, state)
             return (lease, state.clone()) if lease else None
 

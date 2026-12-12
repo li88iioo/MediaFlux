@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from .tool_calls import EffectPlan
 
 WithdrawEffect = Callable[[SessionState, Connection | None], tuple[bool, "EffectPlan | None"]]
+PendingEffectLookup = Callable[[SessionState, Connection | None], "EffectPlan | None"]
 
 
 class SessionStateStore(Protocol):
@@ -61,6 +62,7 @@ class SessionStateStore(Protocol):
 
     async def claim_continuation(
         self, candidate: Mapping[str, Any], binding: Any,
+        *, pending_effect_evidence: PendingEffectLookup | None = None,
     ) -> tuple[PublicationLease, SessionState] | None: ...
 
     async def due_effect_waits(self, *, limit: int = 16) -> list[dict[str, Any]]: ...

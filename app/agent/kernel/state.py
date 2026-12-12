@@ -14,7 +14,7 @@ from app.concurrency import CrossLoopAsyncLock
 
 from .conversation_codec import conversation_rows, json_text, pending_content, state_storage_payload
 from .conversation_state import commit_conversation
-from .session_guard import publication_execution_active
+from .session_guard import publication_execution_active, session_scope_guard
 from .session_state import (
     CandidateSelectionGuard,
     PendingEffectGuard,
@@ -23,7 +23,7 @@ from .session_state import (
     publication_matches,
     validate_execution_state,
 )
-from .state_ports import WithdrawEffect
+from .state_ports import PendingEffectLookup, WithdrawEffect
 from .state_types import (
     CancellationToken,
     PublicationLease,
@@ -389,17 +389,18 @@ class InMemorySessionStateStore:
             state = self._states.get((owner, session_id))
             return _record_stop_request(state, generation) if state is not None else False
 
-    async def claim_continuation(self, candidate, binding):
+    async def claim_continuation(self, candidate, binding, *, pending_effect_evidence: PendingEffectLookup | None = None):
         from .continuation import claim
-        async with self._lock:
-            key = candidate['owner'], candidate['session_id']
-            current = self._states.get(key)
-            if current is None:
-                return None
-            state = current.clone()
-            lease = claim(state, candidate, self._clock(), binding)
-            self._states[key] = state
-            return (lease, state.clone()) if lease else None
+        key = candidate['owner'], candidate['session_id']
+        with session_scope_guard(*key, kind="commit"):
+            async with self._lock:
+                current = self._states.get(key)
+                if current is None:
+                    return None
+                state = current.clone()
+                lease = claim(state, candidate, self._clock(), binding, pending_effect_evidence=pending_effect_evidence)
+                self._states[key] = state
+                return (lease, state.clone()) if lease else None
 
     async def due_effect_waits(self, *, limit: int = 16) -> list[dict[str, Any]]:
         maximum = max(0, limit)

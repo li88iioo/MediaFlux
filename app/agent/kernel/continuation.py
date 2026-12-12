@@ -7,7 +7,7 @@ import math
 import secrets
 from copy import deepcopy
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cryptography.fernet import InvalidToken
 
@@ -21,9 +21,12 @@ from .conversation_codec import conversation_payload, json_text
 from .conversation_state import commit_conversation
 from .session_guard import publication_execution_active
 from .session_state import SessionState
-from .state_types import PublicationLease, StalePublicationError, StateUpdate
+from .state_types import PublicationLease, StalePublicationError, StateUpdate, _PendingEffectTransition
 from .task_state import identity
 from .tool_calls import RUN_CODE_TOOL, PipelineResult, SDKReadRetry, resumed_sdk_read_arguments
+
+if TYPE_CHECKING:
+    from .state_ports import PendingEffectLookup
 
 MAX_WAIT_SEGMENTS = 3
 MAX_WAIT_SECONDS = 180
@@ -341,9 +344,9 @@ def apply_actions(state, lease, updates, now, conn=None):
             raise ValueError("invalid read wait operation")
 
 
-def claim(state: SessionState, candidate, now, binding, conn=None):
+def claim(state: SessionState, candidate, now, binding, conn=None, *, pending_effect_evidence: PendingEffectLookup | None = None):
     if candidate.get("kind") == "effect":
-        return claim_effect(state, candidate, now, binding, conn)
+        return claim_effect(state, candidate, now, binding, conn, pending_effect_evidence=pending_effect_evidence)
     record = state.metadata.get("read_wait") or {}
     same_candidate = all(record.get(key) == candidate.get(key) for key in (
         "wait_id", "publication_generation", "expected_task", "claim_id", "state"))
@@ -520,7 +523,7 @@ def retained_delivery_routes(state):
         yield f'{record["wait_id"]}:{record["resume_turn_id"]}', route
 
 
-def claim_effect(state, candidate, now, binding, conn=None):
+def claim_effect(state, candidate, now, binding, conn=None, *, pending_effect_evidence: PendingEffectLookup | None = None):
     row = (state.metadata.get("effect_waits") or {}).get(candidate.get("wait_id")) or {}
     record = row.get("continuation") or {}
     if (not record or record.get("state") not in {"pending", "claimed", "running"}
@@ -538,10 +541,11 @@ def claim_effect(state, candidate, now, binding, conn=None):
         return None
     if conn is not None:
         require_runtime_fence(conn, binding.fence)
-    if state.pending_effect_plan_id:
-        return None  # Retain this goal, never overwrite the user's newer confirmation.
     if publication_execution_active(state):
         return None  # A newer user turn is still working; defer without discarding the old goal.
+    pending_plan_id = state.pending_effect_plan_id
+    if pending_plan_id and (pending_effect_evidence is None or pending_effect_evidence(state, conn) is not None):
+        return None  # Retain this goal, never overwrite the user's newer confirmation.
     task = state.metadata.get("task")
     expected = record.get("expected_task")
     if task and expected and task["task_id"] == expected["task_id"] and (
@@ -564,6 +568,8 @@ def claim_effect(state, candidate, now, binding, conn=None):
             and read_wait.get("state") in ACTIVE and read_wait.get("expected_task") == identity(task)):
         # 等待额度的当前查询仍拥有发布权。过早增代会让它无法领取。
         return None
+    if pending_plan_id:
+        state.apply((_PendingEffectTransition("pending_effect_plan_id", pending_plan_id, mode="clear_if_equals"),))
     state.generation += 1
     record.update(state="claimed", claim_id=secrets.token_urlsafe(18), claim_until=now + CLAIM_SECONDS,
         resume_turn_id=secrets.token_urlsafe(12), publication_generation=state.generation, last_checked_at=now)

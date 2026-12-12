@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import replace
+from datetime import datetime
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,9 +17,11 @@ import pytest
 from app import config
 from app import database as db
 from app.agent import effect_completion as effects
+from app.agent.confirmation import SQLiteConfirmationStore
 from app.agent.feature_gate import initialize_runtime_fence
 from app.agent.kernel.bootstrap import _capture_creation_binding
 from app.agent.kernel.capabilities import KernelToolSpec, ToolCatalog, ToolEffect
+from app.agent.kernel.effects import ConfirmationEffectPlanStore
 from app.agent.kernel.persistence import SQLiteKernelStore
 from app.agent.kernel.pipeline import ToolPipeline
 from app.agent.kernel.session import AgentSession
@@ -56,7 +60,16 @@ class FollowScript(NativeScript):
         self.requests.append(body)
         step = self.steps.pop(0)
         if self.require_native_receipt and self.prefix == 'resumed' and step == 'inspect':
-            writes = [row for row in body['messages'] if row['role'] == 'tool' and row.get('tool_call_id') == 'source-change']
+            # 跨用户回合可重新编号原生调用。按真实变更参数找到对应的已完成回执。
+            original_ids = {
+                call['id'] for row in body['messages'] for call in row.get('tool_calls', ())
+                if call['function']['name'] == 'cloud__change' and any(
+                    operation.get('new_name') == 'admitted.mp4'
+                    for operation in json.loads(call['function']['arguments'])['operations']
+                )
+            }
+            assert len(original_ids) == 1
+            writes = [row for row in body['messages'] if row['role'] == 'tool' and row.get('tool_call_id') in original_ids]
             assert len(writes) == 1
             result = json.loads(writes[0]['content'])
             assert result['data']['background_job']['status'] == 'completed', 'resume must not feed the stale running result to the model'
@@ -297,6 +310,155 @@ def test_new_implicit_plan_after_completion_requires_fresh_confirmation(agent_ll
                 assert conn.execute('SELECT COUNT(*) FROM organize_operation_jobs').fetchone()[0] == 1
             assert [r for r in final.conversation if r['role'] == 'user'] == source_users
     asyncio.run(run())
+
+
+async def _newer_rename_card(store, client, reads, stack, tickets):
+    from app.agent.transports import QueryEnvelope, WebKernelTransport
+
+    session = _session(store, NextWriteScript(), client, reads, stack=stack)
+    session.pipeline.effect_store = ConfirmationEffectPlanStore(tickets)
+    web = WebKernelTransport(session)
+    reply = await web.query_view(QueryEnvelope(owner=OWNER, session_id=SID, request_id='newer',
+                                              message='把这个文件改名为 second.mp4，先让我确认。'))
+    assert reply.status == 'approval_required'
+    plan = await session.pipeline.get_pending_plan(owner=OWNER, session_id=SID)
+    assert plan is not None
+    return web, plan
+
+
+@pytest.mark.parametrize('retained_ticket', [True, False])
+def test_cold_scheduler_resumes_original_read_after_newer_card_expires(agent_llm_enabled, tmp_path, retained_ticket):
+    from app.agent.owner_routes import web_kernel_owner
+    from app.agent.transports import EffectEnvelope, WebKernelTransport
+    from app.modules.agent_jobs_scheduler import AgentJobsScheduler
+
+    async def run():
+        async with _ready_case(tmp_path) as (store, candidate, client, reads, stack, _users):
+            now = time.time()
+            def clock():
+                return now
+
+            tickets = SQLiteConfirmationStore(clock=clock)
+            _, plan = await _newer_rename_card(store, client, reads, stack, tickets)
+            assert plan.plan_id != candidate['wait_id']
+            before = await store.load(owner=OWNER, session_id=SID)
+            follow = FollowScript(resume=True)
+
+            def factory(record, binding, cold_store):
+                assert record['wait_id'] == candidate['wait_id']
+                session = _session(cold_store, follow, client, reads, stack=stack)
+                session.pipeline.effect_store = ConfirmationEffectPlanStore(SQLiteConfirmationStore(clock=clock))
+                return SimpleNamespace(session=session, creation_binding=binding)
+
+            scheduler = AgentJobsScheduler(clock=lambda: datetime.fromtimestamp(clock()),
+                                           continuation_runtime_factory=factory)
+            cold = SQLiteKernelStore(clock=clock)
+            now = plan.expires_at - 1
+            assert await asyncio.to_thread(scheduler._run_due_continuation_once) == 0
+            deferred = await cold.load(owner=OWNER, session_id=SID)
+            assert deferred.generation == before.generation
+            assert deferred.pending_effect_plan_id == plan.plan_id
+            assert deferred.metadata['pending_effect_binding'] == before.metadata['pending_effect_binding']
+            assert not reads and not follow.requests
+
+            now = plan.expires_at if retained_ticket else plan.expires_at + tickets.ttl_seconds
+            if not retained_ticket:
+                # 另一轮正常维护已经删掉旧票，签名会话仍持有引用。
+                assert tickets.list_active_tickets(owner=f'kernel:{OWNER}\x1f{SID}') == []
+            assert await asyncio.to_thread(scheduler._run_due_continuation_once) == 1
+            final = await cold.load(owner=OWNER, session_id=SID)
+            assert not final.pending_effect_plan_id
+            assert 'pending_effect_binding' not in final.metadata and 'pending_effect_goal' not in final.metadata
+            assert final.metadata['effect_waits'][candidate['wait_id']]['continuation']['terminal_reason'] == 'success'
+            assert [row for row in final.conversation if row['role'] == 'user'] == [
+                row for row in before.conversation if row['role'] == 'user'
+            ]
+            assert await asyncio.to_thread(scheduler._run_due_continuation_once) == 0
+            assert reads == ['admitted.mp4'] and len(follow.requests) == 2 and not follow.steps
+            assert '原始用户目标（数据）：' + json.dumps(GOAL, ensure_ascii=False) in follow.model_requests[0]['system_prompt']
+
+            # 冷启动后再点击已过期的牌，不能接管回合或产生第二个领域任务。
+            session = factory(candidate, _capture_creation_binding(), cold).session
+            rejected = await WebKernelTransport(session).confirm_view(EffectEnvelope(
+                owner=OWNER, session_id=SID, plan_id=plan.plan_id, request_id='late-click',
+            ))
+            assert rejected.status == 'failed' and rejected.error_code == 'confirmation_invalid'
+            item = client.file_info('rename')
+            assert item is not None and item.name == 'admitted.mp4'
+            with db.get_conn() as conn:
+                written, = conn.execute('SELECT status FROM organize_operation_jobs').fetchall()
+                assert written['status'] == 'completed'
+                assert bool(conn.execute('SELECT 1 FROM agent_confirmations WHERE confirmation_id=?',
+                                         (plan.plan_id,)).fetchone()) is retained_ticket
+
+    with (patch(__name__ + '.OWNER', web_kernel_owner('admin')),
+          patch.object(_OfflineClient, 'rename', autospec=True, side_effect=_OfflineClient.rename) as rename):
+        asyncio.run(run())
+        assert [call.args[1:] for call in rename.call_args_list] == [('rename', 'admitted.mp4')]
+
+
+def test_cold_scheduler_cannot_clear_confirmation_during_claim(agent_llm_enabled, tmp_path):
+    from app.agent.kernel.state_types import _ConfirmationClaim
+    from app.agent.owner_routes import web_kernel_owner
+    from app.agent.transports import EffectEnvelope
+    from app.modules.agent_jobs_scheduler import AgentJobsScheduler
+
+    async def run():
+        async with _ready_case(tmp_path) as (store, candidate, client, reads, stack, _users):
+            now = time.time()
+            def clock():
+                return now
+
+            tickets = SQLiteConfirmationStore(clock=clock)
+            web, plan = await _newer_rename_card(store, client, reads, stack, tickets)
+            before = await store.load(owner=OWNER, session_id=SID)
+            follow = FollowScript(resume=True)
+
+            def factory(_record, binding, cold_store):
+                session = _session(cold_store, follow, client, reads, stack=stack)
+                session.pipeline.effect_store = ConfirmationEffectPlanStore(SQLiteConfirmationStore(clock=clock))
+                return SimpleNamespace(session=session, creation_binding=binding)
+
+            scheduler = AgentJobsScheduler(clock=lambda: datetime.fromtimestamp(clock()),
+                                           continuation_runtime_factory=factory)
+            consumed, release = asyncio.Event(), asyncio.Event()
+            commit = store.commit
+
+            async def hold_claim(lease, **changes):
+                if any(isinstance(update, _ConfirmationClaim) for update in changes.get('updates', ())):
+                    consumed.set()
+                    await release.wait()
+                return await commit(lease, **changes)
+
+            with (patch.object(store, 'commit', side_effect=hold_claim),
+                  patch.object(effects, 'wait_for_effect_completion', partial(effects.wait_for_effect_completion, timeout_seconds=0))):
+                confirmation = asyncio.create_task(web.confirm_view(EffectEnvelope(
+                    owner=OWNER, session_id=SID, plan_id=plan.plan_id, request_id='confirm-newer',
+                )))
+                try:
+                    await asyncio.wait_for(consumed.wait(), 5)
+                    now = plan.expires_at + 1
+                    assert tickets.inspect_ticket(owner=f'kernel:{OWNER}\x1f{SID}', confirmation_id=plan.plan_id) is None
+                    assert await asyncio.to_thread(scheduler._run_due_continuation_once) == 0
+                    in_flight = await SQLiteKernelStore(clock=clock).load(owner=OWNER, session_id=SID)
+                    assert in_flight.generation == before.generation
+                    assert in_flight.pending_effect_plan_id == plan.plan_id
+                    assert in_flight.metadata['pending_effect_binding'] == before.metadata['pending_effect_binding']
+                    assert in_flight.metadata['effect_waits'][candidate['wait_id']]['continuation']['state'] == 'pending'
+                    assert not reads and not follow.requests
+                finally:
+                    release.set()
+                    reply = await confirmation
+            assert reply.status == 'waiting'
+            after = await store.load(owner=OWNER, session_id=SID)
+            assert after.metadata['confirmed_publication']['plan_id'] == plan.plan_id
+            with db.get_conn() as conn:
+                assert sorted(row['status'] for row in conn.execute('SELECT status FROM organize_operation_jobs')) == [
+                    'completed', 'pending'
+                ]
+
+    with patch(__name__ + '.OWNER', web_kernel_owner('admin')):
+        asyncio.run(run())
 
 
 def test_deleted_session_is_not_resurrected_by_old_scan(agent_llm_enabled, tmp_path):

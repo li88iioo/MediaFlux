@@ -144,6 +144,7 @@ class EffectPlanStore(Protocol):
 
     def get_plan_evidence(
         self, *, owner: str, session_id: str, generation: int, plan_id: str,
+        conn: Connection | None = None,
     ) -> EffectPlan | None: ...
 
 class ConfirmationEffectPlanStore:
@@ -320,10 +321,11 @@ class ConfirmationEffectPlanStore:
 
     def get_plan_evidence(
         self, *, owner: str, session_id: str, generation: int, plan_id: str,
+        conn: Connection | None = None,
     ) -> EffectPlan | None:
         """仅在原确认窗口内恢复引用失效证据；不是写入授权或普通票据续期。"""
         try:
-            ticket = self.store.inspect_ticket(owner=self._scoped_owner(owner, session_id), confirmation_id=plan_id)
+            ticket = self.store.inspect_ticket(owner=self._scoped_owner(owner, session_id), confirmation_id=plan_id, conn=conn)
             if ticket is None:
                 return None
             plan = self._restore_plan(ticket, owner=owner, session_id=session_id, generation=generation)
@@ -867,15 +869,21 @@ class EffectExecutor:
         return PendingEffectGuard(state.generation, plan.plan_id, plan.generation, plan.expires_at, clock)
 
 
+    def pending_effect_evidence(self, state: SessionState, conn: Connection | None = None) -> EffectPlan | None:
+        """从当前会话状态核对票据，复用调用方的领取事务。"""
+        generation = self._pending_generation(state)
+        if not state.pending_effect_plan_id or generation is None:
+            return None
+        return self.effect_store.get_plan_evidence(
+            owner=state.owner, session_id=state.session_id, generation=generation,
+            plan_id=state.pending_effect_plan_id, conn=conn,
+        )
+
     async def get_confirmation_evidence(self, *, owner: str, session_id: str, scoped: bool = False) -> EffectPlan | None:
         """确认入口读取原计划证据；不是可用卡查询，更不是写准入。"""
         with nullcontext() if scoped else session_scope_guard(owner, session_id):
             state = await self.state_store.load(owner=owner, session_id=session_id)
-            generation = self._pending_generation(state)
-            if not state.pending_effect_plan_id or generation is None:
-                return None
-            return await asyncio.to_thread(self.effect_store.get_plan_evidence,
-                owner=owner, session_id=session_id, generation=generation, plan_id=state.pending_effect_plan_id)
+            return await asyncio.to_thread(self.pending_effect_evidence, state)
 
 
     async def execute_confirmed(

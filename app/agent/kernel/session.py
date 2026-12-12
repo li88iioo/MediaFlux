@@ -309,7 +309,9 @@ class AgentSession:
             agent_input = AgentInput(message="恢复已保存的只读查询", owner=current.owner, session_id=current.session_id,
                                     request_id=record['source_request_id'], channel=record['channel'])
             await self.turn_admission.begin(agent_input)
-            claimed = await self.state_store.claim_continuation(candidate, self.continuation_binding)
+            claimed = await self.state_store.claim_continuation(
+                candidate, self.continuation_binding, pending_effect_evidence=self.pipeline.pending_effect_evidence,
+            )
             if claimed is None:
                 return False
             lease, state = claimed
