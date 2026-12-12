@@ -4,6 +4,39 @@
 
 ## [Unreleased]
 
+## [0.1.21] - 2026-12-13
+
+### Added
+
+- 本地媒体来源可直接选择归档总目录或专类目录。qBittorrent 下载完成后按媒体类型归档。整理已有媒体库时可选“手动原地”，先预览每个文件的去向，已归位的文件会跳过。[本地分类与原地整理](https://github.com/li88iioo/MediaFlux/commit/da13732e3b9b88d6380b45be7ec38130d59d0b80)
+- 光鸭新增“批量复核通过后自动归档”，默认关闭。启用 Agent 主动复核并单独授权后，新批次中核验通过、目标无冲突的普通 TMDB 媒体可自动归档。已有文件不会被替换，手动只读复核仍需人工确认。[批量归档](https://github.com/li88iioo/MediaFlux/commit/85bd91aa6693fbe37db8828d524af8de466c11bb) · [授权范围](https://github.com/li88iioo/MediaFlux/commit/95db9b0bd5d98471d4bed48afce940fbb9bb74ef)
+- Agent 可保存任务进度与核验结果。Web 和 Telegram 可查看中断原因、继续处理未完成的工作，或找回待确认计划。回复 Telegram 整理批次摘要可请求跳过全批待确认项，回复单组详情只处理该组，执行前会展示确认卡。[任务恢复](https://github.com/li88iioo/MediaFlux/commit/9c2050984ac57d98e74fc63618539cf3ac634ac7) · [按引用跳过](https://github.com/li88iioo/MediaFlux/commit/9133eb34bb15608dae45904a5b86b06b4868a386)
+- 收藏片单支持批量核对更新、查询媒体库缺集并检索候选资源。Telegram 资源批选支持取消，可直接切换下载目标。[收藏与缺集](https://github.com/li88iioo/MediaFlux/commit/4ab1f1d4294c5f5e5987af16156db310db93e421) · [资源批选](https://github.com/li88iioo/MediaFlux/commit/dc5fe452101d04e2e78e8d4ab2d06864b86557fa)
+
+### Changed
+
+- 整理复核结合双语目录、季度年份、分集标题和已核验的同批副本判断作品与集号。长剧可分段核验，服务临时不可用时延后重试。[目录识别](https://github.com/li88iioo/MediaFlux/commit/a98e1a47f1537bb571542ec7d06eaee574287863) · [分集标题](https://github.com/li88iioo/MediaFlux/commit/3df414051ef2f9f7e7caf3d215ef314d51c5520d) · [重复副本](https://github.com/li88iioo/MediaFlux/commit/a8b2ef3a61ce1344b4e921cd179b840668e20fda) · [长剧复核](https://github.com/li88iioo/MediaFlux/commit/c3dc9ac786d79fc0d814a1f6bd0ee5a1058bf40b)
+- 资源检索保留各站点的分页与重试进度，先展示已返回的候选。按用户要求筛选画质，区分发布标题中的字幕标记与已核实的字幕信息。[分站检索](https://github.com/li88iioo/MediaFlux/commit/6d3ed0515600c6eef31f5a7f8e2def95c8cc7bb2) · [画质与字幕](https://github.com/li88iioo/MediaFlux/commit/acccc7a2447e10bf2fc5a3bd44580febb6a9f389)
+- 更新 Python 运行依赖、前端图标及构建环境。[运行依赖](https://github.com/li88iioo/MediaFlux/commit/aa416abe11aa98628be84f3882bcd29b93f03d57) · [FastAPI](https://github.com/li88iioo/MediaFlux/commit/a6a4b9c7be6ec186284a117be1de3934a6d43333) · [前端构建](https://github.com/li88iioo/MediaFlux/commit/879f22015e16d8185ccfb46589df75e4315f7931)
+
+### Fixed
+
+- 修复部分 Emby 实例直连可播、通过反代却返回 401 的问题。STRM 换源后按文件版本核对直链，目录改名后撤销过时的元数据任务。[Emby 反代](https://github.com/li88iioo/MediaFlux/commit/345aea1e91490a88c67ff3923b15b8e106b4a87c) · [STRM 与播放](https://github.com/li88iioo/MediaFlux/commit/54f2e8a9360a490e34cd398f868cf5e3b9eda562)
+- 已归档但 qB 种子移除未确认时，可在本地整理日志单独重试移除种子并保留文件。修复跨盘移动、备份与回滚过程中可能覆盖同名文件的问题。[本地整理与种子移除](https://github.com/li88iioo/MediaFlux/commit/9ab782feebe3632ff4b332ca2e2355082d4c6276)
+- 光鸭整理前重新核对下载目录与文件，移动后复查可清理的空目录。人工纠正、跳过或过期后，原日志和确认卡同步更新。MetaTube 详情读取失败时可在 Telegram 改选来源。[隔离目录](https://github.com/li88iioo/MediaFlux/commit/9765393a8da6808300cc1122b945c5a5b3714a86) · [空目录清理](https://github.com/li88iioo/MediaFlux/commit/ec7caf010b81c02b1e5050b151d71aec345dbdec) · [确认状态](https://github.com/li88iioo/MediaFlux/commit/bba9d0d9f4a8283f3b71e0a52660ba3fbc736888) · [改选来源](https://github.com/li88iioo/MediaFlux/commit/a9f7f14b38330706f57dc7b23c6a10125e23fc35)
+- 修复下载按目标重试时的状态误报。RSS 刷新失败后逐步延长重试间隔，故障恢复后撤销尚未发出的旧提醒。季集清单不完整时，保留未核验范围并停止对这些集自动补缺。[下载回执](https://github.com/li88iioo/MediaFlux/commit/08ac3f7ebb93d651895e07d588e45f6872625119) · [刷新重试](https://github.com/li88iioo/MediaFlux/commit/fa884dd63ce0aac5cf4dd374f98f6a29f5ce75a8) · [RSS 提醒](https://github.com/li88iioo/MediaFlux/commit/a1dffdf54d58cc5c9e7db82750612becb1530ae2) · [订阅核验](https://github.com/li88iioo/MediaFlux/commit/1897127c727c7d1e8e074fd0173825699cb9cdc7)
+- 修复后台回执覆盖新查询、旧确认卡重复投递和断线后无法继续任务的问题。修正追更日历的收藏归属、媒体库用户播放历史及看板异常统计。[Agent 与 Telegram](https://github.com/li88iioo/MediaFlux/commit/6d0c6863723c6c5e710b4122fc3f0f1f36aa8f99) · [日历](https://github.com/li88iioo/MediaFlux/commit/63cd3100daeced92c2299b4a3b5f093d983d7e0a) · [播放历史](https://github.com/li88iioo/MediaFlux/commit/c721767d0b015fb4c1619514df7318ee4a2547bd) · [看板](https://github.com/li88iioo/MediaFlux/commit/cb67f7d5474f57f078a77569f75c540cd7827870)
+- RSS 更换来源后只自动下载仍有效来源的条目。手动标记“已处理”的条目在历史清理后再次出现时仍保持已处理，可在 Web 撤销。同一集已有订阅在下载其他版本时，RSS 会等待并继续处理后面的条目。[来源与人工标记](https://github.com/li88iioo/MediaFlux/commit/0e988a701e3dc9741e5b60c900d5e46aff47d0cf)
+- 连续重提下载时，后续请求受理后会一并结清同一下载端的旧失败记录，避免再次误点。另一下载端的失败和待核验记录仍保留。[下载重试](https://github.com/li88iioo/MediaFlux/commit/51ab9220912bc6fc2ddbde1a6050fd76a28f0329)
+- qB 本地入库中断后，若原文件已完整还原、目标无残留且计划一致，可确认重试。跨盘移动已完成时，核对目标文件后继续收尾。入库失败也会更新原 Telegram 通知。[中断恢复](https://github.com/li88iioo/MediaFlux/commit/72e044754942cefd1d00ab3796c86e7f26eeb356) · [入库通知](https://github.com/li88iioo/MediaFlux/commit/6c350e1bd446c0975c346d7f0074dba69bea9a91)
+- 新确认卡过期后，Agent 可继续核对先前已执行的操作，避免重复执行。Telegram 整理批次已送达但服务未收到回执时，点击原消息的“刷新摘要”可恢复操作按钮。[任务回查](https://github.com/li88iioo/MediaFlux/commit/fac6aa71dfd2d3cffdc2b5fd8055fa7bc3409574) · [批次摘要](https://github.com/li88iioo/MediaFlux/commit/da8a675041f0f30df9e8638cb26a22be9ca54cdd)
+- Jellyfin 插件 v0.1.8 修复 STRM 起播等待和片源变更后复用旧探测结果的问题。播放与后台预探测重叠时，直接使用 Jellyfin 原生探测。[播放与预探测](https://github.com/li88iioo/MediaFlux/commit/07aba0ab1e45a11c519e8dd2e7398c590ac1a2ad) · [探测结果复用](https://github.com/li88iioo/MediaFlux/commit/2f219bdca7cf97b2a7c154c3318ee573247be88d)
+
+### 升级说明
+
+- 从 v0.1.20 升级时，数据库会自动从 schema 47 → 52，新增 qB 任务身份、STRM 元数据刷新记录、分目标下载状态、RSS 来源与人工处理记录、跨盘归档文件身份。无法核实原 qB 任务身份的历史记录需要人工检查。[数据库迁移与备份](https://github.com/li88iioo/MediaFlux/commit/7f673afbadba26b82ce8586412415ec3c3baaf4b) · [新增迁移](https://github.com/li88iioo/MediaFlux/commit/7350c4d31a8b198304eb67258becd1c5425231bb)
+- 升级前请备份并校验完整数据目录，另行保留 STRM 目录。请勿用 schema47 程序直接打开 schema52 数据库。如需回退，请先停止服务，按[离线恢复步骤](https://github.com/li88iioo/MediaFlux/blob/v0.1.21/docs/部署指南.md#6-版本升级与数据备份)还原升级前的数据库和配置，再启动旧版。
+
 ## [0.1.20] - 2026-11-28
 
 ### Added
@@ -566,7 +599,8 @@ MediaFlux 首个正式开源版本发布！致力于为家庭媒体中心提供�
 - **本地运行与零遥测**：100% 独立运行在用户设备，无任何远程遥测或数据上报，所有凭据与数据库均保存在本地。
 - **严格安全防护**：全局 CSRF 防护、Session 防篡改、首启绑定本地回环与生产密钥强制校验。
 
-[Unreleased]: https://github.com/li88iioo/MediaFlux/compare/v0.1.20...HEAD
+[Unreleased]: https://github.com/li88iioo/MediaFlux/compare/v0.1.21...HEAD
+[0.1.21]: https://github.com/li88iioo/MediaFlux/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/li88iioo/MediaFlux/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/li88iioo/MediaFlux/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/li88iioo/MediaFlux/compare/v0.1.17...v0.1.18
