@@ -376,6 +376,37 @@ class SearchProgressTests(unittest.IsolatedAsyncioTestCase):
         await stream.aclose()
         await service.aclose()
 
+    async def test_stream_joining_a_json_search_replays_ready_candidates_before_completion(self):
+        source = ProgressiveSource(delayed=True)
+        service = service_for(source)
+        request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+        original = asyncio.create_task(service.search("Demo"))
+        stream = indexers_api._stream_search(cast(Request, request), service, lambda cb: service.search("Demo", on_progress=cb))
+        try:
+            await asyncio.wait_for(source.started.wait(), 1)
+            # Give the independent producer time to process the first provider frame.
+            await asyncio.sleep(.02)
+            first = await asyncio.wait_for(anext(stream), 0.5)
+            self.assertTrue(first.startswith("event: progress\n"))
+            payload = json.loads(first.split("data: ", 1)[1])
+            [item] = payload["items"]
+            self.assertEqual(item["title"], source.first.title)
+            self.assertEqual(service.get_result(item["result_id"]).magnet, source.first.magnet)
+            self.assertFalse(original.done())
+
+            await stream.aclose()
+            self.assertFalse(source.cancelled)
+            source.release.set()
+            full = await asyncio.wait_for(original, 1)
+            self.assertEqual({item.title for item in full.items}, {source.first.title, source.second.title})
+            self.assertTrue(full.complete)
+            self.assertEqual(source.calls, 1)
+        finally:
+            await stream.aclose()
+            source.release.set()
+            await asyncio.gather(original, return_exceptions=True)
+            await service.aclose()
+
     async def test_stream_close_cancels_subscriber(self):
         source = ProgressiveSource(delayed=True)
         service = service_for(source)

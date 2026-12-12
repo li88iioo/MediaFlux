@@ -23,6 +23,7 @@ from app.indexers.models import (
     IndexerCapabilities,
     IndexerItem,
     IndexerMediaSearchRequest,
+    IndexerPage,
     IndexerProviderError,
     ResolvedDownload,
 )
@@ -122,7 +123,7 @@ class FakeIndexerService:
             cached=False,
         )
 
-    async def search_media(self, request, site_ids, *, scope="manual"):
+    async def search_media(self, request, site_ids, *, scope="manual", retry=False):
         self.media_search_calls.append((request, site_ids))
         return AggregatedIndexerResult(
             query=request.title,
@@ -463,6 +464,99 @@ class IndexerAPITests(unittest.TestCase):
         self.assertEqual(status["query"], "Tefuda ga Oome no Victoria")
         self.assertEqual(status["attempts"], 2)
         self.assertNotIn("magnet", response.json()["items"][0])
+
+    def test_explicit_page_retry_recovers_btbtla_detail_through_both_caches(self):
+        from app.indexers.providers.btbtla import BTBtlaAdapter
+        from app.indexers.registry import IndexerRegistry
+        from app.indexers.result_store import IndexerResultStore
+        from tests.test_indexer_btbtla_recall import BTBtlaRecallTests
+
+        headers = self.authenticate()
+        http, _, _ = BTBtlaRecallTests.partial_detail_http(503)
+        _, recovered = BTBtlaRecallTests.catalog_html(1)
+        http.responses.append(recovered.replace(b"/tdown/1.html", b"/tdown/4.html").replace(b"E01", b"E04"))
+        service = indexer_service.IndexerService(
+            registry=IndexerRegistry({"btbtla": BTBtlaAdapter(http=http, page_size=2)}),
+            result_store=IndexerResultStore(),
+        )
+        self.addCleanup(lambda: asyncio.run(service.aclose()))
+        body = {"title": "Demo", "page": 2, "sites": ["btbtla"]}
+
+        def request(**changes):
+            response = self.client.post("/api/indexers/search", json=body | changes, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        with patch.object(indexers_api, "get_indexer_service", return_value=service):
+            page_one = request(page=1)
+            partial = request()
+            self.assertEqual(len(partial["items"]), 1)
+            status, = partial["site_statuses"]
+            self.assertEqual((status["status"], status["retryable"]), ("partial", True))
+            self.assertTrue(request()["cached"])
+            self.assertEqual(len(http.calls), 3)
+
+            retried = request(retry=True)
+            self.assertFalse(retried["cached"] or retried["partial"])
+            [original] = partial["items"]
+            self.assertCountEqual([row["title"] for row in retried["items"]], [original["title"], "Demo S01E04"])
+            self.assertIn(original["resource_key"], [row["resource_key"] for row in retried["items"]])
+            self.assertEqual([row["resource_key"] for row in page_one["items"]],
+                             [row["resource_key"] for row in request(page=1)["items"]])
+            self.assertTrue(request(retry=True)["cached"])
+            self.assertEqual(len(http.calls), 4)
+            self.assertTrue(http.calls[-1]["url"].endswith("/detail/bad.html"))
+            for change in ({"retry": "true"}, {"retry": True, "sites": []}):
+                invalid = self.client.post("/api/indexers/search", json=body | change, headers=headers)
+                self.assertEqual(invalid.status_code, 400)
+
+    def test_detail_recovery_reopens_cached_terminal_page_across_source_combinations(self):
+        from app.indexers.providers.btbtla import BTBtlaAdapter
+        from app.indexers.registry import IndexerRegistry
+        from app.indexers.result_store import IndexerResultStore
+        from tests.test_indexer_btbtla_recall import BTBtlaRecallTests
+
+        headers = self.authenticate()
+        http, _, _ = BTBtlaRecallTests.partial_detail_http(503)
+        first_search, _, _ = http.responses
+        _, first_page = BTBtlaRecallTests.catalog_html(2)
+        native_search, one = BTBtlaRecallTests.catalog_html(1)
+
+        def resource(number):
+            return one.replace(b"/tdown/1.html", f"/tdown/{number}.html".encode()).replace(b"E01", f"E{number:02}".encode())
+
+        http.responses = [first_search + b'<a href="/search/Demo/2">next</a>', first_page, b"failure",
+                          native_search.replace(b"/detail/demo.html", b"/detail/next.html"), resource(5), resource(4)]
+        other = FakeAdapter(None)
+        other.search = AsyncMock(side_effect=lambda request: IndexerPage([], request.page, False, True))
+        service = indexer_service.IndexerService(
+            registry=IndexerRegistry({"btbtla": BTBtlaAdapter(http=http, page_size=2), "nyaa": other}),
+            result_store=IndexerResultStore(),
+        )
+        self.addCleanup(lambda: asyncio.run(service.aclose()))
+        body = {"title": "Demo", "page": 2, "sites": ["btbtla"]}
+
+        def request(**changes):
+            response = self.client.post("/api/indexers/search", json=body | changes, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        with patch.object(indexers_api, "get_indexer_service", return_value=service):
+            page_one = request(page=1)
+            self.assertTrue(page_one["partial"])
+            sites = ["btbtla", "nyaa"]
+            self.assertFalse(request(sites=sites)["has_more"])
+            self.assertTrue(request(sites=sites)["cached"])
+            self.assertFalse(request(page=3, sites=sites)["items"])
+            recovered = request(page=1, retry=True)
+            self.assertFalse(recovered["partial"])
+            self.assertEqual([row["resource_key"] for row in recovered["items"]],
+                             [row["resource_key"] for row in page_one["items"]])
+            self.assertEqual([row["title"] for row in request(page=3, sites=sites)["items"]], ["Demo S01E04"])
+            reopened = request(sites=sites)
+            self.assertTrue(reopened["has_more"])
+            self.assertFalse(reopened["cached"])
+            self.assertEqual(len(http.calls), 6)
 
     def test_terminal_download_retries_only_missing_target_in_new_request(self):
         existing = {

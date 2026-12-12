@@ -116,7 +116,7 @@ def _stream_response(request, service, run_search):
     })
 
 
-def _media_request(payload: Any) -> tuple[IndexerMediaSearchRequest, list[str] | None]:
+def _media_request(payload: Any) -> tuple[IndexerMediaSearchRequest, list[str] | None, bool]:
     if not isinstance(payload, dict):
         raise IndexerValidationError("request body must be an object")
     allowed = {
@@ -131,6 +131,7 @@ def _media_request(payload: Any) -> tuple[IndexerMediaSearchRequest, list[str] |
         "episode",
         "page",
         "sites",
+        "retry",
     }
     unknown = set(payload) - allowed
     if unknown:
@@ -148,6 +149,9 @@ def _media_request(payload: Any) -> tuple[IndexerMediaSearchRequest, list[str] |
             raise IndexerValidationError("invalid site id")
         if site_id not in site_ids:
             site_ids.append(site_id)
+    retry = payload.get("retry", False)
+    if not isinstance(retry, bool) or (retry and len(site_ids) != 1):
+        raise IndexerValidationError("重试需要指定一个站点")
     request = IndexerMediaSearchRequest.create(
         title=payload.get("title", ""),
         original_title=payload.get("original_title", ""),
@@ -160,7 +164,7 @@ def _media_request(payload: Any) -> tuple[IndexerMediaSearchRequest, list[str] |
         episode=payload.get("episode"),
         page=payload.get("page", 1),
     )
-    return request, site_ids or None
+    return request, site_ids or None, retry
 
 
 @router.get("/sites")
@@ -208,14 +212,14 @@ async def search(
 async def search_media(request: Request, payload: Any = Body(...)):
     require_api_login(request)
     try:
-        media_request, site_ids = _media_request(payload)
+        media_request, site_ids, retry = _media_request(payload)
         service = get_indexer_service()
         if "text/event-stream" in request.headers.get("accept", ""):
             return _stream_response(request, service, lambda observer: service.search_media(
-                media_request, site_ids, scope="manual", on_progress=observer
+                media_request, site_ids, scope="manual", on_progress=observer, retry=retry
             ))
         result = await service.search_media(
-            media_request, site_ids, scope="manual"
+            media_request, site_ids, scope="manual", retry=retry
         )
     except HttpError as exc:
         return _error_response(exc)

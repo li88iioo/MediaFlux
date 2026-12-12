@@ -473,6 +473,33 @@ if sys.argv[2] == "explicit":
         finally:
             pending.close()
 
+    async def test_sync_bridge_keeps_completion_that_races_cancellation_check(self):
+        from concurrent.futures import Future
+
+        future = Future[str]()
+        checks = 0
+
+        def cancelled():
+            nonlocal checks
+            checks += 1
+            if checks == 1:
+                return False  # Entry check before submitting the operation.
+            future.set_result("ready")
+            return True
+
+        async def read():
+            return "ready"
+
+        runtime.bind_indexer_event_loop(asyncio.get_running_loop())
+        pending = read()
+        try:
+            with patch.object(runtime, "_submit_to_runtime_loop", return_value=future):
+                result = await asyncio.to_thread(runtime.run_indexer_awaitable_sync, pending,
+                                                 cancelled=cancelled)
+            self.assertEqual(result, "ready")
+        finally:
+            pending.close()
+
     async def test_sdk_search_cancellation_preserves_other_waiter_and_allows_retry(self):
         from app import sdk
         from app.indexers.models import IndexerMediaSearchRequest

@@ -606,6 +606,30 @@ class IndexerProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(page.items), 1)
         self.assertEqual([call["params"]["c"] for call in http.calls], ["1_0", "0_0"])
 
+    async def test_nyaa_keeps_native_continuation_when_current_category_rows_cannot_be_parsed(self):
+        empty = b'<table class="torrent-list"><tbody></tbody></table><p>No results found</p>'
+        broken_first_page = NYAA_HTML.replace(b"/view/123", b"/unrecognized/123")
+        last_page = NYAA_HTML.split(b'<ul class="pagination">')[0]
+        http = FakeHttpClient(last_page)
+        http.responses = [broken_first_page, empty]
+        adapter = NyaaAdapter(site_id="nyaa", site_name="Nyaa", base_url="https://nyaa.si/",
+                              http=http, default_enabled=True)
+        service = IndexerService(registry=IndexerRegistry({"nyaa": adapter}), result_store=IndexerResultStore())
+        try:
+            first = await service.search_media(IndexerMediaSearchRequest.create(title="Frieren", media_type="tv"))
+            self.assertEqual(first.items, [])
+            self.assertTrue(first.has_more)
+            self.assertEqual(first.site_page_states["nyaa"].next_page, 2)
+            self.assertEqual(len(http.calls), 1)
+            http.responses = []
+            second = await service.search_media(IndexerMediaSearchRequest.create(title="Frieren", media_type="tv", page=2))
+            self.assertEqual([item.title for item in second.items], ["[Group] Frieren 01"])
+            self.assertFalse(second.has_more)
+            self.assertEqual([(call["params"]["c"], call["params"]["p"]) for call in http.calls],
+                             [("1_0", "1"), ("1_0", "2")])
+        finally:
+            await service.aclose()
+
     async def test_sukebei_prefers_adult_category_before_all(self):
         http = FakeHttpClient(NYAA_HTML)
         adapter = NyaaAdapter(

@@ -134,9 +134,11 @@
         activeCard: null,
         resourceResultsEnabled: root.dataset.resourceResultsEnabled !== 'false',
         selectedResourceIds: new Set(),
+        pendingResourceSelectionKeys: new Set(),
         resourceResults: new Map(),
         activeResourceSiteId: '',
         resourceSort: 'relevance_desc',
+        pendingResourceSort: '',
         resourceSourceOrder: new Map(),
         resourceSiteStatuses: [],
         resourceSearchProgress: null,
@@ -558,23 +560,33 @@
         return badge;
     }
 
-    function searchProviderHealth(payload) {
+    function searchProviderStatus(payload, previousWarnings = []) {
         const errors = asArray(payload.errors);
-        const failedProviders = [...new Set(errors.map((error) => {
-            const label = providerLabel(error.provider);
-            if (error.affected_items > 0) {
-                const wait = error.retry_after > 0 ? `，请在 ${error.retry_after} 秒后重试` : '';
-                return `${label} ${error.affected_items} 项待核验${wait}`;
-            }
-            return label;
-        }))].join('、');
-        if (errors.length && !asArray(payload.providers_succeeded).length) {
+        const failed = errors.filter(error => !(error.affected_items > 0));
+        const warnings = new Map(previousWarnings.map(error => [error.provider, error]));
+        for (const error of errors) {
+            if (error.affected_items > 0) warnings.set(error.provider, error);
+        }
+        const itemWarnings = [...warnings.values()];
+        const failedProviders = [...new Set(failed.map(error => providerLabel(error.provider)))].join('、');
+        if (failed.length === errors.length && failed.length && !asArray(payload.providers_succeeded).length) {
             throw new Error(`资料源暂不可用（${failedProviders}），请重试。`);
         }
+        const messages = [];
+        if (failedProviders) messages.push(`部分来源未完成（${failedProviders}）`);
+        for (const error of itemWarnings) {
+            const wait = error.retry_after > 0 ? `，请在 ${error.retry_after} 秒后重试` : '';
+            messages.push(`${providerLabel(error.provider)} ${error.affected_items} 项待核验${wait}`);
+        }
+        if (messages.length) messages.push('结果可能不完整');
         return {
-            provider: 'all',
-            status: errors.length ? 'degraded' : 'ready',
-            message: errors.length ? `部分来源未完成（${failedProviders}），结果可能不完整` : '',
+            failed,
+            itemWarnings,
+            health: {
+                provider: 'all',
+                status: messages.length ? 'degraded' : 'ready',
+                message: messages.join('；'),
+            },
         };
     }
 
@@ -1251,15 +1263,18 @@
                     renderFilters(definitions);
                 }
                 const {payload, items} = itemResult;
-                state.statusPayload = state.mode === 'search' ? {health: searchProviderHealth(payload)} : payload;
+                const searchStatus = state.mode === 'search'
+                    ? searchProviderStatus(payload, append ? state.statusPayload?.itemWarnings : undefined)
+                    : null;
+                state.statusPayload = searchStatus ?? payload;
                 // 页码只随已接纳的结果提交，取消或失败的请求不能推进缓存进度。
                 state.page = requestedPage;
                 state.hasMore = Boolean(payload.has_more ?? payload.hasMore) || Boolean(searchRetry?.hasMore);
-                // 未完成的来源留在本页；只重试失败来源，保留先前成功来源的续页事实。
-                state.appendError = state.mode === 'search' && asArray(payload.errors).length
+                // 页级故障留在本页重试，条目待核验只作提示，不阻塞续页。
+                state.appendError = searchStatus?.failed.length
                     ? Object.assign(new Error(state.statusPayload.health.message), {
                         page: state.page,
-                        providers: asArray(payload.errors).map(error => error.provider),
+                        providers: searchStatus.failed.map(error => error.provider),
                         hasMore: state.hasMore,
                     }) : null;
                 state.hasMore ||= Boolean(state.appendError);
@@ -1380,7 +1395,7 @@
         }, signal);
     }
 
-    function resourceSearchPayload(item, detail = {}, page = 1) {
+    function resourceSearchPayload(item, detail = {}, page = 1, sortMode = state.resourceSort) {
         const title = String(detail.title || item.title || item.name || '').trim();
         const originalTitle = String(
             detail.original_title || detail.original_name || item.original_title || item.original_name || '',
@@ -1400,7 +1415,7 @@
             aliases,
             year: detail.year || item.year || null,
             media_type: detail.media_type || item.media_type || '',
-            sort_mode: state.resourceSort,
+            sort_mode: sortMode,
             page,
         };
     }
@@ -1524,9 +1539,11 @@
         cancelResourceSearch();
         hideDialogNotification();
         state.selectedResourceIds.clear();
+        state.pendingResourceSelectionKeys.clear();
         state.resourceResults.clear();
         state.activeResourceSiteId = '';
         state.resourceSort = 'relevance_desc';
+        state.pendingResourceSort = '';
         state.resourceSourceOrder.clear();
         state.resourceSiteStatuses = [];
         state.resourceSearchProgress = null;
@@ -1550,6 +1567,7 @@
         notice.hidden = false;
         notice.className = `discovery-resource-notice is-${notification.type || 'info'}`;
         notice.setAttribute('role', notification.type === 'error' ? 'alert' : 'status');
+        notice.toggleAttribute('data-resource-sort-error', Boolean(notification.sortError));
         notice.textContent = notification.message || '';
         notice.title = notice.textContent;
         return true;
@@ -1584,8 +1602,7 @@
     function resourceSubmissionContextActive(submission) {
         return submission.detailRequestId === state.detailRequestId
             && dialogIsOpen()
-            && Boolean(elements.dialogBody.querySelector('[data-discovery-resource-panel]'))
-            && submission.resultIds.every((resultId) => state.resourceResults.has(resultId));
+            && Boolean(elements.dialogBody.querySelector('[data-discovery-resource-panel]'));
     }
 
     function notifyResourceCompletion(notification, submission) {
@@ -1599,23 +1616,22 @@
         if (!dialogIsOpen()) void flushPendingResourceNotifications();
     }
 
-    function beginResourceSubmission(detailRequestId, resultIds, target) {
+    function beginResourceSubmission(detailRequestId, resourceKeys) {
         const requestId = state.resourceSubmissionRequestId + 1;
         state.resourceSubmissionRequestId = requestId;
         const submission = {
             requestId,
             detailRequestId,
-            resultIds: [...resultIds],
-            target,
+            resourceKeys: new Set(resourceKeys),
         };
         state.resourceSubmissionRequests.set(requestId, submission);
         return submission;
     }
 
     function resourceResultSubmitting(resultId) {
-        if (state.resourceSubmitState.get(resultId)?.status === 'submitting') return true;
+        const key = resourceResultKey(resultId);
         return [...state.resourceSubmissionRequests.values()].some((submission) => {
-            return submission.resultIds.includes(resultId);
+            return submission.detailRequestId === state.detailRequestId && submission.resourceKeys.has(key);
         });
     }
 
@@ -1756,15 +1772,34 @@
 
     async function setResourceSort(sort) {
         const next = RESOURCE_SORT_OPTIONS.some(([value]) => value === sort) ? sort : 'relevance_desc';
-        if (next === state.resourceSort) return;
-        state.resourceSort = next;
-        // 先对现有结果即时重排，再重新请求第一页。服务端会按排序模式执行
-        // 每站点结果截断；仅做本地排序会永久遗漏截断前未进入当前页的候选。
-        renderResourceResultsList();
-        syncResourceControls();
         const context = state.resourceSearchContext;
         if (!context) return;
-        await loadResources(context.item, context.detail, context.detailRequestId, {resort: true});
+        if (next === state.resourceSort) {
+            if (state.pendingResourceSort) {
+                state.pendingResourceSort = '';
+                cancelResourceSearch();
+                clearResourceSortNotice();
+                syncResourcePagination();
+            }
+            return;
+        }
+        // 源站可能先按排序截断再分页，排序与站点游标必须由同一个第一页提交。
+        state.pendingResourceSort = next;
+        await loadResources(context.item, context.detail, context.detailRequestId, {sortMode: next});
+    }
+
+    function clearResourceSortNotice() {
+        const notice = elements.dialogBody.querySelector('[data-resource-sort-error]');
+        if (notice) notice.hidden = true;
+    }
+
+    function syncResourcePagination() {
+        const pagination = elements.dialogBody.querySelector('[data-resource-pagination]');
+        const button = pagination?.querySelector('.discovery-resource-load-more');
+        if (!button) return;
+        pagination.hidden = !(state.pendingResourceSort || resourceNextPage().siteIds.length);
+        button.disabled = false;
+        button.textContent = state.pendingResourceSort ? '重试排序' : '加载更多资源';
     }
 
     function setActiveResourceSite(siteId) {
@@ -1782,7 +1817,7 @@
             return true;
         }
         if (state.selectedResourceIds.has(resultId)) return true;
-        if (state.selectedResourceIds.size >= RESOURCE_SELECTION_LIMIT) {
+        if (state.selectedResourceIds.size + state.pendingResourceSelectionKeys.size >= RESOURCE_SELECTION_LIMIT) {
             const message = resourceSelectionLimitMessage();
             renderResourceNotice({type: 'warning', message});
             announce(message);
@@ -1826,47 +1861,45 @@
         return DOWNLOAD_REQUEST_STATUS_LABELS[normalized] || '';
     }
 
-    async function resubmitResourceRequest(resultId, item, target, label, control) {
-        if (!resultId || !item?.request_id || !target) return;
-        const previous = state.resourceSubmitState.get(resultId) || item;
-        const submission = beginResourceSubmission(state.detailRequestId, [resultId], target);
+    async function resubmitResourceRequest(resourceKey, item, target, label, control) {
+        if (!resourceKey || !item?.request_id || !target) return;
+        const previous = state.resourceSubmitState.get(resourceKey) || item;
+        const submission = beginResourceSubmission(state.detailRequestId, [resourceKey]);
         control.disabled = true;
         control.textContent = '提交中';
         control.setAttribute('aria-busy', 'true');
+        let payload;
+        let responseReceived;
         try {
-            const payload = await api(INDEXER_DOWNLOAD_RESUBMIT_PATH, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({request_id: item.request_id, target}),
-            });
+            try {
+                payload = await api(INDEXER_DOWNLOAD_RESUBMIT_PATH, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({request_id: item.request_id, target}),
+                });
+                responseReceived = typeof payload?.ok === 'boolean';
+            } catch (error) {
+                payload = {...error.payload, error: error.payload?.error || error.message};
+                responseReceived = typeof payload.ok === 'boolean' || (error.status >= 400 && error.status < 500);
+            }
             const next = resourceSubmissionState(
-                {...payload, result_id: resultId},
-                true,
+                {...payload, result_id: item.result_id},
+                responseReceived,
                 previous,
             );
-            const notification = {
-                type: 'success',
-                title: '已重新提交',
-                message: `请求 #${payload.request_id} · ${label}`,
+            const complete = isCompleteResourceSuccess(next);
+            const titles = {partial: '重新提交部分完成', manual_review: '重新提交待核对', request_unknown: '重新提交状态未知'};
+            const warningTitle = titles[next.status];
+            const message = [next.request_id ? `请求 #${next.request_id}` : '', complete ? label : resourceStatusLabel(next)]
+                .filter(Boolean).join(' · ');
+            const notification = next.duplicate ? resourceDuplicateNotification(resourceKey, next, target, label) : {
+                type: complete ? 'success' : warningTitle ? 'warning' : 'error',
+                title: complete ? '已重新提交' : warningTitle || '重新提交失败',
+                message,
+                actions: next.request_id || warningTitle ? [{label: '查看任务', href: '/downloads'}] : [],
             };
             if (resourceSubmissionContextActive(submission)) {
-                state.resourceSubmitState.set(resultId, next);
-                syncResourceControls();
-            }
-            notifyResourceCompletion(notification, submission);
-        } catch (error) {
-            const payload = error.payload || {};
-            const next = resourceSubmissionState({
-                ...payload,
-                result_id: resultId,
-                ok: false,
-                error: payload.error || error.message || '重新提交失败',
-            }, true, previous);
-            const notification = next.duplicate
-                ? resourceDuplicateNotification(resultId, next, target, label)
-                : {type: 'error', title: '重新提交失败', message: next.error};
-            if (resourceSubmissionContextActive(submission)) {
-                state.resourceSubmitState.set(resultId, next);
+                state.resourceSubmitState.set(resourceKey, next);
                 syncResourceControls();
             }
             notifyResourceCompletion(notification, submission);
@@ -1876,7 +1909,7 @@
         }
     }
 
-    function resourceDuplicateNotification(resultId, item, target, label) {
+    function resourceDuplicateNotification(resourceKey, item, target, label) {
         const existingStatus = String(item?.existing_status || '').trim().toLowerCase();
         const statusLabel = downloadRequestStatusLabel(existingStatus);
         const requestId = Number.parseInt(item?.request_id || 0, 10) || 0;
@@ -1892,7 +1925,7 @@
                 label: '重新提交',
                 primary: true,
                 onClick: (control) => resubmitResourceRequest(
-                    resultId,
+                    resourceKey,
                     item,
                     resubmitTarget,
                     label,
@@ -1938,10 +1971,9 @@
         const row = rowElement || elements.dialogBody.querySelector(`[data-resource-result-id="${resultId}"]`);
         const status = row?.querySelector('.discovery-resource-item-status');
         if (!status) return;
-        const submitState = state.resourceSubmitState.get(resultId);
-        const statusKey = submitState
-            ? `${submitState.status || (submitState.ok ? 'success' : 'error')}:${submitState.message || ''}:${submitState.error || ''}`
-            : 'idle';
+        const submitState = resourceSubmitStatus(resultId);
+        const label = resourceStatusLabel(submitState);
+        const statusKey = submitState ? `${submitState.status}:${label}` : 'idle';
         if (status.dataset.renderedStatusKey === statusKey) return;
         status.dataset.renderedStatusKey = statusKey;
         status.className = 'discovery-resource-item-status';
@@ -1952,13 +1984,13 @@
             renderIcons(status);
             return;
         }
-        status.title = resourceStatusLabel(submitState);
+        status.title = label;
         status.classList.add(`is-${submitState.status || (submitState.ok ? 'success' : 'error')}`);
         if (submitState.status === 'submitting') status.append(icon('loader-circle'));
         else if (submitState.duplicate) status.append(icon('copy-check'));
         else if (submitState.status === 'partial') status.append(icon('circle-alert'));
         else status.append(icon(submitState.ok ? 'circle-check' : 'triangle-alert'));
-        status.append(node('span', '', resourceStatusLabel(submitState)));
+        status.append(node('span', '', label));
         renderIcons(status);
     }
 
@@ -1971,6 +2003,7 @@
             .filter((resultId) => !resourceResultTerminal(resultId))
             .slice(0, RESOURCE_SELECTION_LIMIT);
         const selectedCount = state.selectedResourceIds.size;
+        const pendingCount = state.pendingResourceSelectionKeys.size;
         const readySelectedIds = [...state.selectedResourceIds].filter((resultId) => {
             return isDownloadableResult(state.resourceResults.get(resultId))
                 && !resourceResultTerminal(resultId)
@@ -1981,9 +2014,9 @@
         const selectAll = toolbar.querySelector('[data-resource-select-all]');
         const summary = toolbar.querySelector('[data-resource-batch-summary]');
         if (selectAll) {
-            selectAll.disabled = !downloadableIds.length || state.resourceBatchBusy;
-            const labelText = allSelected ? '清除选择' : '全选当前页';
-            const iconName = allSelected ? 'square-x' : 'check-square';
+            selectAll.disabled = (!downloadableIds.length && !pendingCount) || state.resourceBatchBusy;
+            const labelText = pendingCount ? '清除待核对' : allSelected ? '清除选择' : '全选当前页';
+            const iconName = pendingCount || allSelected ? 'square-x' : 'check-square';
             selectAll.replaceChildren(icon(iconName), node('span', '', labelText));
             selectAll.setAttribute('aria-label', labelText);
             selectAll.title = labelText;
@@ -1992,23 +2025,29 @@
         toolbar.querySelectorAll('[data-resource-batch-target]').forEach((button) => {
             const target = button.dataset.resourceBatchTarget || '';
             const eligibleIds = readySelectedIds.filter((resultId) => !resourceTargetSubmitted(resultId, target));
-            button.disabled = eligibleIds.length === 0 || state.resourceBatchBusy;
+            button.disabled = eligibleIds.length === 0 || Boolean(pendingCount) || state.resourceBatchBusy;
             button.setAttribute('aria-busy', String(state.resourceBatchBusy));
         });
         if (message !== undefined) state.resourceBatchSummary = message;
         if (summary) {
             const summaryText = state.resourceBatchSummary || `已选 ${selectedCount} 条`;
-            summary.textContent = `${summaryText}，最多选择 ${RESOURCE_SELECTION_LIMIT} 项`;
+            const exhausted = pendingCount && state.resourceSearchProgress?.phase === 'complete'
+                && !resourceNextPage().siteIds.length
+                && state.resourceSiteStatuses.every((site) => ['success', 'empty', 'disabled'].includes(site.status));
+            const pendingText = pendingCount ? `，${exhausted ? '本轮未找到' : '待重新核对'} ${pendingCount} 条` : '';
+            summary.textContent = `${summaryText}${pendingText}，最多选择 ${RESOURCE_SELECTION_LIMIT} 项`;
             summary.title = summary.textContent;
         }
     }
 
     function syncResourceControls(message) {
+        for (const resultId of state.selectedResourceIds) {
+            if (resourceResultTerminal(resultId)) state.selectedResourceIds.delete(resultId);
+        }
         elements.dialogBody.querySelectorAll('[data-resource-result-id]').forEach((row) => {
             const resultId = row.dataset.resourceResultId || '';
             const result = state.resourceResults.get(resultId);
-            const submitState = state.resourceSubmitState.get(resultId);
-            const rowBusy = submitState?.status === 'submitting' || resourceResultSubmitting(resultId);
+            const rowBusy = resourceResultSubmitting(resultId);
             const rowTerminal = resourceResultTerminal(resultId);
             const checkbox = row.querySelector('.discovery-resource-select');
             if (checkbox) {
@@ -2036,6 +2075,11 @@
         selectAll.append(icon('check-square'), node('span', '', '全选当前页'));
         selectAll.addEventListener('click', () => {
             state.resourceBatchSummary = '';
+            if (state.pendingResourceSelectionKeys.size) {
+                state.pendingResourceSelectionKeys.clear();
+                syncResourceControls();
+                return;
+            }
             const downloadableIds = visibleResourceResults()
                 .filter(isDownloadableResult)
                 .map((result) => result.result_id)
@@ -2121,18 +2165,41 @@
         return [...state.resourceResults.values()].filter((result) => resourceSiteKey(result) === siteId).length;
     }
 
-    function mergeResourceSiteStatuses(statuses, keepExisting) {
+    function mergeResourceSiteStatuses(statuses, keepExisting, recoveringPage = false) {
         const all = keepExisting ? [...state.resourceSiteStatuses, ...statuses] : statuses;
-        return [...new Map(all.map((site) => [site.site_id, site])).values()];
+        const pages = new Map(all.map((site) => [JSON.stringify([site.site_id, site.requested_page]), site]));
+        if (recoveringPage) {
+            const frontiers = resourceSiteFrontiers(pages.values());
+            statuses.forEach((site) => {
+                const last = frontiers.get(site.site_id);
+                if (last && site.has_more === true && last.has_more === false
+                    && last.requested_page > site.requested_page) {
+                    // 较早的页恢复后，旧末页可能已接出新资源。先刷新原末页，再继续翻页。
+                    pages.set(JSON.stringify([last.site_id, last.requested_page]), {...last, recheck: true});
+                }
+            });
+        }
+        return [...pages.values()];
+    }
+
+    function resourceSiteFrontiers(statuses = state.resourceSiteStatuses) {
+        const frontiers = new Map();
+        for (const site of statuses) {
+            const current = frontiers.get(site.site_id);
+            if (!current || site.requested_page >= current.requested_page) frontiers.set(site.site_id, site);
+        }
+        return frontiers;
     }
 
     function resourceNextPage() {
-        const sites = state.resourceSiteStatuses.filter((site) => site.has_more === true && site.pagination_supported !== false);
-        const previousPage = Math.min(...sites.map((site) => site.requested_page));
-        return {
-            page: previousPage + 1,
-            siteIds: sites.filter((site) => site.requested_page === previousPage).map((site) => site.site_id),
-        };
+        const sites = [...resourceSiteFrontiers().values()]
+            .filter((site) => (site.recheck || site.has_more === true) && site.pagination_supported !== false)
+            .map((site) => ({id: site.site_id, page: site.requested_page + (site.recheck ? 0 : 1), recheck: site.recheck}));
+        const page = Math.min(...sites.map((site) => site.page));
+        const next = sites.filter((site) => site.page === page);
+        const recheck = next.find((site) => site.recheck);
+        if (recheck) return {page, siteId: recheck.id, siteIds: [recheck.id]};
+        return {page, siteIds: next.map((site) => site.id)};
     }
 
     function resourceSearchSiteStatuses(statuses, diagnostics, requestedPage) {
@@ -2172,7 +2239,7 @@
         return message;
     }
 
-    function updateResourceSearchProgress(payload, eventType, resultCount = state.resourceResults.size, currentSiteIds = null) {
+    function updateResourceSearchProgress(payload, eventType, resultCount, currentSiteIds, requestedPage) {
         const requestedSites = currentSiteIds ? new Set(currentSiteIds) : null;
         const statuses = asArray(payload?.site_statuses).filter((site) => {
             if (site.status === 'disabled') return false;
@@ -2194,7 +2261,10 @@
             };
             return;
         }
-        if (count) {
+        if (state.resourceSiteStatuses.some((site) => ['error', 'partial'].includes(site.status)
+            && (site.requested_page !== requestedPage || (requestedSites && !requestedSites.has(site.site_id))))) {
+            state.resourceSearchProgress = {phase: 'partial', status: 'pending', text: '搜索结束 · 仍有页面未完整核验'};
+        } else if (count) {
             state.resourceSearchProgress = {
                 phase: 'complete',
                 status: 'success',
@@ -2357,13 +2427,17 @@
         const focused = previous.contains(document.activeElement) ? document.activeElement : null;
         const filter = focused?.getAttribute('data-resource-site-filter');
         const retry = focused?.getAttribute('data-resource-site-retry');
+        const retryPage = focused?.getAttribute('data-resource-retry-page');
         const replacement = resourceSiteStatuses(state.resourceSiteStatuses);
         previous.replaceWith(replacement);
         if (filter != null || retry != null) {
             const attribute = retry != null ? 'data-resource-site-retry' : 'data-resource-site-filter';
             const value = retry ?? filter;
             const target = [...replacement.querySelectorAll(`[${attribute}]`)]
-                .find((button) => button.getAttribute(attribute) === value);
+                .find((button) => button.getAttribute(attribute) === value
+                    && (retry == null || button.getAttribute('data-resource-retry-page') === retryPage))
+                || [...replacement.querySelectorAll('[data-resource-site-filter]')]
+                    .find((button) => button.getAttribute('data-resource-site-filter') === value);
             target?.focus({preventScroll: true});
         }
     }
@@ -2419,14 +2493,14 @@
             if (!entries.length) return;
             chip.classList.add('has-detail');
             const status = entries.some(({site, status: siteStatus}) => siteStatus === 'error'
-                || asArray(site.diagnostics).some((diagnostic) => diagnostic.status === 'error')) ? 'error'
+                || siteStatus === 'partial' || asArray(site.diagnostics).some((diagnostic) => diagnostic.status === 'error')) ? 'error'
                 : 'empty';
             const message = node('div', `discovery-resource-site-message is-${status}`);
             const descriptions = entries.flatMap(({site, siteId, status}) => {
                 const lines = [];
                 if (site.message || ['error', 'empty'].includes(status)) {
                     lines.push(
-                        `${resourceSiteName(siteId, site.site_name)}：${site.message || (status === 'empty' ? '本次检索没有匹配资源' : '站点检索失败')}${resourceSiteDiagnostic(site)}`,
+                        `${resourceSiteName(siteId, site.site_name)}${entries.length > 1 ? ` 第 ${site.requested_page} 页` : ''}：${site.message || (status === 'empty' ? '本次检索没有匹配资源' : '站点检索失败')}${resourceSiteDiagnostic(site)}`,
                     );
                 }
                 lines.push(...asArray(site.diagnostics).map((diagnostic) => {
@@ -2436,13 +2510,17 @@
             });
             message.append(node('span', '', descriptions.join('；')));
             entries.forEach(({site, siteId, status}) => {
-                if (status !== 'error' || site.retryable === false || !siteId) return;
+                const canRetry = status === 'error' ? site.retryable !== false : status === 'partial' && site.retryable === true;
+                if (!siteId || !canRetry) return;
                 const retry = node('button', 'jump-btn discovery-resource-site-retry', `重试 ${resourceSiteName(siteId, site.site_name)}`);
                 retry.type = 'button';
                 retry.setAttribute('data-resource-site-retry', siteId);
-                retry.setAttribute('aria-label', `重新检索 ${resourceSiteName(siteId, site.site_name)}`);
+                retry.setAttribute('data-resource-retry-page', String(site.requested_page));
+                retry.setAttribute('aria-label', `重新检索 ${resourceSiteName(siteId, site.site_name)} 第 ${site.requested_page} 页`);
+                if (entries.length > 1) retry.append(` 第 ${site.requested_page} 页`);
                 retry.addEventListener('click', (event) => {
                     event.stopPropagation();
+                    if (state.resourceSearchController) return;
                     retry.disabled = true;
                     retry.setAttribute('aria-busy', 'true');
                     retryResourceSite(siteId, site.requested_page).catch(() => {});
@@ -2479,8 +2557,11 @@
         const allButton = createFilterButton('', `全部 ${state.resourceResults.size}`, `显示全部 ${state.resourceResults.size} 条资源`);
         region.append(allButton);
 
-        siteStatuses.forEach((site) => {
-            const status = normalizedStatus(site);
+        resourceSiteFrontiers(siteStatuses).forEach((site) => {
+            const pendingPages = siteStatuses.filter((entry) => entry.site_id === site.site_id && entry !== site
+                && ['error', 'partial'].includes(entry.status));
+            const currentStatus = normalizedStatus(site);
+            const status = pendingPages.length && ['success', 'empty'].includes(currentStatus) ? 'partial' : currentStatus;
             const siteId = String(site.site_id || site.id || site.site_name || '');
             const siteName = resourceSiteName(siteId, site.site_name);
             const statusLabel = labels[status];
@@ -2512,9 +2593,13 @@
                 chip.setAttribute('aria-label', accessibleLabel);
             }
             chip.title = accessibleLabel;
-            if (['error', 'empty'].includes(status) || site.message
+            if (['error', 'empty', 'partial'].includes(status) || site.message
                 || asArray(site.diagnostics).length) {
-                attachDetails(chip, [{site, siteId, status}]);
+                const entries = pendingPages.map((entry) => ({site: entry, siteId, status: normalizedStatus(entry)}));
+                if (['error', 'empty', 'partial'].includes(currentStatus) || site.message || asArray(site.diagnostics).length) {
+                    entries.push({site, siteId, status: currentStatus});
+                }
+                attachDetails(chip, entries);
             }
             if (site.message) chip.append(node('span', 'sr-only', site.message));
             region.append(chip);
@@ -2547,8 +2632,21 @@
         return {...base, status: responseReceived ? 'error' : 'request_unknown'};
     }
 
+    function resourceResultKey(resultId) {
+        return state.resourceResults.get(resultId)?.resource_key || resultId;
+    }
+
+    function resourceSubmitStatus(resultId) {
+        const submitState = state.resourceSubmitState.get(resourceResultKey(resultId));
+        if (submitState?.status !== 'expired') return submitState;
+        const currentReference = state.resourceResults.get(resultId)?.downloadResultId || resultId;
+        if (submitState.downloadResultId === currentReference) return submitState;
+        // 只有原短期引用过期，已确认的下载目标仍有效。
+        return submitState.submitted_targets.length ? {...submitState, status: 'success', ok: true} : undefined;
+    }
+
     function resourceSubmittedTargets(resultId) {
-        const submitState = state.resourceSubmitState.get(resultId);
+        const submitState = resourceSubmitStatus(resultId);
         return new Set([
             ...asArray(submitState?.submitted_targets),
             ...asArray(submitState?.succeeded),
@@ -2578,27 +2676,28 @@
     }
 
     function resourceResultTerminal(resultId) {
-        return isTerminalResourceSelection(state.resourceSubmitState.get(resultId));
+        return isTerminalResourceSelection(resourceSubmitStatus(resultId));
     }
 
-    function normalizeResourceBatchItems(resultIds, items, responseReceived = true) {
-        const requested = new Set(resultIds);
+    function normalizeResourceBatchItems(resultKeys, items, responseReceived = true, rowIds = null) {
         const returned = new Map();
         asArray(items).forEach((item) => {
-            const resultId = String(item?.result_id || '');
-            if (!requested.has(resultId) || returned.has(resultId)) return;
+            const responseId = String(item?.result_id || '');
+            const resultId = rowIds ? rowIds.get(responseId) : responseId;
+            if (!resultKeys.has(resultId) || returned.has(resultId)) return;
             returned.set(resultId, resourceSubmissionState(
-                item, responseReceived, state.resourceSubmitState.get(resultId),
+                {...item, result_id: resultId, downloadResultId: responseId},
+                responseReceived, state.resourceSubmitState.get(resultKeys.get(resultId)),
             ));
         });
-        return resultIds.map((resultId) => {
+        return [...resultKeys].map(([resultId, key]) => {
             return returned.get(resultId) || resourceSubmissionState({
                 result_id: resultId,
                 ok: false,
                 duplicate: false,
                 failed: [],
                 error: '服务端未返回该资源的提交结果',
-            }, false, state.resourceSubmitState.get(resultId));
+            }, false, state.resourceSubmitState.get(key));
         });
     }
 
@@ -2628,7 +2727,8 @@
     }
 
     async function submitResourceBatch(target, trigger = null) {
-        if (state.resourceBatchBusy) return;
+        if (state.resourceBatchBusy || state.pendingResourceSelectionKeys.size) return;
+        const detailRequestId = state.detailRequestId;
         const selectedResultIds = [...state.selectedResourceIds].filter((resultId) => {
             return isDownloadableResult(state.resourceResults.get(resultId))
                 && !resourceTargetSubmitted(resultId, target);
@@ -2659,13 +2759,17 @@
             confirmText: `提交到${target === 'both' ? '两者' : target === 'qb' ? ' qB' : '光鸭'}`,
             icon: 'send',
         });
-        if (!confirmed) return;
-        const submission = beginResourceSubmission(state.detailRequestId, resultIds, target);
+        if (!confirmed || state.detailRequestId !== detailRequestId || state.resourceBatchBusy
+            || !resultIds.every((id) => state.selectedResourceIds.has(id) && !resourceResultSubmitting(id))) return;
+        const rowIds = new Map(resultIds.map((id) => [state.resourceResults.get(id)?.downloadResultId || id, id]));
+        const resultKeys = new Map(resultIds.map((id) => [id, resourceResultKey(id)]));
+        const submission = beginResourceSubmission(detailRequestId, resultKeys.values());
         state.resourceBatchBusy = true;
-        resultIds.forEach((resultId) => {
-            state.resourceSubmitState.set(resultId, {
+        resultKeys.forEach((key, resultId) => {
+            state.resourceSubmitState.set(key, {
                 result_id: resultId,
                 status: 'submitting',
+                submitted_targets: [...resourceSubmittedTargets(resultId)],
                 message: `正在批量提交到 ${target === 'qb' ? 'qB' : target === 'guangya' ? '光鸭' : 'qB + 光鸭'}…`,
             });
         });
@@ -2674,9 +2778,9 @@
             const payload = await api(INDEXER_DOWNLOAD_BATCH_PATH, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({result_ids: resultIds, target}),
+                body: JSON.stringify({result_ids: [...rowIds.keys()], target}),
             });
-            const items = normalizeResourceBatchItems(resultIds, payload.items, true);
+            const items = normalizeResourceBatchItems(resultKeys, payload.items, true, rowIds);
             const summary = summarizeResourceBatchItems(items);
             const countsMessage = `成功 ${summary.succeeded}，部分 ${summary.partial}，待核对 ${summary.review_required}，失败 ${summary.failed}，重复 ${summary.duplicate}`;
             const requiresManualReview = summary.partial > 0
@@ -2689,11 +2793,7 @@
                 : summary.failed > 0 ? (summary.succeeded ? 'warning' : 'error')
                     : summary.duplicate > 0 ? 'warning' : 'success';
             if (resourceSubmissionContextActive(submission)) {
-                items.forEach((item) => {
-                    state.resourceSubmitState.set(item.result_id, item);
-                    if (isTerminalResourceSelection(item)) state.selectedResourceIds.delete(item.result_id);
-                    else state.selectedResourceIds.add(item.result_id);
-                });
+                items.forEach((item) => state.resourceSubmitState.set(resultKeys.get(item.result_id), item));
                 state.resourceBatchBusy = false;
                 syncResourceControls(message);
             }
@@ -2704,7 +2804,7 @@
                 message,
             }, submission);
         } catch (error) {
-            const items = normalizeResourceBatchItems(resultIds, resultIds.map((resultId) => {
+            const items = normalizeResourceBatchItems(resultKeys, resultIds.map((resultId) => {
                 return {
                     result_id: resultId,
                     ok: false,
@@ -2715,10 +2815,7 @@
             }), false);
             const message = `提交状态未知，共 ${resultIds.length} 项；先核对下载列表，不要直接重复提交`;
             if (resourceSubmissionContextActive(submission)) {
-                items.forEach((item) => {
-                    state.resourceSubmitState.set(item.result_id, item);
-                    state.selectedResourceIds.add(item.result_id);
-                });
+                items.forEach((item) => state.resourceSubmitState.set(resultKeys.get(item.result_id), item));
                 state.resourceBatchBusy = false;
                 syncResourceControls(message);
             }
@@ -2744,19 +2841,17 @@
         button.addEventListener('click', async () => {
             const currentResult = state.resourceResults.get(resultId) || result;
             if (button.disabled || !resultId || !currentResult.result_id) return;
-            const wasSelected = state.selectedResourceIds.has(resultId);
-            const submission = beginResourceSubmission(
-                state.detailRequestId,
-                [resultId],
-                target,
-            );
+            const key = resourceResultKey(resultId);
+            const downloadResultId = currentResult.downloadResultId || resultId;
+            const submission = beginResourceSubmission(state.detailRequestId, [key]);
             state.resourceBatchSummary = '';
             button.disabled = true;
             button.classList.add('is-busy');
             button.setAttribute('aria-busy', 'true');
-            state.resourceSubmitState.set(resultId, {
+            state.resourceSubmitState.set(key, {
                 result_id: resultId,
                 status: 'submitting',
+                submitted_targets: [...resourceSubmittedTargets(resultId)],
                 message: `正在提交到${label}…`,
             });
             syncResourceControls();
@@ -2764,28 +2859,24 @@
                 const payload = await api(INDEXER_DOWNLOAD_PATH, {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({result_id: resultId, target}),
+                    body: JSON.stringify({result_id: downloadResultId, target}),
                 });
                 const item = resourceSubmissionState(
-                    {...payload, result_id: result.result_id},
+                    {...payload, result_id: resultId, downloadResultId},
                     true,
-                    state.resourceSubmitState.get(resultId),
+                    state.resourceSubmitState.get(key),
                 );
                 const complete = isCompleteResourceSuccess(item);
-                const terminalSelection = isTerminalResourceSelection(item);
                 const message = complete ? `已发送到${label}。` : resourceStatusLabel(item);
                 const notification = item.duplicate
-                    ? resourceDuplicateNotification(resultId, item, target, label)
+                    ? resourceDuplicateNotification(key, item, target, label)
                     : {
                         type: complete ? 'success' : (item.status === 'partial' ? 'warning' : 'error'),
                         title: complete ? '已提交' : (item.status === 'partial' ? '部分完成' : '提交失败'),
                         message,
                 };
                 if (resourceSubmissionContextActive(submission)) {
-                    state.resourceSubmitState.set(resultId, item);
-                    if (terminalSelection) state.selectedResourceIds.delete(resultId);
-                    else if (wasSelected) state.selectedResourceIds.add(resultId);
-                    else state.selectedResourceIds.delete(resultId);
+                    state.resourceSubmitState.set(key, item);
                     button.disabled = false;
                     button.classList.remove('is-busy');
                     button.setAttribute('aria-busy', 'false');
@@ -2800,23 +2891,21 @@
                 );
                 const item = resourceSubmissionState({
                     ...payload,
-                    result_id: result.result_id,
+                    result_id: resultId,
+                    downloadResultId,
                     ok: Boolean(payload.ok),
                     error: payload.error || error.message || '资源下载提交失败。',
-                }, responseReceived, state.resourceSubmitState.get(resultId));
+                }, responseReceived, state.resourceSubmitState.get(key));
                 const message = resourceStatusLabel(item);
                 if (resourceSubmissionContextActive(submission)) {
-                    state.resourceSubmitState.set(resultId, item);
-                    if (isTerminalResourceSelection(item)) state.selectedResourceIds.delete(resultId);
-                    else if (wasSelected) state.selectedResourceIds.add(resultId);
-                    else state.selectedResourceIds.delete(resultId);
+                    state.resourceSubmitState.set(key, item);
                     button.disabled = false;
                     button.classList.remove('is-busy');
                     button.setAttribute('aria-busy', 'false');
                     syncResourceControls();
                 }
                 const notification = item.duplicate
-                    ? resourceDuplicateNotification(resultId, item, target, label)
+                    ? resourceDuplicateNotification(key, item, target, label)
                     : {
                         type: item.status === 'request_unknown' || item.status === 'expired' ? 'warning' : 'error',
                         title: item.status === 'expired' ? '资源已过期' : item.status === 'request_unknown' ? '状态未知' : '提交失败',
@@ -3038,9 +3127,13 @@
         loadMore.type = 'button';
         loadMore.addEventListener('click', async () => {
             const context = state.resourceSearchContext;
+            if (state.resourceSearchController || !context) return;
+            if (state.pendingResourceSort) {
+                await loadResources(context.item, context.detail, context.detailRequestId, {sortMode: state.pendingResourceSort});
+                return;
+            }
             const next = resourceNextPage();
-            if (state.resourceSearchController || !context || !next.siteIds.length) return;
-            await loadResources(context.item, context.detail, context.detailRequestId, next);
+            if (next.siteIds.length) await loadResources(context.item, context.detail, context.detailRequestId, next);
         });
         pagination.append(loadMore);
         panel.append(mediaHeader, sites, head, list, pagination, resourceBulkToolbar(), notice);
@@ -3064,7 +3157,8 @@
         const list = panel?.querySelector('[data-discovery-resource-list]');
         const sites = elements.dialogBody.querySelector('[data-discovery-resource-sites]');
         if (!panel || !list || !sites) return false;
-        const {page: requestedPage = 1, siteId = '', siteIds = [], resort = false} = options;
+        const {page: requestedPage = 1, siteId = '', siteIds = [], sortMode = state.resourceSort} = options;
+        const resort = options.sortMode != null;
         const append = requestedPage > 1;
         const keepSiteStatuses = append || Boolean(siteId);
         const previousSiteStatuses = state.resourceSiteStatuses;
@@ -3073,14 +3167,16 @@
             && previousContext.item === item
             && previousContext.detail === detail
             && previousContext.detailRequestId === detailRequestId);
-        let restoreSelectionKeys = null;
         const sourceOrderOffset = append && state.resourceSourceOrder.size
             ? Math.max(...state.resourceSourceOrder.values()) + 1 : 0;
         const preserveExistingResults = sameSearchContext && state.resourceResults.size > 0 && !append;
         const resourceSkeletonShownAt = !keepSiteStatuses && !resort && !preserveExistingResults ? Date.now() : 0;
         if (resourceSkeletonShownAt) list.replaceChildren(resourceLoadingRows());
-        const searchPayload = resourceSearchPayload(item, detail, requestedPage);
-        if (siteId) searchPayload.sites = [siteId];
+        const searchPayload = resourceSearchPayload(item, detail, requestedPage, sortMode);
+        if (siteId) {
+            searchPayload.sites = [siteId];
+            searchPayload.retry = true;
+        }
         else if (siteIds.length) searchPayload.sites = siteIds;
         const currentSearchSiteIds = searchPayload.sites ? new Set(searchPayload.sites) : null;
         if (!searchPayload.title) {
@@ -3091,8 +3187,10 @@
         const pagination = panel.querySelector('[data-resource-pagination]');
         const loadMoreButton = pagination?.querySelector('.discovery-resource-load-more');
         const {controller, resourceSearchRequestId} = beginResourceSearch();
-        state.resourceSearchProgress = {phase: 'searching', status: 'pending', text: '正在搜索站点'};
-        updateResourceSiteStatuses(panel);
+        if (!resort) {
+            state.resourceSearchProgress = {phase: 'searching', status: 'pending', text: '正在搜索站点'};
+            updateResourceSiteStatuses(panel);
+        }
         if (loadMoreButton) {
             loadMoreButton.disabled = true;
             loadMoreButton.textContent = append ? '正在加载更多…' : '正在搜索…';
@@ -3100,6 +3198,8 @@
         let initialized = false;
         let receivedResultCount = 0;
         const receivedResultIds = new Set();
+        const pageOwnedIds = new Set();
+        let resourceIdsByKey;
         let terminalNoFreshResults = false;
         const consumeSnapshot = async (payload, eventType) => {
             if (!resourceSearchIsCurrent(resourceSearchRequestId, detailRequestId)) return;
@@ -3107,11 +3207,23 @@
                 throw new Error('索引搜索返回了无效结果');
             }
             const firstSnapshot = !initialized;
+            if (resort && preserveExistingResults && eventType !== 'complete') return;
             const results = uniqueResourceResults(extractItems(payload));
             const incomingStatuses = resourceSearchSiteStatuses(payload.site_statuses, payload.diagnostics, requestedPage);
+            if (resort && firstSnapshot && eventType === 'complete' && !results.length
+                && (payload.partial || incomingStatuses.some((site) => ['partial', 'error', 'searching', 'pending'].includes(site.status)))) {
+                terminalNoFreshResults = true;
+                updateResourceSearchProgress(payload, eventType, 0, currentSearchSiteIds, requestedPage);
+                updateResourceSiteStatuses(panel);
+                renderResourceNotice({
+                    type: 'warning', sortError: true,
+                    message: `本轮检索不完整，未取得新结果；已保留 ${state.resourceResults.size} 条现有结果`,
+                });
+                return;
+            }
             if (firstSnapshot && eventType === 'progress' && results.length === 0) {
                 state.resourceSiteStatuses = mergeResourceSiteStatuses(incomingStatuses, keepSiteStatuses);
-                updateResourceSearchProgress(payload, eventType, receivedResultCount, currentSearchSiteIds);
+                updateResourceSearchProgress(payload, eventType, receivedResultCount, currentSearchSiteIds, requestedPage);
                 updateResourceSiteStatuses(panel);
                 return;
             }
@@ -3121,6 +3233,7 @@
                 if (!resourceSearchIsCurrent(resourceSearchRequestId, detailRequestId)) return;
             }
             terminalNoFreshResults = firstSnapshot
+                && !resort
                 && eventType === 'complete'
                 && payload.complete === true
                 && results.length === 0
@@ -3128,34 +3241,39 @@
                 && sameSearchContext
                 && state.resourceResults.size > 0;
             if (firstSnapshot) {
-                // 首批到达时读取最新选择，避免把等待期间已取消的勾选恢复回来。
-                restoreSelectionKeys = new Set(resort && sameSearchContext
-                    ? [...state.selectedResourceIds]
-                        .filter((id) => !resourceResultTerminal(id) && !resourceResultSubmitting(id))
-                        .map((id) => state.resourceResults.get(id)?.resource_key).filter(Boolean)
-                    : []);
                 initialized = true;
-                if (!terminalNoFreshResults) {
-                    if (siteId && !append) {
-                        [...state.resourceResults.entries()].forEach(([resultId, result]) => {
-                            if (resourceSiteKey(result) !== siteId) return;
-                            state.resourceResults.delete(resultId);
-                            state.resourceSourceOrder.delete(resultId);
-                            state.selectedResourceIds.delete(resultId);
-                            state.resourceSubmitState.delete(resultId);
-                        });
-                    } else if (!append) {
+                if (resort) {
+                    state.resourceSort = sortMode;
+                    state.pendingResourceSort = '';
+                    clearResourceSortNotice();
+                }
+                if (!terminalNoFreshResults && !siteId) {
+                    if (!append) {
+                        // 首批到达时才冻结当前选择，后续翻页也能找回相同资源。
+                        if (resort && sameSearchContext) {
+                            state.selectedResourceIds.forEach((id) => {
+                                const key = state.resourceResults.get(id)?.resource_key;
+                                if (key && !resourceResultTerminal(id)) {
+                                    state.pendingResourceSelectionKeys.add(key);
+                                }
+                            });
+                        } else {
+                            state.pendingResourceSelectionKeys.clear();
+                        }
                         state.resourceResults.clear();
                         state.resourceSourceOrder.clear();
                         if (!resort) state.activeResourceSiteId = '';
-                        state.resourceSubmitState.clear();
                         state.selectedResourceIds.clear();
                     }
                     state.resourceBatchSummary = '';
                 }
             }
 
+            resourceIdsByKey ??= new Map([...state.resourceResults]
+                .filter(([, result]) => result.resource_key)
+                .map(([id, result]) => [result.resource_key, id]));
             const changedIds = new Set();
+            const snapshotIds = new Set();
             const renderedIds = new Set(
                 [...list.querySelectorAll('[data-resource-result-id]')]
                     .map((row) => row.dataset.resourceResultId || ''),
@@ -3163,39 +3281,42 @@
             let nextSourceIndex = state.resourceSourceOrder.size
                 ? Math.max(...state.resourceSourceOrder.values()) + 1
                 : 0;
-            results.forEach((result) => {
-                const resultId = String(result.result_id || '');
-                if (!resultId) return;
+            results.forEach((incoming) => {
+                const resultId = resourceIdsByKey.get(incoming.resource_key) || incoming.result_id;
+                if (incoming.resource_key) resourceIdsByKey.set(incoming.resource_key, resultId);
                 receivedResultIds.add(resultId);
-                if (result.resource_key && restoreSelectionKeys.has(result.resource_key) && isDownloadableResult(result)) {
+                snapshotIds.add(resultId);
+                const previous = state.resourceResults.get(resultId);
+                if (previous && isDownloadableResult(previous)
+                    && (!isDownloadableResult(incoming) || resourceSiteKey(previous) !== resourceSiteKey(incoming))) return;
+                // 稳定行 ID 保留勾选与提交状态；向服务端提交本轮最新的有效结果引用。
+                const result = resultId === incoming.result_id ? incoming
+                    : {...incoming, result_id: resultId, downloadResultId: incoming.result_id};
+                state.resourceResults.set(resultId, result);
+                if (isDownloadableResult(result) && state.pendingResourceSelectionKeys.delete(result.resource_key)
+                    && !resourceResultTerminal(resultId)) {
                     setResourceSelected(resultId, true);
-                    restoreSelectionKeys.delete(result.resource_key);
                 }
 
-                const previous = state.resourceResults.get(resultId);
                 if (previous) {
-                    if (JSON.stringify(previous) !== JSON.stringify(result)) {
-                        state.resourceResults.set(resultId, result);
-                        changedIds.add(resultId);
-                    }
+                    if (JSON.stringify(previous) !== JSON.stringify(result)) changedIds.add(resultId);
                     return;
                 }
-                state.resourceResults.set(resultId, result);
+                pageOwnedIds.add(resultId);
                 state.resourceSourceOrder.set(resultId, nextSourceIndex);
                 if (renderedIds.has(resultId)) changedIds.add(resultId);
                 nextSourceIndex += 1;
             });
 
             if (state.resourceSort === 'source_order') {
-                const snapshotIds = results.map((result) => String(result.result_id || '')).filter(Boolean);
-                const present = new Set(snapshotIds);
-                [...snapshotIds, ...[...receivedResultIds].filter((id) => !present.has(id))]
+                [...snapshotIds, ...[...pageOwnedIds].filter((id) => !snapshotIds.has(id))]
+                    .filter((id) => pageOwnedIds.has(id))
                     .forEach((id, index) => state.resourceSourceOrder.set(id, sourceOrderOffset + index));
             }
 
-            state.resourceSiteStatuses = mergeResourceSiteStatuses(incomingStatuses, keepSiteStatuses);
+            state.resourceSiteStatuses = mergeResourceSiteStatuses(incomingStatuses, keepSiteStatuses, Boolean(siteId) && eventType === 'complete');
             receivedResultCount = receivedResultIds.size;
-            updateResourceSearchProgress(payload, eventType, receivedResultCount, currentSearchSiteIds);
+            updateResourceSearchProgress(payload, eventType, receivedResultCount, currentSearchSiteIds, requestedPage);
             updateResourceSiteStatuses(panel);
             list.querySelector('[data-resource-filter-empty]')?.remove();
             renderResourceResultsList(changedIds);
@@ -3224,7 +3345,24 @@
             if (resourceSkeletonShownAt && remainingSkeletonTime > 0) await delay(remainingSkeletonTime);
             if (!resourceSearchIsCurrent(resourceSearchRequestId, detailRequestId)) return false;
             const resultCount = state.resourceResults.size;
-            if (append) state.resourceSiteStatuses = previousSiteStatuses;
+            if (resort) {
+                state.pendingResourceSort = sortMode;
+                state.resourceSearchProgress = {
+                    phase: 'incomplete',
+                    status: resultCount ? 'pending' : 'error',
+                    text: '排序刷新失败 · 本次搜索未完成',
+                };
+                updateResourceSiteStatuses(panel);
+                renderResourceNotice({
+                    type: 'warning',
+                    sortError: true,
+                    message: error.isIndexerSearchError
+                        ? `综合检索已终止：${error.message}${error.code ? `（${error.code}）` : ''}；已保留 ${resultCount} 条已显示结果`
+                        : '排序刷新失败，现有结果已保留。可重试加载新排序的第一页。',
+                });
+                return false;
+            }
+            if (append || siteId) state.resourceSiteStatuses = previousSiteStatuses;
             if (error.isIndexerSearchError) {
                 state.resourceSearchProgress = {
                     phase: 'incomplete',
@@ -3256,15 +3394,9 @@
                 renderResourceNotice({type: 'warning', message: `更多资源搜索中断，本次未完成；已保留 ${resultCount} 条结果`});
                 return false;
             }
-            if (resort) {
-                renderResourceNotice({
-                    type: 'warning',
-                    message: `排序刷新失败，现有结果已保留；本次搜索未完成（${resultCount} 条已到达结果）`,
-                });
-                return false;
-            }
             if (siteId) {
-                const current = state.resourceSiteStatuses.find((status) => String(status.site_id || '') === siteId) || {};
+                const current = state.resourceSiteStatuses.find((status) => status.site_id === siteId
+                    && status.requested_page === requestedPage) || {};
                 state.resourceSiteStatuses = mergeResourceSiteStatuses([{
                     ...current,
                     site_id: siteId,
@@ -3302,12 +3434,8 @@
             return false;
         } finally {
             if (resourceSearchRequestId === state.resourceSearchRequestId) {
-                if (loadMoreButton) {
-                    pagination.hidden = !resourceNextPage().siteIds.length;
-                    loadMoreButton.disabled = false;
-                    loadMoreButton.textContent = '加载更多资源';
-                }
                 state.resourceSearchController = null;
+                syncResourcePagination();
             }
         }
     }

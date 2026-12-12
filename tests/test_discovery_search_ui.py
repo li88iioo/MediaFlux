@@ -243,7 +243,8 @@ class DiscoverySearchUIContractTests(unittest.TestCase):
             "original_title",
             "'/api/indexers/search'",
             "'/api/indexers/download'",
-            "result_id: result.result_id",
+            "const downloadResultId = currentResult.downloadResultId || resultId",
+            "JSON.stringify({result_id: downloadResultId, target})",
             "target",
             "site_name",
             "size_text",
@@ -264,7 +265,6 @@ class DiscoverySearchUIContractTests(unittest.TestCase):
             "english_title:",
             "aliases,",
             "media_type:",
-            "sort_mode: state.resourceSort",
             "method: 'POST'",
             "'Content-Type': 'application/json'",
             "JSON.stringify(searchPayload)",
@@ -414,8 +414,6 @@ class DiscoverySearchUIContractTests(unittest.TestCase):
             "function compareResourceResults",
             "function sortedResourceResults",
             "function setResourceSort",
-            "{resort: true}",
-            "排序刷新失败，现有结果已保留",
             "list.replaceChildren(...orderedRows)",
             "left.episode_end ?? left.episode",
             "right.episode_end ?? right.episode",
@@ -547,19 +545,9 @@ class DiscoverySearchUIContractTests(unittest.TestCase):
             "function isTerminalResourceSelection",
             "asArray(item.failed).length > 0",
             "summary.partial > 0",
-            "state.selectedResourceIds.add(item.result_id)",
         ):
             self.assertIn(contract, self.script)
         self.assertNotIn("payload.summary ||", self.script)
-        self.assertRegex(
-            self.script,
-            re.compile(
-                r"if \(isTerminalResourceSelection\(item\)\)\s*"
-                r"state\.selectedResourceIds\.delete\(item\.result_id\);\s*"
-                r"else state\.selectedResourceIds\.add\(item\.result_id\)",
-                re.S,
-            ),
-        )
 
     def test_partial_summary_is_separate_visible_and_warns(self):
         for contract in (
@@ -589,9 +577,9 @@ class DiscoverySearchUIContractTests(unittest.TestCase):
             "['资源结果已过期', '资源结果不存在'].includes(item.error)",
             "|| summary.review_required > 0",
             "`${countsMessage}；${RESOURCE_MANUAL_REVIEW_MESSAGE}`",
-            "normalizeResourceBatchItems(resultIds, payload.items, true)",
+            "normalizeResourceBatchItems(resultKeys, payload.items, true, rowIds)",
             "resourceSubmissionState({",
-            "}, false, state.resourceSubmitState.get(resultId))",
+            "}, false, state.resourceSubmitState.get(key))",
         ):
             self.assertIn(contract, self.script)
         self.assertIn("function resourceResultTerminal", self.script)
@@ -601,7 +589,7 @@ class DiscoverySearchUIContractTests(unittest.TestCase):
         resubmit_start = self.script.index("async function resubmitResourceRequest")
         duplicate_start = self.script.index("function resourceDuplicateNotification", resubmit_start)
         resubmit_source = self.script[resubmit_start:duplicate_start]
-        self.assertIn("beginResourceSubmission(state.detailRequestId, [resultId], target)", resubmit_source)
+        self.assertIn("beginResourceSubmission(state.detailRequestId, [resourceKey])", resubmit_source)
         self.assertIn("resourceSubmissionContextActive(submission)", resubmit_source)
         self.assertIn("notifyResourceCompletion(notification, submission)", resubmit_source)
 
@@ -675,14 +663,6 @@ class DiscoverySearchUIContractTests(unittest.TestCase):
         ):
             self.assertIn(contract, self.script)
         self.assertRegex(
-            self.script,
-            re.compile(
-                r"`\$\{resourceSiteName\(siteId, site\.site_name\)\}："
-                r"\$\{site\.message \|\| \(status === 'empty'",
-                re.S,
-            ),
-        )
-        self.assertRegex(
             self.styles,
             re.compile(
                 r"\.discovery-resource-sites-frame\s*\{[^}]*"
@@ -715,7 +695,7 @@ class DiscoverySearchUIContractTests(unittest.TestCase):
             ),
         )
 
-    def test_full_failure_is_not_partial_and_duplicate_is_terminal_selection(self):
+    def test_full_failure_is_not_partial(self):
         for contract in (
             "const hasFailedTargets = asArray(item.failed).length > 0",
             "item.status === 'partial' || (item.ok === true && hasFailedTargets)",
@@ -726,14 +706,6 @@ class DiscoverySearchUIContractTests(unittest.TestCase):
         self.assertNotIn(
             "item.status === 'partial' || asArray(item.failed).length > 0",
             self.script,
-        )
-        self.assertRegex(
-            self.script,
-            re.compile(
-                r"if \(isTerminalResourceSelection\(item\)\)\s*"
-                r"state\.selectedResourceIds\.delete\(item\.result_id\)",
-                re.S,
-            ),
         )
 
     def test_active_detail_uses_in_dialog_notice_without_duplicate_global_queue(self):
@@ -805,14 +777,6 @@ class DiscoverySearchUIContractTests(unittest.TestCase):
             "const readySelectedIds",
         ):
             self.assertIn(contract, self.script)
-        self.assertRegex(
-            self.script,
-            re.compile(
-                r"button\.disabled\s*=\s*eligibleIds\.length\s*===\s*0"
-                r"\s*\|\|\s*state\.resourceBatchBusy",
-                re.S,
-            ),
-        )
 
     def test_discovery_controls_do_not_add_colored_focus_rings(self):
         self.assertRegex(
@@ -1478,10 +1442,9 @@ class DiscoveryResourceSiteFilterBrowserTests(unittest.TestCase):
             ),
             ["btbtla", "nyaa"],
         )
-        for site_id, chip in (("btbtla", btbtla), ("nyaa", nyaa)):
+        for site_id, chip, name in (("btbtla", btbtla, "BTBtla"), ("nyaa", nyaa, "Nyaa")):
             chip.focus()
-            expected_message = "BTBtla 独立错误" if site_id == "btbtla" else "Nyaa 独立错误"
-            self.assertIn(expected_message, details.inner_text())
+            self.assertIn(f"{name}：{name} 独立错误", details.inner_text())
             retry = page.locator(f'[data-resource-site-retry="{site_id}"]')
             self.assertTrue(retry.is_visible())
             request_count = page.evaluate("window.__resourceSearchRequests.length")
@@ -2628,6 +2591,65 @@ class DiscoveryResourceSiteFilterBrowserTests(unittest.TestCase):
         self.assertIn("120 秒后重试", label)
         self.assertEqual(page.locator("#discovery-grid .discovery-card-title").all_text_contents(), ["琅琊榜"])
         self.assertEqual(errors, [])
+
+    def test_douban_item_warning_does_not_block_search_pagination(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from app.discovery.models import ProviderUnavailable
+        from app.discovery.search import DiscoverySearchService, DoubanSearchProvider, TMDBSearchProvider
+        from tests.support import FakeJsonResponse, isolated_test_database
+
+        with isolated_test_database():
+            for fail_once in (False, True):
+                with self.subTest(fail_once=fail_once):
+                    suggest = Mock()
+                    suggest.get.return_value = FakeJsonResponse([
+                        {"id": str(3100 + index), "title": f"豆瓣候选{index}",
+                         "type": "movie", "episode": "待核验"}
+                        for index in range(3)
+                    ])
+                    detail = Mock()
+                    detail.subject_media_type.return_value = "tv"
+                    tmdb = Mock()
+                    tmdb.get.side_effect = lambda _path, params: {
+                        "total_pages": 2, "results": [{
+                            "id": 2100 + params["page"], "media_type": "tv", "name": f"TMDB第{params['page']}页",
+                        }],
+                    }
+                    bangumi = Mock(return_value=([], False))
+                    if fail_once:
+                        bangumi.side_effect = [ProviderUnavailable("模拟单页故障"), ([], False), ([], False)]
+                    service = DiscoverySearchService(providers={
+                        "tmdb": TMDBSearchProvider(tmdb),
+                        "douban": DoubanSearchProvider(session=suggest, detail_client=detail),
+                        "bangumi": SimpleNamespace(search=bangumi),
+                    })
+                    self.addCleanup(service.shutdown)
+                    calls = []
+
+                    def respond(params):
+                        page_number = int(params["page"][0])
+                        providers = params["providers"][0].split(",")
+                        calls.append((page_number, providers))
+                        return service.search(params["q"][0], page_number, providers).to_dict()
+
+                    page, errors = self.open_catalogue(width=390, search_response=respond)
+                    self.submit_catalogue_search(page)
+                    load_more = page.locator("#discovery-load-more")
+                    if fail_once:
+                        self.assertIn("重试当前页", load_more.inner_text())
+                        load_more.click()
+                        page.wait_for_function("!document.getElementById('discovery-load-more').disabled")
+                        self.assertEqual(calls[1], (1, ["bangumi"]))
+                    self.assertIn("调取下一卷", load_more.inner_text())
+                    load_more.click()
+                    page.get_by_text("TMDB第2页", exact=True).wait_for()
+                    self.assertTrue(page.locator("#discovery-load-more-row").is_hidden())
+                    self.assertEqual([call.args[1]["page"] for call in tmdb.get.call_args_list], [1, 2])
+                    self.assertEqual(detail.subject_media_type.call_count, 2)
+                    self.assertIn("豆瓣 1 项待核验", page.locator("#discovery-live").inner_text())
+                    self.assertEqual(errors, [])
 
     def test_search_successful_zero_results_remain_normal_empty_state(self):
         page, errors = self.open_catalogue(search_response=lambda _params: self.search_payload())

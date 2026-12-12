@@ -5,7 +5,7 @@ import hashlib
 import threading
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from typing import Any, cast
@@ -71,6 +71,10 @@ logger = get_logger(__name__)
 class _CacheEntry:
     result: AggregatedIndexerResult
     expires_at: datetime
+    invalidations: set[threading.Event]
+
+    def valid(self, now: datetime) -> bool:
+        return self.expires_at > now and not any(event.is_set() for event in self.invalidations)
 
 
 @dataclass(slots=True)
@@ -88,6 +92,7 @@ class _ProviderOutcome:
     query: str = ""
     attempts: int = 0
     duration_ms: int = 0
+    cache_invalidations: set[threading.Event] = field(default_factory=set)
 
 
 class _CloseAttempt:
@@ -177,7 +182,7 @@ class IndexerService:
             asyncio.Task[object],
         ] = {}
         self._progress_callbacks: dict[tuple, set[Callable[[AggregatedIndexerResult], None]]] = {}
-        self._progress_last: dict[tuple, AggregatedIndexerResult] = {}
+        self._progress_last: dict[tuple, Callable[[], AggregatedIndexerResult]] = {}
         self._search_waiters: dict[tuple, int] = {}
         self._loop_semaphores: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
         self._closing = False
@@ -228,6 +233,7 @@ class IndexerService:
         scope: str = "manual",
         timeout_seconds: float | None = None,
         on_progress: Callable[[AggregatedIndexerResult], None] | None = None,
+        retry: bool = False,
     ) -> AggregatedIndexerResult:
         if not isinstance(request, IndexerMediaSearchRequest):
             raise IndexerValidationError("invalid media search request")
@@ -252,6 +258,7 @@ class IndexerService:
             sort_mode=request.sort_mode,
             on_progress=on_progress,
             timeout_seconds=timeout_seconds,
+            retry=retry,
         )
 
     async def _search_plans(
@@ -266,12 +273,12 @@ class IndexerService:
         sort_mode: str,
         on_progress: Callable[[AggregatedIndexerResult], None] | None = None,
         timeout_seconds: float | None = None,
+        retry: bool = False,
     ) -> AggregatedIndexerResult:
         self._ensure_open()
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise IndexerValidationError("invalid search timeout")
-        track_progress = on_progress is not None or timeout_seconds is not None
-        cached = self._get_cached(cache_key)
+        cached = self._get_cached(cache_key, retry=retry)
         if cached is not None:
             return cached
         loop = asyncio.get_running_loop()
@@ -314,15 +321,17 @@ class IndexerService:
             return view
         def notify(result: AggregatedIndexerResult) -> None:
             if on_progress is not None:
-                on_progress(stable_view(result))
+                try:
+                    on_progress(stable_view(result))
+                except Exception:
+                    logger.warning("indexer.progress consumer callback failed", exc_info=True)
         with self._runtime_condition:
             self._ensure_open_locked()
             self._search_waiters[inflight_key] = self._search_waiters.get(inflight_key, 0) + 1
-            if track_progress:
+            latest = None
+            if on_progress is not None:
                 self._progress_callbacks.setdefault(inflight_key, set()).add(notify)
                 latest = self._progress_last.get(inflight_key)
-                if latest is not None:
-                    notify(latest.clone())
             task = self._inflight.get(inflight_key)
             created = task is None
             if task is None:
@@ -335,19 +344,22 @@ class IndexerService:
                         cache_key=cache_key,
                         ranking_context=ranking_context,
                         sort_mode=sort_mode,
+                        retry=retry,
                     )
                 )
                 self._inflight[inflight_key] = task
 
                 task.add_done_callback(cleanup)
         try:
+            if latest is not None:
+                notify(latest())
             try:
                 result = await asyncio.wait_for(asyncio.shield(task), timeout=timeout_seconds)
                 assert isinstance(result, AggregatedIndexerResult)
             except asyncio.TimeoutError:
                 with self._runtime_condition:
                     latest = self._progress_last.get(inflight_key)
-                    result = latest.clone(cached=False) if latest is not None else None
+                result = latest().clone(cached=False) if latest is not None else None
                 if result is None:
                     raise
                 # 只结束当前等待者：保留已到达的结果、不缓存未完成快照，
@@ -362,7 +374,7 @@ class IndexerService:
                 return stable_view(result)
             if created:
                 return result
-            cached = self._get_cached(cache_key)
+            cached = self._get_cached(cache_key, retry=retry)
             if cached is not None:
                 return cached
             clone = result.clone(cached=False)
@@ -374,7 +386,7 @@ class IndexerService:
         finally:
             with self._runtime_condition:
                 callbacks = self._progress_callbacks.get(inflight_key)
-                if callbacks is not None and track_progress:
+                if callbacks is not None and on_progress is not None:
                     callbacks.discard(notify)
                     if not callbacks:
                         self._progress_callbacks.pop(inflight_key, None)
@@ -388,15 +400,14 @@ class IndexerService:
             if not remaining and not task.done():
                 await asyncio.gather(task, return_exceptions=True)
 
-    def _publish_progress(self, key: tuple, result: AggregatedIndexerResult) -> None:
+    def _publish_progress(self, key: tuple, snapshot: Callable[[], AggregatedIndexerResult]) -> None:
         with self._runtime_condition:
-            self._progress_last[key] = result.clone()
+            self._progress_last[key] = snapshot
             callbacks = tuple(self._progress_callbacks.get(key, ()))
-        for callback in callbacks:
-            try:
-                callback(result.clone())
-            except Exception:
-                logger.warning("indexer.progress consumer callback failed", exc_info=True)
+        if callbacks:
+            result = snapshot()
+            for callback in callbacks:
+                callback(result)
 
     async def _search_plans_uncached(
         self,
@@ -408,8 +419,9 @@ class IndexerService:
         cache_key: tuple[object, ...],
         ranking_context: IndexerMediaSearchRequest | None,
         sort_mode: str,
+        retry: bool,
     ) -> AggregatedIndexerResult:
-        cached = self._get_cached(cache_key)
+        cached = self._get_cached(cache_key, retry=retry)
         if cached is not None:
             return cached
         loop = asyncio.get_running_loop()
@@ -417,13 +429,15 @@ class IndexerService:
         progress = asyncio.Event()
         outcomes: dict[str, _ProviderOutcome] = {}
         published_items: dict[tuple, IndexerItem] = {}
+        snapshot: AggregatedIndexerResult | None = None
         cache_expires_at = None
-        if page > 1:
+        cache_invalidations: set[threading.Event] = set()
+        if page > 1 and not retry:
             # 两类既有缓存键的第三项都是页码，其余部分绑定查询、站点及计划。
             previous_key = (*cache_key[:2], page - 1, *cache_key[3:])
             with self._cache_lock:
                 previous = self._cache.get(previous_key)
-                if (previous is not None and previous.expires_at > self._clock()
+                if (previous is not None and previous.valid(self._clock())
                         and previous.result.complete and not previous.result.partial):
                     for site_id, state in previous.result.site_page_states.items():
                         if (state.has_more is False and site_id in previous.result.sites_succeeded
@@ -434,6 +448,18 @@ class IndexerService:
                             )
                     if outcomes:
                         cache_expires_at = previous.expires_at
+                        cache_invalidations.update(previous.invalidations)
+
+        def latest_snapshot() -> AggregatedIndexerResult:
+            # 普通查询只保留进展，等到流订阅或有时限的调用者读取时再排序、签发引用。
+            nonlocal snapshot
+            if snapshot is None:
+                snapshot = self._aggregate_outcomes(
+                    display_query=display_query, page=page, selected=selected,
+                    outcome_by_site=outcomes, ranking_context=ranking_context,
+                    sort_mode=sort_mode, complete=False, published_items=published_items,
+                )
+            return snapshot
 
         def observe(site_id: str, result_page: IndexerPage) -> None:
             if site_id not in selected:
@@ -445,6 +471,7 @@ class IndexerService:
             progress.set()
 
         def finish(outcome: _ProviderOutcome) -> None:
+            cache_invalidations.update(outcome.cache_invalidations)
             previous = outcomes.get(outcome.site_id)
             if outcome.page is None and previous is not None and previous.page is not None:
                 outcome.page = replace(
@@ -460,6 +487,7 @@ class IndexerService:
         token = page_observer.set(observe)
         tasks = {site_id: asyncio.create_task(self._search_site_plan(
             site_id, plans[site_id], page, ranking_context=ranking_context, sort_mode=sort_mode,
+            retry=retry,
         )) for site_id in selected if site_id not in outcomes}
         page_observer.reset(token)
         pending = set(tasks.values())
@@ -479,14 +507,9 @@ class IndexerService:
                 if notifier in done:
                     progress.clear()
                     notifier = asyncio.create_task(progress.wait())
-                if pending and self._progress_callbacks.get(key):
-                    snapshot = self._aggregate_outcomes(
-                        display_query=display_query, page=page,
-                        selected=selected,
-                        outcome_by_site=outcomes, ranking_context=ranking_context,
-                        sort_mode=sort_mode, complete=False, published_items=published_items,
-                    )
-                    self._publish_progress(key, snapshot)
+                if pending:
+                    snapshot = None
+                    self._publish_progress(key, latest_snapshot)
             for site_id, task in tasks.items():
                 if task in pending:
                     finish(_ProviderOutcome(
@@ -510,7 +533,14 @@ class IndexerService:
             # 推导出的后续空页不能续长原始“已耗尽”证据的有效期。
             cache_ttl = min(cache_ttl, (cache_expires_at - self._clock()).total_seconds())
         if cache_ttl is not None and cache_ttl > 0:
-            self._put_cached(cache_key, result, cache_ttl)
+            # Adapters with a catalog version already invalidate their own pages.
+            failed_sites = {error.site_id for error in result.errors}
+            open_sites = {
+                site for site, state in result.site_page_states.items()
+                if state.has_more is True and site not in failed_sites and not result.site_truncated_counts.get(site)
+                and not outcomes[site].cache_invalidations
+            } if ranking_context is not None else set()
+            self._put_cached(cache_key, result, cache_ttl, cache_invalidations, open_sites)
         return result.clone(cached=False)
 
     @staticmethod
@@ -995,6 +1025,7 @@ class IndexerService:
         *,
         ranking_context: IndexerMediaSearchRequest | None,
         sort_mode: str,
+        retry: bool,
     ) -> _ProviderOutcome:
         circuit_error = self._circuit_error(site_id)
         if circuit_error is not None:
@@ -1026,6 +1057,7 @@ class IndexerService:
         )
         attempts_made = 0
         duration_ms = 0
+        cache_invalidations: set[threading.Event] = set()
         minimum_queries = 2 if site_id == "nyaa" and needs_bilingual_search(queries) else 1
         for attempts, query in enumerate(queries, start=1):
             remaining_seconds = plan_budget_seconds - (perf_counter() - plan_started)
@@ -1051,6 +1083,7 @@ class IndexerService:
                     sort_mode=sort_mode,
                     season=season,
                     episode=episode,
+                    retry=retry,
                 ),
                 timeout_seconds=remaining_seconds if attempts > 1 else None,
             )
@@ -1076,6 +1109,8 @@ class IndexerService:
             last_outcome = outcome
             if outcome.page is None:
                 continue
+            if outcome.page.cache_invalidated is not None:
+                cache_invalidations.add(outcome.page.cache_invalidated)
             reported_omissions = max(reported_omissions, (outcome.page.total_items or 0) - len(outcome.page.items))
             page_errors.update(((err.code, err.message), err) for err in outcome.page.errors)
             has_more = has_more or outcome.page.has_more
@@ -1118,18 +1153,25 @@ class IndexerService:
             )
         # 空页同样具有分页事实；后续别名失败不能抹掉已经取得的页。
         if has_more_known:
+            # 候选计数只覆盖一次目录查询。不同别名的候选可能重叠，不能用末页代表全站。
+            errors = tuple(
+                replace(error, checked_candidates=None, total_candidates=None)
+                if attempts_made > 1 and error.checked_candidates is not None else error
+                for error in page_errors.values()
+            )
             outcome.page = IndexerPage(
                 items=merged_items,
                 total_items=len(merged_items) + reported_omissions,
                 page=page,
                 has_more=has_more,
                 pagination_supported=pagination_supported,
-                errors=tuple(page_errors.values()),
+                errors=errors,
                 source_statuses=last_outcome.page.source_statuses if last_outcome is not None and last_outcome.page is not None else (),
             )
             outcome.query = contributed_query or outcome.query
         outcome.attempts = attempts_made
         outcome.duration_ms = duration_ms
+        outcome.cache_invalidations = cache_invalidations
         return outcome
 
     @staticmethod
@@ -1270,7 +1312,10 @@ class IndexerService:
 
     def _record_circuit_success(self, site_id: str) -> None:
         with self._breaker_lock:
-            self._breaker_states.pop(site_id, None)
+            state = self._breaker_states.get(site_id)
+            # 在途查询仍可成功返回，但不能撤销其他并发查询已开启的冷却。
+            if state is not None and (state.open_until is None or state.open_until <= self._clock()):
+                self._breaker_states.pop(site_id)
 
     async def _search_site(
         self,
@@ -1361,14 +1406,16 @@ class IndexerService:
             site_id=site_id, code=error.code, message=error.public_message
         )
 
-    def _get_cached(self, key: tuple[object, ...]) -> AggregatedIndexerResult | None:
+    def _get_cached(self, key: tuple[object, ...], *, retry: bool = False) -> AggregatedIndexerResult | None:
         now = self._clock()
         with self._cache_lock:
             entry = self._cache.get(key)
             if entry is None:
                 return None
-            if entry.expires_at <= now:
+            if not entry.valid(now):
                 self._cache.pop(key, None)
+                return None
+            if retry and entry.result.partial:
                 return None
             self._cache.move_to_end(key)
             base = entry.result.clone(cached=True)
@@ -1396,6 +1443,8 @@ class IndexerService:
         key: tuple[object, ...],
         result: AggregatedIndexerResult,
         ttl_seconds: float,
+        invalidations: set[threading.Event],
+        open_sites: set[str],
     ) -> None:
         now = self._clock()
         cached_result = result.clone(cached=False)
@@ -1403,16 +1452,24 @@ class IndexerService:
             replace(item, result_id=None) for item in cached_result.items
         ]
         with self._cache_lock:
-            expired = [
+            if any(event.is_set() for event in invalidations):
+                return
+            # A fresh open page supersedes older end-of-pagination evidence for
+            # the same media and sort, even across different site selections.
+            stale_keys = [
                 cache_key
                 for cache_key, entry in self._cache.items()
-                if entry.expires_at <= now
+                if not entry.valid(now)
+                or (open_sites and cache_key[:2] == key[:2] and entry.result.page > result.page
+                    and any(site in open_sites and state.has_more is False
+                            for site, state in entry.result.site_page_states.items()))
             ]
-            for cache_key in expired:
+            for cache_key in stale_keys:
                 self._cache.pop(cache_key, None)
             self._cache[key] = _CacheEntry(
                 result=cached_result,
                 expires_at=now + timedelta(seconds=ttl_seconds),
+                invalidations=invalidations,
             )
             self._cache.move_to_end(key)
             while len(self._cache) > self.max_cache_entries:

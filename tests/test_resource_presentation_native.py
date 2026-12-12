@@ -1462,3 +1462,70 @@ def test_rpc_presentation_requires_current_owner_lease_and_live_observation(nati
         response, view = await display(pipeline, context, [identity])
         assert 'error' in response and view is None
     asyncio.run(exercise())
+
+
+def test_recovered_earlier_page_keeps_old_terminal_page_unverified_across_restart(native, monkeypatch):
+    from app.indexers.models import IndexerProviderError
+
+    class RecoveringPaginationSite(DirectResultAdapter):
+        default_enabled = True
+        capabilities = IndexerCapabilities(True, ("magnet",))
+
+        def __init__(self, name):
+            self.site_id = self.site_name = name
+            self.base_url = f'https://{name}.invalid'
+            self.recovered = False
+
+        async def search(self, request):
+            nyaa = self.site_id == "nyaa"
+            page = request.page
+            item = IndexerItem(
+                self.site_id, self.site_name, f"Example.2024.S01E02.1080p.WEB-DL {self.site_id} {page}",
+                download_state="ready", download_kinds=("magnet",),
+                magnet="magnet:?xt=urn:btih:" + f"{page + 10 * nyaa:040x}",
+            )
+            errors = (IndexerProviderError(self.site_id, "timeout", "fixture"),) if nyaa and page == 1 and not self.recovered else ()
+            return IndexerPage([item], page, nyaa and (page == 1 or page == 2 and self.recovered), True, errors=errors)
+
+    nyaa, mikan = RecoveringPaginationSite("nyaa"), RecoveringPaginationSite("mikan")
+    registry = IndexerRegistry({site.site_id: site for site in (nyaa, mikan)})
+    result_store = IndexerResultStore()
+    service = IndexerService(registry=registry, result_store=result_store)
+    monkeypatch.setattr("app.indexers.runtime.get_indexer_service", lambda: service)
+    sites = [nyaa.site_id, mikan.site_id]
+
+    async def exercise():
+        pipeline = native.pipeline()
+        context = await context_for(native.store)
+        first = await read(pipeline, context, sites=sites)
+        last = await read(pipeline, context, sites=["nyaa"], page=2)
+        assert first["partial"] and first["has_more"]
+        assert last["complete"] and not last["has_more"]
+        identities = [item["result_id"] for page in (first, last) for item in page["items"]]
+        assert len(identities) == 3
+        _, before = await display(pipeline, context, identities)
+        assert before and "部分来源返回不完整" in before["coverage_notice"]
+        nyaa.recovered = True
+        recovered = await read(pipeline, context, sites=["nyaa"], page=1)
+        assert not recovered["partial"] and recovered["has_more"]
+        old_aggregate = await read(pipeline, context, sites=sites)
+        assert old_aggregate["cached"] and old_aggregate["partial"]
+        result, view = await display(pipeline, context, identities)
+        assert result["result"]["presented"] is True
+        assert view and view['coverage_notice'] == '尚有未读取页，结果仅覆盖已返回范围。'
+        cold = SQLiteKernelStore(secret_provider=lambda: SECRET)
+        state = await cold.load(owner=context.owner, session_id=context.session_id)
+        restored = await current_candidate_view(state=state, store=cold)
+        assert restored and restored['coverage_notice'] == view['coverage_notice']
+
+        # Once the newer provider outcome is observed, the card correctly reports the missing page.
+        fresh = await read(pipeline, context, sites=["nyaa"], page=2)
+        assert fresh["has_more"] and not fresh["cached"]
+        _, updated = await display(pipeline, context, identities)
+        assert updated and updated['coverage_notice'] == view['coverage_notice']
+        final = await read(pipeline, context, sites=["nyaa"], page=3)
+        assert not final["has_more"]
+        _, closed = await display(pipeline, context, identities)
+        assert closed and not closed.get("coverage_notice")
+
+    asyncio.run(exercise())

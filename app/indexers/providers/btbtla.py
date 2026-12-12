@@ -7,7 +7,7 @@ import time
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from urllib.parse import quote, unquote, urlsplit
 from weakref import WeakValueDictionary
 
@@ -75,6 +75,8 @@ class _ResourcePages:
     truncated_count: int = 0
     filtered_tabs: bool = False
     pending_details: tuple[_DetailCandidate, ...] = ()
+    failed_details: dict[range, tuple[_DetailCandidate, ...]] = field(default_factory=dict)
+    cache_invalidated: threading.Event = field(default_factory=threading.Event)
 
 
 class BTBtlaAdapter(IndexerAdapter):
@@ -123,7 +125,7 @@ class BTBtlaAdapter(IndexerAdapter):
         # 详情与资源窗口才请求下一搜索页，不因详情预算耗尽丢失候选。
         if not request.resolution and (match := _TRAILING_RESOLUTION.fullmatch(request.query)):
             request = replace(request, query=match[1], resolution=match[2].lower())
-        key = replace(request, page=1)
+        key = replace(request, page=1, retry=False)
         # 同键分页共享读取；不同作品不能拿着全站缓存锁等待网络。
         # 调用者持有强引用，进行中的锁不会随缓存淘汰；结束后弱引用自动释放。
         with self._cache_lock:
@@ -133,16 +135,21 @@ class BTBtlaAdapter(IndexerAdapter):
                 now = self._monotonic()
                 for old_key in list(self._catalogs):
                     if self._catalogs[old_key].expires_at <= now:
-                        del self._catalogs[old_key]
+                        self._catalogs.pop(old_key).cache_invalidated.set()
                 catalog = self._catalogs.get(key) or _ResourcePages(now + self.cache_ttl_seconds, [])
+            if request.retry:
+                await self._retry_failed_details(catalog, request)
             fetches = 0
             while len(catalog.pages) < request.page and (catalog.pending_details or catalog.next_native_page is not None):
                 if fetches == 2:
                     raise IndexerResultExpired("BTBtla resource page requires earlier pages", public_message="资源分页已过期，请重新搜索后继续加载")
+                failed_details: list[_DetailCandidate] = []
+                first_window = len(catalog.pages)
                 if catalog.pending_details:
                     native, pending = await self._read_details(
                         catalog.pending_details, request,
                         has_more=catalog.next_native_page is not None,
+                        failed_details=failed_details,
                     )
                     next_native_page = catalog.next_native_page
                 else:
@@ -150,6 +157,7 @@ class BTBtlaAdapter(IndexerAdapter):
                     assert native_page is not None
                     native, pending = await self._search_native(
                         replace(request, page=native_page), progressive=request.page == 1,
+                        failed_details=failed_details,
                     )
                     next_native_page = native_page + 1 if native.has_more else None
                 catalog.filtered_tabs |= _TAB_COVERAGE in native.errors
@@ -165,6 +173,8 @@ class BTBtlaAdapter(IndexerAdapter):
                 # 含错误的空页直接交付；仅无错误空页在两次读取预算内补取下一原生页。
                 if not ranked and (failed or not (pending or next_native_page) or fetches == 2):
                     catalog.pages.append(replace(native, items=[]))
+                if failed_details:
+                    catalog.failed_details[range(first_window, len(catalog.pages))] = tuple(failed_details)
                 if failed:
                     catalog.expires_at = min(catalog.expires_at, self._monotonic() + 15)
                 elif not any(resource_page.items for resource_page in catalog.pages):
@@ -172,10 +182,12 @@ class BTBtlaAdapter(IndexerAdapter):
                 catalog.pending_details = pending
                 catalog.next_native_page = next_native_page
                 with self._cache_lock:
+                    if catalog.cache_invalidated.is_set():
+                        catalog.cache_invalidated = threading.Event()
                     self._catalogs[key] = catalog
                     self._catalogs.move_to_end(key)
                     while len(self._catalogs) > 16:
-                        self._catalogs.popitem(last=False)
+                        self._catalogs.popitem(last=False)[1].cache_invalidated.set()
             resource_page = (catalog.pages[request.page - 1] if request.page <= len(catalog.pages)
                              else IndexerPage([], request.page, False, True))
             errors = resource_page.errors
@@ -192,7 +204,42 @@ class BTBtlaAdapter(IndexerAdapter):
                 ),
                 total_items=(len(resource_page.items) + catalog.truncated_count)
                 if request.page == len(catalog.pages) and catalog.truncated_count else None,
+                cache_invalidated=catalog.cache_invalidated,
             )
+
+    async def _retry_failed_details(self, catalog: _ResourcePages, request: IndexerSearchRequest) -> None:
+        index = request.page - 1
+        windows = next((window for window in catalog.failed_details if index in window), None)
+        if windows is None:
+            return
+        still_failed: list[_DetailCandidate] = []
+        recovered, _ = await self._read_details(
+            catalog.failed_details[windows], request, has_more=False, failed_details=still_failed, recovering=True,
+        )
+        catalog.filtered_tabs |= _TAB_COVERAGE in recovered.errors
+        if still_failed:
+            catalog.failed_details[windows] = tuple(still_failed)
+        else:
+            del catalog.failed_details[windows]
+        # 已交付页不重新排页。补齐当前页的空位，超出的候选接在已读窗口之后。
+        known = {item.detail_url for page in catalog.pages for item in page.items if item.detail_url}
+        items = [item for item in self._rank_items(request, recovered.items) if item.detail_url not in known]
+        changed = bool(items) or any(catalog.pages[window].errors != recovered.errors for window in windows)
+        current = catalog.pages[index]
+        room = self.page_size - len(current.items)
+        catalog.pages[index] = replace(current, items=[*current.items, *items[:room]])
+        for window in windows:
+            catalog.pages[window] = replace(catalog.pages[window], errors=recovered.errors)
+        extra = items[room:]
+        remaining = (_MAX_CATALOG_PAGES - len(catalog.pages)) * self.page_size
+        catalog.truncated_count += max(0, len(extra) - remaining)
+        extra = extra[:remaining]
+        catalog.pages.extend(IndexerPage(extra[offset:offset + self.page_size], request.page, False, True)
+                             for offset in range(0, len(extra), self.page_size))
+        if changed:
+            # 已缓存的末页和由它推导的空页，都依赖恢复前的目录窗口。
+            catalog.cache_invalidated.set()
+            catalog.cache_invalidated = threading.Event()
 
     @staticmethod
     def _rank_items(request: IndexerSearchRequest, items: list[IndexerItem]) -> list[IndexerItem]:
@@ -205,11 +252,12 @@ class BTBtlaAdapter(IndexerAdapter):
 
     async def _search_native(
         self, request: IndexerSearchRequest, *, progressive: bool = False,
+        failed_details: list[_DetailCandidate] | None = None,
     ) -> tuple[IndexerPage, tuple[_DetailCandidate, ...]]:
         last_error: IndexerRateLimited | IndexerUnavailable | None = None
         for base_url in self._host_bases:
             try:
-                return await self._search_base(base_url, request, progressive=progressive)
+                return await self._search_base(base_url, request, progressive=progressive, failed_details=failed_details)
             except (IndexerRateLimited, IndexerUnavailable) as exc:
                 last_error = exc
         assert last_error is not None
@@ -221,6 +269,7 @@ class BTBtlaAdapter(IndexerAdapter):
         request: IndexerSearchRequest,
         *,
         progressive: bool = False,
+        failed_details: list[_DetailCandidate] | None = None,
     ) -> tuple[IndexerPage, tuple[_DetailCandidate, ...]]:
         # 原词优先：数字可能本就是片名（银翼杀手2049、1917）。仅原生明确空结果
         # 才拆出末尾年份；年份用于选详情而非继续拼进只索引片名的站点查询。
@@ -278,14 +327,17 @@ class BTBtlaAdapter(IndexerAdapter):
             ((self._search_candidate_score(query, title)[0], year is not None and candidate_year == year), url, category)
             for title, url, category, candidate_year in ranked_candidates
         )
-        return await self._read_details(details, request, has_more=has_more, progressive=progressive)
+        return await self._read_details(details, request, has_more=has_more, progressive=progressive,
+                                        failed_details=failed_details)
 
     async def _read_details(
         self, candidates: tuple[_DetailCandidate, ...], request: IndexerSearchRequest,
         *, has_more: bool, progressive: bool = False,
+        failed_details: list[_DetailCandidate] | None = None, recovering: bool = False,
     ) -> tuple[IndexerPage, tuple[_DetailCandidate, ...]]:
         items: dict[str | None, IndexerItem] = {}
         errors: list[HttpError] = []
+        failed: list[_DetailCandidate] = []
         filtered_tabs = False
         matched_tier = None
         remaining = candidates
@@ -315,7 +367,8 @@ class BTBtlaAdapter(IndexerAdapter):
                 raise
             except HttpError as exc:
                 errors.append(exc)
-                if not isinstance(exc, (HttpInvalidResponse, IndexerResultExpired)):
+                failed.append(candidates[index])
+                if not recovering and not isinstance(exc, (HttpInvalidResponse, IndexerResultExpired)):
                     if not items:
                         raise
                     remaining = candidates[index + 1:]
@@ -334,8 +387,10 @@ class BTBtlaAdapter(IndexerAdapter):
                     complete=False,
                     errors=tuple(IndexerProviderError(self.site_id, error.code, error.public_message) for error in errors),
                 ))
-        if not items and errors:
+        if not items and errors and not recovering:
             raise errors[0]
+        if failed_details is not None:
+            failed_details.extend(failed)
         if items and matched_tier is not None:
             remaining = tuple(candidate for candidate in remaining if candidate[0] >= matched_tier)
         notices = tuple(IndexerProviderError(self.site_id, error.code, error.public_message) for error in errors)

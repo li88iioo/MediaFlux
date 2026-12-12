@@ -204,6 +204,41 @@ class AipanSdkTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(runtime, "get_indexer_service", return_value=service):
             return await asyncio.to_thread(resources.search, title, sites=["aipan"], **kwargs)
 
+    async def test_episode_aliases_keep_primary_directory_title(self):
+        detail = "https://www.aipan.me/api/movies/1/magnet-links"
+
+        def directory(url, kwargs):
+            movies = [{"id": 1, "title": "三体"}] if kwargs["params"]["q"] == "三体" else []
+            return response(url, json.dumps({"movies": movies}))
+
+        http = FakeHttp({
+            AIPAN_SEARCH: directory,
+            detail: response(detail, json.dumps({"items": [
+                {"name": "三体 S01E02 1080p", "url": f"magnet:?xt=urn:btih:{HASH_ONE}"},
+            ]})),
+        })
+        result = await self.search(self.service(http), original_title="三體", english_title="Three Body",
+                                   media_type="tv", season=1, episode=2)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertIn("S01E02", result["items"][0]["title"])
+        self.assertEqual(http.calls[0][1]["params"]["q"], "三体")
+
+    async def test_alias_coverage_does_not_report_last_directory_as_total(self):
+        def directory(url, kwargs):
+            ids = range(1, 10) if kwargs["params"]["q"] == "三体" else range(20, 24)
+            return response(url, json.dumps({"movies": [{"id": n, "title": "三体"} for n in ids]}))
+
+        http = FakeHttp({AIPAN_SEARCH: directory})
+        for index in (1, 2, 3, 20, 21, 22):
+            url = f"https://www.aipan.me/api/movies/{index}/magnet-links"
+            http.routes[url] = response(url, '{"items":[]}')
+        result = await self.search(self.service(http), english_title="Three Body")
+        status, = result["site_statuses"]
+        self.assertEqual((status["status"], status["attempts"]), ("partial", 2))
+        self.assertEqual(len(http.calls), 8)
+        self.assertNotIn("3/4", status["message"])
+        self.assertNotIn("3/4", result["errors"][0]["message"])
+
     async def test_sdk_distinguishes_limited_coverage_from_confirmed_empty(self):
         for count, total, found, expected_status in (
             (9, 9, True, "partial"),  # 实测形状，详情请求只取前三个。

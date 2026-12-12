@@ -402,8 +402,8 @@ def run_indexer_awaitable_sync(
         deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         try:
             while True:
-                # 已完成的结果仍可由批量调用保留；取消仅中止当前等待者。
-                if not future.done() and cancelled is not None and cancelled():
+                # Future.cancel() 决定完成与取消的顺序，保留检查期间到达的结果。
+                if not future.done() and cancelled is not None and cancelled() and future.cancel():
                     raise InterruptedError("索引器调用已取消")
                 remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
                 wait = min(0.1, remaining) if remaining is not None else 0.1

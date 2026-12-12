@@ -118,7 +118,7 @@ class NyaaAdapter(DirectResultAdapter):
         last_page: IndexerPage | None = None
         for category in self._search_categories(request):
             page = await self._search_category(base_url, request, category=category)
-            if page.items:
+            if page.items or page.has_more:
                 return page
             last_page = page
         assert last_page is not None

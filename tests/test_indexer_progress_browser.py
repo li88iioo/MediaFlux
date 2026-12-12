@@ -170,16 +170,23 @@ class IndexerProgressBrowserTests(unittest.TestCase):
         )))
         page.evaluate("""() => {
             const fetchFixture = window.fetch;
-            window.fetch = (url, options) => url === '/api/indexers/download'
-                ? Promise.resolve(new Response(JSON.stringify({code: 'result_not_found', error: '资源结果不存在'}), {
+            window.fetch = async (url, options) => {
+                if (url !== '/api/indexers/download') return fetchFixture(url, options);
+                await new Promise(resolve => { window.finishDownload = resolve; });
+                return new Response(JSON.stringify({code: 'result_not_found', error: '资源结果不存在'}), {
                     status: 404, headers: {'Content-Type': 'application/json'}
-                }))
-                : fetchFixture(url, options);
+                });
+            };
         }""")
         row = page.locator('[data-resource-result-id="old"]')
         action = row.locator('[data-resource-submit-target="qb"]')
+        batch = page.locator('[data-resource-batch-target="qb"]')
         row.locator(".discovery-resource-select").check()
+        expect(batch).to_be_enabled()
         action.click()
+        page.wait_for_function("typeof window.finishDownload === 'function'")
+        expect(batch).to_be_disabled()
+        page.evaluate("window.finishDownload()")
         expect(row.locator(".discovery-resource-item-status")).to_contain_text("重新检索")
         expect(row.locator(".discovery-resource-select")).not_to_be_checked()
         expect(action).to_be_disabled()
@@ -787,6 +794,43 @@ class IndexerProgressBrowserTests(unittest.TestCase):
         self.assertFalse(page.locator('[data-resource-pagination]').is_visible())
         self.assertEqual(page.locator("[data-resource-result-id='btbtla-page-1']").get_attribute('data-resource-result-id'), 'btbtla-page-1')
 
+    def test_repeated_resource_on_next_page_keeps_selection_and_submits_latest_reference_once(self):
+        page = self.enterContext(self.open_profile())
+        page.evaluate("""() => {
+            window.appConfirm = async () => true;
+            const fetch = window.fetch;
+            window.batchRequests = [];
+            window.fetch = (url, options) => {
+                if (url !== '/api/indexers/download/batch') return fetch(url, options);
+                const request = JSON.parse(options.body);
+                window.batchRequests.push(request);
+                return Promise.resolve(new Response(JSON.stringify({items: request.result_ids.map(result_id =>
+                    ({result_id, ok: true, status: 'submitted', succeeded: ['qb', 'guangya']}))}),
+                    {headers: {'Content-Type': 'application/json'}}));
+            };
+        }""")
+        first = {"result_id": "page-one-a", "resource_key": "stable-a", "site_id": "nyaa",
+                 "title": "同名候选", "download_state": "ready"}
+        statuses = [{"site_id": "nyaa", "site_name": "Nyaa", "status": "success", "has_more": True}]
+        self.push_event(page, 0, "complete", self.progress_payload([first], statuses, complete=True))
+        selected = page.locator("[data-resource-result-id='page-one-a'] .discovery-resource-select")
+        selected.check()
+        page.locator(".discovery-resource-load-more").click()
+        page.wait_for_function("window.__resourceSearchRequests.length === 2")
+        fresh = {**first, "result_id": "page-two-a", "seeders": 10}
+        other = {**first, "result_id": "page-two-b", "resource_key": "stable-b"}
+        statuses[0]["has_more"] = False
+        self.push_event(page, 1, "complete", self.progress_payload([fresh, other], statuses, complete=True))
+        page.wait_for_function("window.__readerCancelCalls.includes(1)")
+        self.assertEqual(page.locator("[data-resource-result-id]").count(), 2)
+        self.assertTrue(selected.is_checked())
+        page.locator("[data-resource-result-id='page-two-b'] .discovery-resource-select").check()
+        page.locator("[data-resource-batch-target='both']").click()
+        page.wait_for_function("window.batchRequests.length === 1")
+        self.assertEqual(page.evaluate("window.batchRequests"),
+                         [{"result_ids": ["page-two-a", "page-two-b"], "target": "both"}])
+        page.wait_for_function("document.querySelectorAll('.discovery-resource-select:checked').length === 0", timeout=3000)
+
     def test_site_retry_resumes_failed_page_and_keeps_other_site_pagination(self):
         page = self.enterContext(self.open_profile())
         load_more = page.locator(".discovery-resource-load-more")
@@ -843,6 +887,139 @@ class IndexerProgressBrowserTests(unittest.TestCase):
         self.assertTrue(original.is_checked())
         self.assertFalse(load_more.is_visible())
         self.assertEqual(page.locator("[data-resource-result-id]").count(), 7)
+
+    def test_partial_page_retry_keeps_selected_resources_and_recovers_missing_row(self):
+        from playwright.sync_api import expect
+
+        page = self.enterContext(self.open_profile())
+        site = {"site_id": "btbtla", "status": "success", "has_more": True}
+        a = {"result_id": "first-a", "site_id": "btbtla", "resource_key": "known-a",
+             "title": "已知资源 A", "download_state": "ready"}
+        b = {**a, "result_id": "partial-b", "resource_key": "known-b", "title": "已知资源 B"}
+        c = {**a, "result_id": "recovered-c", "resource_key": "known-c", "title": "恢复资源 C"}
+        self.push_event(page, 0, "complete", self.progress_payload([a], [site], complete=True))
+        first = page.locator("[data-resource-result-id='first-a'] .discovery-resource-select")
+        first.check()
+        page.locator(".discovery-resource-load-more").click()
+        page.wait_for_function("window.__resourceSearchRequests.length === 2")
+        partial = {**site, "status": "partial", "has_more": False, "requested_page": 2,
+                   "retryable": True, "code": "timeout", "message": "已保留取得的资源，站点响应超时"}
+        self.push_event(page, 1, "complete", self.progress_payload([b], [partial], complete=True))
+        second = page.locator("[data-resource-result-id='partial-b'] .discovery-resource-select")
+        second.check()
+        page.locator("[data-resource-site-filter='btbtla']").click()
+        page.locator("[data-resource-site-retry='btbtla']").click()
+        page.wait_for_function("window.__resourceSearchRequests.length === 3")
+        retry = page.evaluate("JSON.parse(window.__resourceSearchRequests[2].body)")
+        self.assertEqual((retry["page"], retry["sites"], retry["retry"]), (2, ["btbtla"], True))
+        complete = self.progress_payload([dict(b, result_id="fresh-b"), c],
+                                         [{**site, "has_more": False}], complete=True)
+        self.push_event(page, 2, "complete", complete)
+        expect(page.locator("[data-resource-result-id='recovered-c']")).to_be_visible()
+        expect(first).to_be_checked()
+        expect(second).to_be_checked()
+        expect(page.locator("[data-resource-result-id]")).to_have_count(3)
+
+    def test_later_page_keeps_earlier_retry_and_can_continue_after_recovery(self):
+        from playwright.sync_api import expect
+
+        page = self.enterContext(self.open_profile())
+        load_more = page.locator(".discovery-resource-load-more")
+        retry = page.locator("[data-resource-site-retry='btbtla']")
+
+        def complete(index, number, result_id, *, more=False, partial=False):
+            item = {"result_id": result_id, "resource_key": result_id, "site_id": "btbtla",
+                    "title": result_id, "download_state": "ready"}
+            status = {"site_id": "btbtla", "status": "partial" if partial else "success",
+                      "message": "详情超时" if partial else "", "retryable": partial,
+                      "requested_page": number, "has_more": more, "pagination_supported": True}
+            payload = self.progress_payload([item], [status], complete=True)
+            self.push_event(page, index, "complete", payload | {"page": number, "has_more": more})
+            page.wait_for_function("i => window.__readerCancelCalls.includes(i)", arg=index)
+
+        complete(0, 1, "page-one", more=True, partial=True)
+        selected = page.locator("[data-resource-result-id='page-one'] .discovery-resource-select")
+        selected.check()
+        load_more.click()
+        complete(1, 2, "page-two")
+        page.locator("[data-resource-site-filter='btbtla']").focus()
+        expect(retry).to_be_visible(timeout=1500)
+        expect(page.locator("[data-discovery-resource-sites]")).to_contain_text("部分")
+        expect(selected).to_be_checked()
+        expect(load_more).to_be_hidden()
+        retry.click()
+        body = page.evaluate("JSON.parse(window.__resourceSearchRequests.at(-1).body)")
+        self.assertEqual((body["page"], body["sites"], body["retry"]), (1, ["btbtla"], True))
+        complete(2, 1, "page-one", more=True)
+        expect(retry).to_have_count(0)
+        expect(selected).to_be_checked()
+        expect(load_more).to_be_visible()
+        load_more.click()
+        self.assertEqual(page.evaluate("JSON.parse(window.__resourceSearchRequests.at(-1).body).page"), 2)
+        complete(3, 2, "page-two", more=True)
+        load_more.click()
+        self.assertEqual(page.evaluate("JSON.parse(window.__resourceSearchRequests.at(-1).body).page"), 3)
+        complete(4, 3, "restored-overflow")
+        expect(page.locator("[data-resource-result-id='restored-overflow']")).to_be_visible()
+        expect(load_more).to_be_hidden()
+        expect(selected).to_be_checked()
+
+    def test_resort_restores_later_page_selection_and_batches_only_fresh_references(self):
+        from playwright.sync_api import expect
+
+        page = self.enterContext(self.open_profile())
+        page.evaluate("""() => {
+            window.appConfirm = async () => true;
+            const fetch = window.fetch;
+            window.batchRequests = [];
+            window.fetch = (url, options) => {
+                if (url !== '/api/indexers/download/batch') return fetch(url, options);
+                const request = JSON.parse(options.body);
+                window.batchRequests.push(request);
+                return Promise.resolve(new Response(JSON.stringify({items: request.result_ids.map(result_id =>
+                    ({result_id, ok: true, status: 'submitted', succeeded: ['qb']}))}),
+                    {headers: {'Content-Type': 'application/json'}}));
+            };
+        }""")
+        def complete(index, number, result_id, key, *, more=False, extra=()):
+            item = {"result_id": result_id, "resource_key": key, "site_id": "btbtla",
+                    "title": key, "download_state": "ready"}
+            status = {"site_id": "btbtla", "status": "success", "requested_page": number,
+                      "has_more": more, "pagination_supported": True}
+            payload = self.progress_payload([item, *extra], [status], complete=True)
+            self.push_event(page, index, "complete", payload | {"page": number, "has_more": more})
+            page.wait_for_function("i => window.__readerCancelCalls.includes(i)", arg=index)
+
+        def checkbox(result_id):
+            return page.locator(f"[data-resource-result-id='{result_id}'] .discovery-resource-select")
+
+        load_more = page.locator(".discovery-resource-load-more")
+        summary = page.locator("[data-resource-batch-summary]")
+        batch = page.locator("[data-resource-batch-target='qb']")
+        complete(0, 1, "old-one", "one", more=True)
+        checkbox("old-one").check()
+        load_more.click()
+        missing = {"result_id": "old-missing", "resource_key": "missing", "site_id": "btbtla",
+                   "title": "待核对资源", "download_state": "ready"}
+        complete(1, 2, "old-two", "two", extra=[missing])
+        checkbox("old-two").check()
+        checkbox("old-missing").check()
+        page.locator("[data-resource-sort]").select_option("size_desc")
+        complete(2, 1, "new-one", "one", more=True)
+        expect(checkbox("new-one")).to_be_checked()
+        expect(summary).to_contain_text("待重新核对 2 条", timeout=1500)
+        expect(batch).to_be_disabled()
+        load_more.click()
+        complete(3, 2, "new-two", "two")
+        expect(checkbox("new-two")).to_be_checked(timeout=1500)
+        expect(summary).to_contain_text("本轮未找到 1 条")
+        expect(batch).to_be_disabled()
+        page.get_by_role("button", name="清除待核对").click()
+        expect(summary).to_contain_text("已选 2 条")
+        batch.click()
+        page.wait_for_function("window.batchRequests.length === 1")
+        self.assertEqual(page.evaluate("window.batchRequests"),
+                         [{"result_ids": ["new-one", "new-two"], "target": "qb"}])
 
     def test_json_response_remains_a_single_complete_snapshot(self):
         payload = {

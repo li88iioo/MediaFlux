@@ -109,7 +109,7 @@ def build_site_queries(site_id: str, request: IndexerMediaSearchRequest) -> tupl
     original = request.original_title
     english = request.english_title
 
-    if site_id == "kpkuang":
+    if site_id in {"kpkuang", "aipan"}:
         # 目录索引按完整作品名称检索；年份/季集交由共享候选排序核对。
         return _unique((title, original, english, *aliases))
 

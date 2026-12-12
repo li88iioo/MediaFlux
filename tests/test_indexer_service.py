@@ -1509,17 +1509,37 @@ class IndexerServiceTests(unittest.IsolatedAsyncioTestCase):
         adapter = FakeAdapter("nyaa", error=IndexerRateLimited("slow down"))
         service = self.service([adapter], breaker_cooldown_seconds=300)
 
-        first = await service.search("rate-0", 1, ("nyaa",))
-        self.assertTrue(first.partial)
-        cooled = await service.search("rate-1", 1, ("nyaa",))
+        started, release = asyncio.Event(), asyncio.Event()
+        search = adapter.search
 
-        self.assertEqual(adapter.calls, 1)
-        self.assertEqual(cooled.errors[0].code, "rate_limited")
-        self.assertEqual(cooled.errors[0].message, "索引站点请求过于频繁，已暂时冷却")
+        async def search_with_pending_success(request):
+            if request.query == "already-running":
+                started.set()
+                await release.wait()
+                return IndexerPage([item("nyaa", "late success")], request.page, False, True)
+            return await search(request)
+
+        with patch.object(adapter, "search", side_effect=search_with_pending_success) as provider:
+            pending = asyncio.create_task(service.search("already-running", 1, ("nyaa",)))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                limited = await service.search("rate-0", 1, ("nyaa",))
+                self.assertEqual(limited.errors[0].code, "rate_limited")
+                cooled = await service.search("rate-1", 1, ("nyaa",))
+                self.assertEqual(cooled.errors[0].message, "索引站点请求过于频繁，已暂时冷却")
+                release.set()
+                late_success = await asyncio.wait_for(pending, 1)
+                self.assertEqual([entry.title for entry in late_success.items], ["late success"])
+                still_cooled = await service.search("rate-2", 1, ("nyaa",))
+                self.assertEqual(still_cooled.errors[0].message, cooled.errors[0].message)
+                self.assertEqual(provider.await_count, 2)
+            finally:
+                release.set()
+                await asyncio.gather(pending, return_exceptions=True)
         self.now += timedelta(seconds=301)
         adapter.error = None
         adapter.items = [item("nyaa", "recovered")]
-        recovered = await service.search("rate-2", 1, ("nyaa",))
+        recovered = await service.search("rate-3", 1, ("nyaa",))
         self.assertEqual([entry.title for entry in recovered.items], ["recovered"])
 
     async def test_security_error_site_cools_down_immediately(self):

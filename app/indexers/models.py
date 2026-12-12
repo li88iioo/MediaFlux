@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from inspect import signature
+from threading import Event
 from typing import Any, Iterable
 
 from .errors import IndexerValidationError
@@ -36,6 +37,7 @@ class IndexerSearchRequest:
     episode: int | None = None
     year: int | None = None
     resolution: str = ""
+    retry: bool = False
 
     @classmethod
     def create(
@@ -49,6 +51,7 @@ class IndexerSearchRequest:
         episode: int | str | None = None,
         year: int | str | None = None,
         resolution: str = "",
+        retry: bool = False,
     ) -> "IndexerSearchRequest":
         normalized = _normalize_search_text(query, required=True)
         normalized_media_type = _normalize_media_type(media_type)
@@ -60,6 +63,7 @@ class IndexerSearchRequest:
         _validate_page(page)
         return cls(
             resolution=resolution,
+            retry=retry,
             query=normalized,
             page=page,
             media_type=normalized_media_type,
@@ -379,6 +383,7 @@ class IndexerPage:
     source_statuses: tuple[IndexerSourceStatus, ...] = ()
     complete: bool = True
     total_items: int | None = None
+    cache_invalidated: Event | None = None
 
 
 @dataclass(frozen=True, slots=True)

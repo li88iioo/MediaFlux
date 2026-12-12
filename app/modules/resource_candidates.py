@@ -102,6 +102,8 @@ def capture_candidates(result: dict, arguments: dict, service, search_id: str) -
     if "groups" in result:
         source["matching_ids"] = [item["result_id"] for item in candidates if item["result_id"] in qualities]
     else:
+        if result.get("cached"):
+            page["_cached"] = True
         if errors := result.get("errors"):
             page["_failed_sites"] = sorted({error["site_id"] for error in errors})
         if sites := _observed_sites(result, page["page"]):
@@ -236,34 +238,42 @@ class _SitePage(NamedTuple):
     order: int
     has_more: bool | None
     verified: bool
+    reopened_at: int
 
 
 def _coverage_limits(sources: list[dict], considered: set[int]) -> tuple[bool, bool]:
     """跨站点子集只合并原查询条件一致的逐站分页事实。"""
     site_pages: dict[tuple[str, str], dict[int, _SitePage]] = {}
     selected_pages: dict[tuple[str, str], dict[int, dict]] = {}
-    for index, source in enumerate(sources):
-        for page in source["pages"]:
-            number = page.get("page")
-            if not isinstance(number, int) or number < 1:
+    observations = sorted(
+        ((index, source["query"], page) for index, source in enumerate(sources) for page in source["pages"]),
+        key=lambda observation: observation[2].get("_observation", 0),
+    )
+    for index, source_query, page in observations:
+        number = page.get("page")
+        if not isinstance(number, int) or number < 1:
+            continue
+        query = page.get("_coverage_query", source_query)
+        conditions = json.dumps({key: value for key, value in query.items() if key != "sites"}, sort_keys=True)
+        order = page.get("_observation", 0)
+        if index in considered:
+            scope = json.dumps(query, sort_keys=True)
+            selected_pages.setdefault((conditions, scope), {})[number] = page
+        failed = page.get("_failed_sites", ())
+        pagination = page.get("_site_pages", {})
+        attributable = not page.get("partial") or bool(failed)
+        complete = page.get("complete") is True and not page.get("truncated") and attributable
+        for site in set(pagination).union(failed):
+            pages = site_pages.setdefault((conditions, site), {})
+            previous = pages.get(number)
+            more = pagination.get(site)
+            verified = complete and more is not None and site not in failed
+            if page.get("_cached") and previous and previous.verified and (not verified or more == previous.has_more):
                 continue
-            query = page.get("_coverage_query", source["query"])
-            conditions = json.dumps({key: value for key, value in query.items() if key != "sites"}, sort_keys=True)
-            order = page.get("_observation", 0)
-            if index in considered:
-                scope = json.dumps(query, sort_keys=True)
-                observed = selected_pages.setdefault((conditions, scope), {})
-                if order >= observed.get(number, {}).get("_observation", 0):
-                    observed[number] = page
-            failed = page.get("_failed_sites", ())
-            pagination = page.get("_site_pages", {})
-            attributable = not page.get("partial") or bool(failed)
-            complete = page.get("complete") is True and not page.get("truncated") and attributable
-            for site in set(pagination).union(failed):
-                pages = site_pages.setdefault((conditions, site), {})
-                if number not in pages or order >= pages[number].order:
-                    more = pagination.get(site)
-                    pages[number] = _SitePage(order, more, complete and more is not None and site not in failed)
+            reopened_at = previous.reopened_at if previous else 0
+            if verified and more and previous and not previous.verified:
+                reopened_at = order
+            pages[number] = _SitePage(order, more, verified, reopened_at)
 
     incomplete = unread = False
     for (conditions, _), observed in selected_pages.items():
@@ -277,8 +287,11 @@ def _coverage_limits(sources: list[dict], considered: set[int]) -> tuple[bool, b
             for site in sites:
                 pages = site_pages.get((conditions, site), {})
                 last = max(pages, default=0)
-                unread |= (not last or len(pages) != last or any(p.has_more is None for p in pages.values())
-                           or pages[last].has_more is True)
+                end = pages.get(last)
+                reopened_at = max((p.reopened_at for p in pages.values()), default=0)
+                unread |= (end is None or len(pages) != last or end.has_more is True
+                           or any(p.has_more is None for p in pages.values())
+                           or bool(reopened_at and (not end.verified or reopened_at > end.order)))
         else:
             # 旧快照和批量缺集搜索只保留整批分页，沿用原有判断。
             last = max(observed)
