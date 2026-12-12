@@ -363,6 +363,28 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
         self.assertEqual(recovered.refresh(sid), {"total": 0, "new": 0, "skipped": 0})
         recovered.parser.parse.assert_called_once()
 
+    def test_replacing_one_feed_preserves_other_backlog_and_rechecks_source_at_claim(self):
+        first, second, third = [f"https://example.invalid/{name}" for name in ("a", "b", "c")]
+        sid = rss_repo.add_rss_subscription("Mixed", first + "\n" + second, action="download")
+        engine = RSSEngine()
+        self.addCleanup(engine.close)
+        engine.parser.parse = Mock(side_effect=lambda url: [RSSEntry(
+            title=f"Release {url[-1]}", guid="shared", link=f"https://example.invalid/entry/{url[-1]}",
+        )])
+        self.assertEqual(engine.refresh(sid)["new"], 2)
+        a, b = rss_repo.list_rss_entries(sid, order="received_asc").items
+        rss_repo.update_rss_subscription(sid, {"urls": second + "\n" + first, "name": "Renamed"})
+        self.assertEqual(rss_repo.list_rss_entries(sid, status="pending").total, 2)
+        rss_repo.update_rss_subscription(sid, {"urls": second + "\n" + third})
+        self.assertEqual([r["id"] for r in rss_repo.list_rss_entries(sid, status="pending").items], [b["id"]])
+        rss_repo.update_rss_entries_processed([a["id"]], False)
+        # 留在队列可手动选择，自动下载不能使用已移除的地址。
+        engine.parser.parse = Mock(return_value=[])
+        with patch.object(engine, "download_many", return_value={"success_count": 1}) as submit:
+            self.assertEqual(engine.auto_download(sid)["downloaded"], 1)
+        self.assertEqual(submit.call_args.args[0], [b["id"]])
+        self.assertFalse(rss_repo.claim_rss_entry(a["id"], auto_guard=submit.call_args.kwargs["auto_guard"]))
+
     def test_auto_download_consumes_all_pending_entries_in_bounded_batches(self):
         engine = RSSEngine()
         engine.refresh = Mock(return_value={"total": 25, "new": 25, "skipped": 0})
@@ -379,22 +401,17 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
             "outcome_unknown_count": 0,
             "review_required": False,
         })
-        rows = [{"id": item, "title": f"Episode {item}", "media_tmdb_id": "", "media_key": ""} for item in range(1, 26)]
+        sid = self._subscription("batch-25")
+        rss_repo.update_rss_subscription(sid, {"action": "download"})
+        with db.get_conn() as conn:
+            for i in range(25):
+                rss_repo.add_rss_entry_with_media(sid, f"Episode {i}", str(i), connection=conn)
+        result = engine.auto_download(sid)
 
-        with patch(
-            "app.repositories.rss.list_rss_entries", return_value=SimpleNamespace(items=rows, total=len(rows)),
-        ), patch(
-            "app.repositories.rss.get_rss_subscription",
-            return_value={"id": 7, "enabled": 1, "action": "download", "exclude_keywords": "",
-                          "media_tmdb_id": "", "media_default_season": 1},
-        ), patch(
-            "app.repositories.rss.skip_pending_rss_entries", return_value=0,
-        ):
-            result = engine.auto_download(7)
-
+        ids = [row["id"] for row in rss_repo.list_rss_entries(sid, order="received_desc").items]
         self.assertEqual(
             [call.args[0] for call in engine.download_many.call_args_list],
-            [list(range(1, 21)), list(range(21, 26))],
+            [ids[:20], ids[20:]],
         )
         self.assertEqual(result["downloaded"], 25)
         self.assertEqual(result["failed"], 0)
@@ -408,18 +425,12 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
             "existing_count": 0, "unverified_count": 0, "failure_count": 0,
             "outcome_unknown_count": 0, "review_required": False,
         })
-        rows = [{"id": item, "title": f"Episode {item}", "media_tmdb_id": "", "media_key": ""} for item in range(1, 106)]
-
-        with patch(
-            "app.repositories.rss.list_rss_entries", return_value=SimpleNamespace(items=rows, total=len(rows)),
-        ), patch(
-            "app.repositories.rss.get_rss_subscription",
-            return_value={"id": 7, "enabled": 1, "action": "download", "exclude_keywords": "",
-                          "media_tmdb_id": "", "media_default_season": 1},
-        ), patch(
-            "app.repositories.rss.skip_pending_rss_entries", return_value=0,
-        ):
-            result = engine.auto_download(7)
+        sid = self._subscription("batch-105")
+        rss_repo.update_rss_subscription(sid, {"action": "download"})
+        with db.get_conn() as conn:
+            for i in range(105):
+                rss_repo.add_rss_entry_with_media(sid, f"Episode {i}", str(i), connection=conn)
+        result = engine.auto_download(sid)
 
         self.assertEqual(result["downloaded"], 100)
         self.assertEqual(result["deferred"], 5)
@@ -668,13 +679,10 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
     def test_auto_download_preserves_unknown_outcome_summary(self):
         sid = self._subscription("auto-unknown")
         rss_repo.update_rss_subscription(sid, {"action": "download"})
+        rss_repo.add_rss_entry_with_media(sid, "普通资源", "unknown")
         engine = RSSEngine()
         with patch.object(
-            engine, "refresh", return_value={"total": 1, "new": 1, "skipped": 0}
-        ), patch(
-            "app.repositories.rss.list_rss_entries", return_value=SimpleNamespace(
-                items=[{"id": 17, "title": "普通资源", "media_tmdb_id": "", "media_key": ""}], total=1,
-            )
+            engine, "refresh", return_value={"total": 1, "new": 1, "skipped": 0},
         ), patch.object(
             engine,
             "download_many",

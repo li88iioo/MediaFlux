@@ -683,7 +683,7 @@ class RSSEngine:
             library_positions: set[tuple[int, int]] = set()
             library_check = {"sources": 0, "ready": 0, "unavailable": 0, "truncated": 0}
             failed_sources = 0
-            parsed_entries: list[RSSEntry] = []
+            parsed_entries: list[tuple[str, RSSEntry]] = []
             refresh_deadline = time.monotonic() + _RSS_REFRESH_DEADLINE_SECONDS
             for index, url in enumerate(urls):
                 if check_cancelled is not None:
@@ -703,10 +703,11 @@ class RSSEngine:
                 if isinstance(parser_error, str) and parser_error:
                     failed_sources += 1
                     continue
-                parsed_entries.extend(entries)
+                feed_key = rss_repo.feed_key(sub["parser"], url)
+                parsed_entries.extend((feed_key, entry) for entry in entries)
             if check_cancelled is not None:
                 check_cancelled()
-            series = [self._series_identity_key(entry.series_title) for entry in parsed_entries if entry.episode]
+            series = [self._series_identity_key(entry.series_title) for _, entry in parsed_entries if entry.episode]
             series_keys = set(series) - {""}
             unresolved_series_count = series.count("")
             binding_allowed = bool(media_tmdb_id and len(series_keys) == 1 and not unresolved_series_count)
@@ -770,7 +771,7 @@ class RSSEngine:
                         "error_code": "all_sources_failed",
                         "failed_sources": failed_sources,
                     }
-                for entry in parsed_entries:
+                for feed_key, entry in parsed_entries:
                     if check_cancelled is not None:
                         check_cancelled()
                     total += 1
@@ -795,6 +796,7 @@ class RSSEngine:
                         sub_id=sub_id,
                         title=entry.title,
                         guid=entry.guid,
+                        feed_key=feed_key,
                         pub_date=entry.pub_date,
                         payload=json.dumps({
                             "link": entry.link,
@@ -1411,6 +1413,34 @@ class RSSEngine:
             **({"outcome_unknown": outcome_unknown} if outcome_unknown else {}),
         }
 
+    def _held_auto_entries(self, entries: list[sqlite3.Row], method: str) -> set[int]:
+        """明确等待同集订阅的资源不先写 submitting。其余仍在正式绑定时重新核对。"""
+        from app.modules.download_dispatcher import request_keys
+
+        held: set[int] = set()
+        with db.get_conn() as conn:
+            conn.execute("BEGIN")
+            owners: dict[str, list[sqlite3.Row]] = {}
+            for owner in download_requests_repo.list_media_download_owners(
+                (row["media_key"] for row in entries), method, source="subscription", connection=conn,
+            ):
+                owners.setdefault(owner["media_key"], []).append(owner)
+            for entry in entries:
+                current = owners.get(entry["media_key"])
+                if not current or entry["download_request_key"] or entry["download_backend"]:
+                    continue
+                try:
+                    item = self._download_input(entry, self._entry_torrent_url(entry))
+                    # 光鸭的 HTTP 种子读取后才有最终内容身份。
+                    if method == "guangya" and item.kind == "http":
+                        continue
+                    key = request_keys(item)[0]
+                except (TypeError, ValueError):
+                    continue  # 无效输入由原下载流程记录失败原因。
+                if rss_repo.subscription_hold(conn, current, key) is not None:
+                    held.add(entry["id"])
+        return held
+
     def auto_download(self, sub_id: int, *, expected_revision: str = "", scheduled: bool = False) -> dict:
         """刷新后分批下载符合当前订阅的 pending 条目。"""
         subscription = rss_repo.get_rss_subscription(sub_id)
@@ -1421,7 +1451,8 @@ class RSSEngine:
         revision = expected_revision or rss_subscription_refresh_revision(subscription)
         # 刷新核对完整版本，后续提交只核对本轮冻结的下载相关配置。
         auto_revision = rss_subscription_refresh_revision({**dict(subscription), "updated_at": ""})
-        binding = (str(subscription["media_tmdb_id"]), int(subscription["media_default_season"]))
+        binding = (str(subscription["media_tmdb_id"]), int(subscription["media_default_season"]),
+                   rss_repo.feed_keys(subscription["parser"], subscription["urls"]))
 
         def auto_guard(connection: sqlite3.Connection | None = None, entry: sqlite3.Row | None = None) -> bool:
             current = rss_repo.get_rss_subscription(sub_id, connection=connection)
@@ -1462,8 +1493,12 @@ class RSSEngine:
                         return {"refresh": refreshed, "error": RSS_REFRESH_CONFLICT_ERROR, "conflict": True}
                     break
                 filtered += rss_repo.skip_pending_rss_entries(conn, excluded_ids)
-            ids = [row["id"] for row in page.items if row["id"] not in excluded_ids
-                   and rss_repo.rss_entry_matches_auto_binding(row, *binding)]
+            candidates = [row for row in page.items if row["id"] not in excluded_ids
+                          and rss_repo.rss_entry_matches_auto_binding(row, *binding)]
+            held = self._held_auto_entries(
+                candidates, subscription["download_method"] or rss_download_defaults()["default_method"],
+            ) if binding[0] else set()
+            ids = [row["id"] for row in candidates]
             offset = 0
             while offset < len(ids) and charged < _RSS_AUTO_DOWNLOAD_MAX_ENTRIES:
                 if time.monotonic() >= deadline or not auto_guard():
@@ -1471,6 +1506,12 @@ class RSSEngine:
                 size = min(_RSS_DOWNLOAD_BATCH_SIZE, _RSS_AUTO_DOWNLOAD_MAX_ENTRIES - charged)
                 selected = ids[offset:offset + size]
                 offset += len(selected)
+                waiting = held.intersection(selected)
+                pending += len(waiting)
+                processed += len(waiting)
+                selected = [entry_id for entry_id in selected if entry_id not in waiting]
+                if not selected:
+                    continue
                 batch = self.download_many(selected, auto_guard=auto_guard)
                 visited = len(selected) - int(batch.get("cancelled_count") or 0)
                 blocked = int(batch.get("pending_count") or 0)

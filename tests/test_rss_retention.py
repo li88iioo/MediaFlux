@@ -74,6 +74,71 @@ class RSSRetentionTests(unittest.TestCase):
         self.assertEqual(rss_repo.purge_processed_rss_entries(), 0)
         self.assertIsNotNone(rss_repo.get_rss_entry(eid))
 
+    def test_v51_upgrade_keeps_manual_decision_with_old_source(self):
+        sid = rss_repo.add_rss_subscription("Before", "https://feed.invalid/before")
+        manual = int(rss_repo.add_rss_entry_with_media(sid, "Manual", "same")["id"])
+        pending = int(rss_repo.add_rss_entry_with_media(sid, "Pending", "pending")["id"])
+        rss_repo.update_rss_entries_processed([manual], True)
+        self.expire(manual)
+        with db.get_conn() as conn:
+            conn.execute("DROP TABLE rss_manual_skips")
+            conn.execute("ALTER TABLE local_media_operation_steps DROP COLUMN published_identity")
+            conn.execute("ALTER TABLE download_requests DROP COLUMN retry_targets")
+            conn.execute("DROP INDEX idx_rss_entries_item_guid")
+            conn.execute("ALTER TABLE rss_entries DROP COLUMN feed_key")
+            conn.execute("CREATE UNIQUE INDEX idx_rss_entries_item_guid ON rss_entries(rss_item_id,guid)")
+            conn.execute("PRAGMA user_version=51")
+        db.init_db()
+        self.assertEqual(rss_repo.purge_processed_rss_entries(), 1)
+        rss_repo.update_rss_subscription(sid, {"urls": "https://feed.invalid/after"})
+        self.assertEqual(assert_present(rss_repo.get_rss_entry(pending))["status"], "skipped")
+        for guid in ("same", "pending"):
+            self.assertEqual(rss_repo.add_rss_entry_with_media(sid, "New station", guid)["status"], "pending")
+        rss_repo.update_rss_subscription(sid, {"urls": "https://feed.invalid/before"})
+        result = rss_repo.add_rss_entry_with_media(sid, "Manual", "same")
+        self.assertEqual(result["status"], "duplicate_guid")
+        restored = rss_repo.list_rss_entries(sid, order="received_desc").items[0]
+        self.assertEqual((restored["title"], restored["status"], restored["processed"]), ("Manual", "skipped", 1))
+        with db.get_conn() as conn:
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_legacy_multi_feed_decision_covers_retained_source_but_not_new_station(self):
+        first, second, third = [f"https://feed.invalid/{n}" for n in range(3)]
+        sid = rss_repo.add_rss_subscription("Original", first + "\n" + second)
+        eid = int(rss_repo.add_rss_entry_with_media(sid, "Old", "shared")["id"])
+        rss_repo.update_rss_entries_processed([eid], True)
+        old = int(rss_repo.add_rss_entry_with_media(sid, "Cleaned", "expired")["id"])
+        rss_repo.update_rss_entries_processed([old], True)
+        self.expire(old)
+        self.assertEqual(rss_repo.purge_processed_rss_entries(), 1)
+        for url in (first, second):
+            result = rss_repo.add_rss_entry_with_media(sid, url, "expired", feed_key=rss_repo.feed_key("mikan", url))
+            self.assertEqual(result["status"], "duplicate_guid")
+            restored = rss_repo.list_rss_entries(sid, order="received_desc").items[0]
+            self.assertEqual((restored["title"], restored["status"]), (url, "skipped"))
+        rss_repo.update_rss_subscription(sid, {"urls": second + "\n" + third})
+        for url, expected in ((second, "skipped"), (third, "pending")):
+            result = rss_repo.add_rss_entry_with_media(sid, url, "shared", feed_key=rss_repo.feed_key("mikan", url))
+            self.assertEqual(result["id"] is None, expected == "skipped")
+            current = rss_repo.list_rss_entries(sid, order="received_desc").items[0]
+            self.assertEqual((current["title"], current["status"]), (url, expected))
+
+    def test_retention_distinguishes_automatic_exclusions_and_clears_decisions_on_delete(self):
+        sid = rss_repo.add_rss_subscription("Exclusions", "https://feed.invalid/different")
+        ids = [int(rss_repo.add_rss_entry_with_media(sid, guid, guid)["id"]) for guid in ("manual", "filtered")]
+        rss_repo.update_rss_entries_processed(ids[:1], True)
+        with db.get_conn() as conn:
+            rss_repo.skip_pending_rss_entries(conn, ids[1:])
+        for eid in ids:
+            self.expire(eid)
+        self.assertEqual(rss_repo.purge_processed_rss_entries(), 2)
+        self.assertEqual(rss_repo.add_rss_entry_with_media(sid, "filtered", "filtered")["status"], "pending")
+        with db.get_conn() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM rss_manual_skips").fetchone()[0], 1)
+        rss_repo.delete_rss_subscription(sid)
+        with db.get_conn() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM rss_manual_skips").fetchone()[0], 0)
+
     def test_healthy_expired_receipt_is_cleaned_but_recent_or_unprocessed_rows_remain(self):
         rid, old = self.receipt("qb")
         download_requests_repo.update_download_request(rid, status="completed", qb_status="completed")

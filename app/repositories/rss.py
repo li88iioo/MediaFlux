@@ -179,8 +179,29 @@ def get_rss_subscription(
         return conn.execute(query, (sub_id, db.now()) if due_only else (sub_id,)).fetchone()
 
 
-def _feed_urls(value: str | None) -> set[str]:
-    return {line.strip() for line in (value or "").splitlines() if line.strip()}
+def feed_key(parser: str, url: str) -> str:
+    """仅存来源指纹，订阅地址可能包含个人订阅参数。"""
+    return hashlib.sha256(f"{parser}\n{url.strip()}".encode()).hexdigest()
+
+
+def feed_keys(parser: str, urls: str) -> set[str]:
+    return {feed_key(parser, line) for line in (urls or "").splitlines() if line.strip()}
+
+
+_RETIRED_FEED = "订阅来源已移除"
+
+
+def _retire_feeds(conn: sqlite3.Connection, sub_id: int, old: set[str], current: set[str]) -> None:
+    # v51 的 GUID 在原订阅的所有地址间共享。人工决定只覆盖原来的地址。
+    if len(old) > 1:
+        _save_manual_skips(conn, "e.rss_item_id=? AND e.feed_key=''", (sub_id,))
+    legacy = next(iter(old)) if len(old) == 1 else "retired"
+    conn.execute("UPDATE rss_entries SET feed_key=? WHERE rss_item_id=? AND feed_key=''", (legacy, sub_id))
+    removed = [row[0] for row in conn.execute(
+        "SELECT id FROM rss_entries WHERE rss_item_id=? AND status='pending' "
+        "AND feed_key NOT IN (SELECT value FROM json_each(?))", (sub_id, json.dumps(sorted(current))),
+    )]
+    skip_pending_rss_entries(conn, removed, reason=_RETIRED_FEED)
 
 
 def _update_rss_subscription_in_connection(
@@ -202,11 +223,12 @@ def _update_rss_subscription_in_connection(
         _clear_rss_refresh_state(conn, sub_id)
     if fields.keys() & {"urls", "parser"}:
         source = conn.execute("SELECT urls,parser FROM rss_items WHERE id=?", (sub_id,)).fetchone()
-        if source and (
-            fields.get("parser", source["parser"]) != source["parser"]
-            or _feed_urls(fields.get("urls", source["urls"])) != _feed_urls(source["urls"])
-        ):
-            clear_rss_alert(conn, sub_id, feed=True)
+        if source:
+            old = feed_keys(source["parser"], source["urls"])
+            current = feed_keys(fields.get("parser", source["parser"]), fields.get("urls", source["urls"]))
+            if old != current:
+                _retire_feeds(conn, sub_id, old, current)
+                clear_rss_alert(conn, sub_id, feed=True)
     sets: list[str] = []
     vals: list[object] = []
     for key, value in fields.items():
@@ -410,6 +432,7 @@ def add_rss_entry_with_media(
     title: str,
     guid: str,
     *,
+    feed_key: str = "",
     pub_date: str = "",
     payload: str = "",
     media_key: str = "",
@@ -425,11 +448,17 @@ def add_rss_entry_with_media(
         with db.get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             return add_rss_entry_with_media(
-                sub_id, title, guid, pub_date=pub_date, payload=payload,
+                sub_id, title, guid, feed_key=feed_key, pub_date=pub_date, payload=payload,
                 media_key=media_key, tmdb_id=tmdb_id, season=season,
                 episode=episode, skip_reason=skip_reason, reassess_library_skip=reassess_library_skip, connection=conn,
             )
     timestamp = db.now()
+    if not feed_key:
+        source = connection.execute("SELECT parser,urls FROM rss_items WHERE id=?", (sub_id,)).fetchone()
+        if source:
+            keys = feed_keys(source["parser"], source["urls"])
+            if len(keys) == 1:
+                feed_key = next(iter(keys))
     normalized_key = (media_key or "").strip()
     normalized_reason = (skip_reason or "").strip()[:160]
     duplicate_guid = connection.execute(
@@ -439,7 +468,7 @@ def add_rss_entry_with_media(
         "AND e.failure_code='' AND e.failure_retryable=0 AND e.retry_count=0 AND COALESCE(e.failed_at,'')='') AS unconsumed "
         "FROM rss_entries e "
         "LEFT JOIN rss_entry_media m ON m.rss_entry_id=e.id "
-        "WHERE e.rss_item_id=? AND e.guid=? LIMIT 1", (sub_id, guid),
+        "WHERE e.rss_item_id=? AND e.guid=? AND e.feed_key IN (?,'') LIMIT 1", (sub_id, guid, feed_key),
     ).fetchone()
     duplicate_result = {"id": None, "status": "duplicate_guid", "skip_reason": ""}
     if duplicate_guid is not None:
@@ -476,9 +505,16 @@ def add_rss_entry_with_media(
         if not (valid_prior_identity and any(sources[0]) and sources[0] == sources[1]):
             return duplicate_result
     entry_id = duplicate_guid["id"] if duplicate_guid is not None else 0
-    if normalized_key and not normalized_reason and _rss_media_blocker(connection, normalized_key, exclude_id=entry_id):
+    # 清理后重新发现时恢复「已处理」行，用户可照常撤销。决定和明细只存一份。
+    manual = not entry_id and connection.execute(
+        "DELETE FROM rss_manual_skips WHERE rss_item_id=? AND feed_key=? AND guid_hash=?",
+        (sub_id, feed_key, hashlib.sha256(guid.encode()).digest()),
+    ).rowcount > 0
+    if manual:
+        normalized_reason = ""
+    elif normalized_key and not normalized_reason and _rss_media_blocker(connection, normalized_key, exclude_id=entry_id):
         normalized_reason = _RSS_MEDIA_DUPLICATE_REASON
-    status, processed = ("skipped", 1) if normalized_reason else ("pending", 0)
+    status, processed = ("skipped", 1) if manual or normalized_reason else ("pending", 0)
     processed_at = (duplicate_guid["processed_at"] or timestamp) if duplicate_guid is not None and processed else timestamp if processed else None
     if duplicate_guid is not None:
         connection.execute(
@@ -488,8 +524,8 @@ def add_rss_entry_with_media(
     else:
         entry_id = connection.execute(
             "INSERT INTO rss_entries(rss_item_id,title,status,processed,processed_at,pub_date,guid,"
-            "payload,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            (sub_id, title, status, processed, processed_at, pub_date, guid, payload, timestamp),
+            "payload,created_at,feed_key) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (sub_id, title, status, processed, processed_at, pub_date, guid, payload, timestamp, feed_key),
         ).lastrowid
         assert entry_id is not None
     if normalized_key or tmdb_id or season is not None or episode is not None or normalized_reason:
@@ -503,6 +539,8 @@ def add_rss_entry_with_media(
             (entry_id, normalized_key, (tmdb_id or ""), season, episode,
              normalized_reason, timestamp, timestamp),
         )
+    if manual:
+        return duplicate_result
     if duplicate_guid is not None:
         return {**duplicate_result, "skip_reason": normalized_reason} if duplicate_guid["status"] == "pending" else duplicate_result
     return {
@@ -510,8 +548,12 @@ def add_rss_entry_with_media(
     }
 
 
-def rss_entry_matches_auto_binding(entry: sqlite3.Row, tmdb_id: str, default_season: int) -> bool:
-    """配置了绑定时，等待刷新为历史条目核实当前作品。"""
+def rss_entry_matches_auto_binding(
+    entry: sqlite3.Row, tmdb_id: str, default_season: int, sources: set[str],
+) -> bool:
+    """分页筛选和最终认领都验证当前来源及剧集归属。"""
+    if entry["feed_key"] and entry["feed_key"] not in sources:
+        return False
     entry_tmdb_id, key = entry["media_tmdb_id"], entry["media_key"]
     if not entry_tmdb_id:
         return not key and not tmdb_id
@@ -544,6 +586,20 @@ def _rss_entry_filters(sub_id: int | None = None, status: str | None = None,
     return sql, params
 
 
+def subscription_hold(
+    conn: sqlite3.Connection, owners: Sequence[sqlite3.Row], request_key: str,
+) -> int | None:
+    """同集不同资源等原订阅，内容相同则复用原请求。0 表示订阅仍在创建请求。"""
+    for owner in owners:
+        request_id = int(owner["request_id"] or 0)
+        if not request_id or not conn.execute(
+            "SELECT 1 FROM download_request_keys WHERE request_key=? AND request_id=?",
+            (request_key, request_id),
+        ).fetchone():
+            return request_id
+    return None
+
+
 def bind_rss_entry_download(entry_id: int, request_key: str, backend: str, *, automatic: bool = False) -> None:
     """副作用前记录内容意图；已有交付归属只允许由 successor 事务迁移。"""
     if backend not in {"qb", "guangya"} or not request_key:
@@ -563,19 +619,10 @@ def bind_rss_entry_download(entry_id: int, request_key: str, backend: str, *, au
             conn, current["media_key"], exclude_id=entry_id, binding=True,
         ))
         if automatic and not duplicate:
-            occupied = list_media_download_owners(
-                (current["media_key"],), backend, source="subscription", connection=conn,
-            )
-            # 相同内容继续走统一请求的正常复用。不同内容保留原 RSS 条目，等待他方结束。
-            for owner in occupied:
-                request_id = int(owner["request_id"] or 0)
-                if not request_id or not conn.execute(
-                    "SELECT 1 FROM download_request_keys WHERE request_key=? AND request_id=?",
-                    (request_key, request_id),
-                ).fetchone():
-                    occupied_request_id = request_id
-                    conn.execute("UPDATE rss_entries SET status='pending',submitted_at=NULL WHERE id=?", (entry_id,))
-                    break
+            owners = list_media_download_owners((current["media_key"],), backend, source="subscription", connection=conn)
+            occupied_request_id = subscription_hold(conn, owners, request_key)
+            if occupied_request_id is not None:
+                conn.execute("UPDATE rss_entries SET status='pending',submitted_at=NULL WHERE id=?", (entry_id,))
         if duplicate:
             stamp = db.now()
             conn.execute(
@@ -749,10 +796,31 @@ def list_rss_entries(
     return RSSEntryPage(rows, total, offset, limit)
 
 
+def _save_manual_skips(conn: sqlite3.Connection, condition: str, args: tuple) -> None:
+    # 人工处理清空 skip_reason，自动过滤、库存去重和已移除来源均有独立原因。
+    rows = conn.execute(
+        "SELECT e.rss_item_id,e.feed_key,e.guid,i.parser,i.urls FROM rss_entries e "
+        "JOIN rss_items i ON i.id=e.rss_item_id "
+        "LEFT JOIN rss_entry_media m ON m.rss_entry_id=e.id "
+        "WHERE e.status='skipped' AND e.processed=1 AND e.guid IS NOT NULL "
+        "AND COALESCE(m.skip_reason,'')='' AND " + condition, args,
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO rss_manual_skips(rss_item_id,feed_key,guid_hash) VALUES(?,?,?)",
+        # 旧库尚未区分同订阅的多个源。清理明细前将原决定落实到当时的每个源。
+        ((sid, origin, hashlib.sha256(guid.encode()).digest())
+         for sid, key, guid, parser, urls in rows
+         for origin in ((key,) if key else feed_keys(parser, urls))),
+    )
+
+
 def purge_processed_rss_entries(retention_days: int = 7) -> int:
     """保留活跃交付的媒体归属及失败回执，清理已经收口的过期条目。"""
     days = max(1, (retention_days or 7))
     with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cutoff = (db.now(), f"-{days} days")
+        _save_manual_skips(conn, "datetime(e.processed_at)<datetime(?,?)", cutoff)
         cur = conn.execute(
             "DELETE FROM rss_entries WHERE id IN (SELECT e.id FROM rss_entries e "
             + _RSS_REQUEST_JOIN +
@@ -760,7 +828,7 @@ def purge_processed_rss_entries(retention_days: int = 7) -> int:
             "AND (e.status='skipped' OR NOT COALESCE("
             + _rss_delivery_failed_sql() + " OR " + _rss_delivery_review_sql()
             + " OR (r.status!='cancelled' AND (" + download_target_unsettled_sql("e.download_backend") + ")),0)))",
-            (db.now(), f"-{days} days"),
+            cutoff,
         )
         return (cur.rowcount or 0)
 
@@ -1102,7 +1170,8 @@ def claim_rss_entry(
             "CASE WHEN retry_reason='cooldown' THEN "
             f"CAST(strftime('%s',datetime(failed_at,'+{_RSS_RETRY_COOLDOWN_SECONDS} seconds')) AS INTEGER) "
             "-CAST(strftime('%s',retry_now) AS INTEGER) END AS retry_after FROM ("
-            "SELECT rss_entries.status,rss_entries.failure_code,rss_entries.retry_count,rss_entries.failed_at,rss_entries.payload,"
+            "SELECT rss_entries.status,rss_entries.failure_code,rss_entries.retry_count,rss_entries.failed_at,"
+            "rss_entries.payload,rss_entries.feed_key,"
             "COALESCE(m.tmdb_id,'') AS media_tmdb_id,COALESCE(m.media_key,'') AS media_key,"
             f"? AS retry_now,({decision}) AS retry_reason FROM rss_entries "
             "LEFT JOIN rss_items i ON i.id=rss_entries.rss_item_id "
@@ -1164,24 +1233,25 @@ def record_rss_entry_failure(
         )
 
 
-def skip_pending_rss_entries(conn: sqlite3.Connection, entry_ids: Collection[int]) -> int:
-    """在调用方校验订阅版本的写事务中标记本批命中关键词的条目。"""
+def skip_pending_rss_entries(
+    conn: sqlite3.Connection, entry_ids: Collection[int], *, reason: str = "命中当前订阅排除关键词",
+) -> int:
+    """同一写事务内保存自动跳过原因，与人工标记分开。"""
     if not entry_ids:
         return 0
     stamp = db.now()
-    placeholders = ",".join("?" for _ in entry_ids)
     rows = conn.execute(
         "UPDATE rss_entries SET status='skipped',processed=1,processed_at=?,"
         "failure_code='',failure_retryable=0,failed_at=NULL "
-        f"WHERE id IN ({placeholders}) AND status='pending' "
+        "WHERE id IN (SELECT value FROM json_each(?)) AND status='pending' "
         "AND COALESCE(processed,0)=0 RETURNING id",
-        (stamp, *entry_ids),
+        (stamp, json.dumps(list(entry_ids))),
     ).fetchall()
     conn.executemany(
         "INSERT INTO rss_entry_media(rss_entry_id,skip_reason,created_at,updated_at) "
         "VALUES(?,?,?,?) ON CONFLICT(rss_entry_id) DO UPDATE SET "
         "skip_reason=excluded.skip_reason,updated_at=excluded.updated_at",
-        [(row["id"], "命中当前订阅排除关键词", stamp, stamp) for row in rows],
+        [(row["id"], reason, stamp, stamp) for row in rows],
     )
     return len(rows)
 

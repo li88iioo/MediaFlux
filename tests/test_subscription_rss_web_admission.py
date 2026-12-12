@@ -614,6 +614,58 @@ def test_same_hash_dual_target_peer_claims_the_unstarted_backend_after_rss_wins(
     assert row is not None and (row["targets"], row["qb_status"], row["gy_status"]) == ("both", "submitted", "submitted")
 
 
+@pytest.mark.parametrize("guid", ["same", "different"])
+def test_replacing_rss_feed_only_submits_new_source_after_restart(runtime, guid):
+    from app.modules.rss_scheduler import RSSScheduler
+
+    sid = runtime.add_rss("Original")
+    endpoint = f"/api/rss/subscriptions/{sid}"
+    runtime.request("PUT", endpoint, json={"action": "subscribe"})
+    runtime.feed = [("Old Series S01E07", "same", 3101)]
+    runtime.rss(sid, "refresh")
+    runtime.request("PUT", endpoint, json={
+        "action": "download", "urls": "https://new-feed.invalid/feed",
+        "download_method": "guangya", "refresh_interval_minutes": 10,
+    })
+    runtime.feed = [("New Series S01E01", guid, 4101)]
+    db.init_db()
+    with db.get_conn() as conn:
+        conn.execute("UPDATE rss_items SET last_refreshed_at=NULL WHERE id=?", (sid,))
+    RSSScheduler()._execute(sid, "download")
+    old, new = runtime.rss_rows(sid)
+    assert old["status"] == "skipped" and old["skip_reason"] and not old["download_request_id"]
+    assert new["status"] == "downloaded"
+    assert [(item["source"], item["target"]) for item in runtime.calls] == [(magnet(4101), "guangya")]
+
+
+@pytest.mark.parametrize("backend", ["qb", "guangya"])
+def test_manual_skip_survives_rss_retention_and_is_reversible(runtime, backend):
+    from app.modules.rss_scheduler import RSSScheduler
+
+    sid = runtime.add_rss("Keep skip", target=backend)
+    runtime.feed = [("Autumn S01E07", "unchanged", 3101)]
+    runtime.rss(sid, "refresh")
+
+    def mark(processed):
+        row, = runtime.rss_rows(sid)
+        result = runtime.request("POST", "/api/rss/entries/mark", json={"entry_ids": [row["id"]], "processed": processed})
+        assert result["updated"] == 1
+
+    mark(True)
+    with db.get_conn() as conn:
+        conn.execute("UPDATE rss_entries SET processed_at=datetime('now','localtime','-8 days') WHERE rss_item_id=?", (sid,))
+    assert RSSScheduler()._run_cleanup_if_due() == 1
+    assert runtime.rss_rows(sid) == []
+    db.init_db()
+    for _ in range(2):
+        assert runtime.rss(sid, "auto")["result"]["downloaded"] == 0
+    assert not runtime.calls
+    assert runtime.rss_rows(sid)[0]["status"] == "skipped"
+    mark(False)
+    assert runtime.rss(sid, "auto")["result"]["downloaded"] == 1
+    assert [(item["source"], item["target"]) for item in runtime.calls] == [(magnet(3101), backend)]
+
+
 @pytest.mark.parametrize("backend,states", [
     ("qb", {"status": "downloading", "qb_status": "downloading"}),
     ("qb", {"status": "completed", "qb_status": "completed", "local_import_status": "pending"}),
@@ -654,6 +706,13 @@ def test_rss_batch_quota_can_reach_older_episode_past_all_held_entries(runtime, 
     runtime.feed = [free]
     runtime.rss(rss, "refresh")
     runtime.feed.extend(("Silver Spindle S01E02 1080p WEB-DL", f"held-{n}", 6240 + n) for n in range(held_count))
+    # 已由订阅持有的另一份资源必须直接等待，不能先写 submitting 再撤回。
+    with db.get_conn() as conn:
+        conn.execute(
+            "CREATE TRIGGER reject_held_claim BEFORE UPDATE OF status ON rss_entries "
+            "WHEN OLD.guid LIKE 'held-%' AND NEW.status='submitting' "
+            "BEGIN SELECT RAISE(ABORT,'unexpected temporary claim'); END"
+        )
     first = runtime.rss(rss, "auto")["result"]
     repeated = runtime.rss(rss, "auto")["result"]
     oldest, *held = runtime.rss_rows(rss)
