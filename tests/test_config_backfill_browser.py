@@ -541,12 +541,6 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
     def test_guangya_forms_lock_until_config_retry_and_save_only_the_draft(self):
         from playwright.sync_api import expect
 
-        loads, saves = [], []
-
-        def hold_config(route):
-            (loads if route.request.method == "GET" else saves).append(route)
-
-        self.context.route("**/api/config", hold_config)
         cases = (
             ("/guangya/strm", "strm", "STRM_SKIP_THRESHOLD_MB"),
             ("/guangya/offline", "offline", "OFFLINE_MIN_FILE_MB"),
@@ -559,6 +553,14 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                                    "GY_STRM_BASE_URL": "http://saved.example.invalid:1258"})
                     before = len(self.config_posts)
                     page = self.context.new_page()
+                    # 只拦截首次读取、重试读取和首次保存。最终保存直接走真实接口，
+                    # request 事件到达时路由回调可能尚未运行，不能立即取出该请求。
+                    loads, saves = [], []
+
+                    def hold_config(route, request, reads=loads, writes=saves):
+                        (reads if request.method == "GET" else writes).append(route)
+
+                    page.route("**/api/config", hold_config, times=3)
                     page.set_viewport_size({"width": width, "height": 900})
                     page.on("pageerror", lambda error: self.errors.append(str(error)))
                     page.set_default_timeout(5000)
@@ -603,7 +605,6 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                     expect(field).to_have_value("0")
                     with page.expect_request("**/api/config"):
                         save.click()
-                    saves.pop().fallback()
                     expect(state).to_have_class("is-success")
                     self.assertEqual(self.config_posts[before:], [(200, {key: "0"})])
                     page.close()
