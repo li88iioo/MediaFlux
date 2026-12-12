@@ -10,8 +10,11 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from app import database as db
+from requests import ReadTimeout
+
+from app import database as db, notifier
 from app.repositories import organize_confirmations as organize_confirmations_repo
+from app.repositories import telegram_notifications as notification_repo
 from app.bot import handlers
 from app.modules import organize_confirmation_batches as service
 from app.modules import organize_confirmations as confirmations
@@ -96,6 +99,155 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
 
     def _callback(self, data: str, *, chat_id="100", message_id=77) -> str:
         return batch.handle_batch_callback(data, chat_id=chat_id, message_id=message_id)
+
+    def _deliver_batch_without_receipt(self):
+        sender = SimpleNamespace(id=900)
+        bot = Mock()
+        bot.get_me.return_value = sender
+        message = SimpleNamespace(chat=SimpleNamespace(id=100), message_id=77, from_user=sender)
+
+        def accepted_then_lost(chat_id, text, *, reply_markup):
+            self.assertEqual(chat_id, "100")
+            message.text = text
+            message.reply_markup = reply_markup
+            raise ReadTimeout("Telegram accepted the summary but lost the response")
+
+        def edit(text, chat_id, message_id, *, reply_markup):
+            self.assertEqual((chat_id, message_id), ("100", 77))
+            message.text = text
+            message.reply_markup = reply_markup
+            return message
+
+        bot.send_message.side_effect = accepted_then_lost
+        bot.edit_message_text.side_effect = edit
+        self.enterContext(patch.object(notifier, "get_bot", return_value=bot))
+        self.sent.side_effect = notifier.send_event_result
+        self.edited.side_effect = notifier.edit_event_result
+        self.assertTrue(batch.publish_batch_summary(self.batch_id, chat_id="100", deliver_now=True))
+        self.assertEqual((self._snapshot().status, self._snapshot().message_id), ("outcome_unknown", 0))
+        return bot, message
+
+    def _press(self, bot, message, data):
+        handlers._handle_organize_batch_callback(bot, SimpleNamespace(
+            id="callback", data=data, from_user=SimpleNamespace(id=100), message=message,
+        ))
+        return bot.answer_callback_query.call_args.args[1]
+
+    def test_lost_first_receipt_refreshes_original_batch_without_replaying_approval(self):
+        first, second = self._create()
+        self._review(first)
+        bot, message = self._deliver_batch_without_receipt()
+        approval = self._action("确认全部已核验建议")
+        refresh = self._action("刷新摘要")
+        details = self._action("查看")
+        event_key = notifications.notification_thread_event_key(
+            f"confirmation-batch:{self.batch_id}", topic=NotificationTopic.CONFIRMATION, chat_id="100",
+        )
+        before = [dict(self._confirmation(token)) for token in (first, second)]
+
+        for data in (approval, details):
+            self.assertIn("刷新摘要", self._press(bot, message, data))
+        notification_repo.recover_notifications()
+        self.assertTrue(batch.publish_batch_summary(self.batch_id, chat_id="100", deliver_now=True))
+        self.assertFalse(notifications.drain_telegram_notifications(event_key=event_key))
+        bot.send_message.assert_called_once()
+        bot.edit_message_text.assert_not_called()
+
+        edit = bot.edit_message_text.side_effect
+
+        def click_while_editing(*args, **kwargs):
+            self.assertIn("刷新摘要", self._press(bot, message, approval))
+            self.assertIn("刷新摘要", self._press(bot, message, refresh))
+            bot.edit_message_text.assert_called_once()
+            self.assertEqual(before, [dict(self._confirmation(token)) for token in (first, second)])
+            return edit(*args, **kwargs)
+
+        with patch.object(service, "submit_choices", wraps=service.submit_choices) as submit:
+            bot.edit_message_text.side_effect = click_while_editing
+            self.assertIn("摘要已恢复", self._press(bot, message, refresh))
+            bot.edit_message_text.assert_called_once()
+            bot.edit_message_text.side_effect = edit
+            self.assertEqual((self._snapshot().status, self._snapshot().message_id), ("sent", 77))
+            self.assertEqual(before, [dict(self._confirmation(token)) for token in (first, second)])
+            self.assertIn("请查看后重新确认", self._press(bot, message, approval))
+            submit.assert_not_called()
+            new_approval = self._action("确认全部已核验建议")
+            self.assertNotEqual(new_approval, approval)
+            self.assertIn("已接纳 1 组", self._press(bot, message, new_approval))
+            submit.assert_called_once()
+
+        self.assertEqual((self._confirmation(first)["status"], self._confirmation(second)["status"]),
+                         ("queued", "pending"))
+        bot.send_message.assert_called_once()
+        self.assertTrue(all(call.args[1:] == ("100", 77) for call in bot.edit_message_text.call_args_list))
+
+    def test_unknown_batch_refresh_requires_the_original_button_message_and_route(self):
+        self._create()
+        bot, message = self._deliver_batch_without_receipt()
+        refresh = self._action("刷新摘要")
+        before = self._snapshot()
+        for changes in (
+            {"chat": SimpleNamespace(id=200)}, {"message_thread_id": 9},
+            {"forward_origin": object()}, {"from_user": SimpleNamespace(id=901)},
+            {"reply_markup": None}, {"message_thread_id": 0},
+        ):
+            with self.subTest(changes=changes):
+                self._press(bot, SimpleNamespace(**(vars(message) | changes)), refresh)
+                self.assertEqual(before, self._snapshot())
+                bot.edit_message_text.assert_not_called()
+        self.assertTrue(notifications.publish_notification_thread(
+            "another-message", NotificationEvent("其他通知"), topic=NotificationTopic.CONFIRMATION,
+            chat_id="100", preferred_message_id=88, deliver_now=False,
+        ))
+        self._press(bot, SimpleNamespace(**(vars(message) | {"message_id": 88})), refresh)
+        self.assertEqual(before, self._snapshot())
+        bot.edit_message_text.assert_not_called()
+        self.assertTrue(batch.publish_batch_summary(self.batch_id, chat_id="100", message_id=88, deliver_now=True))
+        self.assertEqual(before, self._snapshot())
+        bot.send_message.assert_called_once()
+
+    def test_unknown_batch_recovery_read_timeout_retries_the_updated_summary_in_place(self):
+        first, _second = self._create()
+        bot, message = self._deliver_batch_without_receipt()
+        refresh = self._action("刷新摘要")
+        organize_confirmations_repo.update_organize_confirmation(first, status="completed")
+        edit = bot.edit_message_text.side_effect
+
+        def edited_then_lost(*args, **kwargs):
+            edit(*args, **kwargs)
+            raise ReadTimeout("Telegram applied the edit but lost the response")
+
+        bot.edit_message_text.side_effect = edited_then_lost
+        self.assertIn("刷新摘要", self._press(bot, message, refresh))
+        recovering = self._snapshot()
+        self.assertEqual((recovering.status, recovering.message_id, recovering.delivered_revision), ("retry_wait", 77, 0))
+        self.assertIn("待确认 1 · 整理完成 1", message.text)
+
+        bot.edit_message_text.side_effect = edit
+        after_retry = (datetime.now() + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
+        with patch.object(db, "now", return_value=after_retry):
+            notification_repo.recover_notifications()
+            self.assertTrue(notifications.drain_telegram_notifications(limit=1))
+        self.assertTrue(self._snapshot().current_revision_delivered)
+        self.assertEqual(self._snapshot().message_id, 77)
+        self.assertEqual(bot.edit_message_text.call_count, 2)
+        bot.send_message.assert_called_once()
+
+    def test_unknown_batch_manual_refresh_never_falls_back_to_sending(self):
+        self._create()
+        bot, message = self._deliver_batch_without_receipt()
+        refresh = self._action("刷新摘要")
+
+        class CannotEdit(Exception):
+            result_json = {"error_code": 400, "description": "Bad Request: message to edit not found"}
+
+        bot.edit_message_text.side_effect = CannotEdit
+        self.assertIn("Web", self._press(bot, message, refresh))
+        self.assertEqual(self._snapshot().message_id, 77)
+        notification_repo.recover_notifications()
+        self.assertTrue(batch.publish_batch_summary(self.batch_id, chat_id="100", deliver_now=True))
+        bot.send_message.assert_called_once()
+        self.assertGreaterEqual(bot.edit_message_text.call_count, 1)
 
     def test_hundred_groups_persist_before_one_summary_without_agent_or_default_choice(self):
         groups = [self._group(index) for index in range(100)]
@@ -1230,7 +1382,9 @@ class TelegramBatchRegistrationTests(IsolatedDatabaseTestCase):
                                message=SimpleNamespace(chat=SimpleNamespace(id=100), message_id=77))
         with patch.object(batch, "handle_batch_callback", return_value="已刷新批次摘要") as callback:
             handlers._handle_organize_batch_callback(bot, call)
-        callback.assert_called_once_with(call.data, chat_id="100", message_id=77)
+        callback.assert_called_once()
+        self.assertEqual(callback.call_args.args, (call.data,))
+        self.assertEqual((callback.call_args.kwargs["chat_id"], callback.call_args.kwargs["message_id"]), ("100", 77))
         bot.answer_callback_query.assert_called_once_with("callback", "已刷新批次摘要")
         bot.send_message.assert_not_called()
         bot.edit_message_text.assert_not_called()

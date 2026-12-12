@@ -17,6 +17,7 @@ AGENT_DELIVERY_PREFIX_TERMINATED = "AgentDeliveryPrefixTerminated"
 NOTIFICATION_RETENTION_DAYS = 30
 _AGENT_EDIT_RETRYABLE = "AgentReceiptEditRetry:"
 _AGENT_EDIT_MANUAL = "AgentReceiptEditRequested"
+_BATCH_THREAD_PREFIX = "confirmation-batch:"
 _LEGACY_AGENT_NETWORK_ERRORS = frozenset({"TimeoutError", "ConnectTimeout", "ReadTimeout", "ConnectionError"})
 _CONTINUATION_EVENT_RANGE = (AGENT_CONTINUATION_EVENT_PREFIX, AGENT_CONTINUATION_EVENT_PREFIX[:-1] + ";")
 # 发布端已有的 SHA256 identity + ':'；既有分段记录也使用同一顺序键，无需迁移。
@@ -81,6 +82,40 @@ def suppress_rss_alert(conn: sqlite3.Connection, sub_id: int, event: str, stamp:
             "WHERE event_key GLOB ? AND topic='rss' AND status IN ('pending','retry_wait','sending')",
             (stamp, f"tg:event:rss:{event}:*"),
         )
+
+
+def _recover_batch_message_id(
+    conn: sqlite3.Connection, row: sqlite3.Row, payload: str, *, chat_id: str,
+    thread_key: str, message_id: int, expected_revision: int | None,
+) -> int | None:
+    """只用经过回调核验的原卡补齐消息编号；0 保留未知投递，None 拒绝恢复。"""
+    from app.agent.owner_routes import normalize_delivery_route
+
+    try:
+        event = json.loads(payload)
+        if event.get("state") != "confirmation_batch":
+            return 0
+        batch = event["lifecycle"]["confirmation_batch"]
+        recovery = batch.get("recovery")
+        if recovery is None:
+            return 0
+        previous = json.loads(row["event_json"])
+        route = normalize_delivery_route(previous.get("_delivery_route", {"chat_id": chat_id}))
+        batch_id = thread_key.removeprefix(_BATCH_THREAD_PREFIX)
+        if (expected_revision is None or row["message_id"] or row["sent_at"] is not None
+                or row["topic"] != "confirmation" or row["thread_key"] != thread_key or row["chat_id"] != chat_id
+                or previous.get("state") != "confirmation_batch"
+                or previous["lifecycle"]["confirmation_batch"]["batch_id"] != batch_id
+                or batch["batch_id"] != batch_id or route.get("chat_id") != chat_id
+                or recovery["message_id"] != message_id or recovery["thread_id"] != (route.get("message_thread_id") or 1)):
+            return None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    claimed = conn.execute(
+        "SELECT 1 FROM telegram_notification_outbox WHERE chat_id=? AND message_id=? LIMIT 1",
+        (chat_id, message_id),
+    ).fetchone()
+    return None if claimed else message_id
 
 
 def upsert_notification(
@@ -154,7 +189,8 @@ def upsert_notification(
                       or delivery["confirmation_chat_id"] not in ("", chat_id)):
                     return None
         row = conn.execute(
-            "SELECT status,revision,message_id,event_json FROM telegram_notification_outbox WHERE event_key=?",
+            "SELECT status,revision,message_id,event_json,delivered_revision,sent_at,chat_id,thread_key,topic "
+            "FROM telegram_notification_outbox WHERE event_key=?",
             (key,),
         ).fetchone()
         if expected_revision is not None and (row["revision"] if row is not None else 0) != expected_revision:
@@ -204,7 +240,17 @@ def upsert_notification(
         elif replace:
             message_id = int(row["message_id"] or 0)
             if message_id <= 0 < preferred_message_id and preferred_message_id != -message_id:
-                message_id = preferred_message_id
+                if (topic == "confirmation" and thread_key.startswith(_BATCH_THREAD_PREFIX)
+                        and row["status"] == "outcome_unknown" and not row["delivered_revision"]):
+                    recovered_id = _recover_batch_message_id(
+                        conn, row, payload, chat_id=chat_id, thread_key=thread_key,
+                        message_id=preferred_message_id, expected_revision=expected_revision,
+                    )
+                    if recovered_id is None:
+                        return None
+                    message_id = recovered_id or message_id
+                else:
+                    message_id = preferred_message_id
             if str(row["event_json"] or "") == payload:
                 status = str(row["status"] or "")
                 revive = status in {"failed", "suppressed"} or (
@@ -776,6 +822,17 @@ def complete_notification(
 def reject_notification_message(notification_id: int, *, lease_generation: int, message_id: int) -> bool:
     """补发前持久作废编辑目标。负值记住被拒 ID，避免后续发布重新绑定它。"""
     with db.get_conn() as conn:
+        # 手动恢复只核验并授权编辑原批次卡，Telegram 拒绝编辑时仍不得补发。
+        stopped = conn.execute(
+            "UPDATE telegram_notification_outbox SET status='failed',last_error='BatchRecoveryTargetUnavailable',"
+            "updated_at=? WHERE id=? AND status='sending' AND lease_generation=? AND message_id=? "
+            "AND topic='confirmation' AND thread_key LIKE 'confirmation-batch:%' "
+            "AND (CASE WHEN json_valid(event_json) "
+            "THEN json_extract(event_json,'$.lifecycle.confirmation_batch.recovery.message_id') END)=message_id",
+            (db.now(), notification_id, lease_generation, message_id),
+        )
+        if stopped.rowcount:
+            return False
         row = conn.execute(
             "UPDATE telegram_notification_outbox SET message_id=-message_id,updated_at=? "
             "WHERE id=? AND status='sending' AND lease_generation=? AND message_id=? AND message_id>0 "

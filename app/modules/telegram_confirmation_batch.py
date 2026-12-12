@@ -5,6 +5,7 @@ import json
 import hashlib
 import re
 from collections import Counter
+from collections.abc import Callable
 from hmac import compare_digest
 from typing import NamedTuple
 
@@ -28,6 +29,8 @@ from app.notifier import (
 _PAGE_SIZE = 5
 _BATCH_ID = re.compile(r"[0-9a-f]{16,32}\Z")
 _CALLBACK = re.compile(r"orgb:([A-Za-z0-9_-]{1,32}):([pdra]):([0-9a-f]{16}|[0-9]{1,8})\Z")
+BATCH_REFRESH_LABEL = "刷新摘要"
+_RECOVERY_GUIDE = "批次摘要尚未恢复，请点击原消息上的「刷新摘要」，或在 Web 整理日志中处理。"
 _STATUSES = {
     "pending": "待确认", "queued": "已排队", "running": "整理中",
     "completed": "整理完成", "failed": "失败", "cancelled": "已结束", "expired": "已过期",
@@ -281,10 +284,16 @@ def _button(label: str, token: str, action: str, value: object) -> NotificationA
     return NotificationAction(label, data)
 
 
+def _approval_button_value(digest: str, recovery: dict) -> str:
+    if recovery:
+        return hashlib.sha256(f"{recovery['message_id']}:{digest}".encode()).hexdigest()[:16]
+    return digest[:16]
+
+
 def _batch_event(
     batch_id: str, items: list[dict], receipts: list[_GroupStatus], *, chat_id: str, page: int,
     detail_token: str, counts: Counter[str], downstream_counts: dict[str, int],
-    truncated: bool, downstream_digest: str,
+    truncated: bool, downstream_digest: str, recovery: dict,
 ) -> NotificationEvent:
     attention = [(item, receipt) for item, receipt in zip(items, receipts)
                  if item.get("status") in {"pending", "queued", "running", "failed", "expired"}
@@ -300,6 +309,8 @@ def _batch_event(
         "progress": dict(counts), "downstream": downstream_counts, "truncated": truncated,
         "downstream_digest": downstream_digest,
     }
+    if recovery:
+        metadata["recovery"] = recovery
     detail_index = None
     if detail_token and (active or attention):
         detail_index = next((index for index, item in enumerate(items) if item["confirmation_id"] == detail_token), None)
@@ -461,7 +472,7 @@ def _batch_event(
             metadata["scope_digest"] = preview["scope_digest"]
             actions.append(_button(
                 f"{'确认已核验的普通建议' if mapped else '确认全部已核验建议'}（{len(preview['entries'])} 组）",
-                anchor, "a", str(preview["digest"])[:16],
+                anchor, "a", _approval_button_value(str(preview["digest"]), recovery),
             ))
             footer += ("\n一键确认只包含 Agent 已通过服务器核验或你已保存的选择，可翻页逐组查看。"
                        "建议变化时请刷新后再确认。")
@@ -470,7 +481,7 @@ def _batch_event(
         if review_enabled and reviewable_count:
             actions.append(_button(f"请求 Agent 只读复核（{reviewable_count} 组）", anchor, "r", page))
         if active:
-            actions.append(_button("刷新摘要", anchor, "p", page))
+            actions.append(_button(BATCH_REFRESH_LABEL, anchor, "p", page))
     return NotificationEvent(
         title=title, fields=fields, lines=tuple(lines), footer=footer,
         actions=tuple(actions), layout="relaxed", state="confirmation_batch",
@@ -482,7 +493,7 @@ def _publish_batch_view(
     batch_id: str, *, chat_id: str = "", message_id: int | None = None,
     deliver_now: bool = False, expected_confirmation_delivery: tuple[int, int] | None = None,
     expected_revision: int | None = None, page: int | None = None, detail_token: str | None = None,
-    update_existing_only: bool = False,
+    update_existing_only: bool = False, recovery_thread_id: int | None = None,
 ) -> bool:
     if not _BATCH_ID.fullmatch(batch_id):
         return False
@@ -496,6 +507,9 @@ def _publish_batch_view(
         if snapshot is None and update_existing_only:
             return False
         previous = snapshot.event.lifecycle.get("confirmation_batch", {}) if snapshot else {}
+        recovery = previous.get("recovery") or {}
+        if recovery_thread_id is not None:
+            recovery = {"message_id": message_id, "thread_id": recovery_thread_id}
         result = _batch_items(batch_id, target)
         items = result["items"]
         truncated = bool(result.get("selection_truncated") or result["total"] > len(items))
@@ -524,6 +538,7 @@ def _publish_batch_view(
             page=page if page is not None else int(previous.get("page") or 1),
             detail_token=detail_token if detail_token is not None else str(previous.get("detail_token") or ""),
             counts=counts, downstream_counts=downstream_counts, truncated=truncated, downstream_digest=downstream_digest,
+            recovery=recovery,
         )
         published = publish_notification_thread(
             _thread_key(batch_id), event, topic=NotificationTopic.CONFIRMATION,
@@ -551,7 +566,10 @@ def publish_batch_summary(
     )
 
 
-def handle_batch_callback(data: str, *, chat_id: str, message_id: int) -> str:
+def handle_batch_callback(
+    data: str, *, chat_id: str, message_id: int,
+    verify_refresh_thread: Callable[[], int | None] | None = None,
+) -> str:
     """回调只读复核或提交冻结选择；实际文件操作仍由原确认队列执行。"""
     from app.modules.organize_confirmation_batches import request_reviews, submit_choices
 
@@ -569,9 +587,32 @@ def handle_batch_callback(data: str, *, chat_id: str, message_id: int) -> str:
     snapshot = get_notification_thread_snapshot(
         _thread_key(batch_id), topic=NotificationTopic.CONFIRMATION, chat_id=chat_id,
     )
-    if snapshot is None or message_id <= 0 or snapshot.message_id != message_id:
+    if snapshot is None or type(message_id) is not int or message_id <= 0:
         raise ValueError("批次消息已失效，请打开原批次摘要")
     previous = snapshot.event.lifecycle.get("confirmation_batch", {})
+    recovering = previous.get("recovery") or {}
+    if not snapshot.delivered_revision and (
+        (not snapshot.message_id and snapshot.status == "outcome_unknown")
+        or (snapshot.message_id == message_id and recovering)
+    ):
+        # 仅接受真实原卡上的明确刷新。先重建摘要并确认编辑，旧操作不进入下面的业务分支。
+        thread_id = verify_refresh_thread() if action == "p" and verify_refresh_thread else None
+        if thread_id is None or (recovering and recovering["thread_id"] != thread_id):
+            raise ValueError(_RECOVERY_GUIDE)
+        if _publish_batch_view(
+            batch_id, chat_id=chat_id, message_id=message_id, deliver_now=True,
+            expected_revision=snapshot.revision, page=1, detail_token="", recovery_thread_id=thread_id,
+        ):
+            refreshed = get_notification_thread_snapshot(
+                _thread_key(batch_id), topic=NotificationTopic.CONFIRMATION, chat_id=chat_id,
+            )
+            if refreshed and refreshed.message_id == message_id and refreshed.current_revision_delivered:
+                return "批次摘要已恢复，请核对后再操作"
+        raise ValueError(_RECOVERY_GUIDE)
+    if snapshot.message_id != message_id:
+        if not snapshot.message_id and snapshot.status == "sending":
+            raise ValueError("批次摘要正在等待投递回执，请稍后点击「刷新摘要」。")
+        raise ValueError("批次消息已失效，请打开原批次摘要")
     page = int(previous.get("page") or 1)
     notice = "已刷新批次摘要"
     if action in {"p", "d", "r"}:
@@ -598,7 +639,7 @@ def handle_batch_callback(data: str, *, chat_id: str, message_id: int) -> str:
         if result.get("selection_truncated") or result["total"] > len(result["items"]):
             raise ValueError("此批次超过 1000 组，请在 Web 分批确认")
         preview = _suggestion_preview(result["items"], chat_id)
-        if (not frozen_digest or not compare_digest(frozen_digest[:16], value)
+        if (not frozen_digest or not compare_digest(_approval_button_value(frozen_digest, recovering), value)
                 or not preview or not compare_digest(str(preview["digest"]), frozen_digest)
                 or not compare_digest(str(preview["scope_digest"]), str(previous.get("scope_digest") or ""))):
             _publish_batch_view(batch_id, chat_id=chat_id, message_id=message_id,

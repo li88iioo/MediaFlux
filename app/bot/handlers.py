@@ -2781,12 +2781,29 @@ def _dispatch_resource_download(
 
 
 def _handle_organize_batch_callback(bot, call) -> None:
-    from app.modules.telegram_confirmation_batch import handle_batch_callback
+    from app.modules.telegram_confirmation_batch import BATCH_REFRESH_LABEL, handle_batch_callback
 
     chat_id, _user_id = _telegram_identity(call)
+    message = getattr(call, "message", None)
+    data = str(getattr(call, "data", "") or "")
+
+    def verify_refresh_thread() -> int | None:
+        # 回调 data 可独立于所点消息。恢复时以 Telegram 随回调附带的原键盘和发件人核验。
+        markup = getattr(message, "reply_markup", None)
+        if (getattr(message, "forward_origin", None) or getattr(message, "is_automatic_forward", False)
+                or not any(getattr(button, "text", None) == BATCH_REFRESH_LABEL
+                           and getattr(button, "callback_data", None) == data
+                           for row in (getattr(markup, "keyboard", None) or ()) for button in row)):
+            return None
+        sender_id = getattr(getattr(message, "from_user", None), "id", None)
+        if sender_id is None or sender_id != bot.get_me().id:
+            return None
+        return 1 if getattr(message, "message_thread_id", None) is None else _telegram_thread_id(message)
+
     try:
         text = handle_batch_callback(
-            str(call.data or ""), chat_id=chat_id, message_id=call.message.message_id,
+            data, chat_id=chat_id, message_id=getattr(message, "message_id", 0),
+            verify_refresh_thread=verify_refresh_thread,
         )
     except (TypeError, ValueError) as exc:
         bot.answer_callback_query(call.id, str(exc or "批次确认参数无效"), show_alert=True)
