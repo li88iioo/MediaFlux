@@ -21,6 +21,12 @@ logger = get_logger(__name__)
 _PLACEHOLDER_TITLES = ("", "磁力任务", "链接任务", "ED2K 任务", "未命名任务", "未命名下载请求", "离线下载", "torrent", "resource")
 
 DOWNLOAD_TARGETS = frozenset({"qb", "guangya", "both"})
+_DOWNLOAD_BACKEND_STATUS_FIELDS = {"qb": "qb_status", "guangya": "gy_status"}
+_ACCEPTED_DOWNLOAD_BACKEND_STATES = {"submitted", "downloading", "completed"}
+_RETRY_CHAIN_BLOCKING_STATES = _ACCEPTED_DOWNLOAD_BACKEND_STATES | {
+    "submitting", "outcome_unknown", "manual_review",
+}
+DOWNLOAD_RETRY_CHAIN_BLOCKED_REASON = "同一重试链已有该目标的下载或待核对记录，请查看后续请求"
 ACTIVE_MEDIA_ADMISSIONS_SQL = "('claimed','dispatching','submitted','downloading','processing')"
 _UNSETTLED_DOWNLOAD_BACKEND_SQL = "('submitting','submitted','downloading','outcome_unknown','manual_review')"
 RSS_UNCERTAIN_CODES = ("qb_outcome_unknown", "guangya_outcome_unknown", "submission_outcome_unknown")
@@ -32,6 +38,45 @@ def download_target_backends(target: str) -> tuple[str, ...]:
     if target == "both":
         return ("qb", "guangya")
     return (target,) if target in DOWNLOAD_TARGETS else ()
+
+
+def _download_retry_chain_conn(
+    conn: sqlite3.Connection, request_id: int, target: str,
+) -> list[sqlite3.Row]:
+    """从同目标祖先到链根，再读取该目标在链中的所有尝试。"""
+    field = _DOWNLOAD_BACKEND_STATUS_FIELDS[target]
+    edge = "child.id>parent.id AND child.retry_targets IN (:target,'both')"
+    return conn.execute(
+        f"""
+        WITH RECURSIVE ancestors(id) AS (
+            VALUES(:request_id)
+            UNION ALL
+            SELECT parent.id FROM ancestors
+            JOIN download_requests child ON child.id=ancestors.id
+            JOIN download_requests parent ON parent.id=CAST(substr(child.message_id,10) AS INTEGER)
+                AND child.message_id='resubmit:' || parent.id AND {edge}
+        ), chain(id) AS (
+            SELECT MIN(id) FROM ancestors
+            UNION ALL
+            SELECT child.id FROM chain
+            JOIN download_requests parent ON parent.id=chain.id
+            JOIN download_requests child ON child.message_id='resubmit:' || parent.id AND {edge}
+        )
+        SELECT r.id,r.{field} AS target_status FROM chain JOIN download_requests r ON r.id=chain.id
+        """,
+        {"request_id": request_id, "target": target},
+    ).fetchall()
+
+
+def _download_retry_chain_blocked_conn(conn: sqlite3.Connection, request_id: int, target: str) -> bool:
+    return any(row["id"] != request_id and row["target_status"] in _RETRY_CHAIN_BLOCKING_STATES
+               for row in _download_retry_chain_conn(conn, request_id, target))
+
+
+def download_retry_chain_blocked_targets(request_id: int, targets: Iterable[str]) -> set[str]:
+    with db.get_conn() as conn:
+        conn.execute("BEGIN")
+        return {target for target in targets if _download_retry_chain_blocked_conn(conn, request_id, target)}
 
 
 def usable_download_title(value: object) -> bool:
@@ -766,6 +811,7 @@ def create_download_request(request_key: str, kind: str, title: str = "",
                             qb_save_path: str = "",
                             retry_source_request_id: int | None = None,
                             retry_source_status: str = "",
+                            retry_allow_completed: bool = False,
                             verification_targets: list[dict] | None = None,
                             verification_owner: str = "") -> tuple[int, bool]:
     """原子创建下载请求，并把等价历史 key 纳入同一防重边界。
@@ -782,14 +828,15 @@ def create_download_request(request_key: str, kind: str, title: str = "",
     keys = _normalized_request_keys(request_key, alternate_request_keys)
     primary_key = keys[0]
     timestamp = db.now()
+    retry_targets = ""
     with db.get_conn() as conn:
         def insert_request() -> int:
             cursor = conn.execute(
                 "INSERT INTO download_requests(request_key,origin,chat_id,user_id,message_id,kind,title,display_title,"
-                "source_value,torrent_data,content_type,gy_offline_selection,status,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "source_value,torrent_data,content_type,gy_offline_selection,status,created_at,updated_at,retry_targets) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (primary_key, origin, chat_id, user_id, message_id, kind, title, display_title, source_value,
-                 torrent_data, (content_type or ""), gy_offline_selection, "pending", timestamp, timestamp),
+                 torrent_data, (content_type or ""), gy_offline_selection, "pending", timestamp, timestamp, retry_targets),
             )
             assert cursor.lastrowid is not None
             _register_request_keys(conn, cursor.lastrowid, keys, timestamp)
@@ -864,20 +911,21 @@ def create_download_request(request_key: str, kind: str, title: str = "",
                     raise DownloadRequestRetryFenceError(
                         "RSS 原下载状态已变化，请在下载中心核验"
                     )
-            selected_statuses = (
-                [source["qb_status"], source["gy_status"]]
-                if initial_targets == "both" or source["status"] in terminal_statuses
-                else [source["gy_status"]] if initial_targets == "guangya"
-                else [source["qb_status"]] if initial_targets == "qb" else []
-            )
-            selected_fields = ("qb_status", "gy_status") if initial_targets == "both" else (
-                ("gy_status",) if initial_targets == "guangya" else ("qb_status",) if initial_targets == "qb" else ()
-            )
-            if (any(status in {"submitting", "submitted", "downloading", "outcome_unknown"} for status in selected_statuses)
-                    or any(source[field] == "resubmitted" for field in selected_fields)):
+            selected = {target: source[_DOWNLOAD_BACKEND_STATUS_FIELDS[target]]
+                        for target in download_target_backends(initial_targets)}
+            guarded_statuses = (source["qb_status"], source["gy_status"]) if source["status"] in terminal_statuses else selected.values()
+            if (any(status in {"submitting", "submitted", "downloading", "outcome_unknown"} for status in guarded_statuses)
+                    or "resubmitted" in selected.values()
+                    or (not retry_allow_completed and "completed" in selected.values())):
                 raise DownloadRequestRetryFenceError(
                     "原下载后端仍在处理或结果待核验，未重新提交"
                 )
+            retry_backends = [target for target, status in selected.items()
+                              if not (retry_allow_completed and status in {"completed", "cancelled"})]
+            if any(_download_retry_chain_blocked_conn(conn, retry_source_request_id, target) for target in retry_backends):
+                raise DownloadRequestRetryFenceError(DOWNLOAD_RETRY_CHAIN_BLOCKED_REASON)
+            retry_targets = "both" if len(retry_backends) == 2 else next(iter(retry_backends), "")
+            message_id = f"resubmit:{retry_source_request_id}"
             if initial_targets in {"qb", "both"}:
                 if rss_qb_save_path_is_missing(source, connection=conn):
                     raise DownloadRequestRetryFenceError(RSS_QB_SAVE_PATH_UNKNOWN)
@@ -1179,46 +1227,76 @@ def clear_download_request_attentions(
     return result
 
 
-def mark_download_request_resubmitted(
-    request_id: int,
-    *,
-    successor_request_id: int,
-    targets: str,
-) -> bool:
-    """只把已重提后端的旧异常标记为由新请求接管。
-
-    保留旧请求及原错误用于审计；未重提的后端继续跟踪、整理或保留待处理，
-    不能因另一端重新提交而被提前收尾。
-    """
-    if targets not in {"qb", "guangya", "both"}:
-        raise ValueError("未知下载重提目标")
-    timestamp = db.now()
-    note = f"已重新提交为请求 #{successor_request_id}（目标：{targets}）"
-    fields = ["status"]
-    if targets in {"qb", "both"}:
-        fields.extend(("qb_status", "local_import_status"))
-    if targets in {"guangya", "both"}:
-        fields.extend(("gy_status", "organize_status", "strm_status"))
-    # 仅接管明确重提的后端及其后处理，不得替另一端清除失败或认领整理。
-    assignments = []
-    for field in fields:
-        states = "'failed','manual_review'" if field in {"status", "qb_status", "gy_status"} else "'failed'"
-        assignments.append(f"{field}=CASE WHEN {field} IN ({states}) THEN 'resubmitted' ELSE {field} END")
-    if targets in {"guangya", "both"}:
+def _settle_download_retry_chain_conn(
+    conn: sqlite3.Connection, request_id: int, target: str, timestamp: str, *, reviewed_parent: str = "",
+) -> None:
+    """用已受理的目标接管同链的明确失败，保留原始回执及其它目标。"""
+    settled = [row["id"] for row in _download_retry_chain_conn(conn, request_id, target)
+               if row["id"] != request_id and (
+                   row["target_status"] == "failed"
+                   or (row["target_status"] == "manual_review" and reviewed_parent == f"resubmit:{row['id']}")
+               )]
+    if not settled:
+        return
+    selected, postprocess = (
+        ("qb_status", ("local_import_status",)) if target == "qb"
+        else ("gy_status", ("organize_status", "strm_status"))
+    )
+    note = f"已重新提交为请求 #{request_id}（目标：{target}）"
+    # 目标字段保留另一端的失败或未知。根状态收口后，不会继续冒充另一端的核验提示。
+    # qB 已下载的原单仍能恢复本地入库。
+    root_state = "CASE WHEN qb_status='completed' THEN 'completed' ELSE 'resubmitted' END" if target == "guangya" else "'resubmitted'"
+    assignments = [
+        f"{selected}='resubmitted'",
+        "status=CASE WHEN status='failed' OR (status='manual_review' AND ?='resubmit:' || id) "
+        f"THEN {root_state} ELSE status END",
+        *(f"{field}=CASE WHEN {field}='failed' THEN 'resubmitted' ELSE {field} END" for field in postprocess),
+    ]
+    if target == "guangya":
         assignments.append(
-            "organize_started=CASE WHEN gy_status='completed' AND organize_started<=0 THEN 1 "
-            "WHEN organize_started<0 THEN 0 ELSE organize_started END"
+            "organize_started=CASE WHEN organize_started<0 THEN 0 ELSE organize_started END"
         )
     assignments.extend((
         "error=CASE WHEN COALESCE(error,'')='' THEN ? ELSE substr(error || char(10) || ?,1,1000) END",
         "updated_at=?",
     ))
-    with db.get_conn() as conn:
-        cur = conn.execute(
-            f"UPDATE download_requests SET {','.join(assignments)} WHERE id=?",
-            (note, note, timestamp, request_id),
+    conn.execute(
+        f"UPDATE download_requests SET {','.join(assignments)} WHERE status<>'cancelled' "
+        "AND id IN (SELECT value FROM json_each(?))",
+        (reviewed_parent, note, note, timestamp, json.dumps(settled)),
+    )
+
+
+def backfill_download_retry_targets_conn(conn: sqlite3.Connection, timestamp: str) -> None:
+    """补齐旧重提标记中可核实的目标，并结算历史成功的重试链。"""
+    rows = conn.execute(
+        """
+        SELECT child.id,child.targets,child.created_at,child.qb_submitting_at,child.gy_submitting_at,
+               child.qb_status,child.gy_status,parent.qb_status AS parent_qb_status,parent.gy_status AS parent_gy_status
+        FROM download_requests child JOIN download_requests parent
+          ON parent.id=CAST(substr(child.message_id,10) AS INTEGER) AND parent.id<child.id
+          AND child.message_id='resubmit:' || parent.id AND COALESCE(child.source_value,'')=COALESCE(parent.source_value,'')
+        WHERE child.retry_targets IS NULL AND child.message_id GLOB 'resubmit:*'
+        """,
+    ).fetchall()
+    frozen = []
+    for row in rows:
+        targets = tuple(
+            target for target in download_target_backends(str(row["targets"] or ""))
+            if row[f"parent_{_DOWNLOAD_BACKEND_STATUS_FIELDS[target]}"] not in {"completed", "cancelled"}
         )
-        return cur.rowcount == 1
+        if row["targets"] == "both":
+            # 旧单的 both 可能是后续补投合并的。只回填在创建时已被认领的目标。
+            timestamps = {"qb": row["qb_submitting_at"], "guangya": row["gy_submitting_at"]}
+            targets = tuple(target for target in targets if timestamps[target] == row["created_at"])
+        scope = "both" if len(targets) == 2 else next(iter(targets), "")
+        frozen.append((scope, row["id"]))
+    conn.executemany("UPDATE download_requests SET retry_targets=? WHERE id=?", frozen)
+
+    for row, (scope, request_id) in zip(rows, frozen, strict=True):
+        for target in download_target_backends(scope):
+            if row[_DOWNLOAD_BACKEND_STATUS_FIELDS[target]] in _ACCEPTED_DOWNLOAD_BACKEND_STATES:
+                _settle_download_retry_chain_conn(conn, request_id, target, timestamp)
 
 
 def purge_expired_download_request_torrent_data(
@@ -1343,7 +1421,8 @@ def claim_download_request_targets(request_id: int, targets: str, *, qb_save_pat
         if not active_existing:
             return ()
         missing = tuple(name for name in unsubmitted_download_targets(row, targets)
-                        if name != "qb" or not rss_qb_save_path_is_missing(row, connection=conn))
+                        if (name != "qb" or not rss_qb_save_path_is_missing(row, connection=conn))
+                        and not _download_retry_chain_blocked_conn(conn, request_id, name))
         if not missing:
             return ()
 
@@ -1649,20 +1728,30 @@ def _update_download_request_conn(
             values.append(value)
     if not sets:
         return False
-    accepted = {"submitted", "downloading", "completed"}
-    accepting = [key for key in ("qb_status", "gy_status") if fields.get(key) in accepted]
+    accepting = [target for target, field in _DOWNLOAD_BACKEND_STATUS_FIELDS.items()
+                 if fields.get(field) in _ACCEPTED_DOWNLOAD_BACKEND_STATES]
     if accepting and not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     previous = conn.execute(
-        "SELECT qb_status,gy_status FROM download_requests WHERE id=?", (request_id,),
+        "SELECT qb_status,gy_status,message_id,retry_targets FROM download_requests WHERE id=?", (request_id,),
     ).fetchone() if accepting else None
-    rss_accepted = previous is not None and any(previous[key] not in accepted for key in accepting)
     sets.append("updated_at=?")
     values.extend([timestamp, request_id])
     conn.execute(f"UPDATE download_requests SET {', '.join(sets)} WHERE id=?", values)
-    if rss_accepted:
-        from app.repositories.rss import _sync_rss_download_entries_conn
-        _sync_rss_download_entries_conn(conn, request_id, timestamp)
+    if previous is not None:
+        accepted = [target for target in accepting
+                    if previous[_DOWNLOAD_BACKEND_STATUS_FIELDS[target]] not in _ACCEPTED_DOWNLOAD_BACKEND_STATES]
+        if accepted:
+            from app.repositories.rss import _sync_rss_download_entries_conn
+
+            _sync_rss_download_entries_conn(conn, request_id, timestamp)
+        retry_targets = download_target_backends(str(previous["retry_targets"] or ""))
+        for target in accepted:
+            if target in retry_targets:
+                _settle_download_retry_chain_conn(
+                    conn, request_id, target, timestamp,
+                    reviewed_parent=previous["message_id"] if previous[_DOWNLOAD_BACKEND_STATUS_FIELDS[target]] == "submitting" else "",
+                )
     if {"strm_status", "strm_error", "strm_finished_at", "strm_run_id"}.intersection(fields):
         # 非当前队列工作写入的新状态会撤销旧失败的重试授权，即使错误文本相同。
         conn.execute(
@@ -2331,6 +2420,7 @@ def _recover_after_restart(conn, timestamp: str, default_notification_chat_id: s
         (INTERRUPTED_ERROR, timestamp, timestamp),
     )
     _recover_interrupted_download_submissions_conn(conn, timestamp)
+    backfill_download_retry_targets_conn(conn, timestamp)
     conn.execute(
         "UPDATE download_requests SET notification_delivery_status='retry_wait',"
         "notification_lease_token='',notification_lease_expires_at=NULL,"

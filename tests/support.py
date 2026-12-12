@@ -197,6 +197,23 @@ def isolated_test_database(filename: str = "test.db") -> Generator[Path, None, N
                 db.configure_database(previous_path, test_mode=previous_test_mode)
 
 
+def persist_accepted_download_retry(request_id: int, target: str) -> int:
+    """走真实仓储认领和受理，供消费下载移交状态的测试省去远端下载器。"""
+    from app.repositories import download_requests as repo
+
+    source = assert_present(repo.get_download_request(request_id))
+    successor_id, created = repo.create_download_request(
+        source["request_key"], source["kind"], title=source["title"] or "",
+        source_value=source["source_value"] or "", origin=source["origin"], initial_targets=target,
+        supersede_request_id=request_id if source["status"] == "manual_review" else None,
+        retry_source_request_id=request_id, retry_source_status=source["status"],
+    )
+    assert created and successor_id != request_id
+    status_field = {"qb": "qb_status", "guangya": "gy_status"}[target]
+    assert repo.finalize_download_request_submission(successor_id, (target,), **{status_field: "submitted"}) == "submitted"
+    return successor_id
+
+
 def seed_media_subscription_candidates(
     subscription_id: int, media_key: str, *, season: int | None, episode: int | None,
     candidates, expires_at: str,

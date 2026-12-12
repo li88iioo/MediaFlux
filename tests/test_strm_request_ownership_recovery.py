@@ -24,7 +24,7 @@ from app.modules import strm
 from app.modules.scheduler import STRMScheduler
 from app.modules.strm_metadata_worker import STRMMetadataWorker
 from app.repositories.organize_history import settle_organize_task_run
-from tests.support import isolated_test_database, media_refresh_providers
+from tests.support import isolated_test_database, media_refresh_providers, persist_accepted_download_retry
 from tests.test_strm_hardening import _TreeClient
 
 
@@ -241,11 +241,7 @@ class STRMRequestOwnershipRecoveryTests(unittest.TestCase):
 
     def resubmit_qb(self, request):
         download_requests_repo.update_download_request(request, targets="both", status="manual_review", qb_status="manual_review")
-        successor, _ = download_requests_repo.create_download_request(f"qb-successor-{request}", "magnet", initial_targets="qb")
-        self.assertTrue(download_requests_repo.mark_download_request_resubmitted(
-            request, successor_request_id=successor, targets="qb",
-        ))
-        return successor
+        return persist_accepted_download_retry(request, "qb")
 
     def test_qb_only_resubmit_preserves_organize_to_strm_completion(self):
         request, _, _ = self.seed()
@@ -282,9 +278,9 @@ class STRMRequestOwnershipRecoveryTests(unittest.TestCase):
         owner = options["download_request_owners"][0]
         successor = self.resubmit_qb(request)
         db.init_db()
-        # 新 qB 提交可由启动恢复独立转为待核验；后续光鸭工作不得再修改它。
         next_row = download_requests_repo.get_download_request(successor)
         assert next_row is not None
+        self.assertEqual(next_row["qb_status"], "submitted")
         successor_snapshot = dict(next_row)
         resumed = self.scheduler()
         result = self.execute(resumed, self.recovered_options(resumed))
@@ -337,17 +333,17 @@ class STRMRequestOwnershipRecoveryTests(unittest.TestCase):
         for episode, case in enumerate(cases, start=1):
             with self.subTest(case=case):
                 request, _, _ = self.seed(episode)
-                successor = self.resubmit_qb(request)
+                self.resubmit_qb(request)
                 change = self.change(episode)
                 scheduler = self.scheduler()
                 owner = self.queue(scheduler, [request], [change])["download_request_owners"][0]
                 if case in {"cancelled", "failed"}:
                     download_requests_repo.update_download_request(request, status=case)
                 elif case in {"guangya", "both"}:
-                    download_requests_repo.update_download_request(request, organize_status="failed", strm_status="failed")
-                    self.assertTrue(download_requests_repo.mark_download_request_resubmitted(
-                        request, successor_request_id=successor, targets=case,
-                    ))
+                    # 模拟旧版把光鸭后处理移交后遗留的队列归属。
+                    download_requests_repo.update_download_request(
+                        request, organize_status="resubmitted", strm_status="resubmitted",
+                    )
                 elif case == "cleared":
                     download_requests_repo.update_download_request(request, organize_status="cleared", attention_cleared_at=db.now())
                 elif case == "qb_target":

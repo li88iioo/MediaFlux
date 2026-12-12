@@ -115,18 +115,9 @@ class DownloadAttentionDatabaseTests(IsolatedDatabaseTestCase):
             "guangya": {"enabled": True, "reason": ""},
             "both": {"enabled": True, "reason": ""},
         }
-        dispatch_result = {
-            "ok": True,
-            "request_id": 0,
-            "status": "submitted",
-            "succeeded": ["guangya"],
-            "failed": [],
-            "results": {},
-            "error": "",
-        }
         with (
             patch.object(download_dispatcher, "download_resubmit_capabilities", return_value=capabilities),
-            patch.object(download_dispatcher, "_dispatch_claimed_targets", return_value=dispatch_result),
+            patch.object(download_dispatcher, "_submit_guangya", return_value={"ok": True, "task_ids": ["gy-retry"]}),
         ):
             result = download_dispatcher.resubmit_download_request(request_id, "guangya")
 
@@ -192,34 +183,26 @@ class DownloadAttentionDatabaseTests(IsolatedDatabaseTestCase):
             "guangya": {"enabled": True, "reason": ""},
             "both": {"enabled": True, "reason": ""},
         }
-        dispatch_result = {
-            "ok": True,
-            "request_id": 0,
-            "status": "submitted",
-            "succeeded": ["guangya"],
-            "failed": [],
-            "results": {},
-            "error": "",
-        }
         with (
             patch.object(download_dispatcher, "download_resubmit_capabilities", return_value=capabilities),
-            patch.object(download_dispatcher, "_dispatch_claimed_targets", return_value=dispatch_result) as dispatch,
+            patch.object(download_dispatcher, "_submit_guangya",
+                         return_value={"ok": True, "task_ids": ["gy-retry"]}) as submit,
         ):
             result = download_dispatcher.resubmit_download_request(request_id, "guangya")
 
         self.assertTrue(result["ok"])
         successor_id = int(result["request_id"])
         self.assertNotEqual(successor_id, request_id)
-        dispatch.assert_called_once()
-        self.assertEqual(int(dispatch.call_args.args[0]["id"]), successor_id)
-        self.assertEqual(dispatch.call_args.args[1], ("guangya",))
+        submit.assert_called_once()
+        self.assertEqual(int(submit.call_args.args[0]["id"]), successor_id)
+        self.assertEqual(result["succeeded"], ["guangya"])
         original = download_requests_repo.get_download_request(request_id)
         successor = download_requests_repo.get_download_request(successor_id)
         assert original is not None
         self.assertEqual(original["status"], "resubmitted")
         self.assertIn(":history:", original["request_key"])
         assert successor is not None
-        self.assertEqual(successor["status"], "submitting")
+        self.assertEqual(successor["status"], "submitted")
         self.assertEqual(successor["chat_id"], "-100123")
         self.assertEqual(successor["user_id"], "9988")
         active_ids = {int(row["id"]) for row in download_requests_repo.list_active_download_requests()}
@@ -277,18 +260,9 @@ class DownloadAttentionDatabaseTests(IsolatedDatabaseTestCase):
             "guangya": {"enabled": False, "reason": "active"},
             "both": {"enabled": False, "reason": "active"},
         }
-        dispatch_result = {
-            "ok": True,
-            "request_id": 0,
-            "status": "submitted",
-            "succeeded": ["qb"],
-            "failed": [],
-            "results": {},
-            "error": "",
-        }
         with (
             patch.object(download_dispatcher, "download_resubmit_capabilities", return_value=capabilities),
-            patch.object(download_dispatcher, "_dispatch_claimed_targets", return_value=dispatch_result),
+            patch.object(download_dispatcher, "_submit_qb", return_value={"ok": True, "task_id": "qb-retry"}),
         ):
             result = download_dispatcher.resubmit_download_request(request_id, "qb")
 
@@ -706,6 +680,8 @@ class DownloadAttentionDatabaseTests(IsolatedDatabaseTestCase):
         self.assertIn("已完成", capabilities["both"]["reason"])
 
     def test_explicit_history_resubmit_can_retry_a_completed_backend(self):
+        from app.indexers.downloads import resubmit_indexer_download_request
+
         item = download_dispatcher.DownloadInput(
             kind="magnet",
             title="Deleted remote task",
@@ -724,6 +700,9 @@ class DownloadAttentionDatabaseTests(IsolatedDatabaseTestCase):
             targets="guangya",
             status="completed",
             gy_status="completed",
+            organize_started=-1,
+            organize_status="failed",
+            strm_status="failed",
         )
 
         with (
@@ -739,35 +718,29 @@ class DownloadAttentionDatabaseTests(IsolatedDatabaseTestCase):
 
         self.assertTrue(capabilities["guangya"]["enabled"])
 
-        dispatch_result = {
-            "ok": True,
-            "status": "submitted",
-            "succeeded": ["guangya"],
-            "failed": [],
-            "error": "",
-        }
         with (
             patch.object(download_dispatcher, "get", return_value="http://qb.local"),
             patch.object(download_dispatcher, "analyze_offline_url") as analyze,
-            patch.object(download_dispatcher, "_dispatch_claimed_targets", return_value=dispatch_result),
+            patch.object(download_dispatcher, "_submit_guangya",
+                         return_value={"ok": True, "task_ids": ["gy-redownload"]}) as submit,
         ):
             analyze.return_value.allowed = True
             analyze.return_value.reason = ""
-            result = download_dispatcher.resubmit_download_request(
-                request_id,
-                "guangya",
-                allow_completed=True,
-                origin="indexer:nyaa",
-            )
+            result = resubmit_indexer_download_request(request_id, "guangya")
 
         self.assertTrue(result["ok"])
         self.assertNotEqual(result["request_id"], request_id)
         successor = download_requests_repo.get_download_request(int(result["request_id"]))
         assert successor is not None
         self.assertEqual(successor["origin"], "indexer:nyaa")
+        self.assertEqual((successor["retry_targets"], successor["gy_status"]), ("", "submitted"))
+        submit.assert_called_once()
         get_download_request_result = download_requests_repo.get_download_request(request_id)
         assert get_download_request_result is not None
-        self.assertEqual(get_download_request_result["status"], "completed")
+        self.assertEqual(
+            tuple(get_download_request_result[field] for field in ("status", "gy_status", "organize_status", "strm_status")),
+            ("completed", "completed", "failed", "failed"),
+        )
 
     def test_resubmit_capabilities_never_retry_a_resubmitted_backend(self):
         item = download_dispatcher.DownloadInput(
@@ -912,6 +885,84 @@ class DownloadAttentionApiTests(IsolatedDatabaseTestCase):
         self.assertEqual(payload["target"], "both")
         self.assertEqual(payload["succeeded"], ["qb", "guangya"])
         resubmit.assert_called_once_with(request_id, "both")
+
+    def test_resubmit_chain_retires_failed_ancestors_before_any_stale_click(self):
+        headers = self._headers()
+        item = download_dispatcher.DownloadInput("magnet", "重试链", f"magnet:?xt=urn:btih:{'a' * 40}")
+        first = download_dispatcher.create_request(item, "", "1", origin="web", initial_targets="guangya")["id"]
+
+        def retry(request_id):
+            return self.client.post(f"/api/downloads/issues/{request_id}/resubmit", headers=headers,
+                                    json={"target": "guangya"})
+
+        rejection = {"ok": False, "error": "服务明确拒绝"}
+        acceptance = {"ok": True, "task_ids": ["task-c"]}
+        with patch.object(download_dispatcher, "_submit_guangya",
+                          side_effect=[rejection, rejection, acceptance, acceptance]) as backend:
+            download_dispatcher._dispatch_claimed_targets(
+                assert_present(download_requests_repo.get_download_request(first)), ("guangya",),
+            )
+            failed = retry(first)
+            self.assertEqual(failed.status_code, 502, failed.text)
+            second = failed.json()["request_id"]
+            accepted = retry(second)
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+            third = accepted.json()["request_id"]
+            download_requests_repo.update_download_request_and_sync_media_admission(
+                third, status="completed", gy_status="completed", organize_started=1,
+                organize_status="completed", strm_status="completed",
+            )
+            db.init_db()
+            issues = self.client.get("/api/downloads/issues", headers=headers).json()
+            stale = retry(first)
+
+        self.assertEqual([call.args[0]["id"] for call in backend.call_args_list], [first, second, third])
+        self.assertEqual(issues["items"], [])
+        self.assertEqual(stale.status_code, 409, stale.text)
+        for request_id in (first, second):
+            row = assert_present(download_requests_repo.get_download_request(request_id))
+            self.assertEqual((row["status"], row["gy_status"]), ("resubmitted", "resubmitted"))
+            self.assertIn("服务明确拒绝", row["error"])
+            self.assertIn(f"请求 #{third}", row["error"])
+
+    def test_restart_repairs_only_the_proven_target_in_legacy_retry_rows(self):
+        headers = self._headers()
+        source = f"magnet:?xt=urn:btih:{'e' * 40}"
+
+        def old_row(conn, key, message_id, status, targets, qb_status, gy_status):
+            return int(assert_present(conn.execute(
+                "INSERT INTO download_requests(request_key,origin,message_id,kind,source_value,status,targets,"
+                "qb_status,gy_status,created_at,updated_at) VALUES(?,'web',?,'magnet',?,?,?,?,?,datetime('now'),"
+                "datetime('now')) RETURNING id",
+                (key, message_id, source, status, targets, qb_status, gy_status),
+            ).fetchone())[0])
+
+        with db.get_conn() as conn:
+            conn.execute("ALTER TABLE download_requests DROP COLUMN retry_targets")
+            conn.execute("PRAGMA user_version=51")
+            root = old_row(conn, "legacy-root", "1", "failed", "both", "failed", "failed")
+            child = old_row(conn, "legacy-child", f"resubmit:{root}", "resubmitted", "both", "completed", "resubmitted")
+            conn.execute("UPDATE download_requests SET gy_submitting_at=created_at,"
+                         "qb_submitting_at=datetime(created_at,'+1 minute') WHERE id=?", (child,))
+            old_row(conn, "legacy-success", f"resubmit:{child}", "completed", "guangya", "", "completed")
+            unrelated = old_row(conn, "unrelated", "2", "failed", "guangya", "", "failed")
+            unknown = old_row(conn, "legacy-unknown", "3", "manual_review", "guangya", "", "outcome_unknown")
+            old_row(conn, "legacy-unknown-child", f"resubmit:{unknown}", "completed", "guangya", "", "completed")
+
+        db.init_db()
+
+        issues = self.client.get("/api/downloads/issues", headers=headers).json()["items"]
+        rows = {row["id"]: row for row in issues}
+        self.assertEqual(set(rows), {root, unrelated, unknown})
+        self.assertEqual([stage["key"] for stage in rows[root]["stages"]], ["qb"])
+        self.assertFalse(rows[root]["retry_targets"]["guangya"]["enabled"])
+        root_row = assert_present(download_requests_repo.get_download_request(root))
+        self.assertEqual((root_row["qb_status"], root_row["gy_status"]), ("failed", "resubmitted"))
+        self.assertEqual(assert_present(download_requests_repo.get_download_request(child))["retry_targets"], "guangya")
+        self.assertEqual(assert_present(download_requests_repo.get_download_request(unrelated))["gy_status"], "failed")
+        self.assertEqual(assert_present(download_requests_repo.get_download_request(unknown))["gy_status"], "outcome_unknown")
+        db.init_db()
+        self.assertEqual(dict(assert_present(download_requests_repo.get_download_request(root))), dict(root_row))
 
     def test_issues_api_does_not_duplicate_backend_failure_as_request_failure(self):
         request_id, created = download_requests_repo.create_download_request(

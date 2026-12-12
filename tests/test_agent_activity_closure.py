@@ -15,7 +15,7 @@ from app.repositories import (
 )
 from app.repositories import download_requests as download_requests_repo
 from app.repositories.activity import timeline_snapshot
-from tests.support import IsolatedDatabaseTestCase
+from tests.support import IsolatedDatabaseTestCase, persist_accepted_download_retry
 
 
 class ActivityClosureTests(IsolatedDatabaseTestCase):
@@ -86,12 +86,9 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
 
     def test_resubmitted_stages_end_the_original_attempt_without_claiming_completion(self):
         identifier = self.make_request()
-        successor = self.make_request("successor")
         download_requests_repo.update_download_request(identifier, status="failed", gy_status="failed",
                                    organize_status="failed", strm_status="failed")
-        self.assertTrue(download_requests_repo.mark_download_request_resubmitted(
-            identifier, successor_request_id=successor, targets="guangya"
-        ))
+        successor = persist_accepted_download_retry(identifier, "guangya")
         result = sdk.activity.timeline("download", identifier)
         self.assertEqual(result["status"], "completed")
         self.assertTrue(result["data"]["terminal"])
@@ -104,10 +101,9 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
 
     def test_resubmitted_request_waits_for_the_backend_that_was_not_transferred(self):
         identifier = self.make_request()
-        successor = self.make_request("successor")
         download_requests_repo.update_download_request(identifier, targets="both", status="manual_review",
                                    qb_status="downloading", gy_status="failed")
-        download_requests_repo.mark_download_request_resubmitted(identifier, successor_request_id=successor, targets="guangya")
+        persist_accepted_download_retry(identifier, "guangya")
         for qb_status, expected, terminal in (("downloading", "in_progress", False), ("completed", "completed", True)):
             with self.subTest(qb_status=qb_status):
                 download_requests_repo.update_download_request(identifier, qb_status=qb_status)
@@ -119,14 +115,13 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
 
     def test_linked_runs_are_historical_only_for_the_transferred_postprocess(self):
         identifier = self.make_request()
-        successor = self.make_request("successor")
         runs = {prefix: db.add_task_run(prefix, "resubmit-fixture") for prefix in ("organize", "strm")}
         for prefix, run_id in runs.items():
             db.finish_task_run(run_id, "failed", error=f"{prefix} 原运行失败")
         download_requests_repo.update_download_request(identifier, status="completed", gy_status="completed",
                                    organize_status="failed", organize_run_id=runs["organize"],
                                    strm_status="failed", strm_run_id=runs["strm"])
-        download_requests_repo.mark_download_request_resubmitted(identifier, successor_request_id=successor, targets="guangya")
+        # 模拟旧版已移交完成下载的后处理记录，供时间线读取历史阶段。
         for transferred in ({"organize", "strm"}, {"organize"}, {"strm"}):
             with self.subTest(transferred=transferred):
                 download_requests_repo.update_download_request(identifier, status="resubmitted", **{
@@ -147,11 +142,10 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
 
     def test_linked_local_failures_and_overflow_follow_only_local_import_handoff(self):
         identifier = self.make_request()
-        successor = self.make_request("successor")
         qb_hash = "a" * 40
         download_requests_repo.update_download_request(identifier, targets="qb", status="failed", qb_status="failed",
-                                   qb_task_id=qb_hash, local_import_status="failed")
-        download_requests_repo.mark_download_request_resubmitted(identifier, successor_request_id=successor, targets="qb")
+                                   qb_task_id=qb_hash, gy_status="", local_import_status="failed")
+        persist_accepted_download_retry(identifier, "qb")
         previous = 0
         for total in (1, 21):
             with db.get_conn() as conn:
@@ -178,9 +172,8 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
 
     def test_handoff_does_not_hide_independent_library_verification(self):
         identifier = self.make_request()
-        successor = self.make_request("successor")
         download_requests_repo.update_download_request(identifier, status="failed", gy_status="failed")
-        download_requests_repo.mark_download_request_resubmitted(identifier, successor_request_id=successor, targets="guangya")
+        persist_accepted_download_retry(identifier, "guangya")
         targets = [{"title": "示例剧", "tmdb_id": "123", "season": 2, "episode": 3,
                     "as_of": "2026-11-01", "library_name": "剧集"}]
         self.assertEqual(agent_download_verification_repo.enqueue_agent_download_verification(identifier, targets=targets, owner="fixture"), "queued")
@@ -357,7 +350,6 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
 
     def test_both_targets_keep_qb_observation_and_historical_guangya_separate(self):
         identifier = self.make_request()
-        successor = self.make_request("successor")
         download_requests_repo.update_download_request(
             identifier, targets="both", status="manual_review", qb_status="completed", qb_task_id="a" * 40,
             qb_content_path="/private-qb-volume/《本地内容》（2025）", gy_status="failed", gy_isolated=1,
@@ -365,9 +357,7 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
         )
         with db.get_conn() as conn:
             conn.execute("UPDATE download_requests SET qb_save_path=? WHERE id=?", ("/private-qb-volume", identifier))
-        self.assertTrue(download_requests_repo.mark_download_request_resubmitted(
-            identifier, successor_request_id=successor, targets="guangya",
-        ))
+        persist_accepted_download_retry(identifier, "guangya")
         evidence = sdk.activity.timeline("download", identifier)["data"]["destination_evidence"]
         self.assertEqual(evidence["qb"]["observed_content_name"], "《本地内容》（2025）")
         self.assertEqual(evidence["qb"]["task_hash"], "a" * 40)

@@ -117,6 +117,102 @@ class FailedDownloadResubmitTests(InitializedWebTestCase):
         self.assertEqual(old["organize_error"], _SETTLE_ERROR)
         self.assertEqual(download_requests_repo.count_download_requests_requiring_attention(request_id), 0)
 
+    def test_mixed_retry_only_retires_the_accepted_backend(self):
+        for uncertain in (False, True):
+            with self.subTest(uncertain=uncertain):
+                request_id = self.both_failed_resource()
+                receipt = (
+                    {"ok": False, "error": "回执不完整", "outcome_unknown": True,
+                     "partial_success": True, "task_ids": ["one-batch"]}
+                    if uncertain else {"ok": False, "error": "光鸭未受理"}
+                )
+                with (
+                    patch.object(dispatcher, "_submit_qb", return_value={"ok": True, "task_id": "qB-ok"}) as qb,
+                    patch.object(dispatcher, "_submit_guangya", return_value=receipt) as gy,
+                ):
+                    result = dispatcher.resubmit_download_request(request_id, "both")
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["succeeded"], ["qb"])
+                self.assertTrue(result["source_attention_preserved"], result)
+                qb.assert_called_once()
+                gy.assert_called_once()
+                old = assert_present(download_requests_repo.get_download_request(request_id))
+                child = assert_present(download_requests_repo.get_download_request(result["request_id"]))
+                self.assertEqual((old["qb_status"], old["gy_status"], old["organize_status"]),
+                                 ("resubmitted", "failed", "failed"))
+                self.assertEqual(child["gy_status"], "outcome_unknown" if uncertain else "failed")
+
+    def test_unknown_descendant_blocks_stale_ancestor_after_other_target_completes(self):
+        request_id = self.both_failed_resource()
+        with (
+            patch.object(dispatcher, "_submit_qb", return_value={"ok": True, "task_id": "qB-ok"}),
+            patch.object(dispatcher, "_submit_guangya", return_value={
+                "ok": False, "outcome_unknown": True, "error": "回执丢失",
+            }),
+        ):
+            result = dispatcher.resubmit_download_request(request_id, "both")
+        successor_id = result["request_id"]
+        download_requests_repo.update_download_request(
+            successor_id, status="completed", qb_status="completed",
+        )
+        db.init_db()
+        with patch.object(dispatcher, "_submit_guangya", side_effect=self.submitted) as backend:
+            stale = dispatcher.resubmit_download_request(request_id, "guangya")
+        self.assertFalse(stale["ok"], stale)
+        backend.assert_not_called()
+        source = assert_present(download_requests_repo.get_download_request(request_id))
+        child = assert_present(download_requests_repo.get_download_request(successor_id))
+        self.assertEqual((source["gy_status"], child["gy_status"]), ("failed", "outcome_unknown"))
+        self.assertEqual(download_requests_repo.count_download_requests_requiring_attention(request_id), 1)
+
+    def test_retry_admission_rechecks_the_chain_after_preflight(self):
+        request_id, _entry_id = self.resource()
+        with patch.object(dispatcher, "_submit_guangya", return_value={"ok": False, "error": "明确拒绝"}):
+            successor_id = dispatcher.resubmit_download_request(request_id, "guangya")["request_id"]
+        original = dispatcher.download_resubmit_capabilities
+
+        def check_then_change(row, **options):
+            enabled = original(row, **options)
+            self.assertTrue(enabled["guangya"]["enabled"])
+            download_requests_repo.update_download_request(successor_id, status="manual_review", gy_status="manual_review")
+            return enabled
+
+        with (
+            patch.object(dispatcher, "download_resubmit_capabilities", side_effect=check_then_change),
+            patch.object(dispatcher, "_submit_guangya") as submit,
+        ):
+            stale = dispatcher.resubmit_download_request(request_id, "guangya")
+        self.assertTrue(stale["retry_blocked"], stale)
+        self.assertIn("同一重试链", stale["error"])
+        submit.assert_not_called()
+        with db.get_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM download_requests").fetchone()[0], 2)
+
+    def test_tracker_reconciles_failed_ancestor_after_verifying_lost_receipt(self):
+        request_id, _entry_id = self.resource()
+        with patch.object(dispatcher, "_submit_guangya", return_value={
+            "ok": False, "outcome_unknown": True, "error": "回执丢失",
+        }):
+            result = dispatcher.resubmit_download_request(request_id, "guangya")
+        self.assertTrue(result["source_attention_preserved"], result)
+        self.assertEqual(download_requests_repo.count_download_requests_requiring_attention(request_id), 1)
+        unknown = assert_present(download_requests_repo.get_download_request(result["request_id"]))
+        self.assertEqual(unknown["gy_status"], "outcome_unknown")
+
+        tracked = assert_present(download_requests_repo.apply_download_tracker_update(
+            unknown, status="downloading", gy_status="downloading", gy_task_id="verified-gy",
+        ))
+        self.assertEqual(tracked["gy_task_id"], "verified-gy")
+        self.assertEqual(download_requests_repo.count_download_requests_requiring_attention(request_id), 0)
+        old = assert_present(download_requests_repo.get_download_request(request_id))
+        self.assertEqual((old["status"], old["gy_status"]), ("resubmitted", "resubmitted"))
+
+    def both_failed_resource(self) -> int:
+        request_id, _entry_id = self.resource(targets="both", qb_status="failed")
+        with db.get_conn() as conn:
+            conn.execute("UPDATE download_requests SET qb_save_path='' WHERE id=?", (request_id,))
+        return request_id
+
     def test_download_page_batch_retries_failed_download(self):
         request_id, _entry_id = self.resource()
         with patch.object(dispatcher, "_submit_guangya", side_effect=self.submitted) as backend:

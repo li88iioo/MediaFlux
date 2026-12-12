@@ -34,7 +34,7 @@ from app.modules.media_proxy import _extract_guangya_file_id
 from app.modules.playgy_signing import sign_playgy
 from app.modules.scraper import MatchResult
 from app.modules.strm import build_play_url
-from tests.support import IsolatedDatabaseTestCase, release_parse_result
+from tests.support import IsolatedDatabaseTestCase, persist_accepted_download_retry, release_parse_result
 
 
 class _LocalScraper:
@@ -149,9 +149,7 @@ class PipelineResilienceIncrementalTests(IsolatedDatabaseTestCase):
                 self.assertEqual(
                     download_requests_repo.recover_stale_submitting_download_requests(), 1
                 )
-                self.assertTrue(download_requests_repo.mark_download_request_resubmitted(
-                    request_id, successor_request_id=9001, targets="qb",
-                ))
+                persist_accepted_download_retry(request_id, "qb")
             finally:
                 release.set()
                 worker.join(timeout=5)
@@ -213,9 +211,7 @@ class PipelineResilienceIncrementalTests(IsolatedDatabaseTestCase):
                 self.assertEqual(
                     download_requests_repo.recover_stale_submitting_download_requests(), 1
                 )
-                self.assertTrue(download_requests_repo.mark_download_request_resubmitted(
-                    request_id, successor_request_id=9002, targets="guangya",
-                ))
+                persist_accepted_download_retry(request_id, "guangya")
             finally:
                 release.set()
                 worker.join(timeout=5)

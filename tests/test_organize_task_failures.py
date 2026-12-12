@@ -27,7 +27,7 @@ from app.modules.organize_scan import OrganizeScanResult
 from app.modules.organize_tasks import OrganizeTaskManager, _cleanup_manual_source_root
 from app.repositories.organize_history import settle_organize_task_run
 from app.repositories.organize_operation_jobs import get_organize_operation_job
-from tests.support import isolated_test_database
+from tests.support import isolated_test_database, persist_accepted_download_retry
 
 
 class _ImmediateThread:
@@ -455,10 +455,7 @@ class OrganizeTaskSettlementTests(unittest.TestCase):
     def _request_with_qb_successor(self, name):
         request = self._request(name)
         download_requests_repo.update_download_request(request, targets="both", status="manual_review", qb_status="manual_review")
-        successor, _ = download_requests_repo.create_download_request(name + "-successor", "magnet")
-        self.assertTrue(download_requests_repo.mark_download_request_resubmitted(
-            request, successor_request_id=successor, targets="qb",
-        ))
+        persist_accepted_download_retry(request, "qb")
         return request
 
     def test_qb_only_resubmit_settles_completed_cloud_task(self):
@@ -538,9 +535,11 @@ class OrganizeTaskSettlementTests(unittest.TestCase):
                              snapshot=snapshot, **kwargs):
                     result = self._organize(*args, **kwargs)
                     if case in {"guangya", "both"}:
-                        download_requests_repo.update_download_request(request, organize_status="failed")
-                        successor, _ = download_requests_repo.create_download_request("handoff-successor-" + case, "magnet")
-                        download_requests_repo.mark_download_request_resubmitted(request, successor_request_id=successor, targets=case)
+                        # 模拟旧版在任务运行期间写下的后处理移交。
+                        download_requests_repo.update_download_request(
+                            request, status="resubmitted", organize_status="resubmitted",
+                            qb_status="resubmitted" if case == "both" else "manual_review",
+                        )
                         self.assertEqual(self._request_row(request)["organize_status"], "resubmitted")
                     else:
                         with db.get_conn() as conn:

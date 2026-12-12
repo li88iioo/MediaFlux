@@ -201,17 +201,27 @@ class DownloadRetrySymmetryAuditTests(unittest.TestCase):
                 self.assertFalse(download_requests_repo.claim_download_request_organize(request_id))
 
     def test_cloud_successor_does_not_clear_unselected_local_import_failure(self):
-        request_id = self.request(target="guangya", peer_status="completed")
-        download_requests_repo.update_download_request(request_id, status="completed", local_import_status="failed")
-        with patch.object(dispatcher, "_submit_guangya", return_value={"ok": True, "task_ids": ["retry-gy"]}):
-            result = dispatcher.resubmit_download_request(request_id, "guangya")
-        self.assertTrue(result["ok"], result)
-        old = download_requests_repo.get_download_request(request_id)
-        self.assertFalse(result["source_attention_preserved"])
-        assert old is not None
-        self.assertEqual(old["local_import_status"], "failed")
-        self.assertEqual(old["qb_status"], "completed")
-        self.assertNotIn(request_id, {row["id"] for row in download_requests_repo.list_download_requests_requiring_attention()})
+        for status in ("completed", "manual_review"):
+            with self.subTest(status=status):
+                request_id = self.request(target="guangya", peer_status="completed")
+                download_requests_repo.update_download_request(
+                    request_id, status=status, local_import_status="failed", local_import_target="",
+                )
+                with (
+                    patch.object(dispatcher, "_submit_guangya", return_value={"ok": True, "task_ids": ["retry-gy"]}) as gy,
+                    patch.object(dispatcher, "_submit_qb") as qb,
+                ):
+                    result = dispatcher.resubmit_download_request(request_id, "guangya")
+                    self.assertTrue(result["ok"], result)
+                    self.assertFalse(result["source_attention_preserved"])
+                    old = assert_present(download_requests_repo.get_download_request(request_id))
+                    self.assertEqual((old["status"], old["qb_status"], old["local_import_status"]),
+                                     ("completed", "completed", "failed"))
+                    self.assertEqual(download_requests_repo.count_download_requests_requiring_attention(request_id), 0)
+                    self.assertTrue(download_requests_repo.retry_download_local_import(request_id))
+                    gy.assert_called_once()
+                    qb.assert_not_called()
+                self.assertEqual(assert_present(download_requests_repo.get_download_request(request_id))["local_import_status"], "pending")
 
     def test_failed_retry_preserves_attention_and_other_backend(self):
         for backend_result in (

@@ -392,6 +392,7 @@ def create_request(
     qb_save_path: str = "",
     retry_source_request_id: int | None = None,
     retry_source_status: str = "",
+    retry_allow_completed: bool = False,
     verification_targets: list[dict] | None = None,
     verification_owner: str = "",
 ) -> dict[str, Any]:
@@ -408,6 +409,7 @@ def create_request(
         qb_save_path=qb_save_path,
         retry_source_request_id=retry_source_request_id,
         retry_source_status=retry_source_status,
+        retry_allow_completed=retry_allow_completed,
         verification_targets=verification_targets, verification_owner=verification_owner,
         gy_offline_selection=_offline_selection_json(item.offline_selection),
     )
@@ -890,11 +892,25 @@ def download_resubmit_capabilities(
     if selected_offline:
         qb_enabled = False
         qb_reason = "该请求选择了光鸭离线文件，仅可重试光鸭"
+    chain_targets = [
+        target for target, enabled, status in (("qb", qb_enabled, qb_status), ("guangya", gy_enabled, gy_status))
+        if enabled and not (allow_completed and status in {"completed", "cancelled"})
+    ]
+    chain_blocked = download_requests_repo.download_retry_chain_blocked_targets(
+        int(row["id"]), chain_targets,
+    ) if chain_targets else set()
+    chain_reason = download_requests_repo.DOWNLOAD_RETRY_CHAIN_BLOCKED_REASON
+    if "qb" in chain_blocked:
+        qb_enabled, qb_reason = False, chain_reason
+    if "guangya" in chain_blocked:
+        gy_enabled, gy_reason = False, chain_reason
     both_enabled = qb_enabled and gy_enabled
     if selected_offline:
         both_reason = qb_reason
     elif both_enabled:
         both_reason = ""
+    elif chain_blocked:
+        both_reason = chain_reason
     elif qb_status in _ACTIVE_BACKEND_STATUSES or gy_status in _ACTIVE_BACKEND_STATUSES:
         both_reason = "已有下载目标仍在处理或提交结果待确认，不能同时重复提交"
     elif qb_status == "resubmitted" or gy_status == "resubmitted":
@@ -1182,7 +1198,7 @@ def resubmit_download_request(
         created = create_request(
             item,
             str(source_row["chat_id"] or ""),
-            f"resubmit:{source_request_id}",
+            "",
             origin=(origin or "web"),
             user_id=str(source_row["user_id"] or ""),
             # manual_review 不属于普通终态，必须显式指定被接管请求；completed、
@@ -1195,6 +1211,7 @@ def resubmit_download_request(
             qb_save_path=_qb_save_path(None, qb_runtime_config),
             retry_source_request_id=source_request_id,
             retry_source_status=source_status,
+            retry_allow_completed=allow_completed,
         )
     except DownloadRequestRetryFenceError as exc:
         return {
@@ -1230,16 +1247,7 @@ def resubmit_download_request(
     result = _dispatch_claimed_targets(
         successor, claimed_targets, **dispatch_kwargs,
     )
-    if result.get("ok"):
-        download_requests_repo.mark_download_request_resubmitted(
-            source_request_id,
-            successor_request_id=successor_id,
-            targets=targets,
-        )
-    else:
-        # successor 只有在至少一个目标明确接收后，才能解决旧请求的人工核验义务。
-        # 普通失败或 outcome_unknown 都必须保留原 attention，避免用户遗漏可能已被
-        # 远端接收的旧任务并再次重复提交。
+    if not result.get("ok"):
         error = str(result.get("error") or "新请求未成功提交")
         result = {
             **result,

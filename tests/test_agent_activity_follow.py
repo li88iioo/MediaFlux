@@ -12,7 +12,7 @@ from app.modules.activity_follow_notifications import deliver_activity_follow
 from app.modules.media_automation_rules import drain_automation_rules, register_rule_handler
 from app.repositories import media_automation_rules as rules
 from app.repositories.agent_jobs import agent_job_owner_digest
-from tests.support import IsolatedDatabaseTestCase
+from tests.support import IsolatedDatabaseTestCase, persist_accepted_download_retry
 
 class ActivityFollowTests(IsolatedDatabaseTestCase):
 
@@ -162,13 +162,12 @@ class ActivityFollowTests(IsolatedDatabaseTestCase):
 
     def test_resubmission_ends_follow_once_without_claiming_download_or_library_completion(self):
         self.save()
-        successor, _ = download_requests_repo.create_download_request('follow-successor', 'magnet', title='测试剧集')
-        download_requests_repo.update_download_request(successor, targets='guangya', status='downloading', gy_status='downloading')
         run = db.add_task_run('organize', 'follow-resubmission')
         db.finish_task_run(run, 'failed', error='旧整理运行失败')
         download_requests_repo.update_download_request(self.identifier, targets='guangya', status='failed', gy_status='failed',
                                    organize_status='failed', organize_run_id=run)
-        download_requests_repo.mark_download_request_resubmitted(self.identifier, successor_request_id=successor, targets='guangya')
+        successor = persist_accepted_download_retry(self.identifier, 'guangya')
+        download_requests_repo.update_download_request(successor, status='downloading', gy_status='downloading')
         now = datetime.now().astimezone() + timedelta(seconds=1)
         with patch('app.modules.media_automation_rules.publish_notification_event', return_value=Mock(status='queued')) as send:
             self.assertEqual(drain_automation_rules(now=now), 1)
@@ -188,10 +187,9 @@ class ActivityFollowTests(IsolatedDatabaseTestCase):
 
     def test_resubmission_keeps_follow_until_the_other_backend_finishes(self):
         self.save()
-        successor, _ = download_requests_repo.create_download_request('follow-successor', 'magnet', title='测试剧集')
         download_requests_repo.update_download_request(self.identifier, targets='both', status='manual_review',
                                    qb_status='downloading', gy_status='failed')
-        download_requests_repo.mark_download_request_resubmitted(self.identifier, successor_request_id=successor, targets='guangya')
+        persist_accepted_download_retry(self.identifier, 'guangya')
         now = datetime.now().astimezone() + timedelta(seconds=1)
         with patch('app.modules.media_automation_rules.publish_notification_event', return_value=Mock(status='queued')) as send:
             self.assertEqual(drain_automation_rules(now=now), 1)
