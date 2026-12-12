@@ -2043,6 +2043,24 @@ def _migrate_media_download_target_scope_v51(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_download_sources_v52(conn: sqlite3.Connection) -> None:
+    """记录 RSS 来源、重提目标及跨盘步骤完成时的目标文件身份。"""
+    steps = {row[1] for row in conn.execute("PRAGMA table_info(local_media_operation_steps)")}
+    if steps and "published_identity" not in steps:
+        conn.execute("ALTER TABLE local_media_operation_steps ADD COLUMN published_identity TEXT NOT NULL DEFAULT ''")
+    requests = {row[1] for row in conn.execute("PRAGMA table_info(download_requests)")}
+    if requests and "retry_targets" not in requests:
+        conn.execute("ALTER TABLE download_requests ADD COLUMN retry_targets TEXT "
+                     "CHECK(retry_targets IN ('','qb','guangya','both'))")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(rss_entries)")}
+    if not columns:
+        return
+    if "feed_key" not in columns:
+        conn.execute("ALTER TABLE rss_entries ADD COLUMN feed_key TEXT NOT NULL DEFAULT ''")
+    # 基线脚本统一创建新索引和人工处理记录表。
+    conn.execute("DROP INDEX IF EXISTS idx_rss_entries_item_guid")
+
+
 _SCHEMA_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _migrate_agent_session_context_v2,
     2: _migrate_agent_session_context_v3,
@@ -2094,4 +2112,5 @@ _SCHEMA_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     48: _migrate_download_qb_completion_identity_v49,
     49: _migrate_strm_metadata_refresh_handoff_v50,
     50: _migrate_media_download_target_scope_v51,
+    51: _migrate_download_sources_v52,
 }

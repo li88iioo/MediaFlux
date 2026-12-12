@@ -276,6 +276,7 @@ CREATE TABLE IF NOT EXISTS download_requests (
     torrent_data BLOB,
     content_type TEXT NOT NULL DEFAULT '',
     targets TEXT DEFAULT '',         -- qb / guangya / both
+    retry_targets TEXT CHECK(retry_targets IN ('','qb','guangya','both')), -- NULL 为旧记录，空串为独立请求
     status TEXT NOT NULL DEFAULT 'pending',
     qb_task_id TEXT,
     gy_task_id TEXT,
@@ -343,6 +344,7 @@ CREATE TABLE IF NOT EXISTS download_requests (
     qb_save_path TEXT                -- NULL 原目录未知，空串由 qB 决定
 );
 CREATE INDEX IF NOT EXISTS idx_download_requests_status ON download_requests(status, id);
+CREATE INDEX IF NOT EXISTS idx_download_requests_message ON download_requests(message_id);
 
 CREATE TABLE IF NOT EXISTS download_staging_reconcile (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -585,6 +587,7 @@ CREATE TABLE IF NOT EXISTS rss_entries (
     download_request_id INTEGER REFERENCES download_requests(id) ON DELETE SET NULL,
     pub_date TEXT,
     guid TEXT,
+    feed_key TEXT NOT NULL DEFAULT '',
     payload TEXT,                    -- 原始 JSON
     created_at TEXT NOT NULL,
     FOREIGN KEY (rss_item_id) REFERENCES rss_items(id)
@@ -598,11 +601,19 @@ CREATE INDEX IF NOT EXISTS idx_rss_entries_status_processed
 CREATE INDEX IF NOT EXISTS idx_rss_entries_subscription_status
     ON rss_entries(rss_item_id, status, processed);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_rss_entries_item_guid
-    ON rss_entries(rss_item_id, guid);
+    ON rss_entries(rss_item_id, guid, feed_key);
 CREATE INDEX IF NOT EXISTS idx_rss_entries_failure_retry
     ON rss_entries(status, failure_retryable, processed, id DESC);
 CREATE INDEX IF NOT EXISTS idx_rss_entries_item_status_id
     ON rss_entries(rss_item_id, status, id DESC);
+
+-- 仅在条目详情过期后保留人工决定，不保存下载地址和原标题。
+CREATE TABLE IF NOT EXISTS rss_manual_skips (
+    rss_item_id INTEGER NOT NULL REFERENCES rss_items(id) ON DELETE CASCADE,
+    feed_key TEXT NOT NULL,
+    guid_hash BLOB NOT NULL,
+    PRIMARY KEY (rss_item_id, feed_key, guid_hash)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS rss_media_bindings (
     rss_item_id INTEGER PRIMARY KEY,
@@ -1261,6 +1272,7 @@ CREATE TABLE IF NOT EXISTS local_media_operation_steps (
     action TEXT NOT NULL,
     source_path TEXT DEFAULT '',
     target_path TEXT DEFAULT '',
+    published_identity TEXT NOT NULL DEFAULT '',  -- 跨盘复制核验后的目标文件身份
     status TEXT NOT NULL DEFAULT 'pending',
     error TEXT DEFAULT '',
     started_at TEXT,

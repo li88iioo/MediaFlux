@@ -55,7 +55,7 @@ _lock = threading.RLock()
 _wal_setup_lock = threading.Lock()
 _wal_mode_cache: dict[str, tuple[int, int, int]] = {}
 _configured_test_mode = False
-SCHEMA_VERSION = 51
+SCHEMA_VERSION = 52
 
 LOCAL_MEDIA_INTERRUPTED_WRITE_ERROR_PREFIX = "上次进程在本地媒体写操作期间中断"
 LOCAL_MEDIA_INCOMPLETE_ROLLBACK_ERROR_PREFIX = "本地媒体移动失败且回滚不完整，文件状态需要人工核验"
@@ -659,6 +659,7 @@ def init_db(*, default_notification_chat_id: str = "") -> None:
                     database_migrations._migrate_strm_refresh_intent_v42(connection)
                     database_migrations._migrate_strm_metadata_refresh_handoff_v50(connection)
                     database_migrations._migrate_media_download_target_scope_v51(connection)
+                    database_migrations._migrate_download_sources_v52(connection)
 
             _run_schema_savepoint(conn, operation=prepare_schema_baseline)
             _run_schema_savepoint(
