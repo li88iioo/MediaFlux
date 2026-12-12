@@ -26,9 +26,12 @@ public sealed class SettingsAndMappingTests
     }
 
     [Fact]
-    public void PluginAssemblyHasReleaseVersionAndUsesTheUpstreamApi()
+    public void PluginAssemblyMatchesReleaseManifestAndUsesTheUpstreamApi()
     {
-        Assert.Equal("0.1.7.0", typeof(Plugin).Assembly.GetName().Version!.ToString());
+        var assemblyVersion = typeof(Plugin).Assembly.GetName().Version!.ToString();
+        using var meta = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "plugin-meta.json")));
+        Assert.Equal("0.1.8.0", assemblyVersion);
+        Assert.Equal(assemblyVersion, meta.RootElement.GetProperty("version").GetString());
         Assert.Equal("Jellyfin.Api", typeof(global::Jellyfin.Api.Controllers.LibraryController).Assembly.GetName().Name);
     }
 
