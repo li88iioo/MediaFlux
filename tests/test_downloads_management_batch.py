@@ -491,10 +491,12 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
     def test_browser_batch_resubmit_reports_unknown_backend_receipt(self):
         from urllib.parse import urlsplit
 
-        from playwright.sync_api import expect, sync_playwright
-
         from app.modules import download_dispatcher
-        from tests.test_free_calendar_browser import _chromium_executable
+        from tests.test_agent_kernel_browser import _chromium_executable, sync_playwright
+
+        if sync_playwright is None:
+            self.skipTest("未安装 Playwright")
+        from playwright.sync_api import expect
 
         headers = self._headers()
         unknown_id, failed_id = (
@@ -548,8 +550,11 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
             patch.object(download_dispatcher, "_submit_qb", side_effect=submit) as submit_qb,
             sync_playwright() as playwright,
         ):
+            executable = _chromium_executable(playwright)
+            if executable is None:
+                self.skipTest("未找到 Chromium")
             browser = playwright.chromium.launch(
-                executable_path=_chromium_executable(playwright), headless=True,
+                executable_path=executable, headless=True,
                 args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking"],
             )
             try:
