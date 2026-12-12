@@ -894,15 +894,16 @@ def download_resubmit_capabilities(
         qb_reason = "该请求选择了光鸭离线文件，仅可重试光鸭"
     chain_targets = [
         target for target, enabled, status in (("qb", qb_enabled, qb_status), ("guangya", gy_enabled, gy_status))
-        if enabled and not (allow_completed and status in {"completed", "cancelled"})
+        # 双端提交时，先返回的一端可能已结算，仍需确认两端是否归属同一请求。
+        if (enabled or status == "resubmitted") and not (allow_completed and status in {"completed", "cancelled"})
     ]
-    chain_blocked = download_requests_repo.download_retry_chain_blocked_targets(
+    chain_blocked = download_requests_repo.download_retry_chain_blockers(
         int(row["id"]), chain_targets,
-    ) if chain_targets else set()
+    ) if chain_targets else {}
     chain_reason = download_requests_repo.DOWNLOAD_RETRY_CHAIN_BLOCKED_REASON
-    if "qb" in chain_blocked:
+    if qb_enabled and "qb" in chain_blocked:
         qb_enabled, qb_reason = False, chain_reason
-    if "guangya" in chain_blocked:
+    if gy_enabled and "guangya" in chain_blocked:
         gy_enabled, gy_reason = False, chain_reason
     both_enabled = qb_enabled and gy_enabled
     if selected_offline:
@@ -923,11 +924,17 @@ def download_resubmit_capabilities(
         both_reason = download_requests_repo.RSS_QB_SAVE_PATH_UNKNOWN
     else:
         both_reason = "qBittorrent 与光鸭必须同时可用"
-    return {
+    capabilities: dict[str, dict[str, Any]] = {
         "qb": {"enabled": qb_enabled, "reason": qb_reason},
         "guangya": {"enabled": gy_enabled, "reason": gy_reason},
         "both": {"enabled": both_enabled, "reason": both_reason},
     }
+    if chain_blocked:
+        for target, capability in capabilities.items():
+            active_id = download_requests_repo.active_retry_id(chain_blocked, target)
+            if active_id is not None:
+                capability["duplicate_request_id"] = active_id
+    return capabilities
 
 
 class DownloadRetryChanged(ValueError):
@@ -1012,6 +1019,15 @@ def public_download_retry_result(result: dict, *, source_request_id: int, target
     }
 
 
+def _duplicate_retry(request_id: int) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "duplicate": True,
+        "request_id": request_id,
+        "error": "同一资源已有下载任务正在处理",
+    }
+
+
 def resubmit_download_request(
     source_request_id: int,
     targets: str,
@@ -1050,6 +1066,8 @@ def resubmit_download_request(
     )
     target_capability = capabilities.get(targets) or {}
     if not target_capability.get("enabled"):
+        if active_id := target_capability.get("duplicate_request_id"):
+            return _duplicate_retry(active_id)
         return {
             "ok": False,
             "error": str(target_capability.get("reason") or "当前目标不可重新提交"),
@@ -1225,12 +1243,7 @@ def resubmit_download_request(
     if not successor_id:
         return {"ok": False, "error": "重新创建下载请求失败"}
     if not created.get("created"):
-        return {
-            "ok": False,
-            "duplicate": True,
-            "request_id": successor_id,
-            "error": "同一资源已有下载任务正在处理",
-        }
+        return _duplicate_retry(successor_id)
 
     if qb_task_id_hint and targets in {"qb", "both"}:
         dispatch_kwargs["qb_task_id_hint"] = qb_task_id_hint

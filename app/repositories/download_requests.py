@@ -68,15 +68,32 @@ def _download_retry_chain_conn(
     ).fetchall()
 
 
-def _download_retry_chain_blocked_conn(conn: sqlite3.Connection, request_id: int, target: str) -> bool:
-    return any(row["id"] != request_id and row["target_status"] in _RETRY_CHAIN_BLOCKING_STATES
-               for row in _download_retry_chain_conn(conn, request_id, target))
+def _retry_blockers_conn(
+    conn: sqlite3.Connection, request_id: int, targets: Iterable[str],
+) -> dict[str, int | None]:
+    """仅返回受阻目标。只有唯一、明确在途的后续请求可以作为重复提交回执。"""
+    blockers: dict[str, int | None] = {}
+    for target in targets:
+        rows = [row for row in _download_retry_chain_conn(conn, request_id, target)
+                if row["id"] != request_id and row["target_status"] in _RETRY_CHAIN_BLOCKING_STATES]
+        if rows:
+            active = (len(rows) == 1 and rows[0]["id"] > request_id
+                      and rows[0]["target_status"] in {"submitting", "submitted", "downloading"})
+            blockers[target] = rows[0]["id"] if active else None
+    return blockers
 
 
-def download_retry_chain_blocked_targets(request_id: int, targets: Iterable[str]) -> set[str]:
+def download_retry_chain_blockers(request_id: int, targets: Iterable[str]) -> dict[str, int | None]:
     with db.get_conn() as conn:
         conn.execute("BEGIN")
-        return {target for target in targets if _download_retry_chain_blocked_conn(conn, request_id, target)}
+        return _retry_blockers_conn(conn, request_id, targets)
+
+
+def active_retry_id(blockers: Mapping[str, int | None], target: str) -> int | None:
+    """双端重试必须由同一个在途请求完整覆盖。"""
+    if target == "both":
+        return blockers.get("qb") if blockers.get("qb") == blockers.get("guangya") else None
+    return blockers.get(target)
 
 
 def usable_download_title(value: object) -> bool:
@@ -922,7 +939,11 @@ def create_download_request(request_key: str, kind: str, title: str = "",
                 )
             retry_backends = [target for target, status in selected.items()
                               if not (retry_allow_completed and status in {"completed", "cancelled"})]
-            if any(_download_retry_chain_blocked_conn(conn, retry_source_request_id, target) for target in retry_backends):
+            blockers = _retry_blockers_conn(conn, retry_source_request_id, retry_backends)
+            if blockers:
+                active_id = active_retry_id(blockers, initial_targets)
+                if active_id is not None:
+                    return active_id, False
                 raise DownloadRequestRetryFenceError(DOWNLOAD_RETRY_CHAIN_BLOCKED_REASON)
             retry_targets = "both" if len(retry_backends) == 2 else next(iter(retry_backends), "")
             message_id = f"resubmit:{retry_source_request_id}"
@@ -1420,9 +1441,10 @@ def claim_download_request_targets(request_id: int, targets: str, *, qb_save_pat
         )
         if not active_existing:
             return ()
-        missing = tuple(name for name in unsubmitted_download_targets(row, targets)
-                        if (name != "qb" or not rss_qb_save_path_is_missing(row, connection=conn))
-                        and not _download_retry_chain_blocked_conn(conn, request_id, name))
+        candidates = unsubmitted_download_targets(row, targets)
+        blockers = _retry_blockers_conn(conn, request_id, candidates)
+        missing = tuple(name for name in candidates if name not in blockers
+                        and (name != "qb" or not rss_qb_save_path_is_missing(row, connection=conn)))
         if not missing:
             return ()
 

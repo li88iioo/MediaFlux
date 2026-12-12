@@ -1134,6 +1134,8 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
         backend.assert_called_once()
         self.assertTrue(nested[0]["duplicate"])
         successor = int(first["request_id"])
+        self.assertEqual(nested[0]["request_id"], successor)
+        self.assertFalse(nested[0]["ok"])
         with db.get_conn() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM download_requests").fetchone()[0], 2)
             admission = conn.execute(

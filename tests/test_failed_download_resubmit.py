@@ -142,6 +142,29 @@ class FailedDownloadResubmitTests(InitializedWebTestCase):
                                  ("resubmitted", "failed", "failed"))
                 self.assertEqual(child["gy_status"], "outcome_unknown" if uncertain else "failed")
 
+    def test_retry_in_flight_reports_same_successor_without_repeating_dispatch(self):
+        for target in ("guangya", "both"):
+            with self.subTest(target=target):
+                source_id = self.both_failed_resource()
+                repeated = []
+
+                def submit(row, **options):
+                    repeated.append(dispatcher.resubmit_download_request(source_id, target))
+                    return self.submitted(row, **options)
+
+                with (
+                    patch.object(dispatcher, "_submit_qb", return_value={"ok": True, "task_id": "qb-ok"}) as qb,
+                    patch.object(dispatcher, "_submit_guangya", side_effect=submit) as gy,
+                ):
+                    first = dispatcher.resubmit_download_request(source_id, target)
+                self.assertTrue(first["ok"], first)
+                gy.assert_called_once()
+                self.assertEqual(qb.call_count, int(target == "both"))
+                self.assertEqual(len(repeated), 1)
+                self.assertFalse(repeated[0]["ok"])
+                self.assertTrue(repeated[0]["duplicate"])
+                self.assertEqual(repeated[0]["request_id"], first["request_id"])
+
     def test_unknown_descendant_blocks_stale_ancestor_after_other_target_completes(self):
         request_id = self.both_failed_resource()
         with (
@@ -159,6 +182,7 @@ class FailedDownloadResubmitTests(InitializedWebTestCase):
         with patch.object(dispatcher, "_submit_guangya", side_effect=self.submitted) as backend:
             stale = dispatcher.resubmit_download_request(request_id, "guangya")
         self.assertFalse(stale["ok"], stale)
+        self.assertFalse(stale.get("duplicate"), stale)
         backend.assert_not_called()
         source = assert_present(download_requests_repo.get_download_request(request_id))
         child = assert_present(download_requests_repo.get_download_request(successor_id))
@@ -183,6 +207,7 @@ class FailedDownloadResubmitTests(InitializedWebTestCase):
         ):
             stale = dispatcher.resubmit_download_request(request_id, "guangya")
         self.assertTrue(stale["retry_blocked"], stale)
+        self.assertFalse(stale.get("duplicate"), stale)
         self.assertIn("同一重试链", stale["error"])
         submit.assert_not_called()
         with db.get_conn() as conn:
