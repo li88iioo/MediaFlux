@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 
+from tests.test_agent_confirmation_edit_browser import approval
 from tests.test_agent_kernel_browser import MOCK_FETCH, _event
 from tests.test_agent_task_consumer_controls import shape
 from tests.test_agent_ux_shell_browser import AgentShellBrowserCase
@@ -62,13 +63,15 @@ RECOVERY_FETCH = r"""
 
 
 class AgentTaskRecoveryBrowserTests(AgentShellBrowserCase):
-    def recovery_page(self, task="missing", *, recovery=None, deferred=False, viewport=None):
+    def recovery_page(self, task="missing", *, recovery=None, deferred=False, viewport=None, pending_approval=None):
         page, unexpected, errors = self.make_shell(viewport or {"width": 1280, "height": 800}, history=False)
         self.addCleanup(self.assertEqual, unexpected, [])
         self.addCleanup(self.assertEqual, errors, [])
         detail: dict = {"messages": [{"role": "assistant", "content": "任务已保存。"}]}
         if task != "missing":
             detail["task"] = task
+        if pending_approval:
+            detail["pending_approval"] = pending_approval
         config = {
             "sessions": {"draft_scope": "a" * 64, "sessions": [{"session_id": SESSION, "title": "恢复任务"}]},
             "sessionDetails": {SESSION: detail},
@@ -91,6 +94,40 @@ class AgentTaskRecoveryBrowserTests(AgentShellBrowserCase):
     def recovery_calls(self, page):
         return page.evaluate(r"window.__kernelCalls.filter(call => /^\/api\/agent\/sessions\/[^/]+\/task-recovery$/.test(call.url))")
 
+    def test_discard_refreshes_recovery_and_ignores_the_old_read(self):
+        task = shape()
+        waiting = {**recovery_view(), "reason": "confirmation_pending", "budget_exhausted": False}
+        ready = {**waiting, "reason": "ready", "can_resume": True, "revision": 3, "task": {**task, "revision": 3}}
+        plan = approval("recovery-discard")
+        page = self.recovery_page(task, recovery=waiting, deferred=True, pending_approval=plan,
+                                  viewport={"width": 390, "height": 844})
+        page.wait_for_function("window.__recoveryDeferred.length === 1")
+        page.evaluate("""([session, value]) => {
+            window.__kernelConfig.taskRecoveryBySession[session] = value;
+            window.__kernelConfig.deferRecovery = false;
+        }""", [SESSION, ready])
+
+        resume = page.get_by_role("button", name="从已保存进度继续", exact=True)
+        self.assertEqual(resume.count(), 0)
+        page.locator('[data-effect-cancel="recovery-discard"]').click()
+        page.get_by_text("本次计划已取消，没有执行任何写操作。", exact=True).wait_for()
+        resume.wait_for(timeout=3000)
+        self.assertEqual(len(self.recovery_calls(page)), 2)
+        self.assertTrue(page.evaluate("window.__recoveryDeferred[0].signal.aborted"))
+        page.evaluate("window.__recoveryDeferred[0].release()")
+        page.wait_for_function("window.__recoveryReturned === 1")
+        self.assertTrue(resume.is_visible())
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+
+        complete = {**task, "status": "complete", "revision": 4, "remaining_obligation_ids": []}
+        page.evaluate("event => window.__kernelConfig.resumeEvents = [event]",
+                      _event(1, "turn.completed", {"status": "success", "answer": "已从保存进度继续。", "task": complete}))
+        resume.click()
+        page.get_by_text("已从保存进度继续。", exact=True).wait_for()
+        requests = page.evaluate("window.__kernelCalls.filter(({url}) => url === '/api/agent/tasks/resume')")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(json.loads(requests[0]["body"])["revision"], 3)
+
     def test_unavailable_confirmation_status_can_refresh_into_plain_resume(self):
         unavailable = {**recovery_view(available=False), "reason": "confirmation_unavailable",
                        "budget_exhausted": False}
@@ -99,12 +136,23 @@ class AgentTaskRecoveryBrowserTests(AgentShellBrowserCase):
         bar.get_by_text("暂时无法核对确认计划", exact=False).wait_for()
         self.assertEqual(bar.get_by_role("button").count(), 1)
 
+        checkpoint = {**unavailable, "reason": "checkpoint_write_unavailable",
+                      "recovery_message": "已显示最后保存的任务进度和预算。暂时无法更新检查点，请稍后刷新再继续。"}
+        page.evaluate("({session, value}) => window.__kernelConfig.taskRecoveryBySession[session] = value",
+                      {"session": SESSION, "value": checkpoint})
+        bar.get_by_role("button", name="刷新任务状态", exact=True).click()
+        bar.get_by_text(checkpoint["recovery_message"], exact=False).wait_for(timeout=5000)
+        self.assertIn("活跃执行秒 900/900", bar.inner_text())
+        self.assertEqual(bar.get_by_role("button").count(), 1)
+        self.assertFalse(any(call["url"] == "/api/agent/tasks/resume" for call in page.evaluate("window.__kernelCalls")))
+
         ready = {**unavailable, "reason": "ready", "can_resume": True}
         page.evaluate("({session, value}) => window.__kernelConfig.taskRecoveryBySession[session] = value",
                       {"session": SESSION, "value": ready})
         bar.get_by_role("button", name="刷新任务状态", exact=True).click()
         bar.get_by_role("button", name="从已保存进度继续", exact=True).wait_for()
         self.assertNotIn("暂时无法核对确认计划", bar.inner_text())
+        self.assertNotIn(checkpoint["recovery_message"], bar.inner_text())
 
     def test_restore_coalesces_only_inflight_recovery_and_refresh_reads_fresh_budget(self):
         page = self.recovery_page(shape(), recovery=recovery_view(), deferred=True)

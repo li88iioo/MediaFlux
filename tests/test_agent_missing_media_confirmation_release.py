@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from dataclasses import replace
+
+from app import database as db
 
 import pytest
 
@@ -22,7 +26,8 @@ from tests.test_agent_missing_media_workflows import _VERIFICATION, _search_resu
 
 @pytest.mark.parametrize("persistent", [False, True], ids=["memory-ticket", "sqlite-ticket"])
 @pytest.mark.parametrize("expired", [False, True], ids=["active", "expired"])
-def test_cancellation_releases_frozen_followup_without_reviving_expired_card(persistent, expired):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_cancellation_releases_frozen_followup_without_reviving_expired_card(persistent, expired, interrupted):
     async def scenario():
         repository = SQLiteMissingMediaWorkflowRepository()
         repository.capture_search(owner="owner", **_search_result())
@@ -61,8 +66,21 @@ def test_cancellation_releases_frozen_followup_without_reviving_expired_card(per
             assert await pipeline.get_pending_plan(owner="owner", session_id=context.session_id) is None
             if persistent:
                 pipeline.effect_store = ConfirmationEffectPlanStore(SQLiteConfirmationStore(clock=lambda: clock[0], ttl_seconds=10))
+        if interrupted:
+            with db.get_conn() as conn:
+                conn.execute("""CREATE TRIGGER interrupt_release BEFORE UPDATE OF state
+                    ON agent_missing_media_workflow_items WHEN NEW.state='selection_required'
+                    BEGIN SELECT RAISE(ABORT,'release interrupted'); END""")
+            with pytest.raises(sqlite3.IntegrityError, match="release interrupted"):
+                await pipeline.cancel_effect(plan.plan_id, lease=context.lease)
+            with db.get_conn() as conn:
+                conn.execute("DROP TRIGGER interrupt_release")
+            assert (await store.load(owner="owner", session_id=context.session_id)).pending_effect_plan_id == plan.plan_id
+            assert repository.list_for_owner(owner="owner")[0]["item_state"] == "confirmation_required"
         assert await pipeline.cancel_effect(plan.plan_id, lease=context.lease) is (not expired)
-        assert not await pipeline.cancel_effect(plan.plan_id, lease=context.lease)
+        # 同一请求重取原回执，另一次点击无法再次撤销。
+        assert await pipeline.cancel_effect(plan.plan_id, lease=context.lease) is (not expired)
+        assert not await pipeline.cancel_effect(plan.plan_id, lease=replace(context.lease, request_id="again"))
         assert await pipeline.get_confirmation_evidence(owner="owner", session_id=context.session_id) is None
         assert repository.list_for_owner(owner="owner")[0]["item_state"] == "selection_required"
         assert repository.select_candidate(

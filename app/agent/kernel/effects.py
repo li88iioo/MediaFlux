@@ -6,11 +6,12 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
+from sqlite3 import Connection
 from typing import Any, Protocol
 
 from app.agent.confirmation import ConfirmationExpiredError, ConfirmationStore
@@ -128,6 +129,8 @@ class EffectPlanStore(Protocol):
         session_id: str,
         generation: int,
         plan_id: str,
+        conn: Connection | None = None,
+        release: Callable[[EffectPlan, Connection | None], None] | None = None,
     ) -> EffectPlan | None: ...
 
     def get_active_plan(
@@ -354,9 +357,11 @@ class ConfirmationEffectPlanStore:
         session_id: str,
         generation: int,
         plan_id: str,
+        conn: Connection | None = None,
+        release: Callable[[EffectPlan, Connection | None], None] | None = None,
     ) -> EffectPlan | None:
         scoped_owner = self._scoped_owner(owner, session_id)
-        ticket = self.store.inspect_ticket(owner=scoped_owner, confirmation_id=plan_id)
+        ticket = self.store.inspect_ticket(owner=scoped_owner, confirmation_id=plan_id, conn=conn)
         if ticket is None:
             return None
         try:
@@ -371,6 +376,8 @@ class ConfirmationEffectPlanStore:
         discarded = self.store.discard(
             owner=scoped_owner,
             confirmation_id=plan_id,
+            conn=conn,
+            release=partial(release, plan) if plan and release else None,
         )
         if not discarded or plan is None:
             return None
@@ -432,6 +439,10 @@ class EffectLifecycle(Protocol):
 
     def interrupted(self, *, plan: EffectPlan) -> None:
         del plan
+
+    def release_reservations(self, plan: EffectPlan, conn: Connection | None) -> None:
+        """在撤票事务内释放本计划独占的业务预占。"""
+        del plan, conn
 
     def cancelled(self, *, plan: EffectPlan) -> None:
         del plan
@@ -764,6 +775,7 @@ class EffectExecutor:
         try:
             cancelled = await guarded_state_call(context.owner, context.session_id, partial(
                 self.effect_store.cancel,
+                release=self.effect_lifecycle.release_reservations,
                 owner=context.owner,
                 session_id=context.session_id,
                 generation=context.lease.generation,
@@ -1080,27 +1092,20 @@ class EffectExecutor:
 
 
     async def _cancel_effect_scoped(self, plan_id: str, *, lease: PublicationLease) -> bool:
-        current = await self.state_store.load(owner=lease.owner, session_id=lease.session_id)
-        if current.generation != lease.generation:
-            raise StalePublicationError("turn lost publication authority")
-        if current.pending_effect_plan_id != plan_id:
-            return False
-        generation = self._pending_generation(current)
-        try:
-            # 撤票及其历史收尾共用当前会话锁；请求取消不能先于实际撤票放锁。
-            cancelled_plan = await guarded_state_call(lease.owner, lease.session_id, partial(
-                self.effect_store.cancel, owner=lease.owner, session_id=lease.session_id,
-                generation=generation if generation is not None else current.generation, plan_id=plan_id,
-            ), kind="commit", complete_on_cancel=True)
-            cancelled = cancelled_plan is not None
-        except EffectPlanExpiredError as exc:
-            cancelled_plan, cancelled = exc.plan, False
+        def withdraw(state: SessionState, conn: Connection | None) -> tuple[bool, EffectPlan | None]:
+            try:
+                plan = self.effect_store.cancel(
+                    owner=lease.owner, session_id=lease.session_id,
+                    generation=self._pending_generation(state) or state.generation, plan_id=plan_id, conn=conn,
+                    release=self.effect_lifecycle.release_reservations,
+                )
+            except EffectPlanExpiredError as exc:
+                return False, exc.plan
+            return plan is not None, plan
+
+        cancelled, cancelled_plan = await self.state_store.discard_effect(lease, plan_id, withdraw)
         if cancelled_plan is not None:
             self._notify_effect("cancelled", plan=cancelled_plan)
-        await self._commit_updates(lease, (
-            _PendingEffectTransition("pending_effect_plan_id", plan_id, mode="clear_if_equals",
-                                     cancelled=cancelled),
-        ))
         return cancelled
 
 

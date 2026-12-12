@@ -54,6 +54,8 @@ def invoke(lifecycle, terminal, plan, value):
             prepared=PreparedEffect(preview={}, snapshot_fingerprint="s", metadata=plan.metadata),
             context=SimpleNamespace(owner="preparation-owner"),
         )
+    if terminal == "cancelled":
+        lifecycle.release_reservations(plan, None)
     return getattr(lifecycle, terminal)(plan=plan)
 
 

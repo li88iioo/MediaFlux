@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import secrets
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -263,7 +264,9 @@ class ConfirmationStore:
                 return None
             return secrets.compare_digest(ticket.owner, owner_key)
 
-    def inspect_ticket(self, *, owner: str, confirmation_id: str) -> ConfirmationTicket | None:
+    def inspect_ticket(
+        self, *, owner: str, confirmation_id: str, conn: sqlite3.Connection | None = None,
+    ) -> ConfirmationTicket | None:
         """读取未消费/撤销的原票据证据；过期证据不出现在有效卡列表中。"""
         owner_key = (owner or "").strip()
         ticket_id = normalize_action_plan_id(confirmation_id)
@@ -365,7 +368,10 @@ class ConfirmationStore:
             tickets.sort(key=lambda item: (item.expires_at, item.confirmation_id))
             return [_copy_ticket(ticket) for ticket in tickets]
 
-    def discard(self, *, owner: str, confirmation_id: str) -> bool:
+    def discard(
+        self, *, owner: str, confirmation_id: str, conn: sqlite3.Connection | None = None,
+        release: Callable[[sqlite3.Connection | None], None] | None = None,
+    ) -> bool:
         """撤销属于指定会话且尚未消费的确认票据。"""
         owner_key = (owner or "").strip()
         ticket_id = normalize_action_plan_id(confirmation_id)
@@ -379,6 +385,8 @@ class ConfirmationStore:
                 or not secrets.compare_digest(ticket.owner, owner_key)
             ):
                 return False
+            if release:
+                release(conn)
             self._tickets.pop(ticket_id, None)
             return True
 
@@ -782,7 +790,9 @@ class SQLiteConfirmationStore(ConfirmationStore):
                 return None
             return secrets.compare_digest(ticket_digest, requested_digest)
 
-    def inspect_ticket(self, *, owner: str, confirmation_id: str) -> ConfirmationTicket | None:
+    def inspect_ticket(
+        self, *, owner: str, confirmation_id: str, conn: sqlite3.Connection | None = None,
+    ) -> ConfirmationTicket | None:
         """跨 Worker 读取原票据证据；保留原截止，不恢复写权限。"""
         from app import database as db
 
@@ -790,22 +800,23 @@ class SQLiteConfirmationStore(ConfirmationStore):
         ticket_id = normalize_action_plan_id(confirmation_id)
         if not owner_key or not ticket_id:
             return None
-        owner_digest = self._owner_digest(owner_key)
-        with db.get_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            self._prune(conn, self._clock())
-            row = conn.execute(
-                "SELECT c.* FROM agent_confirmations c JOIN agent_confirmation_epochs e "
-                "ON c.owner_digest=e.owner_digest AND c.owner_generation=e.generation "
-                "WHERE c.confirmation_id=? AND c.owner_digest=?",
-                (ticket_id, owner_digest),
-            ).fetchone()
-            if row is None:
-                return None
-            try:
-                return self._ticket_from_row(row, owner=owner_key)
-            except AgentToolError:
-                return None
+        if conn is None:
+            with db.get_conn() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                return self.inspect_ticket(owner=owner_key, confirmation_id=ticket_id, conn=connection)
+        self._prune(conn, self._clock())
+        row = conn.execute(
+            "SELECT c.* FROM agent_confirmations c JOIN agent_confirmation_epochs e "
+            "ON c.owner_digest=e.owner_digest AND c.owner_generation=e.generation "
+            "WHERE c.confirmation_id=? AND c.owner_digest=?",
+            (ticket_id, self._owner_digest(owner_key)),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return self._ticket_from_row(row, owner=owner_key)
+        except AgentToolError:
+            return None
 
     def claim_and_rotate_owner(
         self,
@@ -966,23 +977,28 @@ class SQLiteConfirmationStore(ConfirmationStore):
                 )
         return tickets
 
-    def discard(self, *, owner: str, confirmation_id: str) -> bool:
+    def discard(
+        self, *, owner: str, confirmation_id: str, conn: sqlite3.Connection | None = None,
+        release: Callable[[sqlite3.Connection | None], None] | None = None,
+    ) -> bool:
         from app import database as db
 
         owner_key = (owner or "").strip()
         ticket_id = normalize_action_plan_id(confirmation_id)
         if not owner_key or not ticket_id:
             return False
-        owner_digest = self._owner_digest(owner_key)
-        now = self._clock()
-        with db.get_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            self._prune(conn, now)
-            deleted = conn.execute(
-                "DELETE FROM agent_confirmations WHERE confirmation_id=? AND owner_digest=?",
-                (ticket_id, owner_digest),
-            )
-            return deleted.rowcount == 1
+        if conn is None:
+            with db.get_conn() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                self._prune(connection, self._clock())
+                return self.discard(owner=owner_key, confirmation_id=ticket_id, conn=connection, release=release)
+        deleted = conn.execute(
+            "DELETE FROM agent_confirmations WHERE confirmation_id=? AND owner_digest=?",
+            (ticket_id, self._owner_digest(owner_key)),
+        )
+        if deleted.rowcount and release:
+            release(conn)
+        return deleted.rowcount == 1
 
     def rotate_owner(
         self, *, owner: str, preserve_active: bool = False

@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import logging
 import re
+import time
+from collections.abc import Mapping
 from contextlib import aclosing, suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from app.agent.kernel.adapters import consume_events
-from app.agent.kernel.events import AgentEvent, AgentEventType
+from app.agent.kernel.adapters import TurnViewBuilder, consume_events
+from app.agent.kernel.events import TERMINAL_EVENT_TYPES, AgentEvent, AgentEventType
 from app.agent.kernel.references import ReferenceError
 from app.agent.owner_routes import normalize_delivery_route
 from app.bot.progress import TelegramProgress
@@ -18,9 +21,59 @@ from app.modules.telegram_topic_routing import (
     resolve_session_callback_route,
 )
 
+if TYPE_CHECKING:
+    from app.agent.kernel.session_state import SessionState
+
 _KIND = "ux_telegram_task_recovery"
 logger = logging.getLogger(__name__)
 _CALLBACK = re.compile(r"^agk:t:(?P<route>[A-Za-z0-9_-]{8,16}):(?P<handle>ref_[A-Za-z0-9_-]{24}):(?P<action>[rg])$")
+_ALREADY_ACCEPTED = "该继续操作已受理，未重复追加或调用模型。"
+
+
+def _resume_topic_prefix(route: Mapping[str, Any]) -> str:
+    return f"tg-resume:{route.get('message_thread_id', 0)}:"
+
+
+def _resume_receipts(state: SessionState):
+    return (state.metadata.get("read_wait") or {}).get("resume_requests", ())
+
+
+def _accepted_resume(state: SessionState, snapshot: Mapping[str, Any], *request_ids: str):
+    task = {key: snapshot[key] for key in ("task_id", "epoch", "revision")}
+    return next((receipt for receipt in _resume_receipts(state)
+                 if receipt["request_id"] in request_ids and receipt["channel"] == "telegram"
+                 and receipt["task"] == task and receipt["grant"] == snapshot["grant"]), None)
+
+
+def _recover_resume_delivery(runtime: Any, state: SessionState, receipt: Mapping[str, Any], route: dict) -> None:
+    from app.bot.agent_delivery import _delivery_group_key, publish_foreground_turn
+    from app.repositories.telegram_notifications import NOTIFICATION_RETENTION_DAYS, get_agent_continuation_group
+
+    if receipt["at"] < time.time() - NOTIFICATION_RETENTION_DAYS * 86400:
+        return  # 已清理的历史投递不能重新入队。
+    scope = {"owner": state.owner, "session_id": state.session_id}
+    turn_id, request_id = receipt["turn_id"], receipt["request_id"]
+    key = _delivery_group_key(state.owner, state.session_id, f"foreground:{turn_id}", route["chat_id"])
+    try:
+        if get_agent_continuation_group(key):
+            return  # 既有组由 outbox 自行重试，不重建正文或编辑目标。
+        history = asyncio.run(runtime.store.list_events(**scope, request_id=request_id, turn_id=turn_id))
+        if not (history and history[0]["type"] == AgentEventType.TURN_STARTED
+                and history[0]["payload"].get("channel") == "telegram"
+                and history[-1]["type"] in TERMINAL_EVENT_TYPES):
+            return
+        builder = TurnViewBuilder()
+        for row in history:
+            builder.apply(AgentEvent(
+                type=AgentEventType(row["type"]), session_id=row["session_id"], turn_id=row["turn_id"],
+                request_id=row["request_id"], sequence=row["sequence"], payload=row["payload"],
+                occurred_at=row["occurred_at"], event_id=row["event_id"], lifecycle_id=state.lifecycle_id,
+            ))
+        publish_foreground_turn(
+            runtime, builder.build(), **scope, delivery_route=route, progress=None, reuse_registered=True,
+        )
+    except Exception as exc:  # 回执恢复不可覆盖原准入和任务状态。
+        logger.warning("Telegram Agent 续行回执恢复失败 type=%s", type(exc).__name__)
 
 
 def _budget_amount(value: int | float) -> str:
@@ -79,6 +132,8 @@ def task_text(task: dict) -> str:
         lines.append("已有冻结计划等待确认，请用 /agent_plan 查看或取消；本次不追加预算。")
     elif task.get("reason") == "confirmation_unavailable":
         lines.append("暂时无法核对确认计划，请稍后刷新任务状态。")
+    elif task.get("recovery_message"):
+        lines.append(html.escape(task["recovery_message"]))
     elif task.get("reason") == "no_active_task":
         pass  # 已结算的任务只展示真实状态和历史用量。
     elif task.get("budget_exhausted"):
@@ -124,6 +179,11 @@ def handle_agent_task(bot: Any, message: Any, telebot: Any) -> None:
         runtime = get_agent_kernel_runtime()
         task = asyncio.run(runtime.session.task_recovery(owner=owner, session_id=session_id))
         route = _delivery_route(message, owner=owner)
+        state = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
+        prefix = _resume_topic_prefix(route)
+        for receipt in _resume_receipts(state):
+            if receipt["channel"] == "telegram" and receipt["request_id"].startswith(prefix):
+                _recover_resume_delivery(runtime, state, receipt, route)
         markup = asyncio.run(task_markup(runtime, telebot, owner=owner, session_id=session_id, route=route, task=task))
         pages = split_telegram_html(task_text(task), limit=3700)
         for index, text in enumerate(pages):
@@ -162,13 +222,19 @@ def handle_task_callback(bot: Any, call: Any, telebot: Any, *, owner: str, messa
         logger.info("Telegram Agent 恢复授权未通过 type=%s", type(exc).__name__)
         bot.answer_callback_query(call.id, "恢复按钮已过期、任务已重置或不属于当前话题，请用 /agent_task 刷新。", show_alert=True)
         return
+    # 同一张授权按钮的重按仍关联原请求；签名受理记录同时保留原话题。
+    request_id = _resume_topic_prefix(route) + hashlib.sha256(match["handle"].encode()).hexdigest()
+    old_request_id = f"tgcb_{call.id}"[:128]
+    if receipt := _accepted_resume(state, snapshot, request_id, old_request_id):
+        bot.answer_callback_query(call.id, _ALREADY_ACCEPTED)
+        _recover_resume_delivery(runtime, state, receipt, route)
+        return
     bot.answer_callback_query(call.id, "正在核对任务及本次明确授权的额度" if snapshot["grant"] else "正在恢复已保存的任务")
     progress = TelegramProgress(
         bot, telebot, route["chat_id"], "Agent 任务续行", source_message=call.message,
         timeout_seconds=1800, prefer_persistent_message=True,
     ).begin("正在恢复任务…")
     observer = _TelegramEventObserver(progress)
-    request_id = f"tgcb_{call.id}"[:128]
     cancellation = AGENT_CANCELLATION.get()
     try:
         async def resume():
@@ -205,13 +271,23 @@ def handle_task_callback(bot: Any, call: Any, telebot: Any, *, owner: str, messa
         view = asyncio.run(observer.consume(resume()))
         if (view.status == "failed" and not view.lifecycle_id and view.event_count == 1
                 and view.error_code in {"task_resume_stale", "task_confirmation_pending",
-                                        "task_confirmation_unavailable", "task_resume_already_applied"}):
-            message = ("任务或检查点已变化，本次未续行。请用 /agent_task 刷新任务。"
+                                        "task_confirmation_unavailable", "task_checkpoint_write_unavailable",
+                                        "task_resume_already_applied", "task_budget_exceeded",
+                                        "task_grant_unavailable", "task_resume_in_progress", "effect_in_progress"}):
+            if view.error_code == "task_resume_already_applied":
+                current = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
+                if current.lifecycle_id == state.lifecycle_id and (receipt := _accepted_resume(current, snapshot, request_id)):
+                    _recover_resume_delivery(runtime, current, receipt, route)
+            message = ("任务或检查点已变化，本次未续行。"
                        if view.error_code == "task_resume_stale" else view.error_message)
-            progress.finish(message, clear_reply_markup=True)
+            progress.finish(f"{message} 请用 /agent_task 刷新任务。", clear_reply_markup=True)
             return
-        published = publish_foreground_turn(runtime, view, owner=owner, session_id=session_id, delivery_route=route, progress=progress)
-        if not published.accepted:
+        published = publish_foreground_turn(
+            runtime, view, owner=owner, session_id=session_id, delivery_route=route, progress=progress, reuse_registered=True,
+        )
+        if published.accepted:
+            progress.dismiss()
+        else:
             progress.finish("任务续行回执未能登记交付。请用 /agent_task 查看实际状态，勿重复追加额度。", clear_reply_markup=True)
     except Exception as exc:  # noqa: BLE001 - 不把续行未知结果声明为未执行
         logger.warning("Telegram Agent 续行状态未核实 type=%s", type(exc).__name__)

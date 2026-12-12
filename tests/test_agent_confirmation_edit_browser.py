@@ -31,6 +31,8 @@ ACTION_FETCH = """config => {
         let payload, status = 200;
         if (path === '/api/agent/actions/confirm/edit') {
             payload = config.edit || {plan: null}; status = config.editStatus || 200;
+        } else if (path === '/api/agent/actions/confirm/discard' && config.discard) {
+            payload = config.discard;
         } else if (path === '/api/agent/actions/trust') {
             payload = JSON.parse(options.body).operation === 'revoke' ? {active: false} : config.trust;
         } else return original(url, options);
@@ -97,6 +99,189 @@ class ConfirmationEditBrowserTests(unittest.TestCase):
         self.assertEqual(body['arguments'], {'label': 'B'})
         self.assertEqual(body['session_id'], support.SESSION_ID)
         self.assertNotIn('/api/agent/actions/confirm', [c['url'] for c in page.evaluate('window.__kernelCalls')])
+
+    def test_stale_confirmation_reads_current_card_without_resubmitting(self):
+        sid, other = support.SESSION_ID, 'session_kernel_browser_0002'
+        receipt = '已保存上一项操作的回执'
+        for scenario in ('replacement', 'same_ticket', 'switched'):
+            with self.subTest(scenario=scenario):
+                page = self.page(extra={
+                    'sessions': {'sessions': [{'session_id': sid, 'title': '原会话'}, {'session_id': other, 'title': '另一个会话'}]},
+                    'sessionDetails': {
+                        sid: {'messages': [{'role': 'assistant', 'content': receipt}], 'pending_approval': approval()},
+                        other: {'messages': [{'role': 'user', 'content': '不同会话的消息'}]},
+                    },
+                    'confirmEvents': [support._event(1, 'turn.failed', {
+                        'code': 'confirmation_invalid', 'message': '确认计划已过期或已被使用',
+                    })],
+                })
+                page.set_default_timeout(5000)
+                page.get_by_text(receipt, exact=True).evaluate("node => { node.dataset.preexistingReceipt = 'true'; }")
+                page.locator('#agentPrompt').fill('未发送的草稿')
+                page.evaluate("""([sid, pending]) => {
+                    window.__kernelConfig.sessionDetails[sid].pending_approval = pending;
+                    const original = window.fetch;
+                    window.fetch = async (url, options = {}) => {
+                        const response = await original(url, options);
+                        if (url === '/api/agent/sessions/' + sid && options.headers?.['X-Agent-Request-Id']) {
+                            await new Promise(resolve => { window.__releaseStaleSnapshot = resolve; });
+                        }
+                        return response;
+                    };
+                }""", [sid, approval('current-plan' if scenario != 'same_ticket' else 'editable-original')])
+                page.locator('[data-effect-confirm="editable-original"]').click()
+                page.wait_for_function('typeof window.__releaseStaleSnapshot === "function"')
+                page.get_by_text('确认计划已过期或已被使用', exact=True).wait_for()
+                if scenario == 'switched':
+                    support.open_sessions(page)
+                    page.locator(f'[data-session-open="{other}"]').click()
+                    page.get_by_text('不同会话的消息', exact=True).wait_for()
+                page.evaluate('async () => { window.__releaseStaleSnapshot(); await new Promise(requestAnimationFrame); }')
+                page.wait_for_function("document.querySelector('#agentSend').getAttribute('aria-busy') === 'false'")
+                current = page.locator('[data-effect-confirm="current-plan"]')
+                if scenario == 'replacement':
+                    self.assertTrue(current.is_enabled())
+                else:
+                    self.assertEqual(current.count(), 0)
+                self.assertEqual(page.locator('[data-effect-confirm="editable-original"]').count(), 0)
+                if scenario != 'switched':
+                    self.assertEqual(page.locator('[data-preexisting-receipt]').inner_text(), receipt)
+                    self.assertEqual(page.locator('#agentPrompt').input_value(), '未发送的草稿')
+                    self.assertTrue(page.get_by_text('确认计划已过期或已被使用', exact=True).is_visible())
+                calls = page.evaluate("window.__kernelCalls.filter(c => c.url === '/api/agent/actions/confirm').map(c => JSON.parse(c.body))")
+                self.assertEqual([(c['session_id'], c['plan_id']) for c in calls], [(sid, 'editable-original')])
+                page.close()
+
+    def test_late_card_actions_do_not_unlock_another_sessions_query(self):
+        first = support.SESSION_ID
+        second = 'session_kernel_browser_0002'
+        for action in ('edit', 'trust'):
+            with self.subTest(action=action):
+                page = self.page(extra={
+                    'sessions': {'sessions': [{'session_id': first, 'title': '会话A'}, {'session_id': second, 'title': '会话B'}]},
+                    'sessionDetails': {
+                        first: {'messages': [{'role': 'user', 'content': '会话A记录'}], 'pending_approval': approval()},
+                        second: {'messages': [{'role': 'user', 'content': '会话B记录'}]},
+                    },
+                    'holdQueryOpen': True,
+                    'queryEvents': [support._event(1, 'turn.started', {'kind': 'query'})],
+                }, action={'hold': True, 'edit': {'plan': approval('replacement-in-A')}, 'trust': {'active': False}})
+                editor = page.locator('.agent-confirmation-editor').nth(int(action == 'trust'))
+                editor.locator('summary').click()
+                if action == 'edit':
+                    editor.locator('input').fill('B')
+                    editor.locator('button[type=submit]').click()
+                else:
+                    editor.get_by_role('button', name='撤销本会话预授权').click()
+                page.wait_for_function('() => typeof window.__releaseAction === "function"')
+                support.open_sessions(page)
+                page.locator(f'[data-session-open="{second}"]').click()
+                page.get_by_text('会话B记录', exact=True).wait_for()
+                page.locator('#agentPrompt').fill('查询B')
+                page.locator('#agentSend').click()
+                page.wait_for_function("() => window.__kernelCalls.some(call => call.url === '/api/agent/query')")
+                page.evaluate('async () => { window.__releaseAction(); await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame); }')
+                page.locator('#agentPrompt').fill('第二条请求')
+                page.locator('#agentPrompt').press('Enter')
+                self.assertEqual(page.locator('#agentSend').get_attribute('aria-busy'), 'true')
+                self.assertTrue(page.locator('#agentStopSession').is_visible())
+                self.assertEqual(page.locator('[data-plan-id="replacement-in-A"]').count(), 0)
+                bodies = page.evaluate("window.__kernelCalls.filter(call => call.url === '/api/agent/query').map(call => JSON.parse(call.body))")
+                self.assertEqual([(body['session_id'], body['message']) for body in bodies], [(second, '查询B')])
+                page.close()
+
+    def test_reopening_current_session_keeps_in_flight_edit(self):
+        sid = support.SESSION_ID
+        for status in (200, 503):
+            with self.subTest(snapshot_status=status):
+                page = self.page(action={'hold': True, 'edit': {'plan': approval('edited-current')}})
+                editor = page.locator('.agent-confirmation-editor').first
+                editor.locator('summary').click()
+                editor.locator('input').fill('B')
+                editor.locator('button[type=submit]').click()
+                page.wait_for_function('typeof window.__releaseAction === "function"')
+                if status == 503:
+                    page.evaluate("""id => {
+                        const original = window.fetch;
+                        window.fetch = (url, options) => url === '/api/agent/sessions/' + id
+                            ? Promise.resolve(new Response(JSON.stringify({error: '会话读取暂时失败'}), {status: 503}))
+                            : original(url, options);
+                    }""", sid)
+                support.open_sessions(page)
+                page.locator(f'[data-session-open="{sid}"]').click()
+                if status == 503:
+                    page.get_by_text('会话读取暂时失败', exact=True).wait_for()
+                    support.close_sessions(page)
+                else:
+                    support.wait_rail_settled(page)
+                self.assertEqual(page.locator('#agentSend').get_attribute('aria-busy'), 'true')
+                page.evaluate('window.__releaseAction()')
+                page.locator('[data-effect-confirm="edited-current"]').wait_for()
+                self.assertEqual(page.locator('#agentSend').get_attribute('aria-busy'), 'false')
+                self.assertEqual(page.locator('[data-effect-confirm="editable-original"]').count(), 0)
+                page.close()
+
+    def test_discard_reconciles_only_the_same_ticket_after_navigation(self):
+        first, second = support.SESSION_ID, 'session_kernel_browser_0002'
+        other_recovery = f'/api/agent/sessions/{second}/task-recovery'
+        count_recovery = 'url => window.__kernelCalls.filter(call => call.url === url).length'
+        for case in ('same_ticket', 'replacement', 'already_processed', 'late_snapshot'):
+            with self.subTest(case=case):
+                page = self.page(extra={
+                    'sessions': {'sessions': [{'session_id': first, 'title': '会话A'}, {'session_id': second, 'title': '会话B'}]},
+                    'sessionDetails': {
+                        first: {'messages': [{'role': 'user', 'content': '会话A记录'}], 'pending_approval': approval()},
+                        second: {'messages': [{'role': 'user', 'content': '会话B记录'}],
+                                 'pending_approval': approval('conversation-b-plan')},
+                    },
+                }, action={'hold': True, 'discard': {'discarded': case != 'already_processed'}})
+                page.locator('[data-effect-cancel="editable-original"]').click()
+                page.wait_for_function('typeof window.__releaseAction === "function"')
+                support.open_sessions(page)
+                page.locator(f'[data-session-open="{second}"]').click()
+                self.assertTrue(page.locator('[data-effect-confirm="conversation-b-plan"]').is_enabled())
+                if case == 'replacement':
+                    page.evaluate("""([sid, plan]) => {
+                        window.__kernelConfig.sessionDetails[sid].pending_approval = plan;
+                    }""", [first, approval('new-plan-in-a')])
+                if case == 'late_snapshot':
+                    page.evaluate("""id => {
+                        const original = window.fetch;
+                        window.fetch = async (url, options) => {
+                            const response = await original(url, options);
+                            if (url === '/api/agent/sessions/' + id) {
+                                await new Promise(resolve => { window.__releaseSnapshot = resolve; });
+                            }
+                            return response;
+                        };
+                    }""", first)
+                support.open_sessions(page)
+                page.locator(f'[data-session-open="{first}"]').click()
+                if case == 'late_snapshot':
+                    page.wait_for_function('typeof window.__releaseSnapshot === "function"')
+                    reads = page.evaluate(count_recovery, other_recovery)
+                    page.evaluate('async () => { window.__releaseAction(); await new Promise(requestAnimationFrame); }')
+                    self.assertTrue(page.locator('[data-effect-confirm="conversation-b-plan"]').is_enabled())
+                    self.assertEqual(page.evaluate(count_recovery, other_recovery), reads)
+                    page.evaluate('window.__releaseSnapshot()')
+                page.get_by_text('会话A记录', exact=True).wait_for()
+                old = page.locator('[data-effect-confirm="editable-original"]')
+                if case not in ('replacement', 'late_snapshot'):
+                    self.assertTrue(old.is_disabled())
+                if case != 'late_snapshot':
+                    page.evaluate('async () => { window.__releaseAction(); await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame); }')
+                self.assertEqual(old.count(), 0)
+                if case == 'replacement':
+                    self.assertTrue(page.locator('[data-effect-confirm="new-plan-in-a"]').is_enabled())
+                    self.assertEqual(page.get_by_text('已取消', exact=True).count(), 0)
+                elif case != 'late_snapshot':
+                    expected = '计划已失效' if case == 'already_processed' else '已取消'
+                    self.assertTrue(page.get_by_text(expected, exact=True).is_visible())
+                    if case == 'already_processed':
+                        self.assertEqual(page.get_by_text('已取消', exact=True).count(), 0)
+                requests = page.evaluate("window.__kernelCalls.filter(c => c.url.endsWith('/discard')).map(c => JSON.parse(c.body))")
+                self.assertEqual([(r['session_id'], r['plan_id']) for r in requests], [(first, 'editable-original')])
+                page.close()
 
     def test_failed_or_no_change_edit_explicitly_invalidates_original_card(self):
         for action, message in [({"edit": {"plan": None}}, '旧卡已失效'),

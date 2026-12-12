@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+from sqlite3 import Connection
 from collections.abc import Iterable
 from typing import Any
 
@@ -86,14 +87,19 @@ class MissingMediaWorkflowRuntime:
             return tuple(None for _item in candidates)
         return tuple(contexts)
 
-    def release_followups(self, *, owner: str, followups: Any) -> None:
+    def release_followups(self, *, owner: str, followups: Any, conn: Connection | None = None) -> None:
         """取消、失败或中断时释放仍处于 confirmation_required 的项目。"""
         refs = [
             workflow
             for context in self._iter_followups(followups)
             if (workflow := workflow_ref_from_context(context)) is not None
         ]
-        self._release_refs(owner=owner, refs=refs)
+        if conn is None:
+            self._release_refs(owner=owner, refs=refs)
+            return
+        # 撤票事务中写失败须一起回滚，否则已无可重试的票据。
+        for ref in refs:
+            self.repository.release_confirmation(owner=owner, workflow_ref=ref, conn=conn)
 
     def complete_submission(
         self,

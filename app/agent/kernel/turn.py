@@ -399,7 +399,7 @@ class AgentTurn:
                         if self.session.continuation_binding is None:
                             raise ToolPipelineError("当前任务恢复运行时不可用。", code="task_runtime_unavailable")
                         limits = self.session.limits.budget()
-                        if pending_state.pending_effect_plan_id:
+                        if pending_state.budget_recovery_pending or pending_state.pending_effect_plan_id:
                             confirmation = await self.session.task_confirmation_status(pending_state)
                             # 只有本次请求确实可以继续，才清理已经无效的旧票据。
                             validate_resume(pending_state, self.task_resume, self.session.state_store._clock(),
@@ -538,7 +538,7 @@ class AgentTurn:
             return True
         if task:
             self._task_focus_identity = {key: task[key] for key in ("task_id", "epoch")}
-        view = await self.session.task_recovery_from_state(self.state)
+        view = await self.session.task_recovery_from_state(self.state, own_turn_id=self.tool_context.turn_id)
         if view["budget_exhausted"]:
             answer = "原任务的累计额度已用完；已保留检查点、证据和执行记录，本次未调用模型。"
             if view["reason"] == "confirmation_pending":
@@ -1018,6 +1018,8 @@ class AgentTurn:
                 self.activities[activity["id"]] = activity
                 if len(self.activities) > 80:
                     del self.activities[next(iter(self.activities))]
+            if event_type is AgentEventType.TURN_STARTED and self.state.pending_effect_plan_id:
+                event = replace(event, initial_plan_id=self.state.pending_effect_plan_id)
             self.emit(event)
 
     async def report_progress(self, payload: Mapping[str, Any]) -> None:

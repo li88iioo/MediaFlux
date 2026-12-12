@@ -58,6 +58,9 @@ class RecordingLifecycle:
     def interrupted(self, *, plan):
         self.calls.append(("interrupted", dict(plan=plan)))
 
+    def release_reservations(self, plan, conn):
+        pass
+
     def cancelled(self, *, plan):
         self.calls.append(("cancelled", dict(plan=plan)))
 
@@ -359,6 +362,9 @@ def test_injected_hooks_run_on_real_pipeline_paths(kind, terminal):
                 runtime.complete_submission.assert_called_once_with(
                     owner=context.owner, tool_name="fixture.write", result=value, followups=None,
                 )
+            elif terminal == "cancelled":
+                # 该计划无补库预占，撤销时无需另开数据库事务。
+                runtime.release_followups.assert_not_called()
             else:
                 runtime.release_followups.assert_called_once_with(owner=context.owner, followups=None)
                 if terminal == "failed":

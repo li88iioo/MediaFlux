@@ -6,6 +6,7 @@ from app.agent.kernel.tool_calls import RUN_CODE_TOOL
 import asyncio
 import inspect
 import json
+import sqlite3
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -127,7 +128,15 @@ def test_native_inspect_cli_cancel_and_repeat_keep_original_ticket_contract(rig)
         original = await rig.preview()
         context = await context_for(rig.session)
         effects = rig.session.pipeline.effect_store
-        with patch.object(effects, "cancel", wraps=effects.cancel) as cancel:
+        effects_cancel = effects.cancel
+        transactions = []
+
+        def withdraw(**kwargs):
+            assert isinstance(kwargs["conn"], sqlite3.Connection) and kwargs["conn"].in_transaction
+            transactions.append(kwargs["conn"])
+            return effects_cancel(**kwargs)
+
+        with patch.object(effects, "cancel", side_effect=withdraw) as cancel:
             result = await code(
                 rig.session,
                 context,
@@ -159,6 +168,8 @@ print(json.dumps(before,ensure_ascii=False))
                 session_id=dialogue.SID,
                 generation=original.generation,
                 plan_id=original.plan_id,
+                conn=transactions[0],
+                release=rig.session.pipeline.effect_lifecycle.release_reservations,
             )
         assert rig.rows() == [] and await rig.pending() is None
         rig.rejected(await rig.confirm(original))

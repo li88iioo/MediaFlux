@@ -74,10 +74,13 @@ class WaitScript(NativeScript):
 
 
 class Quota:
+    def __init__(self, due=110):
+        self.due = due
+
     async def acquire(self, *, tool_name, **kwargs):
         if tool_name == 'fixture.lookup':
             raise ToolRateLimitError(RateLimitDecision(False, 6, 1, 0, retry_after_seconds=10,
-                                                      retry_at_epoch=110, reason='quota'))
+                                                      retry_at_epoch=self.due, reason='quota'))
 
 
 @pytest.mark.parametrize("cancel_entry", ["native", "stop"])
@@ -203,6 +206,37 @@ def test_restored_read_runs_before_model_without_regenerating_arguments(agent_ll
         assert state.metadata['read_wait']['budget']['model_spent'] == 4
         assert not await runtime.session.resume_wait(candidate=candidate)
         assert len(invoked) == 1
+    asyncio.run(run())
+
+
+def test_unexpired_cold_claim_does_not_hide_a_due_read(agent_llm_enabled):
+    async def run():
+        timer = [100]
+        runtime, earlier = await parked_runtime(timer, session_id='first')
+        timer[0] = 110
+        cold = SQLiteKernelStore(clock=lambda: timer[0])
+        claimed = await cold.claim_continuation(earlier, runtime.session.continuation_binding)
+        assert claimed is not None  # The worker exited before starting its READ.
+        timer[0] = 111
+        _, later = await parked_runtime(timer, session_id='second', due=120)
+
+        timer[0] = 120
+        [due] = await cold.due_continuations(limit=1)
+        assert due == later
+        script = WaitScript(True)
+        fresh = build_wait_runtime(model=script.adapter, store=cold)
+        fresh.session.continuation_binding = _capture_creation_binding()
+        assert await fresh.session.resume_wait(candidate=due)
+        assert len(script.requests) == 1
+        second = await cold.load(owner=OWNER, session_id='second')
+        assert second.metadata['read_wait']['terminal_reason'] == 'completed'
+        first = await cold.load(owner=OWNER, session_id='first')
+        assert first.metadata['read_wait'] == claimed[1].metadata['read_wait']
+
+        timer[0] = 140
+        [retry] = await cold.due_continuations(limit=1)
+        assert retry == first.metadata['read_wait']
+
     asyncio.run(run())
 
 
@@ -380,13 +414,13 @@ def test_cancel_during_journal_io_cannot_publish_late_tool_event(agent_llm_enabl
     asyncio.run(run())
 
 
-async def parked_runtime(timer, session_id='wait-control'):
+async def parked_runtime(timer, session_id='wait-control', *, due=110):
     db.init_db()
     initialize_runtime_fence()
     script = WaitScript()
     runtime = build_wait_runtime(model=script.adapter, store=SQLiteKernelStore(clock=lambda: timer[0]))
     runtime.session.continuation_binding = _capture_creation_binding()
-    runtime.session.pipeline.rate_limiter = Quota()
+    runtime.session.pipeline.rate_limiter = Quota(due)
     events = [e async for e in runtime.session.run(AgentInput(message=GOAL, owner=OWNER,
                       session_id=session_id, request_id='source'))]
     assert events[-1].payload.get('status') == 'waiting'

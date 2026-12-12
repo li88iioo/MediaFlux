@@ -14,6 +14,10 @@ _LEASE_SECONDS = 120
 _STAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 AGENT_CONTINUATION_EVENT_PREFIX = "tg:event:agent:agent-continuation:"
 AGENT_DELIVERY_PREFIX_TERMINATED = "AgentDeliveryPrefixTerminated"
+NOTIFICATION_RETENTION_DAYS = 30
+_AGENT_EDIT_RETRYABLE = "AgentReceiptEditRetry:"
+_AGENT_EDIT_MANUAL = "AgentReceiptEditRequested"
+_LEGACY_AGENT_NETWORK_ERRORS = frozenset({"TimeoutError", "ConnectTimeout", "ReadTimeout", "ConnectionError"})
 _CONTINUATION_EVENT_RANGE = (AGENT_CONTINUATION_EVENT_PREFIX, AGENT_CONTINUATION_EVENT_PREFIX[:-1] + ";")
 # 发布端已有的 SHA256 identity + ':'；既有分段记录也使用同一顺序键，无需迁移。
 _CONTINUATION_GROUP_LENGTH = len(AGENT_CONTINUATION_EVENT_PREFIX) + 65
@@ -461,27 +465,158 @@ def original_agent_plan_route(*, owner: str, session_id: str, lifecycle_id: str,
     return dict(json.loads(row["event_json"])["_delivery_route"]) if row else {}
 
 
-def newer_agent_edit_exists(item: Mapping[str, Any], delivery: Mapping[str, Any]) -> bool:
+def delivered_agent_plan_messages(
+    *, owner: str, session_id: str, lifecycle_id: str, plan_id: str, route: Mapping[str, Any], message_id: int = 0,
+) -> list[dict[str, int]]:
+    """每条已送达消息以最早的同计划卡登记为归属锚点，翻页不产生新消息。"""
+    target = "AND message_id=? " if message_id else ""
+    with db.get_conn() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT MIN(id) AS id, message_id FROM telegram_notification_outbox "
+            "WHERE event_key>=? AND event_key<? AND topic='agent' AND chat_id=? AND json_valid(event_json) "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.owner')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.session_id')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.lifecycle_id')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.approval.plan_id')=? "
+            "AND COALESCE(json_extract(event_json,'$._delivery_route.message_thread_id'),0)=? "
+            "AND message_id>0 AND delivered_revision>0 AND sent_at IS NOT NULL "
+            + target + "GROUP BY message_id ORDER BY MIN(id)",
+            (*_CONTINUATION_EVENT_RANGE, route["chat_id"], owner, session_id, lifecycle_id, plan_id,
+             int(route.get("message_thread_id") or 0), *((message_id,) if message_id else ())),
+        )]
+
+
+def agent_confirmation_receipt_target(
+    *, owner: str, session_id: str, lifecycle_id: str, plan_id: str, route: Mapping[str, Any],
+) -> int | None:
+    """找到已经登记的执行回执及其主消息；排队也意味着已形成业务回执。"""
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(CASE WHEN message_id>0 THEN message_id END, "
+            "json_extract(event_json,'$._agent_continuation_delivery.edit_message_id'),0) AS target "
+            "FROM telegram_notification_outbox "
+            "WHERE event_key>=? AND event_key<? AND topic='agent' AND chat_id=? AND json_valid(event_json) "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.owner')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.session_id')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.lifecycle_id')=? "
+            "AND json_extract(event_json,'$._agent_continuation_delivery.confirmed_plan_id')=? "
+            "AND COALESCE(json_extract(event_json,'$._delivery_route.message_thread_id'),0)=? "
+            "ORDER BY id LIMIT 1",
+            (*_CONTINUATION_EVENT_RANGE, route["chat_id"], owner, session_id, lifecycle_id, plan_id,
+             int(route.get("message_thread_id") or 0)),
+        ).fetchone()
+    return int(row["target"]) if row else None
+
+
+def unsettled_agent_plan_scopes(chat_id: str) -> list[dict[str, str]]:
+    """找出票据已消失且至少一张已送达卡没有登记收尾的会话。"""
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            """WITH deliveries AS MATERIALIZED (
+                SELECT id,message_id,delivered_revision,sent_at,
+                       json_extract(event_json,'$._agent_continuation_delivery') AS part
+                FROM telegram_notification_outbox
+                WHERE event_key>=? AND event_key<? AND topic='agent' AND chat_id=? AND json_valid(event_json)
+            ), approvals AS (
+                SELECT MIN(id) AS id,
+                       json_extract(part,'$.owner') AS owner,
+                       json_extract(part,'$.session_id') AS session_id,
+                       json_extract(part,'$.lifecycle_id') AS lifecycle_id,
+                       json_extract(part,'$.approval.plan_id') AS plan_id
+                FROM deliveries
+                WHERE message_id>0 AND delivered_revision>0 AND sent_at IS NOT NULL
+                  AND json_type(part,'$.approval.plan_id')='text'
+                GROUP BY owner,session_id,lifecycle_id,plan_id,message_id
+            ), retired AS (
+                SELECT json_extract(part,'$.cancelled_approval_id') AS id
+                FROM deliveries WHERE json_type(part,'$.cancelled_approval_id')='integer'
+                UNION
+                SELECT json_extract(part,'$.confirmed_approval_id') AS id
+                FROM deliveries WHERE json_type(part,'$.confirmed_approval_id')='integer'
+            )
+            SELECT DISTINCT owner,session_id,lifecycle_id,plan_id
+            FROM approvals
+            WHERE NOT EXISTS (SELECT 1 FROM retired WHERE retired.id=approvals.id)
+              AND NOT EXISTS (SELECT 1 FROM agent_confirmations WHERE confirmation_id=approvals.plan_id)
+            ORDER BY owner,session_id,lifecycle_id,plan_id""",
+            (*_CONTINUATION_EVENT_RANGE, chat_id),
+        )
+        return [dict(row) for row in rows]
+
+
+def newer_agent_edit_exists(
+    item: Mapping[str, Any], delivery: Mapping[str, Any], *, conn: sqlite3.Connection | None = None,
+) -> bool:
     """按冻结编辑目标比较发布顺序，改发后仍沿用原消息归属。"""
     target = delivery.get("edit_message_id") or abs(int(item.get("message_id") or 0))
     if not target:
         return False
-    page_plan = str(delivery.get("plan_id") or "") if "detail_page" in delivery else ""
-    with db.get_conn() as conn:
+    if conn is None:
+        with db.get_conn() as connection:
+            return newer_agent_edit_exists(item, delivery, conn=connection)
+    if approval_id := delivery.get("cancelled_approval_id") or delivery.get("confirmed_approval_id"):
+        plan_id = delivery.get("confirmed_plan_id") or delivery["plan_id"]
         return bool(conn.execute(
             "SELECT 1 FROM telegram_notification_outbox "
-            "WHERE id>? AND chat_id=? AND event_key>=? AND event_key<? "
+            "WHERE id>? AND id<>? AND chat_id=? AND event_key>=? AND event_key<? "
             "AND status<>'suppressed' AND json_valid(event_json) "
             "AND COALESCE(NULLIF(json_extract(event_json,'$._agent_continuation_delivery.edit_message_id'),0),ABS(message_id))=? "
-            "AND json_extract(event_json,'$._agent_continuation_delivery.owner')=? "
-            "AND json_extract(event_json,'$._agent_continuation_delivery.session_id')=? "
-            "AND json_extract(event_json,'$._agent_continuation_delivery.lifecycle_id')=? "
-            "AND (json_extract(event_json,'$._agent_continuation_delivery.delivery_id') NOT GLOB 'plan-view:*' "
-            "OR (?<>'' AND json_type(event_json,'$._agent_continuation_delivery.detail_page')='integer' "
-            "AND json_extract(event_json,'$._agent_continuation_delivery.plan_id')=?)) LIMIT 1",
-            (item["id"], item["chat_id"], *_CONTINUATION_EVENT_RANGE, target,
-             delivery["owner"], delivery["session_id"], delivery["lifecycle_id"], page_plan, page_plan),
+            "AND (json_extract(event_json,'$._agent_continuation_delivery.plan_id') IS NOT ? "
+            "OR json_extract(event_json,'$._agent_continuation_delivery.cancelled_approval_id') IS NOT NULL) LIMIT 1",
+            (approval_id, item["id"], item["chat_id"], *_CONTINUATION_EVENT_RANGE, target, plan_id),
         ).fetchone())
+    page_plan = str(delivery.get("plan_id") or "") if "detail_page" in delivery else ""
+    return bool(conn.execute(
+        "SELECT 1 FROM telegram_notification_outbox "
+        "WHERE id>? AND chat_id=? AND event_key>=? AND event_key<? "
+        "AND status<>'suppressed' AND json_valid(event_json) "
+        "AND COALESCE(NULLIF(json_extract(event_json,'$._agent_continuation_delivery.edit_message_id'),0),ABS(message_id))=? "
+        "AND json_extract(event_json,'$._agent_continuation_delivery.owner')=? "
+        "AND json_extract(event_json,'$._agent_continuation_delivery.session_id')=? "
+        "AND json_extract(event_json,'$._agent_continuation_delivery.lifecycle_id')=? "
+        "AND (json_extract(event_json,'$._agent_continuation_delivery.delivery_id') NOT GLOB 'plan-view:*' "
+        "OR (?<>'' AND json_type(event_json,'$._agent_continuation_delivery.detail_page')='integer' "
+        "AND json_extract(event_json,'$._agent_continuation_delivery.plan_id')=?)) LIMIT 1",
+        (item["id"], item["chat_id"], *_CONTINUATION_EVENT_RANGE, target,
+         delivery["owner"], delivery["session_id"], delivery["lifecycle_id"], page_plan, page_plan),
+    ).fetchone())
+
+
+def requeue_agent_confirmation_edit(
+    *, event_key: str, owner: str, session_id: str, lifecycle_id: str, plan_id: str,
+    route: Mapping[str, Any], message_id: int,
+) -> bool:
+    """明确重发只重新领取已知原卡的冻结确认或取消回执。"""
+    if message_id <= 0 or not event_key.startswith(AGENT_CONTINUATION_EVENT_PREFIX):
+        return False
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM telegram_notification_outbox WHERE event_key=? AND topic='agent' "
+            "AND chat_id=? AND message_id=? AND status='failed' AND attempts>=?",
+            (event_key, route["chat_id"], message_id, _MAX_ATTEMPTS),
+        ).fetchone()
+        if row is None or not (row["last_error"].startswith(_AGENT_EDIT_RETRYABLE)
+                               or row["last_error"] in _LEGACY_AGENT_NETWORK_ERRORS):
+            return False
+        stored = json.loads(row["event_json"])
+        delivery = stored.get("_agent_continuation_delivery") or {}
+        if delivery.get("delivery_id") == f"plan-cancel:{plan_id}:{message_id}":
+            frozen_plan_id, approval_id = delivery.get("plan_id"), delivery.get("cancelled_approval_id")
+        else:
+            frozen_plan_id, approval_id = delivery.get("confirmed_plan_id"), delivery.get("confirmed_approval_id")
+        if (stored.get("_delivery_route") != route or delivery.get("delivery_route") != route
+                or (delivery.get("owner"), delivery.get("session_id"), delivery.get("lifecycle_id"),
+                    frozen_plan_id, delivery.get("edit_message_id"))
+                != (owner, session_id, lifecycle_id, plan_id, message_id)
+                or not approval_id or newer_agent_edit_exists(dict(row), delivery, conn=conn)):
+            return False
+        stamp = db.now()
+        conn.execute(
+            "UPDATE telegram_notification_outbox SET status='pending',last_error=?,next_attempt_at=?,updated_at=? WHERE id=?",
+            (_AGENT_EDIT_MANUAL, stamp, stamp, row["id"]),
+        )
+        return True
 
 
 def list_recovered_organize_refresh_notifications(
@@ -641,12 +776,22 @@ def complete_notification(
 def reject_notification_message(notification_id: int, *, lease_generation: int, message_id: int) -> bool:
     """补发前持久作废编辑目标。负值记住被拒 ID，避免后续发布重新绑定它。"""
     with db.get_conn() as conn:
-        cursor = conn.execute(
+        row = conn.execute(
             "UPDATE telegram_notification_outbox SET message_id=-message_id,updated_at=? "
-            "WHERE id=? AND status='sending' AND lease_generation=? AND message_id=? AND message_id>0",
-            (db.now(), notification_id, lease_generation, message_id),
+            "WHERE id=? AND status='sending' AND lease_generation=? AND message_id=? AND message_id>0 "
+            "AND NOT (topic='agent' AND last_error=?) RETURNING id",
+            (db.now(), notification_id, lease_generation, message_id, _AGENT_EDIT_MANUAL),
+        ).fetchone()
+        if row is not None:
+            return True
+        # 手动重领只授权编辑原物理消息。原消息已被接管或明确拒绝编辑时，不能改为新发。
+        conn.execute(
+            "UPDATE telegram_notification_outbox SET status='suppressed',last_error='AgentReceiptTargetUnavailable',"
+            "updated_at=? WHERE id=? AND status='sending' AND lease_generation=? AND message_id=? "
+            "AND topic='agent' AND last_error=?",
+            (db.now(), notification_id, lease_generation, message_id, _AGENT_EDIT_MANUAL),
         )
-        return bool(cursor.rowcount)
+        return False
 
 
 def retry_notification(
@@ -691,6 +836,10 @@ def retry_notification(
                     min(3600, 15 * (2 ** min(attempts - 1, 7))),
                 )
                 next_attempt = _future_stamp(delay, base_stamp=stamp)
+            elif row["event_key"].startswith(AGENT_CONTINUATION_EVENT_PREFIX) and known_message_id > 0 and (
+                known_message_id == message_id or row["last_error"] == _AGENT_EDIT_MANUAL
+            ):
+                error = _AGENT_EDIT_RETRYABLE + (error or "DeliveryFailed")
         conn.execute(
             "UPDATE telegram_notification_outbox SET status=?,attempts=?,"
             "message_id=?,last_error=?,next_attempt_at=?,updated_at=? "
@@ -975,7 +1124,7 @@ def recover_notifications() -> int:
         return _recover_deliveries(conn, db.now())
 
 
-def purge_notifications(*, retention_days: int = 30, limit: int = 1000) -> int:
+def purge_notifications(*, retention_days: int = NOTIFICATION_RETENTION_DAYS, limit: int = 1000) -> int:
     """清理旧终态；尚有待投递分段的回复保留前缀回执，避免清理破坏顺序证据。"""
     normal_cutoff = _future_stamp(-max(1, retention_days) * 86400)
     diagnostic_cutoff = _future_stamp(-max(90, retention_days) * 86400)

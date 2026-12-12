@@ -26,6 +26,7 @@ from .references import OpaqueReference, ReferenceError
 from .session_guard import (
     continuation_execution_guard,
     guarded_state_call,
+    publication_execution_active,
     run_state_worker,
     session_io,
     session_scope_guard,
@@ -45,10 +46,12 @@ from .state import (
     _begin_publication,
     _cancel_publication,
     _consume_delivered_effect_receipts,
+    _discard_pending_effect,
     _effect_time_is_due,
     _record_stop_request,
     cancelled_publication_matches,
 )
+from .state_ports import WithdrawEffect
 from .state_types import (
     PublicationLease,
     SelectionInvalidError,
@@ -61,6 +64,7 @@ from .ux_display import session_display_patch, session_summary
 
 if TYPE_CHECKING:
     from .continuation import _ContinuationAction
+    from .tool_calls import EffectPlan
 
 _EFFECT_NEXT_POLL_AT_SQL = (
     "CASE WHEN json_valid(state_json) THEN "
@@ -127,10 +131,15 @@ class SQLiteKernelStore:
         )
 
     def _cancel_publication_sync(self, owner: str, session_id: str, request_id: str) -> bool:
+        from .continuation import active_task_budget
+
         with session_scope_guard(owner, session_id, kind="commit"), db.get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             state = self._load_row(conn, owner, session_id)
-            if not _cancel_publication(state, request_id):
+            now = None
+            if active_task_budget(state) is not None and publication_execution_active(state, include_continuation=True):
+                now = self._clock()
+            if not _cancel_publication(state, request_id, now):
                 return False
             self._write_state(conn, state)
             return True
@@ -207,12 +216,14 @@ class SQLiteKernelStore:
         if not maximum:
             return []
         self._retire_interrupted_reads_sync()
+        now = self._clock()
         due = []
         with db.get_conn() as conn:
             rows = conn.execute(
                 "SELECT owner_digest,session_digest,generation,state_json,state_hmac FROM agent_kernel_sessions "
                 "WHERE json_valid(state_json) AND ("
-                "((json_extract(state_json,'$.metadata.read_wait.state') IN ('pending','claimed') "
+                "(((json_extract(state_json,'$.metadata.read_wait.state') IN ('pending','claimed') "
+                "AND COALESCE(json_extract(state_json,'$.metadata.read_wait.claim_until'),0)<=?) "
                 "OR json_extract(state_json,'$.metadata.read_wait.delivery_pending')=1) "
                 "AND json_extract(state_json,'$.metadata.read_wait.due_at')<=?) OR EXISTS ("
                 "SELECT 1 FROM json_each(json_extract(state_json,'$.metadata.effect_waits')) AS effect "
@@ -224,12 +235,12 @@ class SQLiteKernelStore:
                 "SELECT 1 FROM json_each(json_extract(state_json,'$.metadata.continuation_deliveries')) AS delivery "
                 "WHERE json_extract(delivery.value,'$.due_at')<=?)) "
                 "ORDER BY updated_at LIMIT ?",
-                (self._clock(), self._clock(), self._clock(), self._clock(), self._clock(), maximum),
+                (now, now, now, now, now, now, maximum),
             ).fetchall()
             for row in rows:
                 try:
                     payload = self._decode_state(row, row["owner_digest"], row["session_digest"])
-                    for record in due_records(payload.get("metadata") or {}, self._clock()):
+                    for record in due_records(payload.get("metadata") or {}, now):
                         if self._scope(record["owner"], record["session_id"]) == (row["owner_digest"], row["session_digest"]):
                             due.append(record)
                 except (ValueError, KeyError, TypeError):
@@ -678,6 +689,16 @@ class SQLiteKernelStore:
             generation=state.generation,
         )
 
+    def _rewrite_state_payload(self, conn: Any, state: SessionState, payload: Mapping[str, Any]) -> None:
+        """更新已存在的同代数据，保留会话列表的更新时间。"""
+        owner_digest, session_digest = self._scope(state.owner, state.session_id)
+        encoded, signature = self._encode_state(conn, payload, owner=state.owner,
+            owner_digest=owner_digest, session_digest=session_digest, generation=state.generation)
+        conn.execute(
+            "UPDATE agent_kernel_sessions SET state_json=?,state_hmac=? WHERE owner_digest=? AND session_digest=?",
+            (encoded, signature, owner_digest, session_digest),
+        )
+
     def _write_epoch(
         self,
         conn: Any,
@@ -728,7 +749,7 @@ class SQLiteKernelStore:
                 state.metadata.pop("pending_effect_binding", None)
             _consume_delivered_effect_receipts(state)
             owner_digest, session_digest = self._scope(owner, session_id)
-            state.generation = max(
+            generation = max(
                 state.generation,
                 self._generation_floor(
                     conn,
@@ -736,7 +757,7 @@ class SQLiteKernelStore:
                     session_digest=session_digest,
                 ),
             ) + 1
-            lease = PublicationLease(owner, session_id, state.generation, secrets.token_urlsafe(12), request_id)
+            lease = PublicationLease(owner, session_id, generation, secrets.token_urlsafe(12), request_id)
             _begin_publication(state, lease, task_resume=task_resume, now=self._clock(), conn=conn)
             self._write_state(conn, state)
         return lease, state.clone()
@@ -823,6 +844,27 @@ class SQLiteKernelStore:
                 conn, owner=owner, session_id=session_id, change=change,
             )
 
+    async def discard_effect(
+        self, lease: PublicationLease, plan_id: str, withdraw: WithdrawEffect,
+    ) -> tuple[bool, EffectPlan | None]:
+        return await guarded_state_call(
+            lease.owner, lease.session_id, self._discard_effect_sync, lease, plan_id, withdraw,
+            kind="commit", complete_on_cancel=True,
+        )
+
+    def _discard_effect_sync(
+        self, lease: PublicationLease, plan_id: str, withdraw: WithdrawEffect,
+    ) -> tuple[bool, EffectPlan | None]:
+        with db.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            state = self._load_row(conn, lease.owner, lease.session_id)
+            cancelled, released_plan, changed = _discard_pending_effect(
+                state, lease, plan_id, withdraw, self._clock(), conn,
+            )
+            if changed:
+                self._write_state(conn, state)
+            return cancelled, released_plan
+
     def update_effect_state_in_transaction(
         self, conn: Any, *, owner: str, session_id: str,
         change: Callable[[SessionState], Any],
@@ -880,10 +922,37 @@ class SQLiteKernelStore:
         return [item[2] for item in due[:maximum]]
 
     def _load_sync(self, owner: str, session_id: str) -> SessionState:
+        from .continuation import active_task_budget, stop_task_budget
+
         with db.get_conn() as conn:
             state = self._load_existing_row(conn, owner, session_id)
-            # 缺行只是稳定的读取视图；实际首次写入才创建新的生命周期。
-            return state if state is not None else SessionState(owner=owner, session_id=session_id, lifecycle_id="")
+        if state is not None and active_task_budget(state) is not None and not publication_execution_active(
+            state, include_continuation=True,
+        ):
+            # 与前台准入互斥，重读后才能确认该计时器没有执行者。
+            try:
+                with session_scope_guard(owner, session_id, kind="commit"), db.get_conn() as conn:
+                    writable = True
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                    except (sqlite3.Error, OSError):
+                        writable = False
+                    state = self._load_existing_row(conn, owner, session_id)
+                    if state is not None and active_task_budget(state) is not None and not publication_execution_active(
+                        state, include_continuation=True,
+                    ):
+                        stop_task_budget(state)
+                        if writable:
+                            try:
+                                with conn:
+                                    self._rewrite_state_payload(conn, state, state.to_payload())
+                            except (sqlite3.Error, OSError):
+                                writable = False
+                        state.budget_recovery_pending = not writable
+            except SessionBusyError:
+                pass
+        # 缺行只是稳定的读取视图；实际首次写入才创建新的生命周期。
+        return state if state is not None else SessionState(owner=owner, session_id=session_id, lifecycle_id="")
 
     def _patch_session_display_sync(
         self, owner: str, session_id: str, patch: dict[str, Any]
@@ -910,14 +979,7 @@ class SQLiteKernelStore:
                 owner=owner, session_id=session_id, generation=generation, payload=payload,
             )
             payload["lifecycle_id"] = state.lifecycle_id
-            encoded, signature = self._encode_state(conn, payload, owner=owner,
-                owner_digest=owner_digest, session_digest=session_digest, generation=generation)
-            # 显示更新不更改 generation/epoch/updated_at，也不碰确认与对话。
-            conn.execute(
-                "UPDATE agent_kernel_sessions SET state_json=?,state_hmac=? "
-                "WHERE owner_digest=? AND session_digest=?",
-                (encoded, signature, owner_digest, session_digest),
-            )
+            self._rewrite_state_payload(conn, state, payload)
             return session_summary(state, updated_at=float(row["updated_at"]))
 
     def _list_sessions_sync(

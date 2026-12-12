@@ -72,8 +72,10 @@ _AGENT_CONTINUATION_KEY_PREFIX = "agent-continuation:"
 _AGENT_CONTINUATION_STATE = "agent_continuation_reply"
 _PURGE_INTERVAL_SECONDS = 6 * 60 * 60
 _PURGE_RETRY_SECONDS = 60
+_PLAN_RECOVERY_INTERVAL_SECONDS = 30
 _maintenance_lock = threading.Lock()
 _next_purge_at = 0.0
+_next_plan_recovery_at = 0.0
 
 
 @dataclass(frozen=True)
@@ -596,8 +598,16 @@ def _send_agent_delivery_item(
                         status_code=403 if access == "unauthorized" else 503,
                     )
             if continuation and newer_agent_edit_exists(item, delivery):
-                suppress(f"{label}MessageSuperseded")
-                return None
+                if not delivery.get("confirmed_approval_id"):
+                    suppress(f"{label}MessageSuperseded")
+                    return None
+                # 原物理消息已交给后续卡或回执。保留本组幂等键和原话题，单独发送原回执。
+                message_id = int(item.get("message_id") or 0)
+                if message_id > 0:
+                    if not reject_notification_message(item["id"], lease_generation=item["lease_generation"],
+                                                       message_id=message_id):
+                        return TelegramSendResult(False, error="NotificationLeaseLost", status_code=503)
+                    item["message_id"] = 0
         except Exception as exc:
             # 尚未触达 Bot；锁忙或临时读取/补身份失败不属于发送结果未知。
             return TelegramSendResult(False, error=type(exc).__name__, status_code=503)
@@ -814,12 +824,30 @@ def _dispatch_item(item: dict) -> bool:
         outcome = TelegramSendResult(ok=False, error=type(exc).__name__)
 
     if outcome.ok:
-        return complete_notification(
+        completed = complete_notification(
             notification_id,
             lease_generation=generation,
             claimed_revision=claimed_revision,
             message_id=outcome.message_id or 0,
         )
+        if completed and continuation_delivery and (continuation_delivery.get("approval") or continuation_delivery.get("confirmed_plan_id")):
+            # 决定可能先于副卡回执，此时确认或取消方还查不到该物理消息。
+            try:
+                from app.agent.kernel.persistence import SQLiteKernelStore
+                from app.bot.agent_delivery import publish_plan_settlement
+
+                state = SQLiteKernelStore().load_existing_session(
+                    owner=continuation_delivery["owner"], session_id=continuation_delivery["session_id"],
+                )
+                if state is not None and state.lifecycle_id == continuation_delivery["lifecycle_id"]:
+                    route = continuation_delivery["delivery_route"]
+                    if confirmed_plan := continuation_delivery.get("confirmed_plan_id"):
+                        publish_plan_settlement(state, confirmed_plan, delivery_route=route)
+                    if approval := continuation_delivery.get("approval"):
+                        publish_plan_settlement(state, approval["plan_id"], delivery_route=route, message_id=outcome.message_id)
+            except Exception as exc:
+                logger.warning("Telegram Agent 卡片终态读取失败 type=%s", type(exc).__name__)
+        return completed
     if edit_only and outcome.error == "HistoricalVerification":
         return suppress_notification(
             notification_id, lease_generation=generation, claimed_revision=claimed_revision,
@@ -854,6 +882,8 @@ def drain_telegram_notifications(
 ) -> bool:
     processed: int = 0
     delivered = True
+    if not event_key:
+        _maybe_recover_plan_settlements()
     for _ in range(max(1, min((limit or 1), 100))):
         # 只在真正发送前领取一条，并串行化进程内 transport；避免批量预领取
         # 的后排记录等待超过租约后被另一个 drain 重领。
@@ -871,6 +901,23 @@ def drain_telegram_notifications(
         return delivered
     row = get_notification(event_key) if event_key else None
     return bool(row and str(row.get("status") or "") == "sent")
+
+
+def _maybe_recover_plan_settlements() -> None:
+    global _next_plan_recovery_at
+    if not _agent_interaction_enabled() or not (chat_id := config.get("TG_CHAT_ID", "").strip()):
+        return
+    with _maintenance_lock:
+        now = time.monotonic()
+        if now < _next_plan_recovery_at:
+            return
+        _next_plan_recovery_at = now + _PLAN_RECOVERY_INTERVAL_SECONDS
+    try:
+        from app.bot.agent_delivery import recover_plan_settlements
+
+        recover_plan_settlements(chat_id)
+    except Exception as exc:
+        logger.warning("Telegram Agent 卡片收尾恢复失败 type=%s", type(exc).__name__)
 
 
 def _publish(
@@ -1279,7 +1326,7 @@ def _dispatch_loop() -> None:
 
 
 def start_telegram_notification_dispatcher() -> None:
-    global _dispatch_thread, _dispatch_accepting
+    global _dispatch_thread, _dispatch_accepting, _next_plan_recovery_at
     with _dispatch_lock:
         if _dispatch_thread is not None and _dispatch_thread.is_alive():
             if not _dispatch_stop.is_set():
@@ -1290,6 +1337,8 @@ def start_telegram_notification_dispatcher() -> None:
             return
         _dispatch_accepting = True
         _dispatch_stop.clear()
+        with _maintenance_lock:
+            _next_plan_recovery_at = 0.0
         recover_notifications()
         _maybe_purge_notifications(force=True)
         _dispatch_thread = threading.Thread(

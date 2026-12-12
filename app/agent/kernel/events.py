@@ -75,6 +75,8 @@ class AgentEvent:
     occurred_at: str = field(default_factory=utc_now_iso)
     event_id: str = field(default_factory=lambda: secrets.token_urlsafe(12))
     lifecycle_id: str = field(default="", repr=False, compare=False, kw_only=True)
+    # 仅供入口关联本轮开始时仍有效的确认卡，不进入日志、模型或公开事件。
+    initial_plan_id: str = field(default="", repr=False, compare=False, kw_only=True)
 
     def to_dict(self) -> dict[str, Any]:
         return {

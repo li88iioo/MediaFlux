@@ -219,9 +219,10 @@ class AgentSession:
         state = await self.state_store.load(owner=owner, session_id=session_id)
         return await self.task_recovery_from_state(state)
 
-    async def task_recovery_from_state(self, state: SessionState) -> dict:
+    async def task_recovery_from_state(self, state: SessionState, *, own_turn_id: str = "") -> dict:
         confirmation = await self.task_confirmation_status(state)
-        return recovery_view(state, self.state_store._clock(), self.limits.budget(), confirmation=confirmation)
+        return recovery_view(state, self.state_store._clock(), self.limits.budget(), confirmation=confirmation,
+                             own_turn_id=own_turn_id)
 
     async def task_confirmation_status(self, state: SessionState) -> TaskConfirmationStatus:
         if not state.pending_effect_plan_id:

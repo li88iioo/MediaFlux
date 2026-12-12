@@ -151,7 +151,12 @@ def test_dead_read_worker_is_retired_without_replaying_started_work(agent_llm_en
                 recovered = after.metadata["read_wait"]
                 assert recovered["state"] == "terminal"
                 assert recovered["terminal_reason"] == "interrupted"
-                assert recovered["budget"] == record["budget"]
+                # 以最后一次持久扣账为界停表，不计停机时长，已预扣的 token 不退回。
+                assert record["budget"]["active_since"] == 110
+                assert ("token_reservation" in record["budget"]) == (phase == "model")
+                expected_budget = dict(record["budget"], active_since=None)
+                expected_budget.pop("token_reservation", None)
+                assert recovered["budget"] == expected_budget
                 assert after.metadata["active_publication"]["status"] == "finished"
                 lease = PublicationLease(OWNER, SESSION, before.generation, record["resume_turn_id"],
                     record["source_request_id"], record["wait_id"], record["claim_id"])

@@ -185,6 +185,33 @@ def api_client(runtime, monkeypatch, csrf="explain-csrf"):
             yield client, agent_api.web_kernel_owner("explain-account")
 
 
+def test_web_discard_replays_only_the_same_request_in_the_same_lifecycle(monkeypatch):
+    runtime = NativeRuntime()
+    with api_client(runtime, monkeypatch) as (client, owner):
+        client.get("/_test_login")
+        sid = "session_web_discard_replay"
+        approval = runtime.preview(owner, sid)
+        path = "/api/agent/actions/confirm/discard"
+        payload = {"session_id": sid, "plan_id": approval.plan_id, "request_id": "discard-replay-same-id"}
+        headers = {"X-CSRF-Token": "explain-csrf"}
+        first = client.post(path, json=payload, headers=headers)
+        assert first.status_code == 200 and first.json() == {"discarded": True}
+
+        # 断线后冷实例按原请求重放，其他请求不能领取这份取消结果。
+        runtime.reopen()
+        assert client.post(path, json=payload, headers=headers).json() == first.json()
+        assert client.post(path, json={**payload, "request_id": "different-click"}, headers=headers).json() == {
+            "discarded": False,
+        }
+        session = client.get(f"/api/agent/sessions/{sid}").json()
+        assert session["pending_approval"] is None
+
+        asyncio.run(runtime.store.reset_session(owner=owner, session_id=sid))
+        runtime.reopen()
+        assert client.post(path, json=payload, headers=headers).json() == {"discarded": False}
+        assert not runtime.writes
+
+
 def test_confirm_rate_limit_preserves_pending_ticket_for_readonly_recovery(agent_llm_enabled, monkeypatch):
     from app.routes import agent_api
 

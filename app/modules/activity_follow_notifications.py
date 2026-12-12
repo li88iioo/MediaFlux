@@ -17,13 +17,12 @@ def deliver_activity_follow(rule: dict, now: datetime) -> RuleDelivery:
     terminal = not timeline["ok"] or attention or bool(data.get("terminal")) or expired
     event = None
     if terminal:
-        reason = (
-            "活动记录已不存在，跟踪结束。"
-            if not timeline["ok"]
-            else timeline["message"]
-        )
-        if expired and not attention and not data.get("terminal"):
+        if not timeline["ok"]:
+            reason = "活动记录已不存在，跟踪结束。"
+        elif expired and not attention and not data.get("terminal"):
             reason = "跟踪已到期，原任务尚未确认结束；未修改或取消原任务。"
+        else:
+            reason = timeline["message"]
         fields = [
             ("活动", public_text(settings.get("title"), limit=120)),
             ("状态", public_text(reason, limit=500)),

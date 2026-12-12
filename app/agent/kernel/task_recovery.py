@@ -12,12 +12,15 @@ from typing import Any, Literal
 from app.agent.errors import ToolPipelineError
 
 from .continuation_budget import active_remaining, exhausted, reserve_budget_values
+from .session_guard import publication_execution_active
 from .task_state import identity, task_projection
 
 MAX_GRANTS = 2
 TASK_ID_MAX_LENGTH = 64
 REQUEST_ID_MAX_LENGTH = 128
 KINDS = ("model", "tool", "token", "active")
+CHECKPOINT_WAIT_MESSAGE = "已显示最后保存的任务进度和预算。暂时无法更新检查点，请稍后刷新再继续。"
+RESUME_IN_PROGRESS_MESSAGE = "当前会话仍在执行，请等待这一轮结束后再继续任务。"
 TaskConfirmationStatus = Literal["none", "pending", "unavailable"]
 
 
@@ -65,11 +68,16 @@ def budget_limits(record: dict, defaults: dict) -> dict:
 
 
 def recovery_view(state: Any, now: float, defaults: dict | None = None, *,
-                  confirmation: TaskConfirmationStatus | None = None) -> dict:
+                  confirmation: TaskConfirmationStatus | None = None, own_turn_id: str = "") -> dict:
     task = state.metadata.get("task")
     record = state.metadata.get("read_wait") or {}
     active = bool(task and task["status"] in {"partial", "blocked"})
     bound = bool(task and record.get("task_id") == task["task_id"] and isinstance(record.get("budget"), dict))
+    checkpoint_pending = active and bound and state.budget_recovery_pending
+    publication = state.metadata.get("active_publication") or {}
+    running = (active and bound and publication.get("status") == "running"
+               and publication.get("turn_id") != own_turn_id
+               and publication_execution_active(state, include_continuation=True))
     budget = deepcopy(record.get("budget") or {}) if bound else {}
     if bound and defaults is not None:
         budget.update(budget_limits(record, defaults))
@@ -97,12 +105,16 @@ def recovery_view(state: Any, now: float, defaults: dict | None = None, *,
         "declared_checks_verified": bool(public_task and public_task["declared_checks_verified"]),
         "goal_verified": bool(public_task and public_task["goal_verified"]),
         "verification_scope": public_task["verification_scope"] if public_task else "untracked",
-        "can_resume": active and bound and not out and confirmation == "none",
+        "can_resume": active and bound and not out and confirmation == "none" and not checkpoint_pending and not running,
         "budget_exhausted": out,
         "reason": ("confirmation_" + confirmation if confirmation != "none" else "no_active_task" if not active
-                   else "budget_unavailable" if not bound else "budget_exhausted" if out else "ready"),
+                   else "budget_unavailable" if not bound else "checkpoint_write_unavailable" if checkpoint_pending
+                   else "task_resume_in_progress" if running else "budget_exhausted" if out else "ready"),
+        **({"recovery_message": CHECKPOINT_WAIT_MESSAGE} if checkpoint_pending else
+           {"recovery_message": RESUME_IN_PROGRESS_MESSAGE} if running and confirmation == "none" else {}),
         "budget": {"used": spent, "limit": limits, "remaining": remaining},
-        "grant": {"available": bool(active and bound and out and confirmation == "none" and remaining_grants and can_advance),
+        "grant": {"available": bool(active and bound and out and confirmation == "none"
+                                    and not checkpoint_pending and not running and remaining_grants and can_advance),
                   "remaining_grants": remaining_grants,
                   "blocked_reason": "configured_limit_below_spent" if out and not can_advance else "",
                   "increment": increment,
@@ -116,7 +128,7 @@ def validate_resume(state: Any, request: TaskResumeRequest, now: float, defaults
                     confirmation: TaskConfirmationStatus | None = None) -> dict:
     task = state.metadata.get("task")
     record = state.metadata.get("read_wait") or {}
-    if any(row.get("request_id") == request.request_id for row in
+    if any(row.get("request_id") == request.request_id and row["task"]["task_id"] == request.task_id for row in
            [*record.get("resume_requests", []), *record.get("budget_grants", [])]):
         raise ToolPipelineError("该继续操作已受理，未重复追加或调用模型。", code="task_resume_already_applied")
     if identity(task) != request.expected or not task or task["status"] not in {"partial", "blocked"}:
@@ -126,6 +138,10 @@ def validate_resume(state: Any, request: TaskResumeRequest, now: float, defaults
         raise ToolPipelineError("原任务已有待确认计划，请查看原卡；继续不代表确认执行。", code="task_confirmation_pending")
     if view["reason"] == "confirmation_unavailable":
         raise ToolPipelineError("暂时无法核对确认计划，请稍后刷新任务状态。", code="task_confirmation_unavailable")
+    if view["reason"] == "checkpoint_write_unavailable":
+        raise ToolPipelineError(CHECKPOINT_WAIT_MESSAGE, code="task_checkpoint_write_unavailable")
+    if view["reason"] == "task_resume_in_progress":
+        raise ToolPipelineError(RESUME_IN_PROGRESS_MESSAGE, code="task_resume_in_progress")
     if view["reason"] == "budget_unavailable":
         raise ToolPipelineError("原任务缺少可恢复的预算记录，请核对任务历史。", code="task_budget_unavailable")
     if request.grant and not view["grant"]["available"]:

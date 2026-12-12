@@ -96,8 +96,11 @@
     let receiptResumeRequested = false;
     let historyController = null;
     let sessionLoadGeneration = 0;
+    let sessionSnapshotRequest = 0;
     let sessionNavigationGeneration = 0;
     let busy = false;
+    let busyOwner = null;
+    const approvalDiscards = new Map();
     let pendingSessionEffects = false;
     const sessionStopOwners = new Map();
     let initialRestore = consoleNode?.dataset.initialRestore === 'true';
@@ -300,6 +303,7 @@
             ++sessionLoadGeneration;
             ++sessionNavigationGeneration;
             invalidateActiveRequest();
+            approvalDiscards.clear();
             pendingSessionEffects = false;
             setBusy(false);
             expireCandidateCards();
@@ -1814,18 +1818,18 @@
                 feedback.textContent = '请输入有效的 JSON 值，原卡尚未变更。';
                 return;
             }
-            const target = sessionId, generation = sessionLoadGeneration;
+            const owner = {sessionId, sessionGeneration: sessionLoadGeneration};
             card.querySelectorAll('button, input, select, textarea').forEach(control => { control.disabled = true; });
             form.setAttribute('aria-busy', 'true');
-            setBusy(true);
+            setBusy(true, owner);
             feedback.style.minHeight = `${feedback.getBoundingClientRect().height}px`;
             feedback.textContent = '正在重新预检，尚未执行变更。';
             try {
                 const payload = await fetchJSON('/api/agent/actions/confirm/edit', {
                     method: 'POST', headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({session_id: target, plan_id: approval.plan_id, arguments: patch, request_id: createId('edit')}),
+                    body: JSON.stringify({session_id: owner.sessionId, plan_id: approval.plan_id, arguments: patch, request_id: createId('edit')}),
                 });
-                if (sessionId !== target || sessionLoadGeneration !== generation) return;
+                if (!isCurrentBusyOwner(owner)) return;
                 if (payload.plan) {
                     showApproval(approvalTurnForCard(card), payload.plan);
                     transcript.querySelector(`[data-effect-confirm="${CSS.escape(payload.plan.plan_id)}"]`)?.focus({preventScroll: true});
@@ -1834,14 +1838,16 @@
                     feedback.textContent = '预检完成，无需变更。旧卡已失效，未执行写入。';
                 }
             } catch (error) {
-                if (sessionId !== target || sessionLoadGeneration !== generation) return;
+                if (!isCurrentBusyOwner(owner)) return;
                 card.classList.add('is-expired');
                 feedback.textContent = error.payload?.old_plan_invalidated
                     ? `修改失败，旧卡已失效，未执行变更。${error.message}`
                     : `修改状态待核对，请刷新会话；不会自动执行。${error.message}`;
             } finally {
-                form.removeAttribute('aria-busy');
-                setBusy(false);
+                if (isCurrentBusyOwner(owner)) {
+                    form.removeAttribute('aria-busy');
+                    setBusy(false);
+                }
             }
         });
         details.append(form);
@@ -1925,31 +1931,33 @@
         form.append(tool, scope, count, duration, feedback, grant, revoke);
         const change = async operation => {
             if (busy) return;
-            const target = sessionId, generation = sessionLoadGeneration;
+            const owner = {sessionId, sessionGeneration: sessionLoadGeneration};
             const controls = [...card.querySelectorAll('button, input, select, textarea')];
             const disabled = controls.map(control => control.disabled);
             controls.forEach(control => { control.disabled = true; });
             form.setAttribute('aria-busy', 'true');
-            setBusy(true);
+            setBusy(true, owner);
             feedback.style.minHeight = `${feedback.getBoundingClientRect().height}px`;
             feedback.textContent = operation === 'grant' ? '正在保存所选预授权，尚未执行本卡。' : '正在撤销预授权。';
             try {
                 const payload = await fetchJSON('/api/agent/actions/trust', {
                     method: 'POST', headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({session_id: target, request_id: createId('trust'), operation,
+                    body: JSON.stringify({session_id: owner.sessionId, request_id: createId('trust'), operation,
                         ...(operation === 'grant' ? {plan_id: approval.plan_id, tool_name: approval.tool_name, scope: approval.trust_scope,
                             max_actions: Number(maxActions.value), ttl_seconds: Number(select.value)} : {})}),
                 });
-                if (sessionId === target && sessionLoadGeneration === generation) {
+                if (isCurrentBusyOwner(owner)) {
                     showStatus(payload);
                     renderScopedTrust(payload);
                 }
             } catch (error) {
-                if (sessionId === target && sessionLoadGeneration === generation) feedback.textContent = error.message || '保存失败，请核对后重试。';
+                if (isCurrentBusyOwner(owner)) feedback.textContent = error.message || '保存失败，请核对后重试。';
             } finally {
-                controls.forEach((control, index) => { control.disabled = disabled[index]; });
-                form.removeAttribute('aria-busy');
-                setBusy(false);
+                if (isCurrentBusyOwner(owner)) {
+                    controls.forEach((control, index) => { control.disabled = disabled[index]; });
+                    form.removeAttribute('aria-busy');
+                    setBusy(false);
+                }
             }
         };
         form.addEventListener('submit', event => { event.preventDefault(); change('grant'); });
@@ -2031,6 +2039,9 @@
         const trust = buildScopedTrust(approval, card);
         if (trust) card.append(trust);
         card.append(status, actions);
+        if (currentApprovalDiscard(card.dataset.planId)) {
+            card.querySelectorAll('button, input, select, textarea').forEach(control => { control.disabled = true; });
+        }
         renderIcons(card);
         return card;
     }
@@ -2136,14 +2147,15 @@
         renderIcons(stream.card);
     }
 
-    function replaceApprovalWithResult(card, text, {error = false, cancelled = false} = {}) {
-        const result = element('section', `agent-result-card${error ? ' is-interrupted' : ''}${cancelled ? ' agent-cancelled' : ''}`);
+    function replaceApprovalWithResult(card, text, {error = false, cancelled = false, inactive = false} = {}) {
+        const result = element('section', `agent-result-card${error ? ' is-interrupted' : ''}${cancelled || inactive ? ' agent-cancelled' : ''}`);
         const head = element('div', 'agent-stream-head');
-        head.append(icon(error ? 'triangle-alert' : cancelled ? 'circle-stop' : 'circle-check-big'), element('span', '', error ? '执行失败' : cancelled ? '已取消' : '执行完成'));
+        head.append(icon(error ? 'triangle-alert' : cancelled || inactive ? 'circle-stop' : 'circle-check-big'),
+            element('span', '', error ? '执行失败' : cancelled ? '已取消' : inactive ? '计划已失效' : '执行完成'));
         const body = element('div', 'agent-stream-text agent-rich-text');
         replaceRichText(body, text);
         result.append(head, body);
-        if (card.closest('.agent-candidates') && !cancelled) {
+        if (card.closest('.agent-candidates') && !cancelled && !inactive) {
             const link = element('a', 'agent-result-downloads', '查看下载任务');
             link.href = '/downloads';
             result.append(link);
@@ -2416,8 +2428,8 @@
         return true;
     }
 
-    async function reconcilePendingApprovals(active) {
-        const rejectedPlanId = active?.kind === 'confirm' ? active.turn?.activePlanId : '';
+    async function reconcilePendingApprovals(active, {replacementFor = ''} = {}) {
+        const rejectedPlanId = replacementFor || (active?.kind === 'confirm' ? active.turn?.activePlanId : '');
         if (!isCurrentActiveRequest(active)
             || (!rejectedPlanId && !transcript?.querySelector('.agent-confirmation-card[data-plan-id]:not(.is-expired)'))) return;
         const controller = new AbortController();
@@ -2429,12 +2441,22 @@
                 signal: controller.signal, cache: 'no-store',
                 headers: {'X-Agent-Request-Id': active.requestId},
             });
-            if (!isCurrentActiveRequest(active) || payload?.session_id !== active.sessionId) return;
+            if (!isCurrentActiveRequest(active) || payload?.session_id !== active.sessionId
+                || configureDraftScope(payload.draft_scope) || !isCurrentActiveRequest(active)) return;
             // protected 会暂时隐藏已接管的票据；其它活动轮次也不能作为本轮的撤卡依据。
             if (payload.active_turn && (payload.active_turn.protected || !sameActiveTurn(payload.active_turn, active))) return;
             if (rejectedPlanId) {
-                // HTTP 拒绝发生在领取票据之前，未必有本请求的 last_turn；只恢复只读核实的同一待确认计划。
-                if (payload.active_turn || payload.pending_approval?.plan_id !== rejectedPlanId) return;
+                const planId = payload.pending_approval?.plan_id;
+                if (payload.active_turn || !planId || (replacementFor ? planId === rejectedPlanId : planId !== rejectedPlanId)) return;
+                if (replacementFor) {
+                    if (currentApprovalDiscard(planId)?.settled) return;
+                    if (!transcript?.querySelector(`.agent-confirmation-card:not(.is-expired)[data-plan-id="${CSS.escape(planId)}"]`)) {
+                        renderRecoveredApproval({...payload.pending_approval, scoped_trust: payload.scoped_trust}, {scroll: false});
+                    }
+                    expireVisibleApprovals(planId);
+                    return true;
+                }
+                // HTTP 429 只恢复只读核实的同一待确认计划。
                 const card = buildApproval({...payload.pending_approval, scoped_trust: payload.scoped_trust});
                 card._candidateSelection = active.turn.candidateSelection;
                 active.turn.card.after(card);
@@ -2749,8 +2771,14 @@
         return STREAM_INTERRUPTED_NOTICE;
     }
 
-    function setBusy(value) {
+    function isCurrentBusyOwner(owner) {
+        return busyOwner === owner && isCurrentSessionOwner(owner);
+    }
+
+    function setBusy(value, owner = null) {
         busy = Boolean(value);
+        busyOwner = owner;
+        if (owner) ++sessionSnapshotRequest;
         updateTurnElapsed(activeRequest?.turn);
         if (busy && elapsedTimer === null) elapsedTimer = window.setInterval(() => updateTurnElapsed(activeRequest?.turn), 1000);
         else if (!busy) {
@@ -2890,19 +2918,20 @@
     function renderTaskRecovery(task, owner) {
         taskRecoveryBar?.remove();
         taskRecoveryBar = null;
-        const confirmationUnavailable = task?.reason === 'confirmation_unavailable';
-        if (!task?.task_id || (!task.can_resume && !task.budget_exhausted && !confirmationUnavailable) || viewingChannel
+        const recoveryNotice = task?.recovery_message || (task?.reason === 'confirmation_unavailable'
+            ? '暂时无法核对确认计划，请稍后刷新任务状态。' : '');
+        if (!task?.task_id || (!task.can_resume && !task.budget_exhausted && !recoveryNotice) || viewingChannel
             || ['complete', 'completed', 'cancelled'].includes(task.status)) return;
         const bar = document.createElement('div');
         bar.className = 'agent-task-recovery';
         bar.setAttribute('role', 'status');
         const description = document.createElement('p');
         const grant = Boolean(task.budget_exhausted);
-        const allowed = grant ? Boolean(task.grant?.available) : Boolean(task.can_resume);
+        const allowed = !recoveryNotice && (grant ? Boolean(task.grant?.available) : Boolean(task.can_resume));
         description.textContent = task.reason === 'confirmation_pending'
             ? '已有冻结计划等待确认，请先查看当前确认卡或取消计划。'
-            : confirmationUnavailable
-                ? '暂时无法核对确认计划，请稍后刷新任务状态。'
+            : recoveryNotice
+                ? recoveryNotice
             : task.grant?.blocked_reason === 'configured_limit_below_spent'
                 ? '宿主已收紧任务限额，追加一轮仍不足以继续；本次未消耗追加次数。请调整预算设置或缩小剩余任务范围。'
             : allowed
@@ -3207,6 +3236,11 @@
                 startActiveObservation(active);
                 return;
             }
+            if (terminalEvent.type === 'turn.failed' && terminalEvent.request_id === requestId
+                && ['confirmation_invalid', 'confirmation_stale'].includes(terminalEvent.payload?.code)) {
+                await reconcilePendingApprovals(active, {replacementFor: planId});
+                if (!isCurrentActiveRequest(active)) return;
+            }
             announce(responseStatus, turnNotice(turn.failed ? (turn.cancelled ? 'cancelled' : 'failed') : terminalEvent.payload?.status));
             startReceiptObservation(active);
             refreshSessions({quiet: true});
@@ -3229,28 +3263,44 @@
         }
     }
 
+    function currentApprovalDiscard(planId) {
+        const action = approvalDiscards.get(planId);
+        return !viewingChannel && action?.sessionId === sessionId ? action : null;
+    }
+
     async function cancelEffect(button) {
         if (busy) return;
         const card = button.closest('.agent-confirmation-card');
         const planId = button.dataset.effectCancel || '';
-        if (!card || !planId) return;
+        if (!card || !planId || currentApprovalDiscard(planId)) return;
+        const action = {sessionId, settled: false};
+        approvalDiscards.set(planId, action);
         clearReceiptObserverForNewRequest();
-        card.querySelectorAll('button').forEach((item) => { item.disabled = true; });
+        card.querySelectorAll('button, input, select, textarea').forEach(control => { control.disabled = true; });
+        const currentCards = () => currentApprovalDiscard(planId) === action
+            ? transcript.querySelectorAll(`.agent-confirmation-card[data-plan-id="${CSS.escape(planId)}"]`) : [];
         try {
             const payload = await fetchJSON('/api/agent/actions/confirm/discard', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({plan_id: planId, session_id: sessionId, request_id: createId('cancel')}),
+                body: JSON.stringify({plan_id: planId, session_id: action.sessionId, request_id: createId('cancel')}),
             });
-            replaceApprovalWithResult(
-                card,
+            if (typeof payload.discarded !== 'boolean') throw new Error('取消回执无效');
+            action.settled = true;
+            currentCards().forEach(visible => replaceApprovalWithResult(
+                visible,
                 payload.discarded ? '本次计划已取消，没有执行任何写操作。' : '该确认已过期或已处理。',
-                {cancelled: true},
-            );
-        } catch (error) {
-            if (card.closest('.agent-candidates')) {
-                card.querySelector('.agent-confirmation-status')?.append(element('p', 'agent-candidates-note', '取消状态尚未确认，请刷新会话核对；不会自动重试或提交下载。'));
-            } else replaceApprovalWithResult(card, error?.message || '暂时无法取消该计划。', {error: true});
+                {cancelled: payload.discarded, inactive: !payload.discarded},
+            ));
+            if (payload.discarded && currentApprovalDiscard(planId) === action) {
+                clearTaskRecovery();
+                void loadTaskRecovery();
+            }
+        } catch (_) {
+            currentCards().forEach(visible => {
+                visible.querySelector('.agent-confirmation-status')?.append(element('p', 'agent-confirmation-copy', '取消状态尚未确认，请刷新会话核对。'));
+            });
+            if (approvalDiscards.get(planId) === action) approvalDiscards.delete(planId);
         } finally {
             refreshSessions({quiet: true});
         }
@@ -3593,7 +3643,7 @@
         const candidateGroup = candidateRef ? candidateGroups.get(candidateRef) : null;
 
         let pendingCard = null;
-        if (payload.pending_approval) {
+        if (payload.pending_approval && !currentApprovalDiscard(payload.pending_approval.plan_id)?.settled) {
             payload.pending_approval = {...payload.pending_approval, scoped_trust: payload.scoped_trust};
             const data = payload.pending_approval.preview?.data;
             if (candidateGroup && data?.source_type === 'resource_candidates') {
@@ -3693,18 +3743,25 @@
             invalidateActiveRequest();
         }
         const active = !switching && activeRequest?.sessionId === targetId ? activeRequest : null;
-        let generation = active || switching ? sessionLoadGeneration : ++sessionLoadGeneration;
+        const snapshotRequest = !active && !switching ? ++sessionSnapshotRequest : null;
+        const cardAction = !switching && busyOwner;
+        let generation = sessionLoadGeneration;
         const latest = () => (navigation === null || navigation === sessionNavigationGeneration)
             && (switching || (generation === sessionLoadGeneration && (!active || isCurrentActiveRequest(active))));
         try {
             const payload = await fetchJSON(`/api/agent/sessions/${encodeURIComponent(targetId)}`, {signal});
             if (payload?.session_id !== targetId || !Array.isArray(payload?.messages)) throw new Error('会话内容响应无效');
             if (!latest() || configureDraftScope(payload.draft_scope) || !latest()) return false;
+            // 同会话读取可能早于改卡或预授权提交，保留仍由该操作持有的视图。
+            if (snapshotRequest !== null && (cardAction || snapshotRequest !== sessionSnapshotRequest || activeRequest)) {
+                if (closeHistory) closeHistoryRail();
+                return true;
+            }
             if (switching) {
                 generation = leaveSessionView();
                 rememberSession(targetId);
                 restoreDraft();
-            }
+            } else if (!active) generation = ++sessionLoadGeneration;
             if (viewingChannel) setChannelMode('');
             const hasPendingEffects = updatePendingSessionEffects(payload);
             if (!hasPendingEffects) receiptObservationWindows.delete(targetId);

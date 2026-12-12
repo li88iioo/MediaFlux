@@ -32,20 +32,21 @@ def reserve_budget_values(budget, value, now):
         if amount and limit is not None and counted > limit:
             raise ValueError(kind + "_budget_exceeded")
         updated[key] = spent
+    stop = value.get("stop")
     since = updated.get("active_since")
     updated["active_spent"] = updated.get("active_spent", 0) + value.get("active_spent", 0) + (max(0, now - since) if since is not None else 0)
-    updated["active_since"] = None if value.get("stop") else now
-    if not value.get("stop") and active_remaining(updated, now) == 0:
+    updated["active_since"] = None if stop else now
+    if not stop and active_remaining(updated, now) == 0:
         raise ValueError("active_time_budget_exceeded")
-    if value.get("stop"):
-        updated.pop("token_reservation", None)
-    elif reservation := value.get("token_reservation"):
+    if not stop and (reservation := value.get("token_reservation")):
         tokens = reservation["tokens"]
         if type(tokens) is not int or not 0 < tokens <= value.get("token_spent", 0) or not value.get("model_spent"):
             raise ValueError("invalid token reservation")
         # 每个预算同时只执行一个模型请求。新请求接替时保留上次未核实的预扣。
         updated["token_reservation"] = {"id": reservation["id"], "tokens": tokens}
     budget.update(updated)
+    if stop:
+        budget.pop("token_reservation", None)
 
 
 def settle_token_reservation(budget: dict, reservation_id: str, actual_tokens: int | None) -> int:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -293,7 +294,8 @@ class PendingPlanAtomicCleanupTests(unittest.IsolatedAsyncioTestCase):
                     new = await pipeline.execute("downloads.submit", {}, context=context)
                     assert new.effect_plan is not None
                     new_id = new.effect_plan.plan_id
-                    self.assertFalse(await pipeline.cancel_effect(old_id, lease=context.lease))
+                    self.assertEqual(await pipeline.cancel_effect(old_id, lease=context.lease), not expired)
+                    self.assertFalse(await pipeline.cancel_effect(old_id, lease=replace(context.lease, request_id="new-click")))
                     self.assertEqual(await self._pending(state, context), new_id)
                     claimed = pipeline.effect_store.claim(owner=context.owner, session_id=context.session_id,
                                                          generation=context.lease.generation, plan_id=new_id)
@@ -314,33 +316,32 @@ class PendingPlanAtomicCleanupTests(unittest.IsolatedAsyncioTestCase):
             for operation in ("cancel", "confirm"):
                 with self.subTest(store=kind, operation=operation):
                     state, context, pipeline, old_id, _, execute = await self._fixture(kind)
-                    commit, replacements = state.commit, []
+                    method = "discard_effect" if operation == "cancel" else "commit"
+                    original = getattr(state, method)
+                    replacements = []
 
-                    async def publish_new_plan_before_commit(
-                        lease, *, conversation=None, updates=(), _commit=commit,
-                        _context=context, _pipeline=pipeline, _replacements=replacements,
-                    ):
-                        if any(update.key == "pending_effect_plan_id" or isinstance(update, _ConfirmationClaim)
-                               for update in updates) and not _replacements:
-                            new = _pipeline.effect_store.freeze(
-                                owner=_context.owner, session_id=_context.session_id,
+                    async def before_change(lease, *args, **kwargs):
+                        if not replacements and (operation == "cancel" or any(
+                            isinstance(update, _ConfirmationClaim) for update in kwargs.get("updates", ())
+                        )):
+                            new = pipeline.effect_store.freeze(
+                                owner=context.owner, session_id=context.session_id,
                                 generation=lease.generation, tool_name="downloads.submit",
                                 effect=ToolEffect.WRITE, arguments={},
                                 prepared=PreparedEffect(
                                     preview={"summary": "new preview"}, snapshot_fingerprint="new-fixed",
                                 ),
                             )
-                            _replacements.append(new.plan_id)
-                            await _commit(lease, updates=(_PendingEffectTransition(
+                            replacements.append(new.plan_id)
+                            await state.commit(lease, updates=(_PendingEffectTransition(
                                 "pending_effect_plan_id", new.plan_id,
                                 plan_generation=lease.generation, goal={}),))
-                        return await _commit(lease, conversation=conversation, updates=updates)
+                        return await original(lease, *args, **kwargs)
 
-                    with patch.object(state, "commit", side_effect=publish_new_plan_before_commit):
+                    with patch.object(state, method, side_effect=before_change):
                         if operation == "cancel":
-                            self.assertTrue(await pipeline.cancel_effect(old_id, lease=context.lease))
+                            self.assertFalse(await pipeline.cancel_effect(old_id, lease=context.lease))
                         else:
-                            # 新卡已接管待确认身份，旧卡不能再接管发布权或开始写入。
                             with self.assertRaises(StalePublicationError):
                                 await pipeline.execute_confirmed(old_id, context=context)
                     self.assertEqual(await self._pending(state, context), replacements[0])

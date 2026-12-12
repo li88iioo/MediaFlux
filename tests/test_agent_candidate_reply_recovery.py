@@ -315,6 +315,213 @@ def test_telegram_duplicate_preview_preserves_draft_and_reports_refusal(rig):
     assert rig.preview.call_count == 2
 
 
+@pytest.mark.parametrize("cancel_with_button", [False, True])
+@pytest.mark.parametrize("copies", [0, 2])
+def test_telegram_cancel_retires_all_delivered_copies_of_the_plan(rig, cancel_with_button, copies):
+    from app import database as db
+    from app.agent.kernel.persistence import SQLiteKernelStore
+    from app.bot import agent_delivery
+    from tests.test_agent_native_read_wait import NativeModel
+
+    result = rig.send(f"找{A}候选", model=presenter(A))
+    original = rig.send("只预览第一项光鸭下载", model=PreviewModel(result.candidate_view))
+    card = rig.card_for(original, field="approval")
+    cards = [card]
+    assert original.approval
+    expiry = rig.pending().expires_at
+    for offset in range(copies):
+        command = Message('/agent_plan', chat_id=-100, message_id=80_000 + offset)
+        command.message_thread_id = 9
+        before = set(rig.bot.visible)
+        agent_delivery.handle_agent_plan(rig.bot, command, telebot)
+        new_cards = [shown for key, shown in rig.bot.visible.items() if key not in before and shown.reply_markup]
+        assert len(new_cards) == 1
+        assert button_data(new_cards[0], prefix="agk:c:").endswith(original.approval.plan_id)
+        cards.extend(new_cards)
+    assert rig.pending().expires_at == expiry
+    confirm = button_data(card, prefix="agk:c:")
+    cancel = button_data(card, prefix="agk:x:")
+    before_cancel = len(rig.bot.attempts)
+    if cancel_with_button:
+        assert rig.click(cards[-1], prefix="agk:x:") == "已取消"
+    else:
+        view = rig.send("取消刚才的下载预览", model=NativeModel([
+            "from mf import session\nprint(session.pending_plan(operation='cancel'))",
+        ]))
+        assert view.status == "success"
+    for shown in cards:
+        assert shown.text == "已取消，本次没有执行任何写操作。"
+        assert shown.reply_markup is None
+    state = rig.load()
+    cold = SQLiteKernelStore(secret_provider=lambda: resource_tests.SECRET)
+    persisted = asyncio.run(cold.load(owner=state.owner, session_id=state.session_id))
+    assert not persisted.pending_effect_plan_id
+    assert original.approval and any(
+        row.get("effect_plan_id") == original.approval.plan_id and row.get("effect_cancelled") is True
+        for row in persisted.conversation
+    )
+    # 恢复扫描可以多次检查同一取消事实，每个已送达副本只能实际编辑一次。
+    target_ids = {shown.message_id for shown in cards}
+    edits = [mid for mid in rig.bot.attempts[before_cancel:] if mid in target_ids]
+    assert sorted(edits) == sorted(target_ids)
+    after_cancel = len(rig.bot.attempts)
+    assert "已处理或被替代" in rig.click(card, data=confirm)
+    assert "已处理或被替代" in rig.click(card, data=cancel)
+
+    replacement = rig.send("现在另建一份预览", model=PreviewModel(result.candidate_view))
+    assert replacement.approval and replacement.approval.plan_id != original.approval.plan_id
+    next_card = rig.card_for(replacement, field="approval")
+    assert "已处理或被替代" in rig.click(card, data=cancel)
+    assert button_data(next_card, prefix="agk:c:").endswith(replacement.approval.plan_id)
+    assert rig.pending().plan_id == replacement.approval.plan_id
+    assert target_ids.isdisjoint(rig.bot.attempts[after_cancel:])
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT count(*) FROM download_requests").fetchone()[0] == 0
+        outcomes = conn.execute(
+            "SELECT status, message_id, json_extract(event_json,'$._agent_continuation_delivery.plan_id') "
+            "FROM telegram_notification_outbox "
+            "WHERE json_extract(event_json,'$._agent_continuation_delivery.cancelled_approval_id') IS NOT NULL"
+        ).fetchall()
+    assert {tuple(row) for row in outcomes} == {("sent", mid, original.approval.plan_id) for mid in target_ids}
+    assert len(outcomes) == len(cards)
+
+
+@pytest.mark.parametrize("rate_limited", [False, True])
+def test_telegram_duplicate_plan_command_uses_original_delivery(rig, monkeypatch, rate_limited):
+    from app import database as db
+    from app.bot import agent_delivery
+    from app.modules import telegram_notification_center as center
+    from tests.test_agent_continuation_telegram import TelegramAPIErrorFixture
+
+    found = rig.send(f"找{A}候选", model=presenter(A))
+    plan = rig.send("只预览第一项光鸭下载", model=PreviewModel(found.candidate_view))
+    assert plan.approval
+    expiry = rig.pending().expires_at
+    send = rig.bot.send_message
+    attempted = []
+
+    def send_card(chat_id, text, **kwargs):
+        if "此前投递" in text:
+            attempted.append(text)
+            if rate_limited and len(attempted) == 1:
+                raise TelegramAPIErrorFixture(429)
+        return send(chat_id, text, **kwargs)
+
+    def command(message_id):
+        source = Message('/agent_plan', chat_id=-100, message_id=message_id)
+        source.message_thread_id = 9
+        agent_delivery.handle_agent_plan(rig.bot, source, telebot)
+
+    def rows():
+        with db.get_conn() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT id, event_key, event_json, message_id, status, attempts FROM telegram_notification_outbox "
+                "WHERE json_extract(event_json,'$._agent_continuation_delivery.delivery_id') GLOB 'plan-view:*' ORDER BY id",
+            )]
+
+    monkeypatch.setattr(rig.bot, "send_message", send_card)
+    command(80_000)
+    original = rows()
+    assert len(original) == 1 and original[0]["status"] == ("retry_wait" if rate_limited else "sent")
+    notices = len(rig.bot.replies)
+    command(80_000)
+    assert rows() == original and len(attempted) == 1
+    if rate_limited:
+        assert "已登记发送" in rig.bot.replies[-1][0]
+        with db.get_conn() as conn:
+            conn.execute("UPDATE telegram_notification_outbox SET next_attempt_at='2000-01-01' WHERE id=?", (original[0]["id"],))
+        assert center.drain_telegram_notifications(event_key=original[0]["event_key"])
+        assert attempted[0] == attempted[1]
+    else:
+        assert len(rig.bot.replies) == notices
+
+    command(80_001)
+    old, new = rows()
+    assert old["event_json"] == original[0]["event_json"]
+    assert old["status"] == new["status"] == "sent" and old["message_id"] != new["message_id"]
+    for row in (old, new):
+        assert button_data(rig.bot.visible[row["message_id"]], prefix="agk:c:").endswith(plan.approval.plan_id)
+    assert rig.pending().expires_at == expiry
+
+
+def test_telegram_queued_cancellation_cannot_edit_a_reassigned_message(rig, monkeypatch):
+    from app.bot import agent_delivery
+    from app.modules import telegram_notification_center as center
+    from app.repositories.telegram_notifications import get_notification
+    from tests.test_agent_native_read_wait import NativeModel
+
+    result = rig.send(f"找{A}候选", model=presenter(A))
+    original = rig.send("只预览第一项光鸭下载", model=PreviewModel(result.candidate_view))
+    card = rig.card_for(original, field="approval")
+    state = rig.load()
+    publish = agent_delivery.publish_payload
+    cancellation_keys = []
+
+    def queue_cancellation(payload, *, progress=None):
+        if payload["delivery_id"].startswith("plan-cancel:"):
+            queued = center.publish_agent_continuation_parts(payload, wake=False)
+            assert queued.accepted and queued.queued
+            cancellation_keys.append(queued.event_key)
+            return queued
+        return publish(payload, progress=progress)
+
+    monkeypatch.setattr(agent_delivery, "publish_payload", queue_cancellation)
+    rig.send("取消刚才的下载预览", model=NativeModel([
+        "from mf import session\nprint(session.pending_plan(operation='cancel'))",
+    ]))
+    assert len(cancellation_keys) == 1
+
+    replacement = rig.send("现在另建一份预览", model=PreviewModel(result.candidate_view))
+    assert replacement.approval and original.approval
+    route = {"chat_id": str(card.chat.id), "message_thread_id": card.message_thread_id}
+    edit = agent_adapter.prepare_agent_continuation_delivery(
+        replacement.to_dict(), owner=state.owner, session_id=state.session_id, delivery_route=route,
+        delivery_id="plan-view:replacement", lifecycle_id=state.lifecycle_id,
+    )
+    edit["parts"][-1]["edit_message_id"] = card.message_id
+    assert publish(edit).delivered
+    assert button_data(card, prefix="agk:c:").endswith(replacement.approval.plan_id)
+    before = (card.text, card.reply_markup, rig.bot.attempts.count(card.message_id))
+
+    center.recover_notifications()
+    center.drain_telegram_notifications(event_key=cancellation_keys[0])
+    assert (card.text, card.reply_markup, rig.bot.attempts.count(card.message_id)) == before
+    delivery = get_notification(cancellation_keys[0])
+    assert delivery and delivery["status"] == "suppressed"
+    assert rig.pending().plan_id == replacement.approval.plan_id
+
+
+def test_telegram_cancellation_retires_card_whose_delivery_receipt_arrives_late(rig, monkeypatch):
+    from app.bot import agent_delivery
+    from app.modules import telegram_notification_center as center
+
+    found = rig.send(f"找{A}候选", model=presenter(A))
+    plan = rig.send("只预览第一项光鸭下载", model=PreviewModel(found.candidate_view))
+    original = rig.card_for(plan, field="approval")
+    send = rig.bot.send_message
+    late_cards = []
+
+    def deliver_after_cancel(chat_id, text, **kwargs):
+        if "此前投递" not in text:
+            return send(chat_id, text, **kwargs)
+        assert kwargs["reply_markup"] is not None
+        assert rig.click(original, prefix="agk:x:") == "已取消"
+        assert rig.pending() is None
+        card = send(chat_id, text, **kwargs)
+        late_cards.append(card)
+        return card
+
+    monkeypatch.setattr(rig.bot, "send_message", deliver_after_cancel)
+    command = Message('/agent_plan', chat_id=-100, message_id=80_000)
+    command.message_thread_id = 9
+    agent_delivery.handle_agent_plan(rig.bot, command, telebot)
+    assert len(late_cards) == 1
+    center.drain_telegram_notifications()
+    for card in [original, *late_cards]:
+        assert card.text == agent_delivery.PLAN_CANCELLED_TEXT
+        assert card.reply_markup is None
+
+
 @pytest.mark.parametrize("send_ref", [True, False])
 def test_web_quoted_answer_cannot_fall_back_to_new_candidate_numbers(rig, send_ref):
     owner = agent_api.web_kernel_owner("isolated-review")

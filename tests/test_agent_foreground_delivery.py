@@ -592,8 +592,10 @@ class ForegroundDeliveryTests(unittest.TestCase):
         source = Message(user_id=0, message_id=312)
         source.message_thread_id = 42
         adapter.handle_agent_callback(self.bot, Call(markup.keyboard[0][0].callback_data, source), telebot)
-        self.assertEqual(calls, [{"owner": OWNER, "session_id": self.session_id, "task_id": task["task_id"],
-            "epoch": 1, "revision": 2, "grant": True, "request_id": "tgcb_callback-1", "channel": "telegram", "delivery_route": ROUTE}])
+        call, = calls
+        self.assertTrue(call.pop("request_id"))
+        self.assertEqual(call, {"owner": OWNER, "session_id": self.session_id, "task_id": task["task_id"],
+            "epoch": 1, "revision": 2, "grant": True, "channel": "telegram", "delivery_route": ROUTE})
         self.assertIn("已沿用检查点处理", self.bot.edits[-1][0])
         self.assertNotEqual(self.bot.edits[-1][2], source.message_id, "续行仍应保留原部分报告")
         self.assertEqual(self.rows()[0]["status"], "sent")
@@ -607,8 +609,10 @@ class ForegroundDeliveryTests(unittest.TestCase):
         source.message_thread_id = 42
         entered = threading.Event()
         cancelled = asyncio.Event()
+        requests = []
 
         async def resume(**kwargs):
+            requests.append(kwargs["request_id"])
             factory = EventFactory(session_id=kwargs["session_id"], turn_id="task-resumed", request_id=kwargs["request_id"],
                                    lifecycle_id=self.lifecycle_id)
             yield factory.create(AgentEventType.TURN_STARTED)
@@ -629,8 +633,9 @@ class ForegroundDeliveryTests(unittest.TestCase):
         executor.submit(adapter.handle_agent_callback, self.bot, action, telebot)
         self.assertTrue(entered.wait(2))
         self.assertTrue(executor.stop(timeout=1))
+        request_id, = requests
         self.runtime.session.cancel.assert_awaited_once_with(
-            owner=OWNER, session_id=self.session_id, request_id="tgcb_callback-1",
+            owner=OWNER, session_id=self.session_id, request_id=request_id,
         )
 
     def test_recovery_complete_label_requires_verified_declared_checks(self):

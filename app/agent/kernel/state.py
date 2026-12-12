@@ -7,12 +7,14 @@ import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from sqlite3 import Connection
 from typing import TYPE_CHECKING, Any
 
 from app.concurrency import CrossLoopAsyncLock
 
 from .conversation_codec import conversation_rows, json_text, pending_content, state_storage_payload
 from .conversation_state import commit_conversation
+from .session_guard import publication_execution_active
 from .session_state import (
     CandidateSelectionGuard,
     PendingEffectGuard,
@@ -21,6 +23,7 @@ from .session_state import (
     publication_matches,
     validate_execution_state,
 )
+from .state_ports import WithdrawEffect
 from .state_types import (
     CancellationToken,
     PublicationLease,
@@ -36,6 +39,29 @@ from .task_state import TaskPatch, reduce_task
 
 if TYPE_CHECKING:
     from .continuation import _ContinuationAction
+    from .tool_calls import EffectPlan
+
+
+def _discard_pending_effect(
+    state: SessionState, lease: PublicationLease, plan_id: str, withdraw: WithdrawEffect,
+    now: float, conn: Connection | None = None,
+) -> tuple[bool, EffectPlan | None, bool]:
+    if state.generation != lease.generation:
+        raise StalePublicationError("turn lost publication authority")
+    if state.has_effect_cancellation(plan_id, lease.request_id):
+        return True, None, False
+    if state.pending_effect_plan_id != plan_id:
+        return False, None, False
+    from .continuation import check_claim
+    check_claim(state, lease, now, conn)
+    cancelled, released_plan = withdraw(state, conn)
+    state.apply((_PendingEffectTransition(
+        "pending_effect_plan_id", plan_id, mode="clear_if_equals", cancelled=cancelled,
+    ),))
+    if cancelled:
+        receipts = state.metadata.get("effect_cancellations", [])
+        state.metadata["effect_cancellations"] = [*receipts[-31:], [plan_id, lease.request_id]]
+    return cancelled, released_plan, True
 
 
 def _consume_delivered_effect_receipts(state: SessionState) -> None:
@@ -95,7 +121,7 @@ def _apply_effect_state_change(
     updated = state.clone()
     result = change(updated)
     from .continuation import _DeliveryAcknowledged
-    reserved_fields = ("pending_effect_binding", "pending_effect_goal", "confirmed_publication", "active_publication", "scoped_trust", "read_wait")
+    reserved_fields = ("pending_effect_binding", "pending_effect_goal", "effect_cancellations", "confirmed_publication", "active_publication", "scoped_trust", "read_wait")
     for reserved in reserved_fields + (() if type(change) is _DeliveryAcknowledged else ("continuation_deliveries",)):
         if (reserved in updated.metadata) != (reserved in state.metadata) or updated.metadata.get(reserved) != state.metadata.get(reserved):
             raise ValueError("effect callback cannot change publication binding")
@@ -125,24 +151,29 @@ def _record_stop_request(state: SessionState, generation: int) -> bool:
 def _begin_publication(state: SessionState, lease: PublicationLease, *,
                        task_resume: _ContinuationAction | None, now: float, conn=None) -> None:
     """Internal durable request identity, never copied from model metadata."""
-    from .continuation import apply_actions, revoke
-    revoke(state, "superseded")
+    from .continuation import active_task_budget, apply_actions, revoke, stop_task_budget
+    if active_task_budget(state) is not None:
+        stop_task_budget(state, now if publication_execution_active(state, include_continuation=True) else None)
     if task_resume is not None:
+        # 恢复准入须在当前执行者仍可从原 generation 核验时完成。
         apply_actions(state, lease, (task_resume,), now, conn)
+    state.generation = lease.generation
+    revoke(state, "superseded")
     state.metadata["active_publication"] = {
         "generation": lease.generation, "turn_id": lease.turn_id, "request_id": lease.request_id, "status": "running",
     }
 
 
-def _cancel_publication(state: SessionState, request_id: str) -> bool:
+def _cancel_publication(state: SessionState, request_id: str, now: float | None) -> bool:
     active = state.metadata.get("active_publication")
     if (not isinstance(active, dict) or active.get("generation") != state.generation
             or active.get("status") != "running"
             or (request_id and request_id != active.get("request_id"))
             or active.get("protected") is True):
         return False
+    from .continuation import revoke, stop_task_budget
+    stop_task_budget(state, now)
     state.metadata["active_publication"] = {**active, "status": "cancelled"}
-    from .continuation import revoke
     revoke(state, "cancelled")
     state.generation += 1
     return True
@@ -230,7 +261,6 @@ class InMemorySessionStateStore:
                 # discussion generations; it never changes the approved scope.
                 state.metadata.pop("pending_effect_binding", None)
             _consume_delivered_effect_receipts(state)
-            state.generation = generation
             lease = PublicationLease(
                 owner=owner,
                 session_id=session_id,
@@ -250,7 +280,7 @@ class InMemorySessionStateStore:
             if state is None:
                 return False
             updated = state.clone()
-            if not _cancel_publication(updated, request_id):
+            if not _cancel_publication(updated, request_id, self._clock()):
                 return False
             self._states[(owner, session_id)] = updated
             return True
@@ -310,6 +340,21 @@ class InMemorySessionStateStore:
             validated = state.clone()
             self._states[key] = validated
             return validated.clone()
+
+    async def discard_effect(
+        self, lease: PublicationLease, plan_id: str, withdraw: WithdrawEffect,
+    ) -> tuple[bool, EffectPlan | None]:
+        key = lease.owner, lease.session_id
+        async with self._lock:
+            current = self._states.get(key)
+            if current is None:
+                raise StalePublicationError("turn lost publication authority")
+            state = current.clone()
+            cancelled, released_plan, changed = _discard_pending_effect(state, lease, plan_id, withdraw, self._clock())
+            if changed:
+                validate_execution_state(state)
+                self._states[key] = state
+            return cancelled, released_plan
 
     def update_effect_state_in_transaction(
         self, conn: Any, *, owner: str, session_id: str,

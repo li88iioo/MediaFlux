@@ -2527,6 +2527,9 @@ class AgentSessionTests(unittest.IsolatedAsyncioTestCase):
             def interrupted(self, *, plan):
                 del plan
 
+            def release_reservations(self, plan, conn):
+                pass
+
             def cancelled(self, *, plan):
                 self.cancelled_plans.append(plan)
 
@@ -2812,6 +2815,9 @@ class AgentSessionTests(unittest.IsolatedAsyncioTestCase):
 
             def interrupted(self, *, plan):
                 self.interrupted_plans.append(plan)
+
+            def release_reservations(self, plan, conn):
+                pass
 
             def cancelled(self, *, plan):
                 del plan
@@ -4167,7 +4173,14 @@ class ConfirmationPendingOwnershipTests(unittest.IsolatedAsyncioTestCase):
                                              {k: v for k, v in previous.items() if k != "content"})
                         else:
                             self.assertEqual(current, previous, "已确认首项的真实回执不能被撤销尾项改写")
-                    self.assertEqual(after.metadata, {key: value for key, value in before.metadata.items() if key not in {"pending_effect_binding", "pending_effect_goal"}})
+                    expected = {key: value for key, value in before.metadata.items()
+                                if key not in {"pending_effect_binding", "pending_effect_goal"}}
+                    if not expired:
+                        [(cancelled_plan, request)] = after.metadata["effect_cancellations"]
+                        self.assertEqual(cancelled_plan, second)
+                        self.assertTrue(request)
+                        expected["effect_cancellations"] = [[second, request]]
+                    self.assertEqual(after.metadata, expected)
                     self.assertIsNone(self.active(session, after, second))
                     self.assert_rejected(await self.confirm(session, sid, second))
                     self.assertFalse(await session.cancel_effect(owner="owner", session_id=sid, plan_id=second))

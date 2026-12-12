@@ -21,6 +21,7 @@ from app.agent.kernel.model import ModelEvent, ModelEventType, ModelToolCall
 from app.agent.kernel.persistence import SQLiteKernelStore
 from app.agent.transports import EffectEnvelope
 from app.bot import agent_adapter, handlers
+from app.bot.agent_delivery import confirmation_request_id
 from app.modules import organize_confirmations
 from app.modules import telegram_confirmation_batch as batch
 from app.modules import telegram_notification_center as notifications
@@ -283,8 +284,10 @@ def test_reply_to_page_two_then_skip_whole_batch_and_reread(
         assert {token: json.loads(after[token]["result_json"])["resolution"] for token in pending} == resolutions
         assert all(after[token]["selected_index"] is None and not after[token]["task_id"] for token in pending)
         assert _rows(other) == other_before and _snapshot(OTHER_BATCH) == untouched_card
+        route = {"chat_id": str(CHAT)}
+        request_id = confirmation_request_id(click.id, preview_message.message_id, route)
         events = asyncio.run(cold.store.list_events(
-            owner=owner, session_id=session_id, request_id=f"tgcb_{click.id}",
+            owner=owner, session_id=session_id, request_id=request_id,
         ))
         outcomes = [event["payload"]["result"] for event in events
                     if event["type"] == AgentEventType.EFFECT_COMPLETED]
@@ -298,7 +301,7 @@ def test_reply_to_page_two_then_skip_whole_batch_and_reread(
         replay_model = ScriptedModel([])
         replay = asyncio.run(_runtime(replay_model).telegram.confirm(EffectEnvelope(
             owner=owner, session_id=session_id, plan_id=view.approval.plan_id,
-            request_id=f"tgcb_{click.id}", delivery_route={"chat_id": str(CHAT)},
+            request_id=request_id, delivery_route=route,
         )))
         assert replay.effect_result == outcomes[0] and not replay_model.requests
         agent_adapter.handle_agent_callback(bot, click, TELEBOT)

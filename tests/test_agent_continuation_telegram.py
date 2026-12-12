@@ -16,6 +16,7 @@ from app import database as db
 from app.agent.kernel.adapters import ApprovalView, consume_events
 from app.agent.kernel.events import AgentEventType, EventFactory
 from app.agent.kernel.persistence import SQLiteKernelStore
+from app.agent.kernel.session_state import SessionState
 from app.agent.transports import (
     EffectEnvelope,
     ExplainEnvelope,
@@ -339,8 +340,15 @@ class AgentContinuationTelegramTests(unittest.TestCase):
             }})
             yield factory.create(AgentEventType.TURN_COMPLETED, status="approval_required", answer="第一项已完成。")
 
+        async def record_cancel(*, owner, session_id, plan_id, request_id):
+            self.runtime.store.load.return_value = SessionState(
+                owner=owner, session_id=session_id, lifecycle_id=self.lifecycle_id,
+                metadata={"effect_cancellations": [[plan_id, request_id]]},
+            )
+            return True
+
         self.session.confirm = confirm
-        self.session.cancel_effect = AsyncMock(return_value=True)
+        self.session.cancel_effect = AsyncMock(side_effect=record_cancel)
         route = create_session_callback_route(OWNER, SESSION, None)
         message = Message("第一张确认卡", user_id=0)
         adapter.handle_agent_callback(self.bot, Call(f"agk:c:{route}:{PLAN}", message), TELEBOT)

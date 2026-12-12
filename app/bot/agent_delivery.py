@@ -6,6 +6,7 @@ import hashlib
 import html
 import json
 import logging
+import re
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -136,6 +137,19 @@ def _delivery_group_key(owner: str, session_id: str, delivery_id: str, chat_id: 
     return _event_key("event", "agent", f"agent-continuation:{digest}:0", chat_id)
 
 
+def confirmation_request_id(callback_id: str, message_id: int, route: Mapping[str, Any]) -> str:
+    """让签名受理记录同时绑定本次点击的物理卡片。"""
+    click = hashlib.sha256(callback_id.encode()).hexdigest()
+    return f"tg-confirm:{message_id}:{route.get('message_thread_id', 0)}:{click}"
+
+
+def _confirmation_message_id(request_id: str, route: Mapping[str, Any]) -> int:
+    match = re.fullmatch(r"tg-confirm:([1-9][0-9]{0,18}):([0-9]{1,19}):[0-9a-f]{64}", request_id)
+    if match is None or int(match[2]) != route.get("message_thread_id", 0):
+        return 0
+    return int(match[1])
+
+
 def publish_payload(payload: dict[str, Any], *, progress: Any = None):
     from app.modules.telegram_notification_center import (
         deliver_agent_continuation_group,
@@ -192,6 +206,7 @@ def publish_saved_continuation(payload: Mapping[str, Any]):
 def publish_foreground_turn(
     runtime: Any, view: TurnView, *, owner: str, session_id: str,
     delivery_route: Mapping[str, Any], progress: Any, reuse_registered: bool = False,
+    initial_plan_id: str = "", confirmed_plan_id: str = "",
 ):
     from app.agent.transports import TransportInputError
     from app.bot.agent_adapter import _render_turn, prepare_agent_continuation_delivery
@@ -222,18 +237,36 @@ def publish_foreground_turn(
         view.to_dict(), owner=owner, session_id=session_id, delivery_route=delivery_route,
         delivery_id="foreground:" + view.turn_id, lifecycle_id=view.lifecycle_id,
     )
+    if initial_plan_id and initial_plan_id != state.pending_effect_plan_id:
+        publish_plan_cancellation(state, initial_plan_id)
     if not reuse_registered:
         return publish_payload(payload, progress=progress)
     from app.modules.telegram_notification_center import deliver_agent_continuation_group
-    from app.repositories.telegram_notifications import get_agent_continuation_group
+    from app.repositories.telegram_notifications import delivered_agent_plan_messages, get_agent_continuation_group
 
-    key = _delivery_group_key(owner, session_id, payload["delivery_id"], payload["delivery_route"]["chat_id"])
-    if not get_agent_continuation_group(key):
-        result = publish_payload(payload, progress=progress)
-        if result.accepted or not get_agent_continuation_group(key):
-            return result
+    route = payload["delivery_route"]
+    key = _delivery_group_key(owner, session_id, payload["delivery_id"], route["chat_id"])
     # 正常交付与原回执恢复可能先后到达，同一回合始终沿用已经登记的正文与编辑目标。
-    return deliver_agent_continuation_group(key)
+    if get_agent_continuation_group(key):
+        result = deliver_agent_continuation_group(key)
+    else:
+        if confirmed_plan_id and view.effect_result:
+            part = payload["parts"][0]
+            part["confirmed_plan_id"] = confirmed_plan_id
+            message_id = _confirmation_message_id(view.request_id, route)
+            if message_id:
+                cards = delivered_agent_plan_messages(owner=owner, session_id=session_id, lifecycle_id=state.lifecycle_id,
+                                                     plan_id=confirmed_plan_id, route=route, message_id=message_id)
+                if cards:
+                    part.update(edit_message_id=message_id, confirmed_approval_id=cards[0]["id"])
+                # 只能编辑签名受理的原卡；原始登记已清理时照原话题发回执。
+                progress = None
+        result = publish_payload(payload, progress=progress)
+    if not result.accepted and get_agent_continuation_group(key):
+        result = deliver_agent_continuation_group(key)
+    if confirmed_plan_id and result.accepted:
+        publish_plan_settlement(state, confirmed_plan_id, delivery_route=payload["delivery_route"])
+    return result
 
 
 async def _confirmation_receipt_view(store: SQLiteKernelStore, state: SessionState, plan_id: str) -> TurnView | None:
@@ -271,45 +304,66 @@ async def _confirmation_receipt_view(store: SQLiteKernelStore, state: SessionSta
 
 
 def recover_confirmation_delivery(
-    runtime: Any, envelope: EffectEnvelope, state: SessionState, *, progress: Any,
+    runtime: Any, envelope: EffectEnvelope, state: SessionState, *, message_id: int,
+    retry_failed_edit: bool = False,
 ) -> NotificationPublishResult | None:
-    """只读取已确认的原回执，沿用原回合的投递标识和已送达卡片。"""
+    """只读取已确认的原回执，点击副卡仍沿用原受理记录。"""
     from app.modules.telegram_notification_center import deliver_agent_continuation_group
     from app.repositories.telegram_notifications import (
+        delivered_agent_plan_messages,
         get_agent_continuation_group,
-        latest_agent_delivery,
-        newer_agent_edit_exists,
+        requeue_agent_confirmation_edit,
     )
 
     owner, session_id = envelope.owner, envelope.session_id
     route = normalize_delivery_route(envelope.delivery_route, owner=owner)
     if (not route or (state.owner, state.session_id) != (owner, session_id) or not state.lifecycle_id
-            or not progress.message_id
+            or message_id <= 0
             or telegram_owner_route_access(owner, chat_id=route["chat_id"]) != "allowed"):
         return None
-    rows = latest_agent_delivery(owner=owner, session_id=session_id, lifecycle_id=state.lifecycle_id,
-                                 route=route, delivered_message_id=progress.message_id)
-    card = next((row for row in rows if row["message_id"] == progress.message_id and row["delivered_revision"] > 0), None)
-    if card is None:
-        return None
-    part = json.loads(card["event_json"])["_agent_continuation_delivery"]
     view = asyncio.run(_confirmation_receipt_view(runtime.store, state, envelope.plan_id))
     if view is None:
         return None
+    # 有原始物理身份的新请求只能在该话题恢复；旧请求仅沿用已有投递。
+    original_message_id = _confirmation_message_id(view.request_id, route)
+    if view.request_id.startswith("tg-confirm:") and not original_message_id:
+        return None
     delivery_id = "foreground:" + view.turn_id
     key = _delivery_group_key(owner, session_id, delivery_id, route["chat_id"])
-    if part["delivery_id"] == delivery_id:
-        return deliver_agent_continuation_group(key)
-    if (part.get("approval") or {}).get("plan_id") != envelope.plan_id:
+    group = get_agent_continuation_group(key)
+    if group and json.loads(group[0]["event_json"])["_delivery_route"] != route:
         return None
-    if get_agent_continuation_group(key):
-        return deliver_agent_continuation_group(key)
-    # 冻结的原卡若已被排队中的新回执接管，避免为旧结果新增一条更晚的编辑。
-    if newer_agent_edit_exists(card, {**part, "edit_message_id": progress.message_id}):
+    if not any(row["message_id"] == message_id and row["delivered_revision"] > 0 for row in group) and not (
+        delivered_agent_plan_messages(owner=owner, session_id=session_id, lifecycle_id=state.lifecycle_id,
+                                      plan_id=envelope.plan_id, route=route, message_id=message_id)
+    ):
         return None
+    if group:
+        if retry_failed_edit and original_message_id:
+            for row in group:
+                if row["status"] == "failed" and row["message_id"] == original_message_id:
+                    requeue_agent_confirmation_edit(
+                        event_key=row["event_key"], owner=owner, session_id=session_id, lifecycle_id=state.lifecycle_id,
+                        plan_id=envelope.plan_id, route=route, message_id=original_message_id,
+                    )
+        result = deliver_agent_continuation_group(key)
+        if result.accepted:
+            publish_plan_settlement(state, envelope.plan_id, delivery_route=route)
+        return result
+    # 历史回执没有物理身份时，只在同一话题独立投递，避免猜测主卡。
     return publish_foreground_turn(
-        runtime, view, owner=owner, session_id=session_id, delivery_route=route, progress=progress, reuse_registered=True,
+        runtime, view, owner=owner, session_id=session_id, delivery_route=route, progress=None, reuse_registered=True,
+        confirmed_plan_id=envelope.plan_id,
     )
+
+
+def confirmation_receipt_notice(result: NotificationPublishResult, clicked_message_id: int) -> str:
+    from app.repositories.telegram_notifications import get_agent_continuation_group
+
+    rows = get_agent_continuation_group(result.event_key)
+    if rows and (target := rows[0]["message_id"]) > 0 and target != clicked_message_id:
+        return f"已取回原确认回执，请查看本话题消息 #{target}。"
+    return "已取回原确认回执。"
 
 
 def _current_plan(runtime: Any, *, owner: str, session_id: str) -> ApprovalView | None:
@@ -325,15 +379,34 @@ def publish_current_plan(
     edit_message_id: int = 0,
 ):
     from app.bot.agent_adapter import _preview_lines
-
-    state = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
-    approval = _current_plan(runtime, owner=owner, session_id=session_id)
-    if approval is None or (expected_plan_id and approval.plan_id != expected_plan_id):
-        return None
     from app.agent.transports import TransportInputError
-    from app.repositories.telegram_notifications import original_agent_plan_route
+    from app.modules.telegram_notification_center import NotificationPublishResult, deliver_agent_continuation_group
+    from app.repositories.telegram_notifications import get_agent_continuation_group, original_agent_plan_route
 
     route = normalize_delivery_route(delivery_route, owner=owner)
+    if not route:
+        return None
+    state = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
+    delivery_id = "plan-view:" + hashlib.sha256(request_id.encode()).hexdigest()
+    key = _delivery_group_key(owner, session_id, delivery_id, route["chat_id"])
+
+    def registered_view():
+        rows = get_agent_continuation_group(key)
+        if not rows:
+            return None
+        part = json.loads(rows[-1]["event_json"])["_agent_continuation_delivery"]
+        if part["delivery_route"] != route:
+            raise TransportInputError("该冻结计划属于另一话题，请回到原话题使用 /agent_plan；原计划未被修改。")
+        if part["lifecycle_id"] != state.lifecycle_id:
+            return NotificationPublishResult(True, status="suppressed")
+        return deliver_agent_continuation_group(key)
+
+    if page is None and (registered := registered_view()) is not None:
+        return registered
+    approval = _current_plan(runtime, owner=owner, session_id=session_id)
+    if approval is None or (expected_plan_id and approval.plan_id != expected_plan_id):
+        return registered_view() if page is None else None
+
     original_route = original_agent_plan_route(owner=owner, session_id=session_id,
                                                lifecycle_id=state.lifecycle_id, plan_id=approval.plan_id)
     if original_route and route != original_route:
@@ -360,15 +433,119 @@ def publish_current_plan(
         if edit_message_id > 0:
             parts[0]["edit_message_id"] = edit_message_id
     payload = {"version": 1, "owner": owner, "session_id": session_id, "lifecycle_id": state.lifecycle_id,
-               "delivery_id": "plan-view:" + hashlib.sha256(request_id.encode()).hexdigest(),
+               "delivery_id": delivery_id,
                "delivery_route": route, "parts": parts}
-    return publish_payload(payload)
+    published = publish_payload(payload)
+    # 重复更新若同时到达，优先复用已赢得登记的原文与状态。
+    if page is None and published.status == "persist_failed":
+        return registered_view() or published
+    return published
 
 
 def _cancelled_effect_plan_ids(state: SessionState) -> set[str]:
-    return {row["effect_plan_id"] for row in state.conversation
+    return {receipt[0] for receipt in state.metadata.get("effect_cancellations", [])} | {
+            row["effect_plan_id"] for row in state.conversation
             if row.get("role") == "tool" and row.get("effect_cancelled") is True
             and isinstance(row.get("effect_plan_id"), str)}
+
+
+PLAN_CANCELLED_TEXT = "已取消，本次没有执行任何写操作。"
+PLAN_CONFIRMED_TEXT = "本计划的确认已处理，请查看原确认回执或核对任务状态。"
+
+
+def publish_plan_cancellation(
+    state: SessionState, plan_id: str, *, delivery_route: Mapping[str, Any] | None = None,
+    retry_message_id: int = 0,
+) -> NotificationPublishResult | None:
+    """用会话撤销回执撤下原话题已送达的所有同计划确认按钮。"""
+    if plan_id not in _cancelled_effect_plan_ids(state):
+        return None
+    from app.modules.telegram_notification_center import NotificationPublishResult
+
+    result = publish_plan_settlement(state, plan_id, delivery_route=delivery_route, message_id=retry_message_id,
+                                     retry_failed_edit=retry_message_id > 0)
+    return result if result is not None else NotificationPublishResult(False, status="missing_delivery")
+
+
+def recover_plan_settlements(chat_id: str) -> None:
+    """从原会话撤销凭据或已登记主回执补齐卡片收尾。"""
+    from app.agent.kernel.persistence import SQLiteKernelStore
+    from app.repositories.telegram_notifications import unsettled_agent_plan_scopes
+
+    store = SQLiteKernelStore()
+    current_scope = ("", "")
+    state = None
+    for row in unsettled_agent_plan_scopes(chat_id):
+        scope = row["owner"], row["session_id"]
+        if scope != current_scope:
+            current_scope = scope
+            try:
+                state = store.load_existing_session(owner=scope[0], session_id=scope[1])
+            except (TypeError, ValueError):
+                state = None
+        if state is not None and state.lifecycle_id == row["lifecycle_id"]:
+            publish_plan_settlement(state, row["plan_id"], deliver_now=False)
+
+
+def publish_plan_settlement(
+    state: SessionState, plan_id: str, *, delivery_route: Mapping[str, Any] | None = None,
+    message_id: int = 0, deliver_now: bool = True, retry_failed_edit: bool = False,
+) -> NotificationPublishResult | None:
+    """仅收尾已送达的冻结卡，保留承载执行回执的主消息。"""
+    if not state.lifecycle_id or state.pending_effect_plan_id == plan_id:
+        return None
+    from app.modules.telegram_notification_center import deliver_agent_continuation_group
+    from app.repositories.telegram_notifications import (
+        agent_confirmation_receipt_target,
+        delivered_agent_plan_messages,
+        original_agent_plan_route,
+        requeue_agent_confirmation_edit,
+    )
+
+    try:
+        scope = {"owner": state.owner, "session_id": state.session_id,
+                 "lifecycle_id": state.lifecycle_id, "plan_id": plan_id}
+        route = normalize_delivery_route(original_agent_plan_route(**scope), owner=state.owner)
+        if not route or telegram_owner_route_access(state.owner, chat_id=route["chat_id"]) != "allowed":
+            return None
+        if delivery_route is not None and normalize_delivery_route(delivery_route, owner=state.owner) != route:
+            return None
+        cancelled = plan_id in _cancelled_effect_plan_ids(state)
+        if not cancelled:
+            primary = agent_confirmation_receipt_target(**scope, route=route)
+            if primary is None:
+                return None
+        else:
+            primary = None
+        text = PLAN_CANCELLED_TEXT if cancelled else PLAN_CONFIRMED_TEXT
+        kind = "plan-cancel" if cancelled else "plan-confirmed"
+        for card in delivered_agent_plan_messages(**scope, route=route, message_id=message_id):
+            target = card["message_id"]
+            if target == primary:
+                continue
+            # 复用已持久化的字段标识只编辑原卡，兼容已排队的取消回执。
+            edit = {"html": text, "edit_message_id": target,
+                    "plan_id": plan_id, "cancelled_approval_id": card["id"]}
+            payload = {
+                "version": 1, "owner": state.owner, "session_id": state.session_id,
+                "lifecycle_id": state.lifecycle_id, "delivery_id": f"{kind}:{plan_id}:{target}",
+                "delivery_route": route, "parts": [edit],
+            }
+            if deliver_now:
+                if cancelled and retry_failed_edit and target == message_id:
+                    key = _delivery_group_key(state.owner, state.session_id, payload["delivery_id"], route["chat_id"])
+                    if requeue_agent_confirmation_edit(event_key=key, **scope, route=route, message_id=target):
+                        return deliver_agent_continuation_group(key)
+                published = publish_payload(payload)
+                if message_id:
+                    return published
+            else:
+                from app.modules.telegram_notification_center import publish_agent_continuation_parts
+
+                publish_agent_continuation_parts(payload, wake=False)
+    except Exception as exc:  # 交付故障不能覆盖真实确认或撤销结果。
+        logger.warning("Telegram Agent 原卡终态登记失败 type=%s", type(exc).__name__)
+    return None
 
 
 def can_redisplay_candidate_draft(state: SessionState, draft: Mapping[str, Any]) -> bool:

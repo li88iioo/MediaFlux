@@ -200,7 +200,10 @@ class FakeLifecycle:
             raise self.error
 
 
-def terminal(_runtime, view, *, owner, session_id, delivery_route, progress, reuse_registered=False):
+def terminal(_runtime, view, *, owner, session_id, delivery_route, progress,
+             reuse_registered=False, initial_plan_id="", confirmed_plan_id=""):
+    if confirmed_plan_id:
+        assert reuse_registered and (view.effect_result or view.approval)
     body = adapter._render_approval_turn(view) if view.approval else adapter._render_turn(view)
     chunks = list(filter(None, adapter.split_telegram_html(body, limit=adapter._MAX_MESSAGE))) or ["Agent 未返回可显示的回答，请重试。"]
     markup = adapter._approval_markup(TELEBOT, view.approval, owner=owner, session_id=session_id,
@@ -936,7 +939,7 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
             patches[2],
             patch.object(adapter, "get_agent_kernel_runtime", return_value=runtime),
             patch.object(adapter, "_settle_candidate_draft") as settle,
-            patch("app.bot.agent_delivery.publish_payload", return_value=types.SimpleNamespace(accepted=True)) as publish,
+            patch("app.bot.agent_delivery.publish_plan_cancellation") as publish,
         ):
             adapter.handle_agent_callback(bot, call, TELEBOT)
 
@@ -960,9 +963,10 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
             self.assertEqual(cancel_effect.await_count, 2)
             self.assertEqual(state.pending_effect_plan_id, "")
             publish.assert_called_once()
-            payload = publish.call_args.args[0]
-            self.assertEqual(payload["parts"], [{"html": "已取消，本次没有执行任何写操作。", "edit_message_id": message.message_id}])
-            self.assertEqual(payload["lifecycle_id"], state.lifecycle_id)
+            self.assertEqual(publish.call_args.args, (state, plan_id))
+            cancel_args = cancel_effect.await_args
+            assert cancel_args is not None
+            self.assertEqual(publish.call_args.kwargs["delivery_route"], cancel_args.args[0].delivery_route)
             self.assertEqual(bot.sent, [])
             settle.assert_called_once()
             self.assertEqual(settle.call_args.args[2], plan_id)
@@ -992,9 +996,12 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
             patches[1],
             patches[2],
             patch.object(adapter, "get_agent_kernel_runtime", return_value=runtime),
+            patch("app.bot.agent_delivery.publish_foreground_turn", side_effect=terminal) as publish,
         ):
             adapter.handle_agent_callback(bot, call, TELEBOT)
         self.assertEqual(len(transport.confirmations), 1)
+        self.assertEqual(publish.call_args.kwargs["confirmed_plan_id"], transport.confirmations[0].plan_id)
+        self.assertEqual(publish.call_args.kwargs["progress"].message_id, message.message_id)
         self.assertIn("正在核对确认计划", bot.sent[0][1])
         self.assertTrue(any(
             "正在整理结果" in edit[0] and edit[2] != message.message_id for edit in bot.edits

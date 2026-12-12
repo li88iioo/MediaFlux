@@ -4,13 +4,17 @@ from __future__ import annotations
 from app.agent.kernel.tool_calls import RUN_CODE_TOOL
 import asyncio
 import json
+import multiprocessing
+import os
 import socket
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from app import database as db
 from app.agent.feature_gate import initialize_runtime_fence
 from app.agent.errors import ToolPipelineError
 from app.agent.kernel import sandbox
@@ -18,6 +22,7 @@ from app.agent.kernel.bootstrap import _capture_creation_binding
 from app.agent.kernel.capabilities import ToolCatalog
 from app.agent.kernel.continuation import _ContinuationAction
 from app.agent.kernel.model import ModelEvent, ModelEventType, ModelToolCall
+from app.agent.kernel.persistence import SQLiteKernelStore
 from app.agent.kernel.pipeline import ToolPipeline
 from app.agent.kernel.sandbox import run_code_tool
 from app.agent.kernel.session import AgentSession, SessionLimits
@@ -31,6 +36,119 @@ from tests.support import agent_llm_enabled as agent_llm_enabled  # noqa: PLC041
 
 OWNER, SID, GOAL = "budget-selection-owner", "budget-selection", "检查旧媒体库状态"
 READ = "library.inspect"
+
+
+def _clocked_store(clock):
+    return SQLiteKernelStore(secret_provider=lambda: "task-test-only", clock=clock)
+
+
+async def _run_timed_task(mode):
+    initialize_runtime_fence()
+    now = 100.0
+    store = _clocked_store(lambda: now)
+    agent, model = session(store, [calls(task_call(declaration())), final()])
+    agent.limits = SessionLimits(max_active_seconds=60)
+    original = model.stream
+    scope = {"owner": OWNER, "session_id": SID}
+
+    async def stream(request, *, cancellation):
+        nonlocal now
+        if not model.requests:
+            now += 2
+        else:
+            started = (await store.load(**scope)).metadata["read_wait"]["budget"]
+            assert started["active_since"] == now and started["active_spent"] == 2
+            assert started["model_spent"] == 2 and started["token_reservation"]
+            now += 3
+            observer, _ = session(_clocked_store(lambda: now), [])
+            live = await observer.task_recovery(**scope)
+            assert live["budget"]["used"]["active"] == 5
+            if mode == "exit":
+                os._exit(42)
+            if mode == "cancel":
+                assert await agent.cancel(**scope, request_id="timed-model")
+                cancellation.raise_if_cancelled()
+        async for event in original(request, cancellation=cancellation):
+            yield event
+
+    model.stream = stream
+    result = await collect(agent.run(AgentInput(**scope, request_id="timed-model", message=GOAL)))
+    assert result[-1].type.value == ("turn.cancelled" if mode == "cancel" else "turn.completed")
+
+
+def _exit_during_timed_task(database: Path):
+    db.configure_database(database, test_mode=True)
+    with patch.object(socket.socket, "connect", side_effect=AssertionError("禁止外联")), \
+         patch.object(socket.socket, "connect_ex", side_effect=AssertionError("禁止外联")):
+        asyncio.run(_run_timed_task("exit"))
+
+
+@pytest.mark.parametrize(("mode", "expected_seconds"),
+                         [("cancel", 5), ("exit", 2), ("normal", 5), ("exit-write-unavailable", 2)])
+def test_task_recovery_stops_counting_active_time_after_execution_ends(task_store, mode, expected_seconds):
+    if mode.startswith("exit"):
+        worker = multiprocessing.get_context("spawn").Process(
+            target=_exit_during_timed_task, args=(db.resolve_db_path(),),
+        )
+        worker.start()
+        try:
+            worker.join(12)
+            assert worker.exitcode == 42
+        finally:
+            if worker.is_alive():
+                worker.kill()
+                worker.join(5)
+    else:
+        asyncio.run(_run_timed_task(mode))
+
+    if mode == "exit-write-unavailable":
+        scope = {"owner": OWNER, "session_id": SID}
+        store = _clocked_store(lambda: 180.0)
+        saved = store.load_existing_session(**scope)
+        assert saved is not None
+        assert saved.metadata["read_wait"]["budget"]["active_since"] == 102
+        with db.get_conn() as conn:
+            conn.execute("""CREATE TRIGGER abort_cold_checkpoint BEFORE UPDATE ON agent_kernel_sessions
+                 BEGIN SELECT RAISE(ABORT, 'checkpoint write unavailable'); END""")
+
+        async def recover_while_read_only():
+            agent, model = session(store, [])
+            view = await agent.task_recovery(**scope)
+            assert view["task_id"] == saved.metadata["task"]["task_id"]
+            assert view["budget"]["used"]["active"] == expected_seconds
+            assert view["reason"] == "checkpoint_write_unavailable" and "最后保存" in view["recovery_message"]
+            assert not view["can_resume"] and not view["grant"]["available"]
+            events = await collect(agent.resume_task(
+                **scope, task_id=view["task_id"], epoch=view["epoch"], revision=view["revision"],
+                grant=False, channel="web", request_id="retry-before-checkpoint-write",
+            ))
+            assert events[-1].type.value == "turn.failed"
+            assert events[-1].payload["code"] == "task_checkpoint_write_unavailable" and not model.requests
+            assert store.load_existing_session(**scope) == saved
+
+        try:
+            asyncio.run(recover_while_read_only())
+        finally:
+            with db.get_conn() as conn:
+                conn.execute("DROP TRIGGER abort_cold_checkpoint")
+
+    async def recover(now):
+        scope = {"owner": OWNER, "session_id": SID}
+        store = _clocked_store(lambda: now)
+        agent, model = session(store, [])
+        agent.limits = SessionLimits(max_active_seconds=60)
+        [summary] = await store.list_sessions(owner=OWNER)
+        view = await agent.task_recovery(**scope)
+        assert view["can_resume"] and not view["grant"]["available"] and not view["goal_verified"]
+        assert view["budget"]["used"]["active"] == expected_seconds
+        assert view["budget"]["used"]["model"] == 2 and view["budget"]["used"]["token"] > 0
+        assert await agent.activity(**scope) is None and not model.requests
+        budget = (await store.load(**scope)).metadata["read_wait"]["budget"]
+        assert budget["active_since"] is None and "token_reservation" not in budget
+        assert (await store.list_sessions(owner=OWNER))[0]["updated_at"] == summary["updated_at"]
+        return budget
+
+    assert asyncio.run(recover(108.0)) == asyncio.run(recover(180.0))
 
 
 @pytest.mark.parametrize("remaining,recheck", [(0, False), (0.25, False), (0.25, True)],
@@ -352,6 +470,59 @@ async def old_task(store, *, exhaust="both", component=False, blocked=False):
     return state
 
 
+@pytest.mark.parametrize("grant", [False, True], ids=["continue", "grant"])
+def test_running_task_keeps_its_reply_and_budget_when_a_second_resume_arrives(task_store, grant):
+    async def run():
+        scope = {"owner": OWNER, "session_id": SID}
+        initial = await old_task(task_store, exhaust="none")
+        first, model = session(task_store, [final("原续行的已核验答复。")])
+        cold, other_model = session(SQLiteKernelStore(secret_provider=lambda: "task-test-only"),
+                                    [final("重复续行的答复。")])
+        if grant:
+            spent = initial.metadata["read_wait"]["budget"]["model_spent"]
+            first.limits = cold.limits = SessionLimits(max_model_rounds=spent + 1)
+        started, release = asyncio.Event(), asyncio.Event()
+        stream = model.stream
+
+        async def pause(request, *, cancellation):
+            started.set()
+            await release.wait()
+            async for event in stream(request, cancellation=cancellation):
+                yield event
+
+        model.stream = pause
+        identity_fields = ("task_id", "epoch", "revision")
+        original = await first.task_recovery(**scope)
+        active = asyncio.create_task(collect(first.resume_task(
+            **scope, **{key: original[key] for key in identity_fields},
+            request_id="first-live-resume", channel="web",
+        )))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            before = await cold.state_store.load(**scope)
+            view = await cold.task_recovery(**scope)
+            retry = await collect(cold.resume_task(
+                **scope, **{key: view[key] for key in identity_fields},
+                request_id="second-live-resume", channel="web", grant=grant,
+            ))
+            after = await cold.state_store.load(**scope)
+        finally:
+            release.set()
+            completed = await asyncio.wait_for(active, 5)
+        assert not other_model.requests, (retry[-1].to_dict(), completed[-1].to_dict())
+        assert retry[-1].payload["code"] == "task_resume_in_progress"
+        assert view["reason"] == "task_resume_in_progress"
+        assert not view["can_resume"] and not view["grant"]["available"]
+        assert before == after
+        assert completed[-1].payload["answer"] == "原续行的已核验答复。"
+        saved = await cold.state_store.load(**scope)
+        assert [receipt["request_id"] for receipt in saved.metadata["read_wait"]["resume_requests"]] == ["first-live-resume"]
+        assert not saved.metadata["read_wait"].get("budget_grants")
+        assert (await cold.task_recovery(**scope))["reason"] != "task_resume_in_progress"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("exhaust", ["models", "tools", "both"])
 def test_plain_new_topics_do_not_inherit_or_spend_old_task_budget(task_store, exhaust):
     async def run():
@@ -485,7 +656,7 @@ def test_unknown_call_cost_can_exhaust_budget_before_first_business_handler(task
         lease, _ = await task_store.begin_turn(owner=OWNER, session_id=SID, request_id="one-model-left")
         before = await task_store.commit(lease, updates=(_ContinuationAction("", {
             "operation": "reserve", "model_limit": 32, "tool_limit": 16,
-            "model_spent": 29, "tool_spent": 0,
+            "model_spent": 29, "tool_spent": 0, "stop": True,
         }, binding=_capture_creation_binding()),))
         observed = []
         fresh, model = session(task_store, [calls(("unregistered.read", {})),
@@ -506,7 +677,7 @@ def test_parallel_read_batch_reserves_all_slots_before_any_handler(task_store, r
         lease, _ = await task_store.begin_turn(owner=OWNER, session_id=SID, request_id="one-tool-left")
         before = await task_store.commit(lease, updates=(_ContinuationAction("", {
             "operation": "reserve", "model_limit": 32, "tool_limit": 16,
-            "model_spent": 0, "tool_spent": 15 - remaining,
+            "model_spent": 0, "tool_spent": 15 - remaining, "stop": True,
         }, binding=_capture_creation_binding()),))
         observed = []
         fresh, model = session(task_store, [calls((READ, {}), (READ, {})), final()], observed, parallel=True)
@@ -619,7 +790,7 @@ def test_completed_task_does_not_charge_or_collect_new_business_reads(task_store
         budget = state.metadata["read_wait"]["budget"]
         before = await task_store.commit(lease, updates=(_ContinuationAction("", {
             "operation": "reserve", "model_limit": 32, "tool_limit": 16,
-            "model_spent": 32 - budget["model_spent"], "tool_spent": 16 - budget["tool_spent"],
+            "model_spent": 32 - budget["model_spent"], "tool_spent": 16 - budget["tool_spent"], "stop": True,
         }, binding=_capture_creation_binding()),))
         observed = []
         fresh, model = session(task_store, [calls((READ, {})), final()], observed)

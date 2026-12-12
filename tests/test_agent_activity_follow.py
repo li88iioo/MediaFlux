@@ -222,6 +222,20 @@ class ActivityFollowTests(IsolatedDatabaseTestCase):
             self.assertIn('尚未确认结束', str(send.call_args.args[1].fields))
         self.assertFalse(follows(owner=self.context.owner)['data']['items'][0]['enabled'])
 
+    def test_expiry_does_not_hide_a_deleted_activity(self):
+        self.save()
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM download_request_keys")
+            conn.execute("DELETE FROM download_requests WHERE id=?", (self.identifier,))
+        now = datetime.now().astimezone() + timedelta(hours=25)
+        with patch("app.modules.media_automation_rules.publish_notification_event", return_value=Mock(status="queued")) as send:
+            self.assertEqual(drain_automation_rules(now=now), 1)
+            reason = dict(send.call_args.args[1].fields)["状态"]
+            self.assertIn("活动记录已不存在", reason)
+            self.assertNotIn("尚未确认结束", reason)
+            self.assertEqual(drain_automation_rules(now=now + timedelta(minutes=6)), 0)
+        send.assert_called_once()
+
     def test_failure_notification_once_and_no_retained_provider_secrets(self):
         self.save()
         download_requests_repo.update_download_request(self.identifier, status='failed', gy_status='failed', error='token=secret /private/file')

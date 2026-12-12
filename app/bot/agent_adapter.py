@@ -518,6 +518,7 @@ class _TelegramEventObserver:
         self.model_text = ""
         self.model_round: int | None = None
         self.active_tool = ""
+        self.initial_plan_id = ""
         self.stream_display_enabled = True
         self._display_text = ""
         self._status = "思考中…"
@@ -547,6 +548,7 @@ class _TelegramEventObserver:
         if self._closing.is_set():
             return
         if event.type is AgentEventType.TURN_STARTED:
+            self.initial_plan_id = event.initial_plan_id
             self.stream_display_enabled = event.payload.get("stream_display_enabled") is not False
             return
         if event.type is AgentEventType.MODEL_STARTED:
@@ -791,7 +793,7 @@ def _send_agent_continuation_part(
         return TelegramSendResult(False, error="TelegramUnavailable", status_code=503)
     body = str(payload["html"])
     markup = None
-    if payload.get("approval") or payload.get("plan_id"):
+    if not payload.get("cancelled_approval_id") and (payload.get("approval") or payload.get("plan_id")):
         approval = _approval_from_delivery(payload["approval"]) if payload.get("approval") else None
         plan_id = approval.plan_id if approval else payload["plan_id"]
         try:
@@ -867,10 +869,12 @@ def _send_agent_continuation_part(
             lambda: bot.edit_message_text(body, route["chat_id"], message_id, parse_mode="HTML", reply_markup=markup),
             message_id=message_id, edit=True,
         )
-        if result.ok or not telegram_edit_fallback_allowed(result):
+        if result.ok or payload.get("cancelled_approval_id") or not telegram_edit_fallback_allowed(result):
             return result
         if reject_message is None or not reject_message():
             return TelegramSendResult(False, error="NotificationLeaseLost", status_code=503)
+    if payload.get("cancelled_approval_id"):
+        return TelegramSendResult(False, error="AgentRetiredCardMissing", status_code=410)
     result, _ = call_telegram_delivery(
         lambda: bot.send_message(text=body, parse_mode="HTML", reply_markup=markup, **route)
     )
@@ -1013,7 +1017,7 @@ def _execute_query(
 
         published = publish_foreground_turn(
             runtime, view, owner=owner, session_id=session_id,
-            delivery_route=delivery_route, progress=progress,
+            delivery_route=delivery_route, progress=progress, initial_plan_id=observer.initial_plan_id,
         )
         if not published.accepted:
             progress.finish("本轮结果已形成，但 Telegram 交付登记失败。请用 /agent_plan 查看现有计划，或 /agent_task 查看任务；没有因此重新执行操作。")
@@ -1156,13 +1160,21 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
             message_thread_id=message_thread_id,
         )
         return
+    delivery_route = _delivery_route(call, owner=owner)
+    request_id = f"tgcb_{getattr(call, 'id', '')}"[:150]
+    action = match.group("action")
+    if action == "c":
+        from app.bot.agent_delivery import confirmation_request_id
+
+        request_id = confirmation_request_id(str(call.id), call.message.message_id, delivery_route)
+
     envelope = EffectEnvelope(
         owner=owner,
         session_id=session_id,
         plan_id=match.group("plan"),
-        request_id=f"tgcb_{getattr(call, 'id', '')}"[:150],
+        request_id=request_id,
         channel="telegram",
-        delivery_route=_delivery_route(call, owner=owner),
+        delivery_route=delivery_route,
     )
     try:
         runtime = get_agent_kernel_runtime()
@@ -1175,23 +1187,46 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
         return
     if not plan_matches:
         notice = "该计划已处理或被替代，请用 /agent_plan 查看当前计划。"
-        if state is not None and match.group("action") in {"c", "r"}:
-            from app.bot.agent_delivery import recover_confirmation_delivery
+        if state is not None and getattr(state, "lifecycle_id", ""):
+            from app.bot.agent_delivery import (
+                confirmation_receipt_notice,
+                publish_plan_cancellation,
+                recover_confirmation_delivery,
+            )
 
             try:
-                recovery = recover_confirmation_delivery(
-                    runtime, envelope, state, progress=_ExistingMessageProgress(bot, call.message),
+                cancellation = publish_plan_cancellation(
+                    state, envelope.plan_id, delivery_route=envelope.delivery_route,
+                    retry_message_id=call.message.message_id if action == "r" else 0,
                 )
+                if cancellation is not None:
+                    if action == "r":
+                        if cancellation.delivered:
+                            notice = "计划已取消，原卡状态已更新。"
+                        elif cancellation.queued:
+                            notice = "计划已取消，原卡状态更新已排队。"
+                        else:
+                            notice = "计划已取消，原卡状态暂未更新。"
+                        bot.answer_callback_query(call.id, notice, show_alert=not cancellation.delivered)
+                        return
+                    replayed = action == "x" and state.has_effect_cancellation(envelope.plan_id, envelope.request_id)
+                    bot.answer_callback_query(call.id, "已取消" if replayed else notice, show_alert=not replayed)
+                    return
+                recovery = (recover_confirmation_delivery(
+                    runtime, envelope, state, message_id=call.message.message_id,
+                    retry_failed_edit=action == "r",
+                ) if action in {"c", "r"} else None)
+                if recovery and recovery.delivered:
+                    bot.answer_callback_query(call.id, confirmation_receipt_notice(recovery, call.message.message_id))
+                    return
             except Exception as exc:  # 已消费的计划只允许读回执，读失败保持未知。
                 logger.warning("Telegram Agent 原确认回执读取失败 type=%s", type(exc).__name__)
                 recovery = None
-            if recovery and recovery.delivered:
-                bot.answer_callback_query(call.id, "已取回原确认回执。")
-                return
             if recovery and recovery.queued:
                 bot.answer_callback_query(call.id, "原确认回执已登记，等待投递。")
                 return
-            notice = "该计划已处理或被替代，原回执暂无法核实。请用 /agent_plan 查看当前计划。"
+            if action in {"c", "r"}:
+                notice = "该计划已处理或被替代，原回执暂无法核实。请用 /agent_plan 查看当前计划。"
         bot.answer_callback_query(call.id, notice, show_alert=True)
         return
     if match.group("action") in {"d", "r"}:
@@ -1252,19 +1287,17 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
         if not discarded:
             bot.answer_callback_query(call.id, "确认已失效")
             return
-        from app.bot.agent_delivery import publish_payload
+        from app.bot.agent_delivery import PLAN_CANCELLED_TEXT, publish_plan_cancellation
 
-        body = "已取消，本次没有执行任何写操作。"
-        _settle_candidate_draft(owner, session_id, envelope.plan_id, html.escape(body))
+        _settle_candidate_draft(owner, session_id, envelope.plan_id, html.escape(PLAN_CANCELLED_TEXT))
         bot.answer_callback_query(call.id, "已取消")
-        published = publish_payload({
-            "version": 1, "owner": owner, "session_id": session_id,
-            "lifecycle_id": state.lifecycle_id if state is not None else "",
-            "delivery_id": "plan-cancel:" + envelope.plan_id, "delivery_route": envelope.delivery_route,
-            "parts": [{"html": body, "edit_message_id": call.message.message_id}],
-        })
-        if not published.accepted:
-            bot.send_message(chat_id, body, **_thread_kwargs(call.message))
+        if state is not None:
+            try:
+                current = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
+                if current.lifecycle_id == state.lifecycle_id:
+                    publish_plan_cancellation(current, envelope.plan_id, delivery_route=envelope.delivery_route)
+            except Exception as exc:
+                logger.warning("Telegram Agent 取消后读取原卡状态失败 type=%s", type(exc).__name__)
         return
 
     bot.answer_callback_query(call.id, "正在核对确认计划")
@@ -1296,6 +1329,7 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
         published = publish_foreground_turn(
             runtime, view, owner=owner, session_id=session_id,
             delivery_route=envelope.delivery_route, progress=_ExistingMessageProgress(bot, call.message), reuse_registered=True,
+            confirmed_plan_id=envelope.plan_id,
         )
         if not published.accepted:
             bot.reply_to(call.message, "确认回执已形成，但 Telegram 交付登记失败。请在原卡点「重发确认卡」取回原回执。",

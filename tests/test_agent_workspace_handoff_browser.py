@@ -4,11 +4,10 @@ from tests.test_agent_ux_shell_browser import AgentShellBrowserCase
 
 class WorkspaceHandoffBrowserTests(AgentShellBrowserCase):
     def handoff_shell(self, viewport, *, stale=False):
-        page, unexpected, errors = self.make_shell(viewport, history=False)
+        page, unexpected, errors = self.make_shell(viewport, history=False, next_actions=[{
+            'id': 'review_downloads', 'title': '检查下载队列', 'prompt': '诊断下载队列', 'description': '仅查看当前队列',
+        }])
         page.evaluate("""stale => {
-            window.__kernelConfig.nextActions = {snapshot_status: 'attention', actions: [{
-                id: 'review_downloads', title: '检查下载队列', prompt: '诊断下载队列', description: '仅查看当前队列',
-            }]};
             window.__kernelConfig.queryDelayMs = 60;
             window.__kernelConfig.queryEvents = [
                 {type: 'turn.started', payload: {channel: 'web', generation: 1}},

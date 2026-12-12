@@ -440,7 +440,8 @@ def test_cancel_and_unpublished_failures_only_discard_native_previews(cloud_back
         prepared = await effects.prepare("cloud.change", {"operations": _operations()}, context=context)
         next_plan = prepared.effect_plan
         assert next_plan is not None
-        assert not await effects.cancel_effect(plan.plan_id, lease=context.lease)
+        assert await effects.cancel_effect(plan.plan_id, lease=context.lease)
+        assert not await effects.cancel_effect(plan.plan_id, lease=replace(context.lease, request_id="again"))
         assert fs._plan_path(next_plan.metadata["fs_change_plan_id"]).exists()
         unrelated = replace(next_plan, tool_name="resources.download")
         MediaFluxEffectLifecycle().cancelled(plan=unrelated)

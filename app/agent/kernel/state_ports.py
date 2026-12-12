@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from sqlite3 import Connection
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .session_state import CandidateSelectionGuard, PendingEffectGuard, SessionState
@@ -10,6 +11,9 @@ from .task_state import TaskPatch
 
 if TYPE_CHECKING:
     from .continuation import _ContinuationAction
+    from .tool_calls import EffectPlan
+
+WithdrawEffect = Callable[[SessionState, Connection | None], tuple[bool, "EffectPlan | None"]]
 
 
 class SessionStateStore(Protocol):
@@ -36,6 +40,10 @@ class SessionStateStore(Protocol):
         updates: Sequence[StateUpdate] = (),
         task_patch: TaskPatch | None = None,
     ) -> SessionState: ...
+
+    async def discard_effect(
+        self, lease: PublicationLease, plan_id: str, withdraw: WithdrawEffect,
+    ) -> tuple[bool, EffectPlan | None]: ...
 
     async def update_effect_state(
         self, *, owner: str, session_id: str,

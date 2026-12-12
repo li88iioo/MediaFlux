@@ -79,9 +79,13 @@ class SessionState:
     metadata: dict[str, Any] = field(default_factory=dict)
     execution_capacity: bool = False
     lifecycle_id: str = field(default_factory=lambda: secrets.token_urlsafe(24))
+    budget_recovery_pending: bool = False
 
     def clone(self) -> SessionState:
         return deepcopy(self)
+
+    def has_effect_cancellation(self, plan_id: str, request_id: str) -> bool:
+        return [plan_id, request_id] in self.metadata.get("effect_cancellations", [])
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -193,7 +197,7 @@ class SessionState:
             if key == "lifecycle_id" or key.startswith("lifecycle_id."):
                 raise ValueError("session lifecycle identity is immutable")
             if any(key == "metadata." + field or key.startswith("metadata." + field + ".")
-                   for field in ("pending_effect_binding", "pending_effect_goal", "confirmed_publication", "active_publication", "read_wait", "continuation_deliveries", "history_memory_version", "scoped_trust")):
+                   for field in ("pending_effect_binding", "pending_effect_goal", "effect_cancellations", "confirmed_publication", "active_publication", "read_wait", "continuation_deliveries", "history_memory_version", "scoped_trust")):
                 raise ValueError("pending binding requires a typed transition")
             if key == "metadata" or key == "metadata.task" or key.startswith("metadata.task."):
                 raise ValueError("task namespace requires a typed patch")

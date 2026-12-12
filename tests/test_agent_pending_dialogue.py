@@ -5,6 +5,7 @@
 from __future__ import annotations
 from app.agent.kernel.effects import ConfirmationEffectPlanStore, DefaultAuthorizationPolicy, NoopEffectLifecycle
 
+import sqlite3
 import unittest
 import json
 from app.agent.kernel import sandbox
@@ -260,8 +261,12 @@ class PendingDialogueTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(effect_store, "cancel", wraps=effect_store.cancel) as cancel:
             events = await self.run_turn((CONTROL, {"operation": "cancel"}), session=cold)
             self.assertTrue(self.result(events, CONTROL)["data"]["cancelled"])
-            cancel.assert_called_once_with(owner=OWNER, session_id=SID,
-                                           generation=original.generation, plan_id=original.plan_id)
+            cancel.assert_called_once()
+            args = dict(cancel.call_args.kwargs)
+            self.assertIsInstance(args.pop("conn"), sqlite3.Connection)
+            self.assertEqual(args.pop("release"), cold.pipeline.effect_lifecycle.release_reservations)
+            self.assertEqual(args, dict(owner=OWNER, session_id=SID,
+                                        generation=original.generation, plan_id=original.plan_id))
         self.assertIsNone(await self.pending(cold))
         self.assertEqual(self.trace[-1], ("cancel", original.plan_id, {"name": "original"}))
         self.rejected(await self.confirm(original, session=self.runtime()))

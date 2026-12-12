@@ -35,6 +35,12 @@ class TelegramDeliveryRaceTests(unittest.TestCase):
         fixture = self.fixture
         source = fixtures.Message(user_id=0, message_id=304)
         source.message_thread_id = 42
+        published = delivery.publish_current_plan(
+            fixture.runtime, owner=fixtures.OWNER, session_id=fixture.session_id,
+            delivery_route=fixtures.ROUTE, request_id="confirm-race-initial-card",
+            page=0, edit_message_id=source.message_id,
+        )
+        self.assertTrue(published and published.delivered)
         token = create_session_callback_route(fixtures.OWNER, fixture.session_id, 42)
         first = fixtures.Call(f"agk:c:{token}:{fixtures.PLAN}", source)
         first.id = "first"
@@ -85,7 +91,7 @@ class TelegramDeliveryRaceTests(unittest.TestCase):
         self.assertEqual(len(successful_requests), 1)
         original_card_edits = [text for text, _chat_id, message_id, _kwargs in fixture.bot.edits
                                if message_id == source.message_id]
-        self.assertTrue(original_card_edits)
+        self.assertEqual(len(original_card_edits), 2)
         self.assertIn("写入成功回执", original_card_edits[-1])
 
     def test_reset_between_turn_and_publish_rejects_the_old_result(self) -> None:

@@ -43,7 +43,7 @@ class AgentShellBrowserCase(InitializedWebTestCase):
         browser_support.AgentKernelBrowserTests.setUpClass.__func__(cls)
         cls.static_root = Path(os.getenv('MEDIAFLUX_BROWSER_STATIC_ROOT') or browser_support.ROOT / 'app/static').resolve()
 
-    def make_shell(self, viewport, *, history):
+    def make_shell(self, viewport, *, history, next_actions=None):
         context = self.browser.new_context(viewport=viewport)
         self.addCleanup(context.close)
         unexpected = []
@@ -72,7 +72,7 @@ class AgentShellBrowserCase(InitializedWebTestCase):
                 {'session_id': 'session_shell_0000000001', 'title': '媒体库排障', 'message_count': 3},
             ] if history else []},
             'nextActionsDelayMs': 250,
-            'nextActions': {'snapshot_status': 'attention', 'actions': [
+            'nextActions': {'snapshot_status': 'attention', 'actions': next_actions if next_actions is not None else [
                 {'id': f'action-{i}', 'title': f'查看待办 {i}', 'description': '仅查看本地记录', 'prompt': f'查看待办 {i}'} for i in range(3)
             ]},
         }

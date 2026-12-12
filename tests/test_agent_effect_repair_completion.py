@@ -389,7 +389,8 @@ def test_retry_preview_replacement_and_cancellation_never_execute_old_plan(effec
         with pytest.raises(ConfirmationClaimError):
             await pipeline.execute_confirmed(first.plan_id, context=context)
         assert await pipeline.cancel_effect(second.plan_id, lease=lease)
-        assert not await pipeline.cancel_effect(second.plan_id, lease=lease)
+        assert await pipeline.cancel_effect(second.plan_id, lease=lease)
+        assert not await pipeline.cancel_effect(second.plan_id, lease=replace(lease, request_id="again"))
         with pytest.raises(ConfirmationClaimError):
             await pipeline.execute_confirmed(second.plan_id, context=context)
         assert not writes

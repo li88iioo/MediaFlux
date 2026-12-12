@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import replace
+from sqlite3 import Connection
 from typing import Any
 
-from app import config
+from app import config, database as db
 from app.agent import effect_completion
 from app.agent.action_history import (
     record_confirmation_claimed,
@@ -187,8 +189,16 @@ class MediaFluxEffectLifecycle:
             **self._audit_fields(plan),
         )
 
+    def release_reservations(self, plan: EffectPlan, conn: Connection | None) -> None:
+        runtime = self.missing_media_runtime
+        if runtime is None:
+            return
+        followups = self._followups(dict(plan.metadata))
+        if followups:
+            with (db.get_conn() if conn is None else nullcontext(conn)) as transaction:
+                runtime.release_followups(owner=plan.owner, followups=followups, conn=transaction)
+
     def cancelled(self, *, plan: EffectPlan) -> None:
-        self._release_followups(plan, plan)
         self._discard_native_cloud_preview(plan)
 
     async def register_terminal_failure(

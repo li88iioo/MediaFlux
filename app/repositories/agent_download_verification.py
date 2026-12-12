@@ -456,7 +456,7 @@ class MissingMediaWorkflowRepository(Protocol):
     ) -> bool: ...
 
     def release_confirmation(
-        self, *, owner: str, workflow_ref: dict[str, Any]
+        self, *, owner: str, workflow_ref: dict[str, Any], conn: sqlite3.Connection | None = None
     ) -> bool: ...
 
     def reconcile_confirmations(
@@ -703,15 +703,14 @@ class SQLiteMissingMediaWorkflowRepository:
                 self._refresh_workflow(conn, workflow_id=workflow_id, updated_at=now)
             return bool(changed)
 
-    def release_confirmation(self, *, owner: str, workflow_ref: dict[str, Any]) -> bool:
+    def release_confirmation(self, *, owner: str, workflow_ref: dict[str, Any], conn: sqlite3.Connection | None = None) -> bool:
         owner_digest = self._owner_digest(owner)
         ref = _workflow_ref_projection(workflow_ref)
         if ref is None:
             return False
         now = db.now()
-        with db.get_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            cursor = conn.execute(
+        with (db.get_conn() if conn is None else nullcontext(conn)) as connection:
+            cursor = connection.execute(
                 "UPDATE agent_missing_media_workflow_items SET "
                 "state='selection_required',candidate_title='',target='',"
                 "revision=revision+1,last_error_code='',updated_at=? "
@@ -723,7 +722,7 @@ class SQLiteMissingMediaWorkflowRepository:
             )
             if cursor.rowcount != 1:
                 return False
-            self._refresh_workflow(conn, workflow_id=ref.workflow_id, updated_at=now)
+            self._refresh_workflow(connection, workflow_id=ref.workflow_id, updated_at=now)
             return True
 
     def reconcile_confirmations(

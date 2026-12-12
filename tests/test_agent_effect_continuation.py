@@ -43,18 +43,19 @@ GOAL = '将 source 中的测试视频改名为 admitted.mp4，完成后重新读
 
 
 class FollowScript(NativeScript):
-    def __init__(self, *, resume=False, usage=None):
+    def __init__(self, *, resume=False, usage=None, require_native_receipt=True):
         super().__init__('tmdb')
         self.steps = ['inspect', 'finish'] if resume else ['change']
         self.prefix = 'resumed' if resume else 'source'
         self.change_arguments = None
         self.usage = usage
+        self.require_native_receipt = require_native_receipt
 
     async def respond(self, request):
         body = json.loads(request.content)
         self.requests.append(body)
         step = self.steps.pop(0)
-        if self.prefix == 'resumed' and step == 'inspect':
+        if self.require_native_receipt and self.prefix == 'resumed' and step == 'inspect':
             writes = [row for row in body['messages'] if row['role'] == 'tool' and row.get('tool_call_id') == 'source-change']
             assert len(writes) == 1
             result = json.loads(writes[0]['content'])
@@ -348,6 +349,56 @@ def test_active_new_turn_defers_original_goal_instead_of_overwriting_it(agent_ll
             assert events[-1].payload.get('status') == 'success'
             assert await store.claim_continuation(candidate, _capture_creation_binding()) is not None
     asyncio.run(run())
+
+
+def test_newer_parked_read_finishes_before_older_effect_continuation(agent_llm_enabled, tmp_path):
+    from tests.test_agent_read_wait_lifecycle import GOAL as READ_GOAL
+    from tests.test_agent_read_wait_lifecycle import OWNER as WEB_OWNER
+    from tests.test_agent_read_wait_lifecycle import Quota, WaitScript, build_wait_runtime
+
+    async def run():
+        async with _ready_case(tmp_path) as (_, old_effect, client, reads, stack, _):
+            timer = [old_effect['due_at'] + 1]
+            read_due = timer[0] + 10
+            store = SQLiteKernelStore(clock=lambda: timer[0])
+            foreground = build_wait_runtime(model=WaitScript().adapter, store=store)
+            foreground.session.continuation_binding = _capture_creation_binding()
+            foreground.session.pipeline.rate_limiter = Quota(read_due)
+            events = [e async for e in foreground.session.run(AgentInput(
+                message=READ_GOAL, owner=WEB_OWNER, session_id=SID, request_id='new-read', channel='web',
+            ))]
+            assert events[-1].payload.get('status') == 'waiting', dict(events[-1].payload)
+            before = await store.load(owner=WEB_OWNER, session_id=SID)
+
+            cold = SQLiteKernelStore(clock=lambda: timer[0])
+            # A later Web turn can project an old native call as host facts.
+            follow = FollowScript(resume=True, require_native_receipt=False)
+            effect_session = _session(cold, follow, client, reads, stack=stack)
+            assert not await effect_session.resume_wait(candidate=old_effect)
+            deferred = await cold.load(owner=WEB_OWNER, session_id=SID)
+            assert deferred.generation == before.generation
+            assert deferred.metadata['read_wait'] == before.metadata['read_wait']
+            assert not follow.requests and not reads
+
+            timer[0] = read_due
+            read_script = WaitScript(True)
+            resumed = build_wait_runtime(model=read_script.adapter, store=cold)
+            resumed.session.continuation_binding = _capture_creation_binding()
+            assert await resumed.session.resume_wait(candidate=before.metadata['read_wait'])
+            after_read = await cold.load(owner=WEB_OWNER, session_id=SID)
+            assert after_read.metadata['read_wait']['terminal_reason'] == 'completed'
+            assert len(read_script.requests) == 1
+            assert await effect_session.resume_wait(candidate=old_effect)
+            assert reads == ['admitted.mp4'] and not follow.steps
+            messages = [row.get('content') or '' for row in follow.requests[0]['messages']]
+            assert any(GOAL in content for content in messages)
+            assert any('background_job' in content and '"completed"' in content for content in messages)
+            assert await cold.due_continuations() == []
+            with db.get_conn() as conn:
+                assert conn.execute('SELECT COUNT(*) FROM organize_operation_jobs').fetchone()[0] == 1
+
+    with patch(__name__ + '.OWNER', WEB_OWNER):
+        asyncio.run(run())
 
 
 @pytest.mark.parametrize('mutation', ['binding', 'origin', 'expired'])

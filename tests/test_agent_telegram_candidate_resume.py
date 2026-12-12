@@ -185,7 +185,10 @@ def test_old_telegram_task_reply_reports_rejection_without_another_resume(local_
         fresh_markup = bot.sent[-1][2]["reply_markup"]
         _click(bot, source, fresh_markup, "r", "first-resume")
         after_first = asyncio.run(current.store.load(**scope))
-        assert after_first.metadata["read_wait"]["resume_requests"][-1]["request_id"] == "tgcb_first-resume"
+        receipt, = after_first.metadata["read_wait"]["resume_requests"]
+        assert receipt["channel"] == "telegram" and receipt["grant"] is False
+        assert any(json.loads(row["event_json"])["_agent_continuation_delivery"]["delivery_id"]
+                   == "foreground:" + receipt["turn_id"] for row in _outbox())
         requests = len(model.requests)
         outbox_before = _outbox()
         _click(bot, source, stale_markup, "r", "old-resume")

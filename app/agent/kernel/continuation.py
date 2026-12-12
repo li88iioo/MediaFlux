@@ -44,6 +44,18 @@ def record_budget(state, record):
     return record["budget"]
 
 
+def active_task_budget(state: SessionState) -> dict | None:
+    budget = (state.metadata.get("read_wait") or {}).get("budget")
+    return budget if budget is not None and budget.get("active_since") is not None else None
+
+
+def stop_task_budget(state: SessionState, now: float | None = None) -> None:
+    budget = active_task_budget(state)
+    if budget is not None:
+        # 进程退出后以最后一次持久扣账为界。
+        reserve_budget_values(budget, {"stop": True}, budget["active_since"] if now is None else now)
+
+
 @dataclass(frozen=True, slots=True)
 class _ContinuationAction(StateUpdate):
     """Only the Session executor builds these; never decoded from tool output."""
@@ -175,6 +187,7 @@ def interrupt_read_wait(state: SessionState, now: float) -> bool:
     record = state.metadata.get("read_wait") or {}
     if record.get("state") != "running":
         return False
+    stop_task_budget(state)
     record.update(state="terminal", terminal_reason="interrupted", claim_id="",
                   claim_until=0, last_checked_at=max(now, record.get("last_checked_at", now)))
     marker = state.metadata.get("active_publication") or {}
@@ -269,6 +282,9 @@ def apply_actions(state, lease, updates, now, conn=None):
                 "original_limits": {kind + "_limit": value["budget"].get(kind + "_limit")
                                     for kind in (*BUDGET_COUNTERS, "active")},
             }
+            if record and (receipts := record.get("resume_requests")):
+                # 会话内仍可补投旧任务已受理的答复，预算和追加记录随任务重新建立。
+                state.metadata["read_wait"]["resume_requests"] = receipts
             continue
         if operation == "task_resume":
             from .task_recovery import apply_resume
@@ -542,6 +558,11 @@ def claim_effect(state, candidate, now, binding, conn=None):
             return None
     except (InvalidToken, ValueError, KeyError, TypeError):
         record.update(state="cancelled", terminal_reason="origin_unavailable")
+        return None
+    read_wait = state.metadata.get("read_wait") or {}
+    if (read_wait.get("publication_generation") == state.generation
+            and read_wait.get("state") in ACTIVE and read_wait.get("expected_task") == identity(task)):
+        # 等待额度的当前查询仍拥有发布权。过早增代会让它无法领取。
         return None
     state.generation += 1
     record.update(state="claimed", claim_id=secrets.token_urlsafe(18), claim_until=now + CLAIM_SECONDS,
