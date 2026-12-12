@@ -738,6 +738,42 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
             ).fetchone()
         self.assertEqual(media["skip_reason"], "命中当前订阅排除关键词")
 
+    def test_partial_feed_and_unknown_download_are_reported_independently(self):
+        sid = rss_repo.add_rss_subscription(
+            "双源", "https://example.invalid/a\nhttps://example.invalid/b",
+            action="download", refresh_interval_minutes=5,
+        )
+        entry_id = int(rss_repo.add_rss_entry_with_media(sid, "新一集", "rss-both")["id"])
+        engine = RSSEngine()
+
+        def parse(url):
+            engine.parser.last_error_code = "fetch_failed" if url.endswith("/b") else ""
+            return []
+
+        def submit(ids, **_kwargs):
+            self.assertEqual(ids, [entry_id])
+            rss_repo.record_rss_entry_failure(entry_id, "qb_outcome_unknown", False)
+            return {"total": 1, "failed": [{"id": entry_id, "error": "下载结果待核对"}],
+                    "failure_count": 1, "outcome_unknown_count": 1}
+
+        with patch("app.modules.rss_scheduler.RSSEngine", return_value=engine), patch.object(
+            engine.parser, "parse", side_effect=parse,
+        ), patch.object(engine, "download_many", side_effect=submit) as download, patch(
+            "app.modules.telegram_notification_center.publish_notification_event", return_value=True,
+        ) as publish:
+            RSSScheduler()._execute(sid, "download")
+            messages = [render_event(call.args[1]) for call in publish.call_args_list]
+            self.assertTrue(any("请勿重复提交" in text for text in messages), messages)
+            self.assertTrue(any("部分订阅源刷新失败" in text for text in messages), messages)
+            rss_repo.update_rss_subscription(sid, {"last_refreshed_at": "2000-01-01 00:00:00"})
+            RSSScheduler()._execute(sid, "download")
+            download.assert_called_once()
+            self.assertEqual(publish.call_count, 2)
+        with db.get_conn() as conn:
+            rss_repo.clear_rss_alert(conn, sid, feed=True)
+        self.assertFalse(db.kv_get(rss_repo.rss_alert_key(sid, feed=True), ""))
+        self.assertIn("outcome_unknown", db.kv_get(rss_repo.rss_alert_key(sid)))
+
     def test_scheduler_deduplicates_identical_alerts_until_recovery(self):
         sid = self._subscription("scheduler-alert")
         scheduler = RSSScheduler()
@@ -799,7 +835,7 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
             scheduler._execute(sid, "subscribe")
 
         self.assertEqual(publisher.call_count, 1)
-        persisted = db.kv_get(scheduler._alert_key(sid), "")
+        persisted = db.kv_get(rss_repo.rss_alert_key(sid), "")
         self.assertIn("outcome_unknown", persisted)
 
         restarted = RSSScheduler()
@@ -814,7 +850,7 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
         with patch("app.modules.rss_scheduler.RSSEngine") as engine:
             engine.return_value.refresh.return_value = healthy
             restarted._execute(sid, "subscribe")
-        self.assertEqual(db.kv_get(restarted._alert_key(sid), "missing"), "")
+        self.assertEqual(db.kv_get(rss_repo.rss_alert_key(sid), "missing"), "")
 
     def test_exhausted_retry_alert_survives_empty_refresh_and_scheduler_restart(self):
         sid = self._subscription("scheduler-exhausted")
@@ -831,20 +867,20 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
             }
             engine.return_value.refresh.return_value = {"total": 0, "new": 0}
             scheduler._execute(sid, "download")
-            before = db.kv_get(scheduler._alert_key(sid), "")
+            before = db.kv_get(rss_repo.rss_alert_key(sid), "")
             self.assertIn("partial_failure", before)
             for instance in (scheduler, RSSScheduler()):
                 instance._execute(sid, "subscribe")
-                self.assertEqual(db.kv_get(scheduler._alert_key(sid), ""), before)
+                self.assertEqual(db.kv_get(rss_repo.rss_alert_key(sid), ""), before)
             publisher.assert_called_once()
             rss_repo.update_rss_entries_processed([eid], True)
             scheduler._execute(sid, "subscribe")
-            self.assertEqual(db.kv_get(scheduler._alert_key(sid), "missing"), "")
+            self.assertEqual(db.kv_get(rss_repo.rss_alert_key(sid), "missing"), "")
 
     def test_recovery_clears_old_persisted_signature_after_new_alert_delivery_fails(self):
         scheduler = RSSScheduler()
         db.kv_set(
-            scheduler._alert_key(9),
+            rss_repo.rss_alert_key(9),
             json.dumps(["old_issue", "旧错误"], ensure_ascii=False),
         )
         with patch(
@@ -858,7 +894,7 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
 
         scheduler._clear_issue(9)
 
-        self.assertEqual(db.kv_get(scheduler._alert_key(9), "missing"), "")
+        self.assertEqual(db.kv_get(rss_repo.rss_alert_key(9), "missing"), "")
 
     def test_scheduler_warns_when_auto_download_outcome_is_unknown(self):
         scheduler = RSSScheduler()

@@ -1,8 +1,10 @@
 """RSS 订阅、条目状态机与诊断的数据访问。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -10,7 +12,9 @@ from typing import Any, Iterable
 
 from app.modules.media_identity import build_media_key, normalize_tmdb_id, parse_episode_label
 from app import database as db
-from app.repositories.download_requests import download_target_unsettled_sql, list_media_download_owners
+from app.repositories.download_requests import (
+    RSS_UNCERTAIN_CODES, RSS_UNCERTAIN_SQL, download_target_unsettled_sql, list_media_download_owners,
+)
 
 
 _RSS_RETRY_PREFIX = "rss.scheduler.retry."
@@ -23,6 +27,45 @@ _RSS_DUE = """i.enabled=1 AND i.refresh_interval_minutes>0 AND MAX(
 ) <= datetime(?)"""
 
 
+def rss_alert_key(sub_id: int, *, feed: bool = False) -> str:
+    return f"rss.scheduler.alert_signature.{sub_id}" + (".feed" if feed else "")
+
+
+def clear_rss_alert(
+    conn: sqlite3.Connection, sub_id: int, *, feed: bool, replacement_event_key: str = "",
+) -> None:
+    """同一写事务内结束告警和未发出的通知，保留已发送回执和同一事件的重试。"""
+    # 升级前两类告警共用基础键，按原签名区分；损坏的历史仅在条目恢复时清除。
+    alerts = conn.execute(
+        "SELECT key,CASE WHEN json_valid(value) THEN json_extract(value,'$.event_key') END "
+        "FROM settings_kv WHERE key IN (?,?) AND value!='' AND "
+        "COALESCE(CASE WHEN json_valid(value) THEN COALESCE(json_extract(value,'$.signature[0]'),"
+        "json_extract(value,'$[0]')) END IN ('all_sources_failed','partial_refresh'),0)=?",
+        (rss_alert_key(sub_id), rss_alert_key(sub_id, feed=feed), feed),
+    ).fetchall()
+    for key, event_key in alerts:
+        if replacement_event_key and event_key == replacement_event_key:
+            continue
+        stamp = db.now()
+        conn.execute("UPDATE settings_kv SET value='',updated_at=? WHERE key=?", (stamp, key))
+        if event_key:
+            from app.repositories.telegram_notifications import suppress_rss_alert
+            suppress_rss_alert(conn, sub_id, str(event_key), stamp)
+
+
+def _clear_resolved_entry_alerts(conn: sqlite3.Connection, subscriptions: set[int]) -> None:
+    """最后一条失败已收口，不再等待下次定时刷新。保留源站和调度异常。"""
+    for sub_id in subscriptions:
+        if conn.execute(
+            "SELECT 1 FROM settings_kv WHERE key=? AND CASE WHEN json_valid(value) THEN "
+            "COALESCE(json_extract(value,'$.signature[0]'), json_extract(value,'$[0]')) END "
+            "IN ('outcome_unknown','partial_failure') AND NOT EXISTS ("
+            "SELECT 1 FROM rss_entries WHERE rss_item_id=? AND status='failed' AND COALESCE(processed,0)=0)",
+            (rss_alert_key(sub_id), sub_id),
+        ).fetchone():
+            clear_rss_alert(conn, sub_id, feed=False)
+
+
 def defer_failed_rss_refresh(conn: sqlite3.Connection, sub_id: int) -> None:
     """调用方已持有写锁并核对订阅版本；仅为启用了周期刷新的订阅调用。"""
     key = f"{_RSS_RETRY_PREFIX}{sub_id}"
@@ -31,8 +74,13 @@ def defer_failed_rss_refresh(conn: sqlite3.Connection, sub_id: int) -> None:
     db.kv_set_conn(conn, key, str(minutes))
 
 
-def _clear_rss_refresh_delay(conn: sqlite3.Connection, sub_id: int) -> None:
-    conn.execute("DELETE FROM settings_kv WHERE key=?", (f"{_RSS_RETRY_PREFIX}{sub_id}",))
+def feed_failure_key(sub_id: int) -> str:
+    return f"rss.scheduler.feed_failure.{sub_id}"
+
+
+def _clear_rss_refresh_state(conn: sqlite3.Connection, sub_id: int) -> None:
+    conn.execute("DELETE FROM settings_kv WHERE key IN (?,?)",
+                 (f"{_RSS_RETRY_PREFIX}{sub_id}", feed_failure_key(sub_id)))
 
 
 def add_rss_subscription(name: str, urls: str, exclude_keywords: str = "",
@@ -119,15 +167,20 @@ def get_rss_stats() -> dict[str, int]:
 
 
 def get_rss_subscription(
-    sub_id: int, *, connection: sqlite3.Connection | None = None
+    sub_id: int, *, connection: sqlite3.Connection | None = None, due_only: bool = False,
 ) -> sqlite3.Row | None:
-    """读取订阅及媒体绑定；传入连接时加入调用方现有事务。"""
-    if connection is not None:
-        return connection.execute(
-            _rss_subscription_select() + " WHERE i.id=?", (sub_id,)
-        ).fetchone()
-    with db.get_conn() as conn:
-        return get_rss_subscription(sub_id, connection=conn)
+    """在单次读取中核对订阅配置与周期刷新资格。"""
+    query = _rss_subscription_select()
+    if due_only:
+        query += _RSS_RETRY_JOIN + f" WHERE i.id=? AND {_RSS_DUE}"
+    else:
+        query += " WHERE i.id=?"
+    with nullcontext(connection) if connection is not None else db.get_conn() as conn:
+        return conn.execute(query, (sub_id, db.now()) if due_only else (sub_id,)).fetchone()
+
+
+def _feed_urls(value: str | None) -> set[str]:
+    return {line.strip() for line in (value or "").splitlines() if line.strip()}
 
 
 def _update_rss_subscription_in_connection(
@@ -146,7 +199,14 @@ def _update_rss_subscription_in_connection(
         "media_tmdb_id", "media_default_season", "skip_existing_episodes",
     }
     if fields.keys() & (base_allowed | binding_keys):
-        _clear_rss_refresh_delay(conn, sub_id)
+        _clear_rss_refresh_state(conn, sub_id)
+    if fields.keys() & {"urls", "parser"}:
+        source = conn.execute("SELECT urls,parser FROM rss_items WHERE id=?", (sub_id,)).fetchone()
+        if source and (
+            fields.get("parser", source["parser"]) != source["parser"]
+            or _feed_urls(fields.get("urls", source["urls"])) != _feed_urls(source["urls"])
+        ):
+            clear_rss_alert(conn, sub_id, feed=True)
     sets: list[str] = []
     vals: list[object] = []
     for key, value in fields.items():
@@ -215,7 +275,9 @@ def update_rss_subscription(
 
 def delete_rss_subscription(sub_id: int, *, connection: sqlite3.Connection | None = None) -> None:
     with nullcontext(connection) if connection is not None else db.get_conn() as conn:
-        _clear_rss_refresh_delay(conn, sub_id)
+        _clear_rss_refresh_state(conn, sub_id)
+        clear_rss_alert(conn, sub_id, feed=True)
+        clear_rss_alert(conn, sub_id, feed=False)
         conn.execute("DELETE FROM rss_entries WHERE rss_item_id=?", (sub_id,))
         conn.execute("DELETE FROM rss_items WHERE id=?", (sub_id,))
 
@@ -275,6 +337,16 @@ def _rss_delivery_review_sql() -> str:
     )
 
 
+# 日报按条目统计一次。受理之后发生的失败、待核对沿用列表的真实交付归属。
+RSS_SUMMARY_ROWS = (
+    "(SELECT e.id,e.title,e.processed_at,e.submitted_at,e.created_at,e.failed_at,"
+    f"CASE WHEN e.status IN ('failed','downloaded') AND {_rss_delivery_failed_sql()} THEN 'failed' "
+    f"WHEN e.status IN ('failed','downloaded') AND ({_rss_delivery_review_sql()} "
+    f"OR (r.id IS NULL AND e.failure_code IN {RSS_UNCERTAIN_SQL})) THEN 'attention' "
+    "ELSE e.status END AS status FROM rss_entries e" + _RSS_REQUEST_JOIN + ") r"
+)
+
+
 def _rss_delivery_retry_sql(entry: str = "e") -> str:
     backend = _RSS_SELECTED_BACKEND.replace("e.", f"{entry}.")
     return (
@@ -306,7 +378,7 @@ def _rss_delivery_columns() -> str:
         "AND r.organize_status='failed' THEN NULLIF(r.organize_error,'') END,r.error,'') AS delivery_error,"
         f"COALESCE({_rss_delivery_failed_sql()},0) AS delivery_failed,"
         "COALESCE((e.status='downloaded' OR (e.status='failed' AND e.failure_code IN "
-        "('qb_outcome_unknown','guangya_outcome_unknown','submission_outcome_unknown'))) "
+        f"{RSS_UNCERTAIN_SQL})) "
         f"AND {_rss_delivery_retry_sql()},0) AS delivery_retryable,"
         f"COALESCE({_rss_delivery_review_sql()},0) AS delivery_review_required"
     )
@@ -325,7 +397,7 @@ def _rss_media_blocker(conn, media_key: str, *, exclude_id: int = 0, binding: bo
         + ("AND e.download_request_key!='' " if binding else "") +
         f"OR (e.status='downloaded' AND NOT COALESCE({_rss_delivery_failed_sql()},0)) "
         "OR (e.status='failed' AND COALESCE(e.processed,0)=0 AND e.failure_code IN "
-        "('qb_outcome_unknown','guangya_outcome_unknown','submission_outcome_unknown') "
+        f"{RSS_UNCERTAIN_SQL} "
         f"AND NOT COALESCE({_rss_delivery_retry_sql()},0)) "
         f"OR (e.status!='skipped' AND (r.status='manual_review' OR ({_RSS_SELECTED_BACKEND}) "
         "IN ('submitting','submitted','downloading','outcome_unknown','manual_review')))) LIMIT 1",
@@ -582,16 +654,17 @@ def _sync_rss_download_entries_conn(conn: sqlite3.Connection, request_id: int, t
                      if row[field] in {"submitted", "downloading", "completed"}
                      and not (backend == "guangya" and row[field] == "completed"
                               and row["organize_status"] == "failed"))
-    updated = 0
+    settled = []
     if accepted:
         placeholders = ",".join("?" for _ in accepted)
-        updated += conn.execute(
+        settled = conn.execute(
             "UPDATE rss_entries SET status='downloaded',processed=1,processed_at=?, "
             "failure_code='',failure_retryable=0,failed_at=NULL WHERE COALESCE(processed,0)=0 "
             "AND status IN ('failed','submitting') AND download_request_id=? "
-            f"AND download_backend IN ({placeholders})",
+            f"AND download_backend IN ({placeholders}) RETURNING rss_item_id",
             (timestamp, request_id, *accepted),
-        ).rowcount
+        ).fetchall()
+    updated = len(settled)
     for backend, field in backends:
         if row[field] in {"outcome_unknown", "manual_review"} or (
             not row[field] and row["status"] == "manual_review" and row["targets"] in {backend, "both"}
@@ -602,6 +675,7 @@ def _sync_rss_download_entries_conn(conn: sqlite3.Connection, request_id: int, t
                 "AND COALESCE(processed,0)=0 AND download_request_id=? AND download_backend=?",
                 (f"{backend}_outcome_unknown", timestamp, request_id, backend),
             ).rowcount
+    _clear_resolved_entry_alerts(conn, {row[0] for row in settled})
     return updated
 
 
@@ -817,13 +891,11 @@ _RSS_FAILURE_CODES = {
     "qb_auth_failed",
     "qb_rejected",
     "qb_dedupe_busy",
-    "qb_outcome_unknown",
-    "submission_outcome_unknown",
     "guangya_auth_failed",
     "guangya_credentials_changed",
     "guangya_submit_failed",
-    "guangya_outcome_unknown",
     "unknown_failure",
+    *RSS_UNCERTAIN_CODES,
     *_RSS_SAFE_RETRY_FAILURE_CODES,
 }
 _RSS_RETRY_ENTRY_SELECT = (
@@ -879,8 +951,7 @@ def _rss_retry_admission_sql(default_method: str, timestamp: str) -> tuple[str, 
         "WHEN COALESCE((rss_entries.download_request_key='' OR EXISTS ("
         "SELECT 1 FROM download_requests r WHERE r.id=rss_entries.download_request_id AND "
         + _rss_delivery_retry_sql("rss_entries") + ")),0)<>1 THEN 'review_required' "
-        "WHEN rss_entries.failure_code IN ('qb_outcome_unknown','guangya_outcome_unknown',"
-        "'submission_outcome_unknown') THEN 'review_required' "
+        f"WHEN rss_entries.failure_code IN {RSS_UNCERTAIN_SQL} THEN 'review_required' "
         "WHEN COALESCE(rss_entries.failure_retryable,0)<>1 THEN 'not_retryable' "
         f"WHEN COALESCE(rss_entries.retry_count,0)>={_RSS_MAX_RETRIES} THEN 'retry_limit' "
         f"WHEN COALESCE(rss_entries.failure_code,'') NOT IN ({safe_codes}) THEN 'not_retryable' "
@@ -1126,7 +1197,7 @@ def _rss_processed_update_condition(processed: bool) -> str:
     )
     return (
         f"(status IN ('failed','skipped') OR (status='downloaded' AND {safe_source})) "
-        "AND (failure_code NOT IN ('qb_outcome_unknown','guangya_outcome_unknown','submission_outcome_unknown') "
+        f"AND (failure_code NOT IN {RSS_UNCERTAIN_SQL} "
         f"OR {safe_source}) "
         "AND NOT EXISTS (SELECT 1 FROM download_requests r "
         "WHERE r.id=rss_entries.download_request_id AND (r.status='manual_review' OR ("
@@ -1143,20 +1214,22 @@ def _update_rss_entries_processed_conn(conn: sqlite3.Connection, ids: list[int],
     condition = _rss_processed_update_condition(processed)
     cur = conn.execute(
         f"UPDATE rss_entries SET processed=?, processed_at=?, status=?, "
-        f"failure_code=CASE WHEN {int(processed)}=1 AND failure_code IN ('qb_outcome_unknown','guangya_outcome_unknown',"
-        "'submission_outcome_unknown') THEN failure_code ELSE '' END, failure_retryable=0, failed_at=NULL "
-        f"WHERE id IN ({placeholders}) AND {condition} RETURNING id",
+        f"failure_code=CASE WHEN {int(processed)}=1 AND failure_code IN {RSS_UNCERTAIN_SQL}"
+        " THEN failure_code ELSE '' END, failure_retryable=0, failed_at=NULL "
+        f"WHERE id IN ({placeholders}) AND {condition} RETURNING id,rss_item_id",
         [1 if processed else 0, processed_at, status, *ids],
     )
-    updated_ids = [int(row[0]) for row in cur.fetchall()]
-    if updated_ids:
+    updated = cur.fetchall()
+    if updated:
+        updated_ids = [int(row[0]) for row in updated]
+        _clear_resolved_entry_alerts(conn, {row[1] for row in updated})
         updated_placeholders = ",".join("?" for _ in updated_ids)
         conn.execute(
             f"UPDATE rss_entry_media SET skip_reason='',updated_at=? "
             f"WHERE rss_entry_id IN ({updated_placeholders})",
             [db.now(), *updated_ids],
         )
-    return len(updated_ids)
+    return len(updated)
 
 
 def update_rss_entries_processed(entry_ids: list[int], processed: bool) -> int:
@@ -1240,19 +1313,21 @@ def get_rss_failure_summary(sub_id: int, *, entry_ids: Sequence[int] | None = No
         f"AND COALESCE(e.processed,0)=0 AND ({selection})"
     )
     params = (sub_id, *(entry_ids or ()))
+    # 告警按全部未决条目及原因区分，展示仍只取最近三项。一次查询保证两者一致。
+    digest = hashlib.sha256()
+    counts: Counter[str] = Counter()
+    entries = []
     with db.get_conn() as conn:
-        groups = [dict(row) for row in conn.execute(
-            "SELECT COALESCE(e.failure_code,'') AS code, COUNT(*) AS count "
-            + scope + " GROUP BY code ORDER BY code", params,
-        )]
-        entries = [dict(row) for row in conn.execute(
-            "SELECT e.id,e.title,e.failure_code " + scope + " ORDER BY e.id DESC LIMIT 3",
-            params,
-        )]
+        for row in conn.execute("SELECT e.id,e.title,e.failure_code " + scope + " ORDER BY e.id DESC", params):
+            code = row["failure_code"] or ""
+            counts[code] += 1
+            digest.update(f"{row['id']}:{code}\n".encode())
+            if len(entries) < 3:
+                entries.append(dict(row))
+    groups = [{"code": code, "count": counts[code]} for code in sorted(counts)]
     return {
-        "outcome_unknown_count": sum(group["count"] for group in groups if group["code"] in {
-            "qb_outcome_unknown", "guangya_outcome_unknown", "submission_outcome_unknown",
-        }),
+        "identity": digest.hexdigest(),
+        "outcome_unknown_count": sum(counts[code] for code in RSS_UNCERTAIN_CODES),
         "failed_count": sum(group["count"] for group in groups),
         "reasons": groups,
         "entries": entries,

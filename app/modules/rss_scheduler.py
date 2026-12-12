@@ -17,8 +17,8 @@ from app.notifier import NOTIFICATION_SECTION_BREAK, NotificationEvent
 
 logger = get_logger(__name__)
 _MAX_CONCURRENT_REFRESHES = 4
-_ALERT_KEY_PREFIX = "rss.scheduler.alert_signature."
 _ADMISSION_CURSOR_KEY = "rss.scheduler.last_admitted_id"
+_FEED_ISSUES = {"all_sources_failed", "partial_refresh"}
 
 
 class RSSScheduler:
@@ -32,21 +32,24 @@ class RSSScheduler:
         self._accepting = True
         self._cleanup_interval_seconds = 3600
         self._last_cleanup_at = 0.0
-        self._alert_signatures: dict[int, tuple[object, ...]] = {}
 
-    @staticmethod
-    def _alert_key(sub_id: int) -> str:
-        return f"{_ALERT_KEY_PREFIX}{sub_id}"
-
-    def _persisted_alert(self, sub_id: int) -> dict | None:
-        raw = db.kv_get(self._alert_key(sub_id), "")
+    def _persisted_alert(
+        self, sub_id: int, *, feed: bool = False, entry_signature: tuple[str, ...] = (),
+    ) -> dict | None:
+        key = rss_repo.rss_alert_key(sub_id, feed=feed)
+        raw = db.kv_get(key, "")
+        if feed and not raw:
+            # 旧版未分槽，升级时仍识别原事件，避免重复提醒。
+            old = self._persisted_alert(sub_id)
+            return old if old and old["signature"] and old["signature"][0] in _FEED_ISSUES else None
         if not raw:
             return None
         value = json.loads(raw)
         # 历史列表只归一化为“已接纳”，不重放已发告警；恢复后进入同一新状态机。
-        if isinstance(value, list):
-            return {"signature": value, "accepted": True}
-        if (
+        legacy = isinstance(value, list)
+        if legacy:
+            value = {"signature": value, "accepted": True}
+        elif (
             not isinstance(value, dict)
             or value.get("version") != 1
             or not isinstance(value.get("signature"), list)
@@ -55,28 +58,53 @@ class RSSScheduler:
             or not value["event_key"].startswith(f"rss-alert:{sub_id}:")
         ):
             raise ValueError("RSS 告警持久状态无效，已停止重放")
+        if entry_signature and value["signature"] == list(entry_signature[:-1]):
+            # 旧签名只有计数和原因。首次看到一致的未决集合时补记条目，不重发。
+            value["signature"] = list(entry_signature)
+            upgraded = value["signature"] if legacy else value
+            with db.get_conn() as conn:
+                conn.execute(
+                    "UPDATE settings_kv SET value=? WHERE key=? AND value=?",
+                    (json.dumps(upgraded, ensure_ascii=False, separators=(",", ":")), key, raw),
+                )
         return value
 
-    def _save_alert(self, sub_id: int, alert: dict) -> None:
-        db.kv_set(
-            self._alert_key(sub_id),
-            json.dumps(alert, ensure_ascii=False, separators=(",", ":")),
-        )
+    def _save_alert(self, sub_id: int, alert: dict, *, feed_failure_id: str = "") -> bool:
+        feed = alert["signature"][0] in _FEED_ISSUES
+        key = rss_repo.rss_alert_key(sub_id, feed=feed)
+        encoded = json.dumps(alert, ensure_ascii=False, separators=(",", ":"))
+        with db.get_conn() as conn:
+            if alert["accepted"]:
+                # 投递期间手动刷新可能已结束该故障，迟到的 ACK 不能复活它。
+                return bool(conn.execute(
+                    "UPDATE settings_kv SET value=?,updated_at=? WHERE key=? AND "
+                    "CASE WHEN json_valid(value) THEN json_extract(value,'$.event_key') END=?",
+                    (encoded, db.now(), key, alert["event_key"]),
+                ).rowcount)
+            conn.execute("BEGIN IMMEDIATE")
+            if feed_failure_id and not conn.execute(
+                "DELETE FROM settings_kv WHERE key=? AND value=?",
+                (rss_repo.feed_failure_key(sub_id), feed_failure_id),
+            ).rowcount:
+                return False
+            # 同一事务内撤下被替代的旧告警，避免后续恢复只能找到最后一条。
+            rss_repo.clear_rss_alert(conn, sub_id, feed=feed, replacement_event_key=alert["event_key"])
+            db.kv_set_conn(conn, key, encoded)
+            return True
 
     def _notify_issue(
         self, sub_id: int, code: str, fields: list[tuple[str, object]], *,
-        lines: tuple[str, ...] = (), reason_codes: tuple[str, ...] = (),
+        lines: tuple[str, ...] = (), reason_codes: tuple[str, ...] = (), identity: str = "", feed_failure_id: str = "",
     ) -> None:
         signature = (code, *(str(value) for _label, value in fields), *reason_codes)
-        with self._lock:
-            if self._alert_signatures.get(sub_id) == signature:
-                return
+        if identity:
+            signature += (identity,)
         try:
-            alert: dict[str, Any] | None = self._persisted_alert(sub_id)
+            alert: dict[str, Any] | None = self._persisted_alert(
+                sub_id, feed=code in _FEED_ISSUES, entry_signature=signature if identity else (),
+            )
             same_issue = alert is not None and tuple(alert["signature"]) == signature
             if same_issue and alert["accepted"]:
-                with self._lock:
-                    self._alert_signatures[sub_id] = signature
                 return
             if not same_issue:
                 # 先持久化本次故障身份再入 outbox；重启/ACK 失败均复用该 key。
@@ -85,9 +113,13 @@ class RSSScheduler:
                     "version": 1, "signature": list(signature), "accepted": False,
                     "event_key": f"rss-alert:{sub_id}:{uuid.uuid4().hex}",
                 }
-                self._save_alert(sub_id, alert)
             assert alert is not None
+            if not self._save_alert(sub_id, alert, feed_failure_id=feed_failure_id):
+                return
             subscription = rss_repo.get_rss_subscription(sub_id)
+            # 读取名称期间可能换源或已手动恢复，旧事件不能借新配置发送。
+            if feed_failure_id and (self._persisted_alert(sub_id, feed=True) or {}).get("event_key") != alert["event_key"]:
+                return
         except Exception as exc:
             logger.warning(
                 "RSS 周期告警状态读取异常 sub#%s type=%s",
@@ -140,18 +172,12 @@ class RSSScheduler:
                 type(exc).__name__,
             )
             return
-        with self._lock:
-            self._alert_signatures[sub_id] = signature
 
     def _clear_issue(self, sub_id: int) -> None:
-        with self._lock:
-            had_issue = sub_id in self._alert_signatures
         try:
-            # pending、历史、损坏状态都可在业务明确恢复后清除；不删除通知审计。
-            had_issue = bool(db.kv_get(self._alert_key(sub_id), "")) or had_issue
-            if not had_issue:
-                return
-            db.kv_set(self._alert_key(sub_id), "")
+            with db.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                rss_repo.clear_rss_alert(conn, sub_id, feed=False)
         except Exception as exc:
             logger.warning(
                 "RSS 周期告警状态清理异常 sub#%s type=%s",
@@ -159,8 +185,6 @@ class RSSScheduler:
                 type(exc).__name__,
             )
             return
-        with self._lock:
-            self._alert_signatures.pop(sub_id, None)
 
     def start(self) -> None:
         with self._lock:
@@ -265,9 +289,9 @@ class RSSScheduler:
         try:
             engine = RSSEngine()
             result = (
-                engine.auto_download(sub_id, expected_revision=expected_revision)
+                engine.auto_download(sub_id, expected_revision=expected_revision, scheduled=True)
                 if action == "download"
-                else engine.refresh(sub_id, expected_revision=expected_revision)
+                else engine.refresh(sub_id, expected_revision=expected_revision, scheduled=True)
             )
             if result.get("busy"):
                 logger.debug("RSS 周期刷新跳过 sub#%s", sub_id)
@@ -279,58 +303,17 @@ class RSSScheduler:
                     sub_id,
                     str(result.get("error_code") or "error"),
                     [("状态", "刷新失败，请检查订阅源")],
+                    feed_failure_id=engine.feed_failure_id,
                 )
-            elif not (result.get("failed") or result.get("outcome_unknown_count")) and (
-                result.get("partial") or (result.get("refresh") or {}).get("partial")
-            ):
-                logger.warning("RSS 周期刷新部分完成 sub#%s", sub_id)
-                self._notify_issue(sub_id, "partial_refresh", [("状态", "部分订阅源刷新失败")])
             else:
-                failures = {item["id"]: item for item in result.get("failure_details") or []}
-                failed = int(result.get("failed") or 0)
-                unknown = int(result.get("outcome_unknown_count") or 0)
-                summary = rss_repo.get_rss_failure_summary(
-                    sub_id, entry_ids=tuple(failures) if failed or unknown else None,
-                )
-                # 本轮有失败时只说明本轮，空轮次则继续提醒尚未处理的终态失败。
-                # 并发冲突等没有持久失败记录时仍保留实际回执，不能宣布成功。
-                if not (failed or unknown):
-                    failed, unknown = summary["failed_count"], summary["outcome_unknown_count"]
-                if failed or unknown:
-                    logger.warning(
-                        "RSS 周期下载%s sub#%s outcome_unknown=%s failed=%s",
-                        "结果待核对" if unknown else "部分失败", sub_id, unknown, failed,
-                    )
-                    fields: list[tuple[str, object]] = [
-                        ("状态", "提交结果待人工核对，请勿重复提交" if unknown else "周期下载部分失败"),
-                    ]
-                    if unknown:
-                        fields.append(("待核对", unknown))
-                    # failed 包含未知结果，展示时分开，避免将待核对误称为确定失败。
-                    fields.append(("失败", str(max(0, failed - unknown))))
-                    fields.extend(("原因", f"{RSS_FAILURE_LABELS.get(group['code']) or '未分类失败'} · {group['count']} 条")
-                                  for group in summary["reasons"])
-                    if failed > summary["failed_count"]:
-                        fields.append(("原因", f"未取得条目详情，请查看下载中心 · {failed - summary['failed_count']} 条"))
-                    lines = []
-                    for entry in summary["entries"]:
-                        title = " ".join(redact_sensitive_text(entry["title"]).split())[:160]
-                        detail = failures.get(entry["id"], {}).get("error")
-                        reason = " ".join(redact_sensitive_text(detail).split())[:200] if detail else (
-                            RSS_FAILURE_LABELS.get(entry["failure_code"]) or "未分类失败"
-                        )
-                        lines.append(f"• #{entry['id']} {title}：{reason}")
-                    remaining = failed - len(lines)
-                    if remaining > 0:
-                        lines.append(f"另有 {remaining} 条未展开。")
-                    lines.append("请在下载中心查看详情并处理；待核对条目请先确认下载器任务，勿直接重投。" if unknown
-                                 else "请在下载中心查看失败详情，处理原因后再重试。")
+                # 多源刷新和下载各自结算，避免下载结果待核对时掩盖部分源失效。
+                if result.get("partial") or (result.get("refresh") or {}).get("partial"):
+                    logger.warning("RSS 周期刷新部分完成 sub#%s", sub_id)
                     self._notify_issue(
-                        sub_id, "outcome_unknown" if unknown else "partial_failure", fields, lines=tuple(lines),
-                        reason_codes=tuple(group["code"] for group in summary["reasons"]),
+                        sub_id, "partial_refresh", [("状态", "部分订阅源刷新失败")],
+                        feed_failure_id=engine.feed_failure_id,
                     )
-                else:
-                    self._clear_issue(sub_id)
+                self._report_entry_failures(sub_id, result)
         except Exception as exc:
             logger.warning("RSS 周期任务异常 sub#%s type=%s", sub_id, type(exc).__name__)
             self._notify_issue(
@@ -344,6 +327,53 @@ class RSSScheduler:
                 current = self._workers.get(sub_id)
                 if current is threading.current_thread():
                     self._workers.pop(sub_id, None)
+
+    def _report_entry_failures(self, sub_id: int, result: dict) -> None:
+        failures = {item["id"]: item for item in result.get("failure_details") or []}
+        failed = int(result.get("failed") or 0)
+        unknown = int(result.get("outcome_unknown_count") or 0)
+        summary = rss_repo.get_rss_failure_summary(
+            sub_id, entry_ids=tuple(failures) if failed or unknown else None,
+        )
+        # 本轮有失败时只说明本轮，空轮次则继续提醒尚未处理的终态失败。
+        # 并发冲突等没有持久失败记录时仍保留实际回执，不能宣布成功。
+        if not (failed or unknown):
+            failed, unknown = summary["failed_count"], summary["outcome_unknown_count"]
+        if not (failed or unknown):
+            self._clear_issue(sub_id)
+            return
+        logger.warning(
+            "RSS 周期下载%s sub#%s outcome_unknown=%s failed=%s",
+            "结果待核对" if unknown else "部分失败", sub_id, unknown, failed,
+        )
+        fields: list[tuple[str, object]] = [
+            ("状态", "提交结果待人工核对，请勿重复提交" if unknown else "周期下载部分失败"),
+        ]
+        if unknown:
+            fields.append(("待核对", unknown))
+        # failed 包含未知结果，展示时分开，避免将待核对误称为确定失败。
+        fields.append(("失败", str(max(0, failed - unknown))))
+        fields.extend(("原因", f"{RSS_FAILURE_LABELS.get(group['code']) or '未分类失败'} · {group['count']} 条")
+                      for group in summary["reasons"])
+        if failed > summary["failed_count"]:
+            fields.append(("原因", f"未取得条目详情，请查看下载中心 · {failed - summary['failed_count']} 条"))
+        lines = []
+        for entry in summary["entries"]:
+            title = " ".join(redact_sensitive_text(entry["title"]).split())[:160]
+            detail = failures.get(entry["id"], {}).get("error")
+            reason = " ".join(redact_sensitive_text(detail).split())[:200] if detail else (
+                RSS_FAILURE_LABELS.get(entry["failure_code"]) or "未分类失败"
+            )
+            lines.append(f"• #{entry['id']} {title}：{reason}")
+        remaining = failed - len(lines)
+        if remaining > 0:
+            lines.append(f"另有 {remaining} 条未展开。")
+        lines.append("请在下载中心查看详情并处理；待核对条目请先确认下载器任务，勿直接重投。" if unknown
+                     else "请在下载中心查看失败详情，处理原因后再重试。")
+        self._notify_issue(
+            sub_id, "outcome_unknown" if unknown else "partial_failure", fields, lines=tuple(lines),
+            reason_codes=tuple(group["code"] for group in summary["reasons"]), identity=summary["identity"],
+        )
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():

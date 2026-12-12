@@ -277,6 +277,7 @@ def rss_subscription_refresh_revision(subscription) -> str:
         "id": int(value("id", "")),
         "updated_at": str(value("updated_at", "") or ""),
         "enabled": int(value("enabled", 0) or 0),
+        "refresh_interval_minutes": int(value("refresh_interval_minutes", 0) or 0),
         "urls": str(value("urls", "") or ""),
         "parser": str(value("parser", "") or ""),
         "exclude_keywords": str(value("exclude_keywords", "") or ""),
@@ -364,9 +365,7 @@ def rss_entry_delivery(entry) -> dict:
         "failed": bool(row.get("delivery_failed")),
         "retryable": bool(row.get("delivery_retryable")),
         "review_required": bool(row.get("delivery_review_required")) or (
-            not row.get("delivery_request_id") and row.get("failure_code") in {
-                "qb_outcome_unknown", "guangya_outcome_unknown", "submission_outcome_unknown",
-            }
+            not row.get("delivery_request_id") and row.get("failure_code") in rss_repo.RSS_UNCERTAIN_CODES
         ),
         "error": redact_sensitive_text(str(row.get("delivery_error") or ""))[:500],
     }
@@ -551,6 +550,7 @@ class RSSEngine:
 
     def __init__(self, *, tmdb_client=None):
         self.parser = MikanParser()
+        self.feed_failure_id = ""
         self._tmdb_client = tmdb_client
         self._owns_tmdb_client = tmdb_client is None
 
@@ -645,7 +645,7 @@ class RSSEngine:
 
     # ===== 刷新 =====
     def refresh(
-        self, sub_id: int, *, expected_revision: str = "",
+        self, sub_id: int, *, expected_revision: str = "", scheduled: bool = False,
         check_cancelled: Callable[[], None] | None = None,
     ) -> dict:
         """刷新单个订阅：同一进程内按订阅单飞，去重入库并返回统计。"""
@@ -658,7 +658,9 @@ class RSSEngine:
             # 获取单飞门后重新读取配置，以门内快照作为本次刷新边界。
             # 这既避免确认版本在排队期间失效后仍继续执行，也保证解析
             # 全程使用同一份订阅配置。
-            sub = rss_repo.get_rss_subscription(sub_id)
+            sub = rss_repo.get_rss_subscription(sub_id, due_only=scheduled)
+            if scheduled and sub is None:
+                return {"error": RSS_REFRESH_CONFLICT_ERROR, "conflict": True}
             if not sub:
                 return {"error": "订阅项不存在"}
             urls = [u.strip() for u in (sub["urls"] or "").splitlines() if u.strip()]
@@ -753,9 +755,11 @@ class RSSEngine:
                     rss_subscription_refresh_revision(current), revision
                 ):
                     return {"error": RSS_REFRESH_CONFLICT_ERROR, "conflict": True}
+                # 绑定本次周期失败。刷新锁释放后，手动成功或配置变化可在登记告警前撤销它。
+                self.feed_failure_id = secrets.token_hex(16) if scheduled and failed_sources else ""
                 if failed_sources == len(urls):
-                    if current["refresh_interval_minutes"] != sub["refresh_interval_minutes"]:
-                        return {"error": RSS_REFRESH_CONFLICT_ERROR, "conflict": True}
+                    if scheduled:
+                        db.kv_set_conn(conn, rss_repo.feed_failure_key(sub_id), self.feed_failure_id)
                     if current["enabled"] and (current["refresh_interval_minutes"] or 0) > 0:
                         rss_repo.defer_failed_rss_refresh(conn, sub_id)
                     if check_cancelled is not None:
@@ -825,6 +829,10 @@ class RSSEngine:
                 if check_cancelled is not None:
                     check_cancelled()
                 rss_repo.update_rss_subscription(sub_id, {"last_refreshed_at": db.now()}, connection=conn)
+                if self.feed_failure_id:
+                    db.kv_set_conn(conn, rss_repo.feed_failure_key(sub_id), self.feed_failure_id)
+                elif not failed_sources:
+                    rss_repo.clear_rss_alert(conn, sub_id, feed=True)
                 if check_cancelled is not None:
                     check_cancelled()
             logger.info(
@@ -1403,7 +1411,7 @@ class RSSEngine:
             **({"outcome_unknown": outcome_unknown} if outcome_unknown else {}),
         }
 
-    def auto_download(self, sub_id: int, *, expected_revision: str = "") -> dict:
+    def auto_download(self, sub_id: int, *, expected_revision: str = "", scheduled: bool = False) -> dict:
         """刷新后分批下载符合当前订阅的 pending 条目。"""
         subscription = rss_repo.get_rss_subscription(sub_id)
         if subscription is None:
@@ -1421,7 +1429,7 @@ class RSSEngine:
                 rss_subscription_refresh_revision({**dict(current), "updated_at": ""}), auto_revision,
             ) and (entry is None or rss_repo.rss_entry_matches_auto_binding(entry, *binding))
 
-        refreshed = self.refresh(sub_id, expected_revision=revision)
+        refreshed = self.refresh(sub_id, expected_revision=revision, scheduled=scheduled)
         if refreshed.get("error"):
             return refreshed
         page = rss_repo.list_rss_entries(sub_id=sub_id, status="pending", order="received_desc")

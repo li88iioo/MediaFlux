@@ -23,6 +23,8 @@ _PLACEHOLDER_TITLES = ("", "磁力任务", "链接任务", "ED2K 任务", "未�
 DOWNLOAD_TARGETS = frozenset({"qb", "guangya", "both"})
 ACTIVE_MEDIA_ADMISSIONS_SQL = "('claimed','dispatching','submitted','downloading','processing')"
 _UNSETTLED_DOWNLOAD_BACKEND_SQL = "('submitting','submitted','downloading','outcome_unknown','manual_review')"
+RSS_UNCERTAIN_CODES = ("qb_outcome_unknown", "guangya_outcome_unknown", "submission_outcome_unknown")
+RSS_UNCERTAIN_SQL = "(" + ",".join(f"'{code}'" for code in RSS_UNCERTAIN_CODES) + ")"
 RSS_QB_SAVE_PATH_UNKNOWN = "无法确认原 RSS 下载的 qBittorrent 保存目录，请核对原目录后手动提交"
 
 
@@ -375,7 +377,7 @@ def list_media_download_owners(
             "AND NOT (b.target='guangya' AND COALESCE(r.gy_status,'')='completed' "
             "AND COALESCE(r.organize_status,'')='failed') "
             "AND (" + backend_active + " OR ((r.id IS NULL OR r.status='pending') AND (e.status='submitting' "
-            "OR e.failure_code IN ('qb_outcome_unknown','guangya_outcome_unknown','submission_outcome_unknown'))))"
+            f"OR e.failure_code IN {RSS_UNCERTAIN_SQL})))"
         )
     elif source == "subscription":
         query = (

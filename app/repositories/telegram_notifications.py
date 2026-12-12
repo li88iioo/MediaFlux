@@ -29,6 +29,22 @@ def _future_stamp(delay_seconds: int, *, base_stamp: str = "") -> str:
     )
 
 
+_RSS_ALERT = re.compile(r"rss-alert:([0-9]+):[0-9a-f]{32}")
+
+
+def suppress_rss_alert(conn: sqlite3.Connection, sub_id: int, event: str, stamp: str) -> None:
+    match = _RSS_ALERT.fullmatch(event)
+    if match and match[1] == str(sub_id):
+        # 已经交给 Telegram 的请求仍要接收真实回执，不能续租，也不应在明确失败后重发。
+        conn.execute(
+            "UPDATE telegram_notification_outbox SET last_error='FeedRecovered',"
+            "updated_at=CASE WHEN status='sending' THEN updated_at ELSE ? END,"
+            "status=CASE WHEN status='sending' THEN status ELSE 'suppressed' END "
+            "WHERE event_key GLOB ? AND topic='rss' AND status IN ('pending','retry_wait','sending')",
+            (stamp, f"tg:event:rss:{event}:*"),
+        )
+
+
 def upsert_notification(
     event_key: str,
     *,
@@ -56,6 +72,15 @@ def upsert_notification(
     stamp = db.now()
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if topic == "rss" and (alert := _RSS_ALERT.fullmatch(key.removeprefix("tg:event:rss:").rpartition(":")[0])):
+            from app.repositories.rss import rss_alert_key
+            # 同一事务内验证故障仍有效，避免恢复/换源后的旧投递重新入队。
+            if not conn.execute(
+                "SELECT 1 FROM settings_kv WHERE key IN (?,?) AND "
+                "CASE WHEN json_valid(value) THEN json_extract(value,'$.event_key') END=?",
+                (rss_alert_key(int(alert[1])), rss_alert_key(int(alert[1]), feed=True), alert[0]),
+            ).fetchone():
+                return None
         # 源回执与目标线程必须在同一写事务内校验/更新；只在移交前读取
         # 租约会留下终态已发布、旧接纳随后覆写的窗口。
         if expected_confirmation_delivery is not None:
@@ -578,7 +603,7 @@ def retry_notification(
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT attempts,revision,message_id,event_key FROM telegram_notification_outbox WHERE id=? "
+            "SELECT attempts,revision,message_id,event_key,last_error FROM telegram_notification_outbox WHERE id=? "
             "AND status='sending' AND lease_generation=?",
             (notification_id, lease_generation),
         ).fetchone()
@@ -594,6 +619,8 @@ def retry_notification(
             status = "pending"
             attempts = 0
             error = "PriorRevisionRetry:" + (error or "DeliveryFailed")
+        elif row["last_error"] == "FeedRecovered" and row["event_key"].startswith("tg:event:rss:rss-alert:"):
+            status, error = "suppressed", "FeedRecovered"
         else:
             attempts += 1
             status = "failed" if attempts >= _MAX_ATTEMPTS else "retry_wait"

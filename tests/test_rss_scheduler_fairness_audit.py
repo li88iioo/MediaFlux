@@ -192,7 +192,7 @@ class RSSSchedulerRefreshBackoffTests(unittest.TestCase):
         self.feeds: dict[str, bytes] = {}
         self.enterContext(patch.object(db, "now", side_effect=self._timestamp))
         self.enterContext(patch.object(rss_module, "_fetch_rss_payload", side_effect=self._fetch))
-        self.enterContext(patch("app.modules.telegram_notification_center.publish_notification_event", return_value=True))
+        self.publish = self.enterContext(patch("app.modules.telegram_notification_center.publish_notification_event", return_value=True))
         self.sid = rss_repo.add_rss_subscription(
             "Intermittent feed", "\n".join(self.sources), refresh_interval_minutes=self.interval,
         )
@@ -258,6 +258,125 @@ class RSSSchedulerRefreshBackoffTests(unittest.TestCase):
                 failed_at = self.clock
                 self.assertIsNone(assert_present(rss_repo.get_rss_subscription(self.sid))["last_refreshed_at"])
 
+    def test_queued_worker_rechecks_due_after_manual_refresh_or_disable(self):
+        for mode in ("failed", "success", "disabled"):
+            with self.subTest(mode=mode):
+                self.calls.clear()
+                self.feeds.clear()
+                rss_repo.update_rss_subscription(self.sid, {
+                    "action": "download", "refresh_interval_minutes": self.interval,
+                    "last_refreshed_at": None,
+                })
+                due, = rss_repo.list_due_rss_subscriptions()
+                if mode == "disabled":
+                    apply_change("update", {"subscription_id": self.sid, "refresh_interval_minutes": 0})
+                else:
+                    if mode == "success":
+                        self.feeds.update(dict.fromkeys(self.sources, self.empty_feed))
+                    self._refresh()
+                    self.calls.clear()
+                self.assertFalse(rss_repo.list_due_rss_subscriptions())
+                with patch.object(rss_module.RSSEngine, "download_many") as downloads:
+                    self.scheduler._execute(self.sid, "download", rss_subscription_refresh_revision(due))
+                self.assertEqual(self.calls, [])
+                downloads.assert_not_called()
+                if mode == "failed":
+                    self.clock += timedelta(minutes=5)
+                    self.assertTrue(rss_repo.list_due_rss_subscriptions())
+
+    def test_recovery_or_replacement_between_alert_reservation_and_publication_wins(self):
+        save = self.scheduler._save_alert
+        for change in ("refreshed", "replaced"):
+            def after_save(sid, alert, **kwargs):
+                ok = save(sid, alert, **kwargs)
+                if not alert["accepted"]:
+                    if change == "replaced":
+                        self.assertTrue(apply_change("update", {
+                            "subscription_id": sid, "urls": "https://rss.invalid/new.xml", "name": "Replacement",
+                        })["ok"])
+                    else:
+                        self.feeds.update(dict.fromkeys(self.sources, self.empty_feed))
+                        self.assertNotIn("error", self._refresh())
+                return ok
+            with self.subTest(change=change), patch.object(self.scheduler, "_save_alert", side_effect=after_save):
+                self.scheduler._execute(self.sid, "refresh")
+                self.publish.assert_not_called()
+                self.assertIsNone(self.scheduler._persisted_alert(self.sid, feed=True))
+            self.feeds.clear()
+            self.clock += timedelta(minutes=self.interval)
+            self.publish.reset_mock()
+
+    def test_manual_recovery_before_scheduled_alert_registration_wins(self):
+        original = self.scheduler._notify_issue
+
+        def after_recovery(*args, **kwargs):
+            self.feeds.update(dict.fromkeys(self.sources, self.empty_feed))
+            self.assertNotIn("error", self._refresh())
+            original(*args, **kwargs)
+
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                if partial:
+                    self.feeds[self.sources[0]] = self.empty_feed
+                with patch.object(self.scheduler, "_notify_issue", side_effect=after_recovery):
+                    self._tick(*self.sources, *self.sources)
+                self.publish.assert_not_called()
+                self.assertIsNone(self.scheduler._persisted_alert(self.sid, feed=True))
+                self.clock += timedelta(minutes=self.interval)
+                self.feeds.clear()
+                if partial:
+                    self.feeds[self.sources[0]] = self.empty_feed
+                self._tick(*self.sources)
+                self.publish.assert_called_once()
+                self.feeds.update(dict.fromkeys(self.sources, self.empty_feed))
+                self._refresh()
+                self.feeds.clear()
+                self.clock += timedelta(minutes=self.interval)
+                self.publish.reset_mock()
+
+    def test_download_alert_tracks_entries_beyond_preview_across_feed_outage(self):
+        def fail(title):
+            entry = rss_repo.add_rss_entry_with_media(self.sid, title, title)["id"]
+            rss_repo.record_rss_entry_failure(entry, "qb_outcome_unknown", False)
+            return entry
+
+        def tick(online=True):
+            self.feeds.clear()
+            if online:
+                self.feeds.update(dict.fromkeys(self.sources, self.empty_feed))
+            self.clock += timedelta(minutes=30)
+            self._tick(*self.sources)
+
+        old = fail("E01")
+        replacement = rss_repo.add_rss_entry_with_media(self.sid, "E02", "E02")["id"]
+        for title in ("E03", "E04", "E05"):
+            fail(title)
+        tick()
+        tick(False)
+        tick()
+        self.assertEqual(self.publish.call_count, 2)
+        rss_repo.update_rss_entries_processed([old], True)
+        rss_repo.record_rss_entry_failure(replacement, "qb_outcome_unknown", False)
+        tick()
+        tick()
+        self.assertEqual(self.publish.call_count, 3)
+
+    def test_manual_recovery_rearms_feed_alert_but_keeps_download_alert(self):
+        self._tick(*self.sources)
+        self.feeds.update(dict.fromkeys(self.sources, self.empty_feed))
+        self._refresh()
+        self.clock += timedelta(minutes=self.interval)
+        self.feeds.clear()
+        self._tick(*self.sources)
+        publish = self.publish
+        self.assertEqual(publish.call_count, 2)
+        self.assertNotEqual(publish.call_args_list[0].args[0], publish.call_args_list[1].args[0])
+        self.scheduler._notify_issue(self.sid, "partial_failure", [("失败", 1)])
+        self.feeds.update(dict.fromkeys(self.sources, self.empty_feed))
+        self._refresh()
+        module.RSSScheduler()._notify_issue(self.sid, "partial_failure", [("失败", 1)])
+        self.assertEqual(publish.call_count, 3)
+
     def test_manual_success_during_backoff_restores_normal_interval_and_resets_delay(self):
         self._tick(*self.sources)
         self.clock += timedelta(minutes=1)
@@ -291,6 +410,23 @@ class RSSSchedulerRefreshBackoffTests(unittest.TestCase):
         self.clock += timedelta(seconds=1)
         self._tick(*self.sources)
         self.assertEqual(assert_present(rss_repo.get_rss_subscription(self.sid))["last_refreshed_at"], recovered_at)
+
+    def test_replacing_feed_resets_failure_alert_across_restart(self):
+        self._tick(*self.sources)
+        self.publish.assert_called_once()
+        replacement = ("https://rss.invalid/replacement.xml",)
+        for urls, count in ((self.sources[::-1], 1), (replacement, 2)):
+            self.clock += timedelta(minutes=17)
+            changed = apply_change("update", {
+                "subscription_id": self.sid, "name": "Renamed", "urls": "\n".join(urls),
+            })
+            self.assertTrue(changed["ok"], changed)
+            db.configure_database(self.database_path, test_mode=True)
+            db.init_db()
+            self.scheduler = module.RSSScheduler()
+            self.addCleanup(self.scheduler.stop)
+            self._tick(*urls)
+            self.assertEqual(self.publish.call_count, count)
 
     def test_editing_source_allows_retry_during_previous_backoff(self):
         self._tick(*self.sources)
