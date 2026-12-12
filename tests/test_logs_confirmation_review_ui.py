@@ -364,6 +364,11 @@ class LogsConfirmationReviewBrowserTests(support.LogsBrowserCase):
         trigger.click()
         self.idle()
         self.assertIn('51 个视频，单次纠正最多 50 条日志', self.page.locator('#confirmationReviewState').inner_text())
+        self.assertIn('减少选择的媒体组', self.page.locator('#confirmationReviewState').inner_text())
+        self.page.evaluate("window.__confirmationConfig.items[1].files.push({name:'E51.mkv'})")
+        trigger.click()
+        self.idle()
+        self.assertIn('到整理日志分批勾选', self.page.locator('#confirmationReviewState').inner_text())
         self.assertTrue(self.page.locator('#organizeDetailModal').is_hidden())
         self.assertFalse(self.page.evaluate("__apiCalls.some(call=>/\\/organize\\/\\d+$/.test(call.path))"))
 

@@ -16,13 +16,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from sqlite3 import Row
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from app import database as db
 from app.agent import feature_gate
 from app.repositories import organize_confirmations as organize_confirmations_repo
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
+from app.repositories.telegram_notifications import confirmation_notification_thread, obsolete_confirmation_retry
 from app.clients.guangya import GuangYaClient, GuangYaFile, close_guangya_client
 from app.config import get, get_bool
 from app.logger import get_logger
@@ -241,7 +242,7 @@ def _fingerprint(payload: dict) -> str:
         if key not in {
             "organize_task_id", "organize_rollup", "download_request_ids", "_telegram_message_id",
             organize_confirmations_repo.RETRY_SELECTED_INDEX_KEY, _NOTIFICATION_SUPPRESSED_KEY, "_organize_log_upper_bound",
-            "_organize_step_upper_bound", "_confirmation_batch", "review_only", "discover_candidates", "_explicit_approval",
+            "_organize_step_upper_bound", "_organize_log_ids", "_confirmation_batch", "review_only", "discover_candidates", "_explicit_approval",
             "_batch_auto_confirm",
         }
     }
@@ -272,6 +273,24 @@ def confirmation_files(payload: dict) -> list[dict]:
                 context = extract_recognition_context(item["name"], payload.get("directory") or "")
                 item.update(season=context.season, episode=context.episode)
     return files
+
+
+def validate_confirmation_group(payload: dict, candidate: dict) -> None:
+    """旧的混组也必须在选择和执行时重新验证原文件身份。"""
+    from app.modules.organize_identity import _confirmation_tmdb_scope, mixed_confirmation_season_years
+
+    files = payload.get("files") or []
+    if (confirmation_kind(payload) != "guangya" or candidate.get("media_type") != "tv"
+            or len(files) < 2):
+        return
+    directory = str(payload.get("directory") or "")
+    names = [str(item.get("name") or "") for item in files]
+    contexts = [extract_recognition_context(name, directory) for name in names]
+    markers = [_confirmation_tmdb_scope(name, directory) for name in names]
+    if (mixed_confirmation_season_years((context.season, context.filename_year or context.folder_year or "")
+                                       for context in contexts)
+            or any(conflict for _, conflict in markers) or len({marker for marker, _ in markers if marker}) > 1):
+        raise ValueError("同组文件的原始季号、年份或作品标记冲突，请按原日志分别纠正识别")
 
 
 def _clean_review_candidate(candidate: dict) -> bool:
@@ -547,12 +566,14 @@ def _persist_confirmation_actions(
     )
     if review_ready:
         wake_recognition_review_dispatcher()
+    wake_confirmation_dispatcher()
     return _confirmation_actions(token, candidates, allow_skip_terminal)
 
 
 def _prepare_confirmation_retry(
     payload: dict,
     *,
+    token: str,
     selected_index: int,
     manual_handoff: bool,
     detail_failure: bool,
@@ -560,6 +581,7 @@ def _prepare_confirmation_retry(
     """保留原文件快照；只有明确交给人工重选时才解除候选绑定。"""
     candidates = list(payload.get("candidates") or [])
     retry_payload = dict(payload)
+    retry_payload.setdefault("_telegram_confirmation_thread", token)
     had_batch_authorization = retry_payload.pop("_batch_auto_confirm", None)
     manual_handoff = manual_handoff or (detail_failure and len(candidates) > 1)
     if manual_handoff or had_batch_authorization:
@@ -601,10 +623,12 @@ def confirmation_token_from_event(event: NotificationEvent) -> str:
 
 
 def confirmation_thread_key(token: str) -> str:
-    """候选拥有独立执行身份，同批候选共享通知线程。"""
+    """候选拥有独立执行身份，换票或同批候选共享通知线程。"""
     row = organize_confirmations_repo.get_organize_confirmation(token)
-    batch_id = str(decode_json_object(row["payload_json"]).get("_confirmation_batch") or "") if row else ""
-    return f"confirmation-batch:{batch_id}" if batch_id else f"confirmation:{token}"
+    payload = decode_json_object(row["payload_json"]) if row else {}
+    if batch_id := payload.get("_confirmation_batch"):
+        return f"confirmation-batch:{batch_id}"
+    return confirmation_notification_thread(token, payload)
 
 
 def publish_confirmation_event(
@@ -630,7 +654,8 @@ def publish_confirmation_event(
     if not resolved_token:
         return False
     row = organize_confirmations_repo.get_organize_confirmation(resolved_token)
-    batch_id = str(decode_json_object(row["payload_json"]).get("_confirmation_batch") or "") if row else ""
+    payload = decode_json_object(row["payload_json"]) if row else {}
+    batch_id = str(payload.get("_confirmation_batch") or "")
     if batch_id:
         from app.modules.telegram_confirmation_batch import publish_batch_summary
         return publish_batch_summary(
@@ -645,7 +670,7 @@ def publish_confirmation_event(
     )
     try:
         result = publish_notification_thread(
-            f"confirmation:{resolved_token}",
+            confirmation_notification_thread(resolved_token, payload),
             event,
             topic=NotificationTopic.CONFIRMATION,
             importance=importance,
@@ -735,7 +760,7 @@ def _publish_confirmation_downstream(token: str, *, chat_id: str, strm_run_id: i
     if batch_id:
         from app.modules.telegram_confirmation_batch import publish_batch_summary
         return publish_batch_summary(batch_id, chat_id=chat_id)
-    thread_key = f"confirmation:{(token or '').strip()}"
+    thread_key = confirmation_notification_thread(token, payload)
     for _ in range(3):
         snapshot = get_notification_thread_snapshot(
             thread_key, topic=NotificationTopic.CONFIRMATION, chat_id=chat_id,
@@ -1045,38 +1070,6 @@ def decode_row(row) -> dict:
     return payload
 
 
-def _finalize_guangya_manual_logs(
-    payload: dict, *, created_at: str, status: str, error: str, confirmation_actor: str = "human",
-) -> None:
-    """同步确认终态到光鸭整理时间线；本地媒体使用自身任务状态机。"""
-    try:
-        if confirmation_kind(payload) != "guangya":
-            return
-        file_ids = [
-            str(item.get("file_id") or "").strip()
-            for item in (payload.get("files") or [])
-            if isinstance(item, dict) and str(item.get("file_id") or "").strip()
-        ]
-        if file_ids:
-            db.finalize_pending_organize_logs(
-                "guangya",
-                file_ids,
-                status=status,
-                error=error,
-                confirmation_actor=confirmation_actor,
-                max_log_id=payload.get("_organize_log_upper_bound"),
-                confirmation_created_at=created_at,
-            )
-    except Exception as exc:
-        # 确认操作的终态已经持久化，日志投影同步失败只能降级告警，
-        # 不能让用户收到“取消/失败处理失败”的错误回执。
-        logger.warning(
-            "同步人工确认日志终态失败 status=%s type=%s",
-            status,
-            type(exc).__name__,
-        )
-
-
 def decode_json_object(value: object) -> dict:
     try:
         decoded = json.loads(str(value or "{}"))
@@ -1230,14 +1223,19 @@ def _reconcile_unapplied_parent_rollups(*, limit: int = 50) -> int:
     return updated
 
 
-def _expired_confirmation_event(payload: dict, row) -> NotificationEvent:
+def enqueue_expired_confirmation_delivery(conn, row: Row, *, timestamp: str) -> None:
+    from app.repositories.telegram_notifications import _enqueue_confirmation_delivery
+
+    payload = decode_json_object(row["payload_json"])
+    if not _confirmation_delivery_enabled(payload):
+        return
     directory = str(
         payload.get("directory") or row["directory_path"] or "/"
     )
     file_count = len([
         item for item in (payload.get("files") or []) if isinstance(item, dict)
     ])
-    return NotificationEvent(
+    event = NotificationEvent(
         "⌛ 人工确认已过期",
         fields=(
             ("目标媒体", payload.get("identity") or "待确认媒体"),
@@ -1249,34 +1247,25 @@ def _expired_confirmation_event(payload: dict, row) -> NotificationEvent:
         ),
         layout="relaxed",
     )
+    _enqueue_confirmation_delivery(
+        conn,
+        token=str(row["token"] or ""),
+        event_json=serialize_notification_event(event),
+        chat_id=str(row["chat_id"] or ""),
+        message_id=_confirmation_message_id(payload),
+        timestamp=timestamp,
+    )
 
 
 def _publish_expired_confirmation(row) -> bool:
-    payload = decode_json_object(row["payload_json"])
-    chat_id = str(row["chat_id"] or "")
     token = str(row["token"] or "")
-    event = _expired_confirmation_event(payload, row)
-    delivery_enabled = _confirmation_delivery_enabled(payload)
-    expired = organize_confirmations_repo.expire_organize_confirmation_with_delivery(
-        token,
-        event_json=serialize_notification_event(event),
-        chat_id=chat_id,
-        message_id=_confirmation_message_id(payload),
-        enqueue_delivery=delivery_enabled,
-    )
+    expired = organize_confirmations_repo.expire_organize_confirmation_with_delivery(token)
     if expired is None:
         return False
-    if delivery_enabled:
-        _dispatch_due_confirmation_delivery(token)
-    _finalize_guangya_manual_logs(
-        payload,
-        created_at=str(row["created_at"] or ""),
-        status="skipped",
-        error="人工确认已过期",
-        confirmation_actor="",
-    )
+    if _confirmation_delivery_enabled(decode_json_object(expired["payload_json"])):
+        _dispatch_ended_confirmation(token)
     _maybe_update_parent_organize_rollup(
-        str(row["organize_task_id"] or ""), chat_id=chat_id,
+        str(expired["organize_task_id"] or ""), chat_id=str(expired["chat_id"] or ""),
     )
     return True
 
@@ -1326,6 +1315,7 @@ def _dispatch_ended_confirmation(token: str) -> None:
 def cancel_confirmation(
     token: str, *, chat_id: str, message_id: int | str | None = None,
     expected_skip_snapshot: str | None = None,
+    expected_log_ids: Iterable[int] = (),
 ) -> dict:
     current = organize_confirmations_repo.get_organize_confirmation(token)
     if current is None:
@@ -1362,9 +1352,7 @@ def cancel_confirmation(
         enqueue_delivery=delivery_enabled,
         resolution="deferred",
         expected_skip_snapshot=expected_skip_snapshot,
-    )
-    _finalize_guangya_manual_logs(
-        payload, created_at=str(current["created_at"] or ""), status="skipped", error="用户选择暂不处理",
+        expected_log_ids=expected_log_ids,
     )
     if delivery_enabled:
         _dispatch_ended_confirmation(token)
@@ -1383,6 +1371,7 @@ def cancel_confirmation(
 def skip_confirmation(
     token: str, *, chat_id: str, message_id: int | str | None = None,
     expected_skip_snapshot: str | None = None,
+    expected_log_ids: Iterable[int] = (),
 ) -> dict:
     """显式跳过无可用元数据的光鸭待确认组，并同步结束日志状态。"""
     current = organize_confirmations_repo.get_organize_confirmation(token)
@@ -1426,9 +1415,8 @@ def skip_confirmation(
         enqueue_delivery=delivery_enabled,
         resolution="skipped",
         expected_skip_snapshot=expected_skip_snapshot,
+        expected_log_ids=expected_log_ids,
     )
-    reason = "用户选择跳过：暂无可用元数据"
-    _finalize_guangya_manual_logs(payload, created_at=str(current["created_at"] or ""), status="skipped", error=reason)
     if delivery_enabled:
         _dispatch_ended_confirmation(token)
     try:
@@ -1618,7 +1606,13 @@ def _dispatch_due_confirmation_delivery(token: str = "") -> bool:
     chat_id = str(item["chat_id"] or "")
     token = str(item["confirmation_token"] or "").strip()
     confirmation = organize_confirmations_repo.get_organize_confirmation(token)
+    payload = decode_json_object(confirmation["payload_json"]) if confirmation else {}
+    thread_key = confirmation_notification_thread(token, payload)
     terminal = confirmation is None or confirmation["status"] not in {"queued", "running"}
+    if (confirmation is not None and confirmation["status"] == "expired"
+            and decode_json_object(confirmation["result_json"]).get("resolution") == "superseded"):
+        # 升级前留下的接纳回执也按已落盘终态投影，不把旧事件当成终态。
+        event = _superseded_confirmation_event(payload)
     try:
         # 接纳与终态复用同一回执；移交事务校验租约代数，迟到的接纳不能
         # 覆盖更晚的终态。发送、编辑与 message_id 仍由统一 outbox 管理。
@@ -1633,12 +1627,14 @@ def _dispatch_due_confirmation_delivery(token: str = "") -> bool:
             expected_confirmation_delivery=(delivery_id, generation),
             expected_revision=expected_revision,
         )
+        if not accepted and obsolete_confirmation_retry(thread_key, item["event_json"], chat_id=chat_id):
+            accepted = True
         if not accepted and expected_revision is not None:
             from app.modules.telegram_notification_center import get_notification_thread_snapshot
             from app.modules.telegram_notification_policy import NotificationTopic
 
             snapshot = get_notification_thread_snapshot(
-                f'confirmation:{token}', topic=NotificationTopic.CONFIRMATION, chat_id=chat_id,
+                thread_key, topic=NotificationTopic.CONFIRMATION, chat_id=chat_id,
             )
             # 历史补偿排队后线程已更新或清理，旧首版卡的更新即作废。
             accepted = snapshot is None or snapshot.revision != expected_revision
@@ -1744,7 +1740,9 @@ def _publish_recognition_review(completed: Row) -> None:
     from app.modules.telegram_notification_center import get_notification_thread_snapshot
     from app.modules.telegram_notification_policy import NotificationTopic
 
-    snapshot = get_notification_thread_snapshot(f"confirmation:{token}", topic=NotificationTopic.CONFIRMATION, chat_id=chat_id)
+    snapshot = get_notification_thread_snapshot(
+        confirmation_notification_thread(token, payload), topic=NotificationTopic.CONFIRMATION, chat_id=chat_id,
+    )
     if snapshot is None or confirmation_token_from_event(snapshot.event) != token:
         return
     actions = _confirmation_actions(token, payload.get("candidates") or [], bool(payload.get("allow_skip_terminal")))
@@ -2181,6 +2179,7 @@ def start_confirmation(
         ) | {"replayed": True}
     if status != "pending":
         raise ValueError("该确认操作已处理")
+    validate_confirmation_group(payload, candidate)
 
     try:
         row = organize_confirmations_repo.claim_organize_confirmation(
@@ -2224,13 +2223,6 @@ def start_confirmation(
             if str(current["status"] or "") in {"queued", "running"}:
                 raise ValueError("该媒体已选择其他候选，不能重复修改")
         if current is not None and str(current["status"] or "") == "expired":
-            try:
-                _publish_expired_confirmation(current)
-            except Exception as exc:  # noqa: BLE001 - 数据库终态优先，通知异步补偿。
-                logger.warning(
-                    "人工确认点击过期收口失败 token=%s type=%s",
-                    token[:6], type(exc).__name__,
-                )
             raise ValueError("确认操作已过期，请重新执行整理")
         raise
     # 原子入队时已经绑定 queue_id；此后不得清空 error，worker 可能已经失败。
@@ -2513,6 +2505,67 @@ def _confirmation_delivery_enabled(payload: dict) -> bool:
     return not bool(payload.get(_NOTIFICATION_SUPPRESSED_KEY))
 
 
+def _superseded_confirmation_event(payload: dict) -> NotificationEvent:
+    return NotificationEvent(
+        "♻️ 待确认项已被新候选替代",
+        fields=(
+            ("目标媒体", payload.get("identity") or "待确认媒体"),
+            ("处理状态", "原确认已撤下"),
+        ),
+        footer="请查看本次重扫生成的新候选。",
+        layout="relaxed",
+    )
+
+
+def enqueue_superseded_confirmation_delivery(conn, confirmation: Row, *, timestamp: str) -> None:
+    """和重扫撤票同事务废弃旧接纳，保留原消息的终态编辑意图。"""
+    from app.modules.telegram_notification_center import notification_thread_event_key
+    from app.repositories.telegram_notifications import _enqueue_confirmation_delivery
+
+    payload = decode_json_object(confirmation["payload_json"])
+    if (payload.get("kind") or "guangya") != "guangya" or not _confirmation_delivery_enabled(payload):
+        return
+    token = str(confirmation["token"])
+    bridge = conn.execute(
+        "SELECT chat_id,message_id FROM organize_confirmation_delivery_outbox WHERE confirmation_token=?",
+        (token,),
+    ).fetchone()
+    chat_id = str(confirmation["chat_id"] or (bridge["chat_id"] if bridge else "") or "")
+    batch_id = str(payload.get("_confirmation_batch") or "")
+    thread_key = f"confirmation-batch:{batch_id}" if batch_id else confirmation_notification_thread(token, payload)
+    event_key = notification_thread_event_key(thread_key, topic="confirmation", chat_id=chat_id)
+    previous = conn.execute(
+        "SELECT id,message_id,status,revision FROM telegram_notification_outbox WHERE event_key=?", (event_key,),
+    ).fetchone()
+    message_id = ((previous["message_id"] if previous and (previous["message_id"] or 0) > 0 else None)
+                  or (bridge["message_id"] if bridge else None) or _confirmation_message_id(payload))
+    if previous is not None and not batch_id:
+        # 尚未领取的旧内容不能抢在终态前发送。sending 保留原租约，让已在途的
+        # 首次发送回执继续认领原 message_id，终态随后沿同一线程更新。
+        conn.execute(
+            "UPDATE telegram_notification_outbox SET status='suppressed',last_error='OrganizeConfirmationSuperseded',"
+            "updated_at=? WHERE id=? AND status IN ('pending','retry_wait')",
+            (timestamp, previous["id"]),
+        )
+    if message_id or (previous is not None and previous["status"] in ("sending", "outcome_unknown")):
+        event_json = serialize_notification_event(_superseded_confirmation_event(payload))
+        if previous is not None and not batch_id:
+            encoded = decode_json_object(event_json)
+            encoded["_expected_notification_revision"] = previous["revision"]
+            event_json = json.dumps(encoded, ensure_ascii=False)
+        _enqueue_confirmation_delivery(
+            conn, token=token, event_json=event_json,
+            chat_id=chat_id, message_id=message_id, timestamp=timestamp,
+        )
+    elif bridge is not None:
+        # 旧卡从未送达，无需另发一条撤票消息。递增代数也使已领取的接纳无法移交。
+        conn.execute(
+            "UPDATE organize_confirmation_delivery_outbox SET status='sent',lease_generation=lease_generation+1,"
+            "last_error='OrganizeConfirmationSuperseded',sent_at=?,updated_at=? WHERE confirmation_token=?",
+            (timestamp, timestamp, token),
+        )
+
+
 def enqueue_reorganized_confirmation_delivery(
     conn, confirmation: Row, *, timestamp: str, repair_existing: bool = False,
 ) -> None:
@@ -2530,7 +2583,7 @@ def enqueue_reorganized_confirmation_delivery(
     expected_revision = None
     if repair_existing:
         key = notification_thread_event_key(
-            f"confirmation:{confirmation['token']}", topic=NotificationTopic.CONFIRMATION,
+            confirmation_notification_thread(confirmation["token"], payload), topic=NotificationTopic.CONFIRMATION,
             chat_id=str(confirmation['chat_id'] or ''),
         )
         previous = conn.execute(
@@ -2679,7 +2732,7 @@ def _execute_local_media_confirmation(
         from app.modules.local_media_scheduler import get_local_media_scheduler
 
         scheduler = get_local_media_scheduler()
-        inspection = scheduler.service.inspect_source(owner, task.source_id, task.content_path)
+        inspection = scheduler.service.inspect_task(owner, task_id)
         if str(inspection.get("digest") or "") != expected_digest:
             raise ValueError("源文件在通知后发生变化，请前往 Web 重新检查")
         if not local_media_repo.claim_local_media_confirmation_task(
@@ -2860,7 +2913,7 @@ def _confirmation_notification_threads(
 ) -> list[dict[str, object]]:
     threads: list[dict[str, object]] = [{
         "topic": "confirmation",
-        "thread_key": f"confirmation:{token}",
+        "thread_key": confirmation_notification_thread(token, payload),
         "token": token,
         "chat_id": (chat_id or ""),
         "topic_enabled": True,
@@ -3121,7 +3174,7 @@ def recover_cloud_archive_settlement(after_id: int = 0, *, token: str = "") -> i
 
             identity = stats.get("download_staging_identity")
             request_ids = [
-                int(owner["id"]) for owner in requests_for_download_confirmation(payload, strict=True)
+                int(owner["id"]) for owner in requests_for_download_confirmation(payload)
                 if same_staging_identity(owner, identity)
             ] if isinstance(identity, dict) and identity else []
             _handoff_cloud_archive(token, payload, stats, rules, chat_id=chat_id, actor=actor,
@@ -3142,6 +3195,7 @@ def _execute_guangya_confirmation(
     organizer = None
     write_started = False
     archive_settling = False
+    download_settlement = None
     operation_token = f"recognition-confirm:{token}"
     delivery_enabled = _confirmation_delivery_enabled(payload)
     clean_boundary = (
@@ -3152,7 +3206,15 @@ def _execute_guangya_confirmation(
     batch_boundary = None
     episode_boundary = None
     write_boundary = clean_boundary
+
+    def before_execute() -> None:
+        nonlocal write_started
+        organize_confirmations_repo.require_cloud_confirmation_write(token, download_settlement=download_settlement)
+        write_started = True
+
     try:
+        organize_confirmations_repo.require_cloud_confirmation_write(token)
+        validate_confirmation_group(payload, candidate)
         if clean_boundary is not None:
             _validate_agent_clean_authorization(payload, candidate)
         if batch_automatic:
@@ -3173,7 +3235,7 @@ def _execute_guangya_confirmation(
             fields = "、".join(labels.get(key, key) for key in changes)
             raise DirectoryScrapeConflictError(f"整理规则已变化（{fields}），请重新执行整理后再确认")
 
-        from app.repositories.download_staging import requests_for_download_confirmation
+        from app.repositories.download_staging import requests_for_download_confirmation, staging_identity_snapshot
         download_owners = requests_for_download_confirmation(payload, strict=True)
         if "download_request_ids" in payload and not download_owners:
             raise DirectoryScrapeConflictError("原下载请求关联已变化，请重新核对整理任务")
@@ -3240,9 +3302,15 @@ def _execute_guangya_confirmation(
         # 季集研究仍不扩大删除授权；清洗入库遵循清空目录开关，旧版本替换
         # 继续由写边界禁止。源空目录只在成功后沿已确认父链复核，不扫描其他子树。
         execution_rules = replace(current_rules, clean_empty=False) if episode_boundary or batch_boundary else current_rules
+        if download_owners:
+            download_settlement = {
+                "download_staging_identity": staging_identity_snapshot(download_owners[0]),
+                "download_staging_policy": "cleanup_empty" if execution_rules.clean_empty else "retained",
+            }
         organizer = Organizer(
             client=client,
             before_plan_write=write_boundary,
+            before_execute=before_execute,
             scraper=FixedMatchScraper(
                 scraper,
                 match,
@@ -3303,7 +3371,6 @@ def _execute_guangya_confirmation(
         )
         # 从这里开始 Organizer 可以调用真实 provider 写接口。即使异常看似
         # 瞬时，也不能再自动签发重试票据，必须先核对实际落盘结果。
-        write_started = True
         _plans, stats = organizer.organize(
             parent_id,
             execution_rules,
@@ -3329,10 +3396,8 @@ def _execute_guangya_confirmation(
             )
             if learning_warnings:
                 stats.setdefault("warnings", []).extend(learning_warnings)
-        if download_owners:
-            from app.repositories.download_staging import staging_identity_snapshot
-            # 记录执行前身份，禁止终态提交期间的同源重绑定获得新的清理授权。
-            stats["download_staging_identity"] = staging_identity_snapshot(download_owners[0])
+        if download_settlement:
+            stats.update(download_settlement)
         if download_owners or not execution_rules.clean_empty:
             stats["download_staging_policy"] = (
                 "cleanup_empty" if execution_rules.clean_empty or stats.get("duplicate_recycled") else "retained"
@@ -3429,7 +3494,7 @@ def _execute_guangya_confirmation(
             try:
                 detail_failure = isinstance(exc, MetaTubeDetailError) and not automatic_handoff
                 retry, actions = _prepare_confirmation_retry(
-                    payload, selected_index=selected_index, manual_handoff=manual_retry,
+                    payload, token=token, selected_index=selected_index, manual_handoff=manual_retry,
                     detail_failure=detail_failure,
                 )
                 title = ("⚠️ Agent 批量复核转人工" if batch_handoff else "⚠️ Agent 清洗复核转人工"
@@ -3457,11 +3522,6 @@ def _execute_guangya_confirmation(
             )
         if delivery_enabled:
             _dispatch_due_confirmation_delivery(token)
-        if not retry_saved:
-            _finalize_guangya_manual_logs(
-                payload, created_at=str(current["created_at"] or "") if current is not None else "",
-                status="failed", error=message, confirmation_actor=actor,
-            )
         raise
     finally:
         close = getattr(organizer, "close", None)

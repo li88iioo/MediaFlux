@@ -45,6 +45,7 @@ from app.repositories.telegram_notifications import (
     get_notification,
     get_agent_continuation_group,
     newer_agent_edit_exists,
+    obsolete_confirmation_retry,
     purge_notifications,
     recover_notifications,
     reject_notification_message,
@@ -717,6 +718,13 @@ def _dispatch_item(item: dict) -> bool:
 
     chat_id = str(item.get("chat_id") or "")
     message_id = int(item.get("message_id") or 0)
+    if str(item.get("topic") or "") == NotificationTopic.CONFIRMATION.value and obsolete_confirmation_retry(
+        str(item.get("thread_key") or ""), str(item.get("event_json") or ""), chat_id=chat_id,
+    ):
+        return suppress_notification(
+            notification_id, lease_generation=generation, claimed_revision=claimed_revision,
+            reason="OrganizeConfirmationRetrySuperseded",
+        )
     message_thread_id = None
     try:
         stored = json.loads(str(item.get("event_json") or "{}"))

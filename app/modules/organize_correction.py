@@ -51,7 +51,9 @@ from app.modules.organize_delete_audit import (
     read_recycle_outcome,
     record_blocked_delete,
 )
-from app.modules.organize_identity import _usable_filename_identity_hint
+from app.modules.organize_identity import (
+    _confirmation_tmdb_scope, _usable_filename_identity_hint, mixed_confirmation_season_years,
+)
 from app.modules.organize_postprocess import (
     companion_target_name,
     normalize_media_number,
@@ -366,8 +368,14 @@ class OrganizeCorrectionService:
         if len(ids) != len(set(ids)) or not 2 <= len(ids) <= 50:
             raise ValueError("请选择 2–50 条不同的整理日志")
         self._validate_confirmation_log_selection(entries)
+        original_group = entries[0].get("confirmation_id")
+        bound_series = (
+            selected["media_type"] == "tv" and original_group
+            and all(entry.get("confirmation_id") == original_group for entry in entries)
+        )
         items: list[dict] = []
         title_groups: dict[str, list[int]] = {}
+        series_sources: list[tuple[tuple[str, str, str], tuple[int, str]]] = []
         destinations: dict[tuple[str, str, str], int] = {}
         source_files: dict[str, int] = {}
         directory_cache: dict[str, list[GuangYaFile]] = {}
@@ -386,12 +394,18 @@ class OrganizeCorrectionService:
                 members = self._load_items(log_id)
                 video = self._video(members)
                 row["original_name"] = video.original_name
-                context = extract_recognition_context(video.original_name, str(detail.get("original_path") or ""))
+                original_path = str(detail.get("original_path") or "")
+                context = extract_recognition_context(video.original_name, original_path)
                 # 只用原始标题分组，不用可能识别错的旧 title/TMDB ID。
                 title = _usable_filename_identity_hint(video.original_name) or context.folder_title
                 key = _comparison_key(title).replace(" ", "")
+                year = context.filename_year or context.folder_year
                 if key:
-                    title_groups.setdefault(key + ":" + (context.filename_year or context.folder_year or ""), []).append(log_id)
+                    title_groups.setdefault(key + ":" + year, []).append(log_id)
+                    if bound_series and year and context.media_type == "tv" and context.season is not None:
+                        marker, conflict = _confirmation_tmdb_scope(video.original_name, original_path)
+                        if not conflict and video.original_parent_id:
+                            series_sources.append(((key, video.original_parent_id, marker), (context.season, year)))
                 else:
                     # 裸集号没有标题时，仅在同一原始目录中允许人工指定同一作品。
                     title_groups.setdefault("directory:" + video.original_parent_id, []).append(log_id)
@@ -421,7 +435,13 @@ class OrganizeCorrectionService:
             except Exception as exc:
                 errors[log_id] = str(exc)
             items.append(row)
-        if len(title_groups) > 1:
+        # 同一个已冻结剧集组可以跨年，但同一来源季出现两个年份仍有翻拍歧义。
+        same_series = (
+            len(series_sources) == len(entries)
+            and len({identity for identity, _ in series_sources}) == 1
+            and not mixed_confirmation_season_years(position for _, position in series_sources)
+        )
+        if len(title_groups) > 1 and not same_series:
             for log_ids in title_groups.values():
                 for log_id in log_ids:
                     errors.setdefault(log_id, "选中了不同作品或无法证明同一作品的文件，请按原始标题分组纠正")
@@ -1871,6 +1891,7 @@ class OrganizeCorrectionService:
             before["correction_confirmation_id"] = correction_confirmation_id
         created_dirs: list[GuangYaFile] = []
         completed: list[AppliedTransition] = []
+        step_id: int | None = None
         try:
             target_id = self.organizer._ensure_dir_chain(
                 preview["target_root_id"] or "0", preview["target_path"], created=created_dirs,
@@ -1933,7 +1954,10 @@ class OrganizeCorrectionService:
                     created_dirs, target_root_id=preview["target_root_id"],
                     source_root_id=previous_log["source_dir_id"] or "", trigger="correction_empty_dir_cleanup",
                 )
-            db.update_organize_log(log_id, status=failure_status, error=str(exc))
+            if step_id is None and correction_confirmation_id and previous_log["status"] == "manual":
+                organize_history_repo.release_unstarted_correction(previous_log, operation_token)
+            else:
+                db.update_organize_log(log_id, status=failure_status, error=str(exc))
             raise
         post_warnings = self._run_post_actions(
             items=items, rules=rules, match=match, transitions=completed,

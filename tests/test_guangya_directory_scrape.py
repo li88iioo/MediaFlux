@@ -2567,11 +2567,13 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
 
     def test_confirmation_after_archive_recovers_original_receipt(self):
         from contextlib import nullcontext
-        from app.modules import organize, organize_confirmations, organize_tasks
+        from app.modules import download_staging_reconcile, organize, organize_confirmations, organize_tasks
+        from app.repositories import download_requests, download_staging_reconcile as staging_repo
         from app.repositories import organize_confirmations as confirmation_repo
 
         for failure, via_restart in (
             ("terminal", False), ("terminal", True), ("checkpoint", True),
+            ("checkpoint_download", True), ("checkpoint_rebound", True),
             ("member_changed", True), ("handoff_race", False),
         ):
             with self.subTest(failure=failure, via_restart=via_restart), isolated_test_database():
@@ -2579,7 +2581,7 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
                 self.addCleanup(self.service.close)
                 rules = replace(self.rules, link_strm=True)
                 source = self.client.infos["v1"]
-                group = {
+                group: dict[str, Any] = {
                     "source_dir_id": "movie-dir", "source_parent_id": "movie-dir",
                     "source_name": "下载", "directory": "钢铁侠",
                     "identity": "钢铁侠", "reason": "待确认候选",
@@ -2592,6 +2594,17 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
                         "media_type": "movie", "score": 0.9,
                     }],
                 }
+                request_id = None
+                if failure in {"checkpoint_download", "checkpoint_rebound"}:
+                    self.client.tree["movie-dir"].remove(self.client.infos.pop("v2"))
+                    request_id, _ = download_requests.create_download_request("isolated-archive", "magnet")
+                    download_requests.update_download_request(
+                        request_id, status="completed", gy_status="completed", targets="guangya", gy_isolated=1,
+                        gy_target_dir="movie-dir", gy_staging_parent_dir="0", gy_staging_name="钢铁侠",
+                        gy_staging_cleanup_status="pending", organize_task_id="original", gy_task_id="original-cloud",
+                        organize_started=1, organize_status="requires_manual",
+                    )
+                    group.update(download_request_ids=[request_id], organize_task_id="original")
                 self.scraper.confirm = Mock()
                 manager = organize_tasks.OrganizeTaskManager()
                 self.addCleanup(manager.shutdown)
@@ -2648,6 +2661,9 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
                             if failure == "member_changed":
                                 conn.execute("UPDATE organize_log_items SET etag='changed' WHERE log_id=?",
                                              (persisted[0]["id"],))
+                    if failure == "checkpoint_rebound":
+                        assert request_id is not None
+                        download_requests.update_download_request(request_id, gy_task_id="different-cloud")
                     if via_restart:
                         db.init_db()
                         manager = organize_tasks.OrganizeTaskManager()
@@ -2687,6 +2703,27 @@ class DirectoryScrapeExecutionTests(IsolatedDatabaseTestCase):
                     self.assertEqual(delivery["message_id"], 77)
                     scheduler.trigger.assert_called_once()
                     self.assertEqual(scheduler.trigger.call_args.kwargs["organize_changes"][0]["file_id"], "v1")
+                    if request_id is not None:
+                        jobs = staging_repo.list_due_cleanup_intents(confirmation_token=token)
+                        if failure == "checkpoint_rebound":
+                            self.assertEqual(jobs, [])
+                            self.assertFalse(scheduler.trigger.call_args.kwargs.get("download_request_ids"))
+                        else:
+                            self.assertEqual([job["request_id"] for job in jobs], [request_id])
+                            self.assertEqual(scheduler.trigger.call_args.kwargs["download_request_ids"], [request_id])
+                            self.assertTrue(manager._lock.acquire(blocking=False))
+                            try:
+                                download_staging_reconcile.reconcile_with_client(
+                                    self.client, rules=rules, writer_lock=manager._lock, confirmation_token=token,
+                                )
+                            finally:
+                                manager._lock.release()
+                        request_row = download_requests.get_download_request(request_id)
+                        assert request_row is not None
+                        self.assertEqual(
+                            request_row["organize_status"],
+                            "requires_manual" if failure == "checkpoint_rebound" else "completed",
+                        )
                     replay = organize_confirmations.start_confirmation(token, 0, chat_id="42", dispatch=False)
                     self.assertTrue(replay["replayed"])
                     scheduler.trigger.assert_called_once()

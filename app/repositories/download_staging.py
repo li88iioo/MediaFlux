@@ -79,22 +79,16 @@ def _unsafe_confirmation_stats(encoded: str | None) -> bool:
 
 
 def unresolved_staging_confirmations(source_id: str) -> int:
-    """完成卡仍含失败也阻止删除；旧卡按source ID匹配，同指纹只看最新。"""
+    """清理和下载结算共用同一份确认汇总，未知来源的损坏活动卡仍保守阻止删除。"""
     with db.get_conn() as conn:
-        rows = conn.execute(
-            "SELECT c.status,c.result_json FROM organize_confirmations c WHERE "
-            f"NOT {_RELOCATED_CONFIRMATION_SQL} AND "
-            "NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
-            "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id) AND "
-            "CASE WHEN json_valid(c.payload_json) THEN "
-            "CAST(COALESCE(json_extract(c.payload_json,'$.source_dir_id'),'') AS TEXT)=? "
-            "ELSE c.status NOT IN ('completed','cancelled','expired') END", (source_id,),
-        ).fetchall()
-    return sum(
-        _unsafe_confirmation_stats(row['result_json']) if row['status'] == 'completed'
-        else True
-        for row in rows
-    )
+        summary = staging_confirmation_summary(source_id, conn=conn)
+        unknown = conn.execute(
+            "SELECT COUNT(*) FROM organize_confirmations c WHERE NOT json_valid(c.payload_json) "
+            "AND c.status NOT IN ('completed','cancelled','expired') "
+            "AND NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
+            "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id)",
+        ).fetchone()[0]
+    return summary['pending'] + summary['failed'] + unknown
 
 
 def is_current_staging_confirmation(confirmation_id: int, source_id: str, *, conn=None) -> bool:
@@ -216,23 +210,37 @@ def update_staging_cleanup(expected: dict, *, status: str, error: str = '') -> b
 
 
 def staging_confirmation_summary(source_id: str, *, conn=None) -> dict[str, int]:
-    """同指纹只看最新确认，历史失败/被替代卡不能永远冻结已完成请求。"""
+    """同源新卡覆盖的旧撤票不再独立计数，残余成员和真实失败继续阻止清理。"""
     with (nullcontext(conn) if conn is not None else db.get_conn()) as connection:
         rows = connection.execute(
-            "SELECT c.status,c.result_json FROM organize_confirmations c "
+            "SELECT c.status,c.payload_json,c.result_json,CASE WHEN json_valid(c.result_json) "
+            "THEN json_extract(c.result_json,'$.resolution') END AS resolution FROM organize_confirmations c "
             f"WHERE NOT {_RELOCATED_CONFIRMATION_SQL} AND json_valid(c.payload_json) "
             "AND CAST(json_extract(c.payload_json,'$.source_dir_id') AS TEXT)=? "
+            "AND COALESCE(json_extract(c.payload_json,'$.kind'),'guangya')='guangya' "
             "AND NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
-            "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id)", (source_id,),
+            "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id) ORDER BY c.id DESC", (source_id,),
         ).fetchall()
-    result = {'total': len(rows), 'completed': 0, 'pending': 0, 'failed': 0}
+    result = {'total': 0, 'completed': 0, 'pending': 0, 'failed': 0}
+    covered: set[str] = set()
     for row in rows:
-        if row['status'] == 'completed':
-            result['failed' if _unsafe_confirmation_stats(row['result_json']) else 'completed'] += 1
-        elif row['status'] in ('pending', 'queued', 'running'):
+        payload = json.loads(row['payload_json'])
+        members = organize_confirmations_repo.confirmation_member_ids(payload)
+        status = row['status']
+        if status == 'expired' and row['resolution'] == 'superseded' and members and members <= covered:
+            continue
+        result['total'] += 1
+        if status in ('pending', 'queued', 'running'):
             result['pending'] += 1
+            covered.update(members)
+        elif status == 'completed' and not _unsafe_confirmation_stats(row['result_json']):
+            result['completed'] += 1
+            stats = json.loads(row['result_json'] or '{}')
+            videos = organize_confirmations_repo.confirmation_member_ids(payload, companions=False)
+            settled = [stats.get(key) for key in ('moved', 'duplicate_recycled')]
+            if videos and sum(value for value in settled if type(value) is int and value > 0) >= len(videos):
+                covered.update(members)
         else:
-            # 取消、过期或失败不等于文件已成功入库，不冒报完成。
             result['failed'] += 1
     return result
 
@@ -255,11 +263,20 @@ def requeue_relocated_staging(expected: dict, *, parent_id: str, nsfw: bool) -> 
                 or int(row['organize_started'] or 0) < 0 or row['attention_cleared_at']
                 or (row['gy_staging_cleanup_status'] or '') not in ('', 'pending', 'retained')):
             return False
-        if organize_history_repo.has_unresolved_delete_audits([source_id], parent_ids=[source_id], conn=conn) or conn.execute(
-            "SELECT 1 FROM download_staging_reconcile WHERE request_id=? AND status='blocked' LIMIT 1",
-            (row['id'],),
-        ).fetchone():
+        if organize_history_repo.has_unresolved_delete_audits([source_id], parent_ids=[source_id], conn=conn):
             return False
+        for blocked in conn.execute(
+            "SELECT identity_json FROM download_staging_reconcile WHERE request_id=? AND status='blocked'",
+            (row['id'],),
+        ):
+            try:
+                binding = json.loads(blocked['identity_json'])
+            except (ValueError, TypeError):
+                return False
+            if (not isinstance(binding, dict) or binding.get('id') != row['id']
+                    or binding.get('gy_isolated') != 1 or not all(key in binding for key in _IDENTITY_KEYS)
+                    or same_staging_identity(row, binding)):
+                return False  # 当前绑定的阻塞和无法辨认的旧记录都继续拦截。
         cards = conn.execute(
             "SELECT c.* FROM organize_confirmations c WHERE CASE WHEN json_valid(c.payload_json) THEN "
             "CAST(json_extract(c.payload_json,'$.source_dir_id') AS TEXT)=? "
@@ -285,6 +302,12 @@ def requeue_relocated_staging(expected: dict, *, parent_id: str, nsfw: bool) -> 
         for card in cards:
             if card['status'] == 'pending':
                 organize_confirmations_repo.expire_relocated_confirmation_conn(conn, card['id'], timestamp=timestamp)
+        # 未决删除已经在上方拦截。其余旧意图与原确认一起终止，禁止轮询再获删除授权。
+        conn.execute(
+            "UPDATE download_staging_reconcile SET status='retained',last_error=?,updated_at=? "
+            "WHERE request_id=? AND status IN ('pending','retry','blocked')",
+            ('下载隔离目录已换绑，原来源收尾已终止', timestamp, row['id']),
+        )
         _update_download_request_conn(
             conn, int(row['id']), dict(
                 gy_staging_parent_dir=parent_id, gy_requested_target_dir=parent_id, gy_requested_nsfw=int(nsfw),

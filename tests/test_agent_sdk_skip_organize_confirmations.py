@@ -40,7 +40,10 @@ def database(monkeypatch):
 def add_group(token, *, batch=BATCH, chat="", terminal=True, title="", log=False):
     file_id = f"video-{token}"
     if log:
-        log_id = db.add_organize_log("guangya", f"/incoming/{file_id}.mkv", "", file_id, "manual")
+        log_id = db.add_organize_log(
+            "guangya", f"/incoming/{file_id}.mkv", "", file_id, "manual",
+            source_dir_id="incoming", original_parent_id="incoming", original_name=f"{file_id}.mkv",
+        )
     else:
         log_id = None
     repository.create_organize_confirmation(
@@ -48,7 +51,7 @@ def add_group(token, *, batch=BATCH, chat="", terminal=True, title="", log=False
         directory_path="/incoming", payload={
             "kind": "guangya", "identity": title or f"作品 {token}", "_confirmation_batch": batch,
             "allow_skip_terminal": terminal, "_notification_suppressed": True,
-            "source_dir_id": "incoming", "files": [{"file_id": file_id, "name": f"{file_id}.mkv"}],
+            "source_dir_id": "incoming", "files": [{"file_id": file_id, "parent_id": "incoming", "name": f"{file_id}.mkv"}],
         }, expires_at="2099-01-01 00:00:00",
     )
     return log_id

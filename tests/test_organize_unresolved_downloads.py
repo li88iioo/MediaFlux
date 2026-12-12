@@ -14,7 +14,10 @@ from unittest.mock import AsyncMock, Mock, patch
 from app import database as db
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import media_subscriptions as media_subscriptions_repo
+from app.repositories import organize_confirmations as confirmation_repo
 from app.repositories import strm as strm_repo
+from app.modules import organize_confirmations
+from app.modules.download_staging_reconcile import reconcile_with_client
 from app.modules.media_subscriptions import MediaSubscriptionService, _ExpectedMedia
 from app.modules.organize import OrganizePlan, OrganizeRules, Organizer
 from app.modules.organize_execution import execute_organize_plans
@@ -199,7 +202,7 @@ class UnresolvedDownloadCompletionTests(unittest.TestCase):
                 service,
                 "_expected_tv",
                 new=AsyncMock(
-                    return_value=([_ExpectedMedia(key, 1, 1, "2020-01-01")], 0, 0)
+                    return_value=([_ExpectedMedia(key, 1, 1, "2020-01-01")], 0, set(), [])
                 ),
             ),
             patch(
@@ -297,6 +300,45 @@ class UnresolvedDownloadCompletionTests(unittest.TestCase):
         self,
     ):
         self.unresolved_scenario(True)
+
+    def test_confirming_one_group_does_not_finish_download_with_unmatched_sibling(self):
+        request, _, _ = self.seed(root="stage", isolated=True)
+        cloud = _CloudTree()
+        cloud.add_file("stage-0", "stage")
+        plan, = self.plans(root="stage")
+        with patch.object(organize_confirmations.feature_gate, "recognition_review_enabled", return_value=False):
+            group = {
+                "source_dir_id": "stage", "source_parent_id": "stage",
+                "source_name": "MF-case", "directory": "/", "identity": "候选组",
+                "download_request_ids": [request], "organize_task_id": "test-task",
+                "files": [{"file_id": "approved", "name": "Approved.mkv", "parent_id": "stage",
+                           "size": 100, "etag": "f1"}],
+                "candidates": [{"tmdb_id": "1", "title": "Approved", "media_type": "movie"}],
+            }
+            action = organize_confirmations.create_confirmation_actions(
+                group, OrganizeRules(target_dir_id="archive", clean_empty=False), chat_id="offline",
+            )[0]
+        token = action.callback_data.split(":")[1]
+        manager = self.execute({"stage": ([plan], self.stats(total=2, need_confirm=1, skipped=1))},
+                               [request], cloud=cloud, isolated=True, clean_empty=False)
+        organize_confirmations.start_confirmation(token, 0, chat_id="offline", dispatch=False)
+        self.assertIsNotNone(confirmation_repo.claim_queued_organize_confirmation(token))
+        confirmation_repo.complete_organize_confirmation_with_delivery(
+            token, result_json=json.dumps({"moved": 1, "total": 1}), event_json="",
+            chat_id="offline", message_id=None, enqueue_delivery=False,
+        )
+        self.assertTrue(manager._lock.acquire(blocking=False))
+        try:
+            with patch("app.modules.organize_tasks.config.get", side_effect=lambda _key, default="": default):
+                reconcile_with_client(cloud, rules=OrganizeRules(target_dir_id="archive", clean_empty=False),
+                                      writer_lock=manager._lock, confirmation_token=token)
+        finally:
+            manager._lock.release()
+        row = assert_present(download_requests_repo.get_download_request(request))
+        self.assertEqual((row["organize_status"], row["organize_started"]), ("partial", -1))
+        self.assertIn("未匹配", row["organize_error"])
+        self.assertEqual(cloud.deleted, [])
+        self.assertEqual([file.file_id for file in cloud.list_dir("stage")], ["stage-0"])
 
     def test_known_duplicate_skip_is_not_a_recognition_failure(self):
         request, admission, key = self.seed()

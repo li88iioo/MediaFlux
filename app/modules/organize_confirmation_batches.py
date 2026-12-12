@@ -180,6 +180,7 @@ def request_reviews(confirmation_ids: list[str], *, chat_id: str | None = None) 
 def skip_confirmations(
     confirmation_ids: list[str], *, chat_id: str | None = None,
     expected_skip_snapshots: Mapping[str, str] | None = None,
+    expected_logs: Mapping[str, list[int]] | None = None,
 ) -> dict:
     """逐组结束待确认，文件保持原位，与 Telegram 每组的终止按钮一致。
 
@@ -203,7 +204,9 @@ def skip_confirmations(
             owner = str(row["chat_id"] or "")
             terminal_skip = bool(payload.get("allow_skip_terminal"))
             skip = confirmations.skip_confirmation if terminal_skip else confirmations.cancel_confirmation
-            if snapshot is None:
+            if expected_logs is not None:
+                skip(token, chat_id=owner, expected_log_ids=expected_logs[token])
+            elif snapshot is None:
                 skip(token, chat_id=owner)
             else:
                 skip(token, chat_id=owner, expected_skip_snapshot=snapshot)
@@ -226,8 +229,11 @@ def skip_logs(log_ids: list[int]) -> dict:
             or any(type(value) is not int or value <= 0 for value in log_ids)):
         raise ValueError("请选择 1–50 条整理日志")
     tokens = organize_confirmations_repo.pending_confirmation_tokens_by_log(log_ids)
+    owned_logs: dict[str, list[int]] = {}
+    for log_id, token in tokens.items():
+        owned_logs.setdefault(token, []).append(log_id)
     outcome = {item["confirmation_id"]: item for item in (
-        skip_confirmations(list(dict.fromkeys(tokens.values())))["items"] if tokens else [])}
+        skip_confirmations(list(owned_logs), expected_logs=owned_logs)["items"] if owned_logs else [])}
     results = []
     for log_id in dict.fromkeys(log_ids):
         token = tokens.get(log_id)
@@ -253,6 +259,7 @@ def _choices(entries: list[dict], chat_id: str | None) -> list[tuple]:
     if len(tokens) != len(entries):
         raise ValueError("同一媒体组只能选择一个候选")
     result = []
+    selected_members: set[str] = set()
     for entry in entries:
         row = _row(entry["confirmation_id"], chat_id)
         payload = confirmations.decode_row(row)
@@ -271,6 +278,12 @@ def _choices(entries: list[dict], chat_id: str | None) -> list[tuple]:
             raise ValueError("候选已失效或执行失败，请刷新并核对原记录")
         if row["status"] != "pending" and row["selected_index"] != index:
             raise ValueError("该媒体已选择其他候选，请刷新")
+        if row["status"] != "completed":
+            members = organize_confirmations_repo.confirmation_member_ids(payload)
+            if selected_members & members:
+                raise ValueError("所选确认组包含相同文件，请刷新后重新选择")
+            selected_members.update(members)
+            confirmations.validate_confirmation_group(payload, candidates[index])
         result.append((row, payload, index))
     return result
 

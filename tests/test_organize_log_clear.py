@@ -28,6 +28,8 @@ class OrganizeLogClearTests(unittest.TestCase):
         self.enterContext(patch.object(socket.socket, "connect", side_effect=AssertionError("unexpected network")))
 
     def cloud(self, status="failed", name="Match", **kwargs):
+        kwargs.setdefault("source_dir_id", "scan-root")
+        kwargs.setdefault("original_parent_id", "leaf")
         return db.add_organize_log("guangya", "/" + name, "/target", name, status,
                                    original_name=name + ".mkv", **kwargs)
 
@@ -97,7 +99,9 @@ class OrganizeLogClearTests(unittest.TestCase):
     def confirmation(self, token, files, *, status="running", result=None):
         organize_confirmations_repo.create_organize_confirmation(
             token=token, fingerprint=token, chat_id="", source_name="", directory_path="/",
-            payload={"files": [{"file_id": file_id} for file_id in files]},
+            payload={"source_dir_id": "scan-root", "files": [
+                {"file_id": file_id, "name": f"{file_id}.mkv", "parent_id": "leaf"} for file_id in files
+            ]},
             expires_at="2099-01-01 00:00:00",
         )
         organize_confirmations_repo.update_organize_confirmation(
@@ -310,7 +314,7 @@ class OrganizeLogClearTests(unittest.TestCase):
                 "total": 2, "moved": 1, "skipped": 1, "failed": 0, "need_confirm": 0,
             })
         with db.get_conn() as conn:
-            conn.execute("UPDATE organize_confirmations SET payload_json=json_remove(payload_json,'$._organize_log_upper_bound')")
+            conn.execute("UPDATE organize_confirmations SET payload_json=json_remove(payload_json,'$._organize_log_upper_bound','$._organize_log_ids')")
             conn.execute("UPDATE organize_log SET created_at='2026-10-01 00:00:00'")
             conn.execute("UPDATE organize_log SET updated_at=created_at WHERE id=?", (loser,))
         db.init_db()

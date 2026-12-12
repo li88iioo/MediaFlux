@@ -787,15 +787,19 @@ class GroupFailureIsolationTests(unittest.TestCase):
         self.assertNotIn("provider secret", str(raised.exception))
         self.assertEqual(harness.events, [])
 
-    def test_incomplete_group_scan_fails_closed_for_the_whole_source(self):
+    def test_incomplete_later_group_scan_preserves_completed_group_and_stops_source(self):
         client = _sample_tree()
         client.list_dir_errors["nested-a"] = RuntimeError("provider secret")
         harness = _PipelineHarness(client)
 
-        with self.assertRaises(OrganizeScanUnsafeError):
-            harness.run(require_complete_scan=True)
-
-        # 根组已完成，但扫描不完整的组必须阻断后续组的危险写入。
+        _, stats = harness.run(require_complete_scan=True)
+        self.assertFalse(stats["scan_complete"])
+        self.assertEqual(stats["moved"], 1)
+        self.assertEqual([row["status"] for row in stats["source_groups"]], [
+            GROUP_STATUS_COMPLETED, GROUP_STATUS_FAILED, GROUP_STATUS_STOPPED,
+        ])
+        self.assertNotIn("provider secret", json.dumps(stats, ensure_ascii=False))
+        self.assertIn("execute:__root__", harness.events)
         self.assertNotIn("execute:作品 B", harness.events)
 
     def test_cancel_marks_remaining_groups_stopped(self):

@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 
+from app.modules.recognition.resolver import _resolve_explicit_tmdb_marker
 from app.modules.scraper import _low_information_query, extract_recognition_context
 from app.modules.special_media import (
     is_special_media_name, strip_special_media_markers, title_hint_from_path,
@@ -32,6 +34,17 @@ def _normalize_media_identity(value: object) -> str:
     """生成跨目录缓存与剧集证据共用的稳定媒体标题身份。"""
     normalized = unicodedata.normalize("NFC", str(value or ""))
     return _MEDIA_IDENTITY_SEPARATORS_RE.sub("", normalized.casefold())
+
+
+def _confirmation_tmdb_scope(filename: str, original_path: str) -> tuple[str, bool]:
+    file_id, file_conflict = _resolve_explicit_tmdb_marker(filename)
+    path_id, path_conflict = _resolve_explicit_tmdb_marker(original_path, nearest_first=True)
+    return file_id or path_id, file_conflict or path_conflict or bool(file_id and path_id and file_id != path_id)
+
+
+def mixed_confirmation_season_years(positions: Iterable[tuple[int | None, str]]) -> bool:
+    known = {(season, year) for season, year in positions if season is not None and year}
+    return len(known) != len({season for season, _ in known})
 
 
 _GENERIC_FILENAME_IDENTITY_HINTS = {

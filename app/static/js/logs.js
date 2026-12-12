@@ -1749,7 +1749,12 @@ else { loadOverview(); loadOrganize(); }
         const byToken=new Map(items.map(item=>[item.confirmation_id,item]));
         merge(items);
         const fileCount=items.reduce((count,item)=>count+(item.files?.length||0),0);
-        if(fileCount>50)throw new Error(`所选媒体组共 ${fileCount} 个视频，单次纠正最多 50 条日志，请减少选择。`);
+        if(fileCount>50){
+            const hint=items.some(item=>item.files?.length>50)
+                ?'单组超过上限，请到整理日志分批勾选视频，再点「批量纠正识别」。'
+                :'请减少选择的媒体组。';
+            throw new Error(`所选媒体组共 ${fileCount} 个视频，单次纠正最多 50 条日志。${hint}`);
+        }
         const logs=new Map();
         for(const token of tokens){
             const item=byToken.get(token);

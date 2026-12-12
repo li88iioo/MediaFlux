@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
+import requests
 from telebot import TeleBot
 
 from app import database as db
@@ -581,6 +582,7 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
     def test_no_metadata_card_offers_skip_and_settles_manual_log(self):
         log_id = db.add_organize_log(
             "guangya", "UNKNOWN-001", "", "adult-2", "manual", "",
+            source_dir_id="source",
             original_parent_id="parent", original_name="UNKNOWN-001.mp4",
             current_parent_id="parent", current_name="UNKNOWN-001.mp4",
             media_type="movie", title="UNKNOWN-001",
@@ -1042,6 +1044,7 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         )
 
         newer_group = self._group()
+        newer_group["files"][0]["file_id"] = "different-file"
         newer_group["directory"] = "后点击的媒体"
         newer_actions = create_confirmation_actions(
             newer_group, OrganizeRules(), source_name="下载", chat_id="100"
@@ -1082,6 +1085,7 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         organize_confirmations_repo.update_organize_confirmation(running_token, status="running")
 
         queued_group = self._group()
+        queued_group["files"][0]["file_id"] = "different-file"
         queued_group["directory"] = "稍后整理的媒体"
         queued_actions = create_confirmation_actions(
             queued_group, OrganizeRules(), source_name="下载", chat_id="100"
@@ -1103,6 +1107,7 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
     def test_cancel_never_enters_dispatchable_queue(self):
         log_id = db.add_organize_log(
             "guangya", "长瀞同学 2nd Attack", "", "file-4", "manual", "",
+            source_dir_id="source",
             original_parent_id="parent", original_name="Nagatoro - 04.mp4",
             current_parent_id="parent", current_name="Nagatoro - 04.mp4",
             media_type="tv", title="不要欺负我，长瀞同学",
@@ -1406,6 +1411,7 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         retry_payload = json.loads(retry_row["payload_json"])
         self.assertEqual(confirmation_module._fingerprint(old_payload), old_row["fingerprint"])
         self.assertEqual(retry_payload.pop("_retry_selected_index"), 0)
+        self.assertEqual(retry_payload.pop("_telegram_confirmation_thread"), token)
         self.assertEqual(retry_payload, old_payload)
         with self.assertRaisesRegex(ValueError, "已绑定其他候选"):
             start_confirmation(retry_token, 1, chat_id="100")
@@ -1443,7 +1449,14 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
             with self.subTest(provider=provider):
                 self._assert_metatube_detail_failure_retry(retry_index)
 
-    def _assert_metatube_detail_failure_retry(self, retry_index: int):
+    def test_metatube_retry_edit_timeout_cannot_overwrite_the_new_ticket_outcome(self):
+        for outcome, legacy in (("skipped", False), ("completed", False), ("skipped", True)):
+            with self.subTest(outcome=outcome, legacy=legacy):
+                self._assert_metatube_detail_failure_retry(1, after_timeout=outcome, legacy_split=legacy)
+
+    def _assert_metatube_detail_failure_retry(
+        self, retry_index: int, *, after_timeout: str = "", legacy_split: bool = False,
+    ):
         from app.bot.handlers import _handle_organize_confirmation_callback
 
         sources = (("DUGA", "sodcreate-7530", "2024"), ("JavBus", "STARS-979", "2023"))
@@ -1478,6 +1491,17 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         old_token = old_callback.split(":")[1]
         bot = Mock(spec=TeleBot)
         bot.edit_message_text.return_value = True
+        bot.send_message.return_value = SimpleNamespace(message_id=message_id)
+        visible = {}
+
+        def edit(text, chat_id, target, *, reply_markup=None, **_kwargs):
+            first_failure = "HTTP 502" in text and "HTTP 502" not in str(visible.get(target, ""))
+            visible[target] = (text, reply_markup)
+            if after_timeout and first_failure:
+                raise requests.ReadTimeout("the bot applied the edit before losing its response")
+            return True
+
+        bot.edit_message_text.side_effect = edit
         start_worker = Mock(return_value={"ok": True, "task_id": "worker"})
         client = Mock(spec=GuangYaClient)
         client.file_info.return_value = source_file
@@ -1496,6 +1520,8 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
 
         with (
             patch.object(notifier, "get_bot", return_value=bot),
+            patch.object(notification_center, "_dispatch_stop", threading.Event()),
+            patch.object(notification_center, "wake_telegram_notification_dispatcher"),
             patch.object(OrganizeRules, "from_config", return_value=rules),
             patch.object(confirmation_module, "GuangYaClient", return_value=client),
             patch.object(confirmation_module, "Organizer", return_value=preview_organizer) as organizer,
@@ -1506,6 +1532,10 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
                 start_operation=start_worker,
             )),
         ):
+            if after_timeout:
+                self.assertTrue(confirmation_module.publish_confirmation_event(
+                    notifier.NotificationEvent("初始待确认", actions=actions), chat_id="100",
+                ))
             click(old_callback)
             start_worker.assert_called_once()
             callback = start_worker.call_args.args[2]
@@ -1542,6 +1572,57 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
             self.assertEqual(retry_callbacks, [f"orgc:{retry_token}:0", f"orgc:{retry_token}:1"])
             self.assertEqual(keyboard[-1][0].callback_data, f"orgc:{retry_token}:skip")
             self.assertIn("跳过", keyboard[-1][0].text)
+
+            if after_timeout:
+                key = notification_thread_event_key(
+                    f"confirmation:{old_token}", topic=NotificationTopic.CONFIRMATION, chat_id="100",
+                )
+                failed_edit = get_notification(key)
+                assert failed_edit is not None
+                self.assertEqual(failed_edit["status"], "retry_wait")
+                if legacy_split:
+                    with db.get_conn() as conn:
+                        conn.execute(
+                            "UPDATE organize_confirmations SET payload_json=json_remove(payload_json,"
+                            "'$._telegram_confirmation_thread') WHERE token=?", (retry_token,),
+                        )
+                        conn.execute("UPDATE telegram_notification_outbox SET status='sending' WHERE event_key=?", (key,))
+                if after_timeout == "skipped":
+                    click(keyboard[-1][0].callback_data)
+                    self.assertIn("已跳过", bot.answer_callback_query.call_args.args[1])
+                else:
+                    click(retry_callbacks[1])
+                    stats = {"total": 1, "moved": 1, "need_confirm": 0, "skipped": 0, "failed": 0}
+                    preview_organizer.organize.return_value = ([
+                        OrganizePlan(source_file.file_id, source_file.name, "/STARS-979"),
+                    ], stats)
+                    start_worker.call_args.args[2]()
+                terminal = visible[message_id]
+                self.assertIn("跳过待确认项" if after_timeout == "skipped" else "完成", terminal[0])
+                self.assertIsNone(terminal[1])
+                with db.get_conn() as conn:
+                    conn.execute(
+                        "UPDATE telegram_notification_outbox SET next_attempt_at=? WHERE event_key=?",
+                        (db.now(), key),
+                    )
+                self.assertEqual(notification_center.recover_notifications(), int(legacy_split))
+                notification_center.drain_telegram_notifications(event_key=key)
+                self.assertEqual(visible[message_id], terminal)
+                final = get_notification(key)
+                assert final is not None
+                self.assertEqual(final["id"], failed_edit["id"])
+                if legacy_split:
+                    self.assertEqual(final["status"], "suppressed")
+                    self.assertEqual(final["last_error"], "OrganizeConfirmationRetrySuperseded")
+                else:
+                    self.assertEqual(final["status"], "sent")
+                    self.assertEqual(final["delivered_revision"], final["revision"])
+                    self.assertGreater(final["revision"], failed_edit["revision"])
+                row = organize_confirmations_repo.get_organize_confirmation(retry_token)
+                assert row is not None
+                self.assertEqual(row["status"], "cancelled" if after_timeout == "skipped" else "completed")
+                self.assertEqual(bot.send_message.call_count, 1)
+                return
 
             click(old_callback)
             self.assertIn("已处理", bot.answer_callback_query.call_args.args[1])
@@ -1602,12 +1683,16 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         )
 
         class FailingWriteOrganizer:
+            def __init__(self, *, before_execute, **_kwargs):
+                self.before_execute = before_execute
+
             def _validate_target_outside_source(self, *_args):
                 return None
 
             def organize(self, *_args, **kwargs):
                 if kwargs["dry_run"]:
                     return [SimpleNamespace(file_id="file-4")], {}
+                self.before_execute()
                 raise RuntimeError("provider 写入结果未知")
 
             def close(self):
@@ -1628,7 +1713,7 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
             return_value=SimpleNamespace(),
         ), patch(
             "app.modules.organize_confirmations.Organizer",
-            return_value=FailingWriteOrganizer(),
+            side_effect=FailingWriteOrganizer,
         ), patch(
             "app.modules.telegram_notification_center.publish_notification_thread",
             side_effect=lambda _key, event, **_kwargs: (
@@ -1815,6 +1900,7 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         for name in ("先出现的消息", "后出现但先点击的消息"):
             group = self._group()
             group["directory"] = name
+            group["files"][0]["file_id"] = f"file-{len(tokens)}"
             actions = create_confirmation_actions(
                 group, OrganizeRules(), source_name="下载", chat_id="100"
             )
@@ -2457,6 +2543,10 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
 
 
 class LocalMediaConfirmationTests(IsolatedDatabaseTestCase):
+    def _inspect_task(self, owner, task_id, digest="digest-1"):
+        self.assertEqual((owner, task_id), ("admin", self.task_id))
+        return {"digest": digest}
+
     def setUp(self):
         stop_confirmation_dispatcher()
         with db.get_conn() as conn:
@@ -2599,7 +2689,7 @@ class LocalMediaConfirmationTests(IsolatedDatabaseTestCase):
 
         scheduler = SimpleNamespace(
             service=SimpleNamespace(
-                inspect_source=lambda *_args: {"digest": "digest-1"},
+                inspect_task=self._inspect_task,
                 execute_task=execute,
             ),
             qb_factory=lambda: self.fail("无 qB 任务时不应创建客户端"),
@@ -2656,7 +2746,7 @@ class LocalMediaConfirmationTests(IsolatedDatabaseTestCase):
         )
         scheduler = SimpleNamespace(
             service=SimpleNamespace(
-                inspect_source=lambda *_args: {"digest": "digest-1"},
+                inspect_task=self._inspect_task,
                 execute_task=lambda *_args, **_kwargs: (_ for _ in ()).throw(
                     RuntimeError("归档写入失败")
                 ),
@@ -2697,7 +2787,7 @@ class LocalMediaConfirmationTests(IsolatedDatabaseTestCase):
         )
         scheduler = SimpleNamespace(
             service=SimpleNamespace(
-                inspect_source=lambda *_args: {"digest": "changed"},
+                inspect_task=lambda owner, task_id: self._inspect_task(owner, task_id, "changed"),
                 execute_task=lambda *_args, **_kwargs: self.fail("快照变化后不得执行"),
             ),
             qb_factory=lambda: self.fail("不得创建 qB 客户端"),

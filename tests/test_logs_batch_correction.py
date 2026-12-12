@@ -353,11 +353,12 @@ def _add_log(
     return log_id
 
 
-def _pending_group(harness: _Harness, episodes: int, *, batch: str = "", chat: str = "") -> tuple[list[int], dict]:
-    ids = [_add_log(harness.cloud, f"Series.S01E{episode:02}.mkv", status="manual")
-           for episode in range(1, episodes + 1)]
+def _pending_group(harness: _Harness, episodes: int, *, batch: str = "", chat: str = "",
+                   filenames: tuple[str, ...] = ()) -> tuple[list[int], dict]:
+    names = filenames or tuple(f"Series.S01E{episode:02}.mkv" for episode in range(1, episodes + 1))
+    ids = [_add_log(harness.cloud, name, status="manual") for name in names]
     subtitle_id = "subtitle-1"
-    harness.cloud.add_file(subtitle_id, "Series.S01E01.zh.srt")
+    harness.cloud.add_file(subtitle_id, f"{Path(names[0]).stem}.zh.srt")
     subtitle = harness.cloud.files[subtitle_id]
     db.add_organize_log_items(ids[0], [{
         "file_id": subtitle_id, "role": "subtitle", "status": "manual",
@@ -1563,7 +1564,8 @@ def test_pending_group_handoff_rejects_incomplete_or_stale_original_logs(
     item, = list_confirmations(
         confirmation_ids=["pending-group"], status="all", include_correction_logs=True,
     )["items"]
-    assert item["status"] == "pending" and item["log_ids"] == []
+    assert item["status"] == ("expired" if change == "newer_card" else "pending")
+    assert item["log_ids"] == []
     assert harness.cloud.write_calls == []
 
 
@@ -1735,7 +1737,6 @@ def test_old_confirmation_cannot_be_used_after_other_entry_changes_ownership(
     elif transition == "queue":
         confirmation_repo.claim_organize_confirmation("pending-group", chat_id="", selected_index=0)
     else:
-        # 观察取消事务已经提交、跳过日志投影尚未更新原日志的区间。
         confirmation_repo.cancel_organize_confirmation("pending-group", chat_id="", resolution="skipped")
     assert client.get(url, params=selection).status_code == 409
     assert client.post(f"{url}/recognition/search", json=body).status_code == 409
@@ -1747,7 +1748,7 @@ def test_old_confirmation_cannot_be_used_after_other_entry_changes_ownership(
     assert response.status_code == 409, response.text
     with pytest.raises(DirectoryScrapeConflictError, match="待确认组"):
         harness.service()._execute_reorganize(log_id, "stale-worker", preview["version"], preview)
-    assert assert_present(db.get_organize_log(log_id))["status"] == "manual"
+    assert assert_present(db.get_organize_log(log_id))["status"] == ("skipped" if transition == "skip" else "manual")
     assert harness.cloud.write_calls == []
     if latest_id is not None:
         assert assert_present(db.get_organize_log(latest_id))["status"] == "manual"
@@ -1797,6 +1798,49 @@ def test_bound_batch_cannot_convert_only_part_of_a_pending_group(isolated_db, ha
     assert preview["can_execute"], preview
     assert [item["confirmation_id"] for item in preview["items"]] == ["pending-group"] * 3
     assert harness.cloud.write_calls == []
+
+
+@pytest.mark.parametrize(("filenames", "bound", "can_execute"), [
+    (("Series.2023.S01E01.mkv", "Series.2024.S02E01.mkv"), True, True),
+    (("Series.2023.S01E01.mkv", "Series.2024.S02E01.mkv"), False, False),
+    (("Series.2001.S01E01.mkv", "Series.2020.S01E02.mkv"), True, False),
+    (("Series.2023.S01E01.{tmdb-101}.mkv", "Series.2024.S02E01.{tmdb-202}.mkv"), True, False),
+    (("Series.2023.S01E01.mkv", "Another.Series.2024.S02E01.mkv"), True, False),
+], ids=["original-group", "unbound", "same-season-remake", "conflicting-ids", "different-title"])
+def test_cross_year_tv_correction_requires_original_series_group(
+    logs_api_client, harness: _Harness, archive_rules, filenames, bound, can_execute,
+):
+    archive_rules.clean_empty = archive_rules.link_strm = archive_rules.notify_enabled = False
+    ids, _ = _pending_group(harness, 2, filenames=filenames)
+    assert logs_api_client.post("/__test/login").status_code == 200
+    endpoint = "/api/logs/organize"
+    frozen = logs_api_client.post(endpoint + "/confirmations/query", json={
+        "confirmation_ids": ["pending-group"], "status": "all", "include_correction_logs": True,
+    }).json()["items"][0]
+    assert frozen["log_ids"] == ids
+    entries = [
+        {**entry, **({"confirmation_id": "pending-group"} if bound else {})}
+        for entry in _entries(ids)
+    ]
+    response = logs_api_client.post(endpoint + "/batch/preview", json={
+        "action": "reorganize", "entries": entries, "candidate": CANDIDATE,
+    })
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert preview["can_execute"] is can_execute, preview
+    assert not harness.cloud.write_calls
+    if not can_execute:
+        assert {item["log_id"] for item in preview["errors"]} == set(ids)
+        return
+    assert [(item["season"], item["episode"]) for item in preview["items"]] == [(1, 1), (2, 1)]
+    result = harness.service().run_batch(
+        "reorganize", entries, candidate=CANDIDATE, preview_digest=preview["preview_digest"],
+    )
+    assert [row["log_id"] for row in result["completed"]] == ids
+    assert not result["failed"]
+    row = assert_present(confirmation_repo.get_organize_confirmation("pending-group"))
+    assert row["status"] == "completed"
+    assert json.loads(row["result_json"])["organize_log_ids"] == ids
 
 
 @pytest.mark.parametrize(("chapter", "season"), [("黎明王朝篇前传", 1), ("黎明王朝篇", 2), ("", 1)])

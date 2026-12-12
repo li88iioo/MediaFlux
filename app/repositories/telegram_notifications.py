@@ -19,6 +19,40 @@ _CONTINUATION_EVENT_RANGE = (AGENT_CONTINUATION_EVENT_PREFIX, AGENT_CONTINUATION
 _CONTINUATION_GROUP_LENGTH = len(AGENT_CONTINUATION_EVENT_PREFIX) + 65
 
 
+def confirmation_notification_thread(token: str, payload: Mapping[str, Any]) -> str:
+    """单张整理卡换票时仍沿用首次投递的消息线程。"""
+    original = payload.get("_telegram_confirmation_thread")
+    if isinstance(original, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", original):
+        return f"confirmation:{original}"
+    return f"confirmation:{token}"
+
+
+def obsolete_confirmation_retry(
+    thread_key: str, event_json: str, *, chat_id: str, conn: sqlite3.Connection | None = None,
+) -> bool:
+    """已领取的替换票不能再出现在旧消息上，也适用于升级前分开的通知行。"""
+    if not thread_key.startswith("confirmation:"):
+        return False
+    try:
+        actions = json.loads(event_json).get("actions") or []
+        successor = next((
+            match.group(1) for action in actions if isinstance(action, dict)
+            if (match := re.fullmatch(r"orgc:([A-Za-z0-9_-]{1,64}):[^:]+", str(action.get("callback_data") or "")))
+        ), "")
+    except (AttributeError, TypeError, ValueError):
+        return False
+    if not successor or thread_key == f"confirmation:{successor}":
+        return False
+    if conn is None:
+        with db.get_conn() as connection:
+            return obsolete_confirmation_retry(thread_key, event_json, chat_id=chat_id, conn=connection)
+    row = conn.execute(
+        "SELECT status, expires_at FROM organize_confirmations WHERE token=? AND (chat_id=? OR chat_id='')",
+        (successor, chat_id),
+    ).fetchone()
+    return row is not None and (row["status"] != "pending" or row["expires_at"] <= db.now())
+
+
 def _future_stamp(delay_seconds: int, *, base_stamp: str = "") -> str:
     try:
         base = datetime.strptime((base_stamp or ""), _STAMP_FORMAT)
@@ -84,6 +118,8 @@ def upsert_notification(
                 return None
         # 源回执与目标线程必须在同一写事务内校验/更新；只在移交前读取
         # 租约会留下终态已发布、旧接纳随后覆写的窗口。
+        if topic == "confirmation" and obsolete_confirmation_retry(thread_key, payload, chat_id=chat_id, conn=conn):
+            return None
         if expected_confirmation_delivery is not None:
             delivery = conn.execute(
                 "SELECT d.confirmation_token,d.chat_id,c.chat_id AS confirmation_chat_id,c.payload_json "
@@ -99,12 +135,19 @@ def upsert_notification(
                     confirmation_payload = json.loads(delivery["payload_json"] or "{}")
                 except (TypeError, ValueError):
                     return None
-                batch_id = confirmation_payload.get("_confirmation_batch") if isinstance(confirmation_payload, dict) else None
-                if (not isinstance(batch_id, str) or not 16 <= len(batch_id) <= 32
-                        or any(char not in "0123456789abcdef" for char in batch_id)
-                        or thread_key != f"confirmation-batch:{batch_id}"
-                        or topic != "confirmation" or not chat_id
-                        or delivery["chat_id"] != chat_id or delivery["confirmation_chat_id"] != chat_id):
+                if not isinstance(confirmation_payload, dict):
+                    return None
+                batch_id = confirmation_payload.get("_confirmation_batch")
+                if topic != "confirmation" or not chat_id:
+                    return None
+                if batch_id:
+                    if (not isinstance(batch_id, str) or not re.fullmatch(r"[0-9a-f]{16,32}", batch_id)
+                            or thread_key != f"confirmation-batch:{batch_id}"
+                            or delivery["chat_id"] != chat_id or delivery["confirmation_chat_id"] != chat_id):
+                        return None
+                elif (thread_key != confirmation_notification_thread(delivery["confirmation_token"], confirmation_payload)
+                      or delivery["chat_id"] not in ("", chat_id)
+                      or delivery["confirmation_chat_id"] not in ("", chat_id)):
                     return None
         row = conn.execute(
             "SELECT status,revision,message_id,event_json FROM telegram_notification_outbox WHERE event_key=?",

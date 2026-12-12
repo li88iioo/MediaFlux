@@ -44,12 +44,12 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         assert row is not None
         return row
 
-    def create(self, token: str, *, batch="", chat="chat", review=False):
+    def create(self, token: str, *, batch="", chat="chat", review=False, extra_files=()):
         payload: dict = {
             "identity": f"作品{token}", "directory": f"/incoming/{token}",
             "reason": "同一番号存在相互冲突的元数据", "source_name": "来源A",
             "source_dir_id": "source", "source_parent_id": "parent",
-            "files": [{"file_id": token, "name": f"{token}.mkv", "parent_id": "parent", "size": 100000000}],
+            "files": [{"file_id": token, "name": f"{token}.mkv", "parent_id": "parent", "size": 100000000}, *extra_files],
             "candidates": [{"title": f"候选{i}-{token}", "year": str(2020 + i),
                             "tmdb_id": str(100 + i), "provider": "tmdb", "media_type": "movie"}
                            for i in range(2)],
@@ -608,13 +608,23 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         payload.update(_confirmation_batch="b", review_only=True, _explicit_approval=True)
         self.assertEqual(confirmations._fingerprint(payload), fingerprint)
 
+    def scan_log(self, token: str) -> int:
+        return db.add_organize_log(
+            "guangya", "/incoming/group", "", token, "manual", "",
+            source_dir_id="source", original_name=f"{token}.mkv", original_parent_id="parent",
+            current_name=f"{token}.mkv", current_parent_id="parent", legacy_incomplete=False,
+        )
+
     def test_skip_ends_each_group_like_telegram_and_reports_rejected_groups(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
         from app.routes import logs_api
 
+        log_ids = {token: self.scan_log(token)
+                   for token in ("candidates", "no-metadata", "old", "done")}
         self.create("candidates")
-        no_metadata = self.create("no-metadata", chat="")
+        self.create("no-metadata", chat="")
+        no_metadata = json.loads(self.row("no-metadata")["payload_json"])
         no_metadata.update(candidates=[], allow_skip_terminal=True)
         with db.get_conn() as conn:
             conn.execute("UPDATE organize_confirmations SET payload_json=? WHERE token='no-metadata'",
@@ -626,10 +636,7 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
             conn.execute("UPDATE organize_confirmations SET status='completed' WHERE token='done'")
         app = FastAPI()
         app.include_router(logs_api.router)
-        logs: list[tuple[str, str]] = []
-        with patch.object(logs_api, "require_api_login"), TestClient(app) as client, \
-             patch.object(confirmations, "_finalize_guangya_manual_logs",
-                          side_effect=lambda payload, status, error, **_: logs.append((status, error))):
+        with patch.object(logs_api, "require_api_login"), TestClient(app) as client:
             result = client.post("/api/logs/organize/confirmations/skip",
                                  json={"confirmation_ids": ["candidates", "no-metadata", "old", "done", "missing"]}).json()
             self.assertEqual(client.post("/api/logs/organize/confirmations/skip", json={"confirmation_ids": "x"}).status_code, 400)
@@ -638,8 +645,9 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
                          {"candidates": True, "no-metadata": True, "old": False, "done": False, "missing": False})
         # 有候选的组按“暂不处理”、无元数据的组按“跳过此组”，文件不动，日志统一标记为跳过；
         # 已过期的组沿用现有过期收尾，不算作跳过。
-        self.assertEqual(logs, [("skipped", "用户选择暂不处理"), ("skipped", "用户选择跳过：暂无可用元数据"),
-                                ("skipped", "人工确认已过期")])
+        self.assertEqual([(self.log(log_id)["status"], self.log(log_id)["error"]) for log_id in log_ids.values()],
+                         [("skipped", "用户选择暂不处理"), ("skipped", "用户选择跳过：暂无可用元数据"),
+                          ("skipped", "人工确认已过期"), ("manual", "")])
         self.assertEqual({token: self.row(token)["status"] for token in ("candidates", "no-metadata", "done")},
                          {"candidates": "cancelled", "no-metadata": "cancelled", "done": "completed"})
         self.assertNotEqual(self.row("old")["status"], "pending")
@@ -651,15 +659,8 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         from app.modules.organize_correction import OrganizeCorrectionService
         from app.routes import logs_api
 
-        manual, sibling = (db.add_organize_log("guangya", "/incoming/group", "", file_id, "manual", "",
-                                               original_name=f"{file_id}.mkv", legacy_incomplete=False)
-                           for file_id in ("group", "group-2"))
-        self.create("group")
-        payload = json.loads(self.row("group")["payload_json"])
-        payload["files"].append({**payload["files"][0], "file_id": "group-2", "name": "group-2.mkv"})
-        with db.get_conn() as conn:
-            conn.execute("UPDATE organize_confirmations SET payload_json=? WHERE token='group'",
-                         (json.dumps(payload, ensure_ascii=False),))
+        manual, sibling = (self.scan_log(file_id) for file_id in ("group", "group-2"))
+        self.create("group", extra_files=({"file_id": "group-2", "name": "group-2.mkv", "parent_id": "parent"},))
         done = db.add_organize_log("guangya", "/incoming/done", "/archive/done", "done", "success", "", legacy_incomplete=False)
         orphan = db.add_organize_log("guangya", "/incoming/orphan", "", "orphan", "manual", "", legacy_incomplete=False)
         service = OrganizeCorrectionService(client=MagicMock(), scraper=MagicMock())
@@ -683,9 +684,7 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
                          ["skipped", "skipped", "success", "manual"])
 
     def test_log_skip_deduplicates_group_and_replay_does_not_change_logs_or_files(self):
-        log_ids = [db.add_organize_log("guangya", "/incoming/group", "", "group", "manual", "",
-                                       original_name="group.mkv", original_parent_id="parent",
-                                       current_name="group.mkv", current_parent_id="parent") for _ in range(2)]
+        log_ids = [self.scan_log("group") for _ in range(2)]
         self.create("group")
         with patch.object(confirmations, "GuangYaClient") as cloud:
             result = batches.skip_logs([*log_ids, log_ids[0]])
@@ -699,26 +698,68 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
 
     def test_new_logs_are_not_owned_by_an_older_confirmation(self):
         self.create("group")
-        log_id = db.add_organize_log("guangya", "/incoming/group", "", "group", "manual", "")
+        log_id = self.scan_log("group")
         result = batches.skip_logs([log_id])
         self.assertEqual((result["skipped"], result["failed"]), (0, 1))
         self.assertEqual(self.row("group")["status"], "pending")
         self.assertEqual(self.log(log_id)["status"], "manual")
 
+    def test_actions_crossing_the_deadline_settle_logs_and_original_message(self):
+        for action in ("confirm", "defer", "skip"):
+            with self.subTest(action=action):
+                log_id = self.scan_log(action)
+                db.add_organize_log_items(log_id, [{"file_id": action, "role": "video", "status": "manual"}])
+                self.create(action, review=True)
+                row = self.row(action)
+                payload = json.loads(row["payload_json"])
+                payload.update(_telegram_message_id=2468, allow_skip_terminal=action == "skip")
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE organize_confirmations SET payload_json=? WHERE token=?",
+                                 (json.dumps(payload), action))
+                deadline = row["expires_at"]
+                before = (datetime.fromisoformat(deadline) - timedelta(seconds=1)).isoformat(sep=" ")
+                times = iter((before,))
+                with (
+                    patch.object(db, "now", side_effect=lambda times=times, deadline=deadline: next(times, deadline)),
+                    patch.object(confirmations, "GuangYaClient") as cloud,
+                ):
+                    with self.assertRaisesRegex(ValueError, "过期"):
+                        if action == "confirm":
+                            confirmations.start_confirmation(action, 0, chat_id="chat", dispatch=False)
+                        elif action == "defer":
+                            confirmations.cancel_confirmation(action, chat_id="chat")
+                        else:
+                            confirmations.skip_confirmation(action, chat_id="chat")
+                    self.assertEqual(confirmations._expire_due_pending_confirmations(token=action), 0)
+                    cloud.assert_not_called()
+
+                terminal = self.row(action)
+                self.assertEqual((terminal["status"], terminal["review_status"], terminal["selected_index"]),
+                                 ("expired", "cancelled", None))
+                self.assertEqual(json.loads(terminal["result_json"]), {"resolution": "expired"})
+                self.assertEqual((self.log(log_id)["status"], self.log(log_id)["error"]),
+                                 ("skipped", "人工确认已过期"))
+                self.assertEqual(db.list_organize_log_items(log_id)[0]["status"], "skipped")
+                delivery = organize_confirmations_repo.get_organize_confirmation_delivery(action)
+                assert delivery is not None
+                self.assertEqual(delivery["message_id"], 2468)
+                self.assertIn("人工确认已过期", delivery["event_json"])
+
     def test_confirmation_terminal_actions_never_settle_later_scan_logs(self):
         for action in ('defer', 'skip', 'expire', 'legacy'):
             with self.subTest(action=action):
-                old = db.add_organize_log('guangya', '/incoming', '', action, 'manual', '')
+                old = self.scan_log(action)
                 self.create(action)
                 payload = json.loads(self.row(action)['payload_json'])
                 if action == 'skip':
                     payload['allow_skip_terminal'] = True
                 if action == 'legacy':
                     payload.pop('_organize_log_upper_bound')
+                    payload.pop('_organize_log_ids')
                 with db.get_conn() as conn:
                     conn.execute('UPDATE organize_confirmations SET payload_json=? WHERE token=?', (json.dumps(payload), action))
                     conn.execute("UPDATE organize_log SET updated_at='2000-01-01 00:00:00' WHERE id=?", (old,))
-                newer = db.add_organize_log('guangya', '/incoming', '', action, 'manual', '')
+                newer = self.scan_log(action)
                 if action == 'legacy':
                     with db.get_conn() as conn:
                         conn.execute("UPDATE organize_log SET updated_at='2999-01-01 00:00:00' WHERE id=?", (newer,))
@@ -731,10 +772,10 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
                 self.assertEqual(dict(self.log(newer)), before)
 
     def test_latest_queued_confirmation_does_not_fall_back_to_an_older_pending_group(self):
-        log_id = db.add_organize_log("guangya", "/incoming/group", "", "old", "manual", "")
+        log_id = self.scan_log("old")
         self.create("old")
         payload = self.create("new")
-        payload["files"][0]["file_id"] = "old"
+        payload["files"][0].update(file_id="old", name="old.mkv")
         # 新快照的指纹不同，旧待确认仍存在；不能按 pending 筛选后命中旧组。
         with db.get_conn() as conn:
             conn.execute("UPDATE organize_confirmations SET payload_json=? WHERE token='new'",
@@ -746,10 +787,11 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.log(log_id)["status"], "manual")
 
     def test_legacy_log_lookup_uses_strict_timestamp_and_ignores_local_or_corrupt_payloads(self):
-        log_id = db.add_organize_log("guangya", "/incoming/group", "", "group", "manual", "")
+        log_id = self.scan_log("group")
         self.create("group")
         payload = json.loads(self.row("group")["payload_json"])
         payload.pop("_organize_log_upper_bound")
+        payload.pop("_organize_log_ids")
         with db.get_conn() as conn:
             conn.execute("UPDATE organize_log SET updated_at='2000-01-01 00:00:00' WHERE id=?", (log_id,))
             conn.execute("UPDATE organize_confirmations SET payload_json=? WHERE token='group'", (json.dumps(payload),))
@@ -766,7 +808,7 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.row("local")["status"], "pending")
 
     def test_concurrent_skip_claims_the_group_once(self):
-        log_id = db.add_organize_log("guangya", "/incoming/group", "", "group", "manual", "")
+        log_id = self.scan_log("group")
         self.create("group", review=True)
         barrier, original_row = Barrier(2), batches._row
 
@@ -782,7 +824,7 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.log(log_id)["status"], "skipped")
 
     def test_enqueue_wins_between_skip_lookup_and_atomic_cancellation(self):
-        log_id = db.add_organize_log("guangya", "/incoming/group", "", "group", "manual", "")
+        log_id = self.scan_log("group")
         self.create("group")
         cancel = confirmations.cancel_confirmation
 
@@ -797,19 +839,64 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.log(log_id)["status"], "manual")
 
     def test_batch_skip_continues_after_one_storage_failure(self):
-        for token in ("bad", "good"):
+        log_ids = {}
+        for token in ("defer", "skip", "good"):
+            log_id = self.scan_log(token)
+            db.add_organize_log_items(log_id, [{"file_id": token, "role": "video", "status": "manual"}])
+            log_ids[token] = log_id
             self.create(token)
-        cancel = organize_confirmations_repo.cancel_organize_confirmation
+            if token == "skip":
+                payload = json.loads(self.row(token)["payload_json"])
+                payload.update(candidates=[], allow_skip_terminal=True)
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE organize_confirmations SET payload_json=? WHERE token=?",
+                                 (json.dumps(payload), token))
+        with db.get_conn() as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_skip_item BEFORE UPDATE OF status ON organize_log_items
+                WHEN NEW.status='skipped' AND NEW.file_id IN ('defer', 'skip')
+                BEGIN SELECT RAISE(ABORT, 'injected failure while settling organizer log items'); END
+            """)
 
-        def fail_one(token, **kwargs):
-            if token == "bad":
-                raise sqlite3.OperationalError("database is locked")
-            return cancel(token, **kwargs)
+        result = batches.skip_confirmations(list(log_ids))
+        self.assertEqual([(item["confirmation_id"], item["skipped"]) for item in result["items"]],
+                         [("defer", False), ("skip", False), ("good", True)])
+        for token in ("defer", "skip"):
+            self.assertEqual(self.row(token)["status"], "pending")
+            self.assertIsNone(organize_confirmations_repo.get_organize_confirmation_delivery(token))
+            self.assertEqual(self.log(log_ids[token])["status"], "manual")
+            self.assertEqual(db.list_organize_log_items(log_ids[token])[0]["status"], "manual")
+        self.assertEqual(self.row("good")["status"], "cancelled")
+        self.assertEqual(self.log(log_ids["good"])["status"], "skipped")
+        with db.get_conn() as conn:
+            conn.execute("DROP TRIGGER reject_skip_item")
+        db.init_db()
+        retried = batches.skip_confirmations(["defer", "skip"])
+        self.assertEqual((retried["skipped"], retried["failed"]), (2, 0))
+        for token, resolution in (("defer", "deferred"), ("skip", "skipped")):
+            self.assertEqual(json.loads(self.row(token)["result_json"])["resolution"], resolution)
+            self.assertIsNotNone(organize_confirmations_repo.get_organize_confirmation_delivery(token))
+            self.assertEqual(self.log(log_ids[token])["status"], "skipped")
+            self.assertEqual(db.list_organize_log_items(log_ids[token])[0]["status"], "skipped")
 
-        with patch.object(organize_confirmations_repo, "cancel_organize_confirmation", side_effect=fail_one):
-            result = batches.skip_confirmations(["bad", "good"])
-        self.assertEqual((result["skipped"], result["failed"]), (1, 1))
-        self.assertEqual([self.row(token)["status"] for token in ("bad", "good")], ["pending", "cancelled"])
+    def test_restart_repairs_old_skip_receipt_only_for_the_frozen_logs(self):
+        original = self.scan_log("legacy")
+        db.add_organize_log_items(original, [{"file_id": "legacy", "role": "video", "status": "manual"}])
+        self.create("legacy")
+        later = self.scan_log("legacy")
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE organize_confirmations SET status='cancelled',completed_at=created_at,result_json=? WHERE token=?",
+                (json.dumps({"cancelled": True, "resolution": "deferred"}), "legacy"),
+            )
+
+        db.init_db()
+        self.assertEqual(self.log(original)["status"], "skipped")
+        self.assertEqual(db.list_organize_log_items(original)[0]["status"], "skipped")
+        self.assertEqual(self.log(later)["status"], "manual")
+        versions = [self.log(log_id)["version"] for log_id in (original, later)]
+        db.init_db()
+        self.assertEqual([self.log(log_id)["version"] for log_id in (original, later)], versions)
 
     def test_api_roundtrip_uses_saved_selection_and_same_durable_queue(self):
         from fastapi import FastAPI

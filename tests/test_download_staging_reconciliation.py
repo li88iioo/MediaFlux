@@ -10,10 +10,11 @@ from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
 from app.repositories import organize_history
 from app.modules import download_staging_reconcile as worker
+from app.modules.download_tracker import resume_relocated_staging
 from app.modules.organize import OrganizeRules
 from app.modules.process_lock import CrossProcessLock
 from app.repositories import download_staging_reconcile as queue
-from tests.support import IsolatedDatabaseTestCase
+from tests.support import IsolatedDatabaseTestCase, assert_present
 from tests.test_download_staging_cleanup_lifecycle import _CloudTree
 
 
@@ -76,6 +77,76 @@ class DownloadStagingReconciliationTests(IsolatedDatabaseTestCase):
                 'SELECT q.* FROM download_staging_reconcile q JOIN organize_confirmations c '
                 'ON c.id=q.confirmation_id WHERE c.token=?', (token,),
             ).fetchone())
+
+    def scan_moved_stage(self, new_parent):
+        stage = self.cloud.nodes['stage']
+        if new_parent not in self.cloud.nodes:
+            self.cloud.add_dir(new_parent, '0')
+        self.cloud.children[stage.parent_id].remove('stage')
+        self.cloud.children[new_parent].append('stage')
+        stage.parent_id = new_parent
+        stats = {'protected_staging_dirs': [{'source_dir_id': new_parent, 'file_id': 'stage',
+                                            'path': f'{new_parent}/MF-case', 'reason': '受保护'}]}
+        self.assertTrue(self.writer_lock.acquire(blocking=False))
+        try:
+            return resume_relocated_staging(self.cloud, stats, source_ids={new_parent}, nsfw_source_ids=set())
+        finally:
+            self.writer_lock.release()
+
+    def test_relocation_retires_waiting_cleanup_with_old_confirmation(self):
+        self.confirm('waiting', status='pending')
+        self.enqueue()
+        self.drain()
+        self.assertEqual(self.job()['status'], 'retry')
+        download_requests_repo.update_download_request(self.request_id, organize_status='requires_manual')
+
+        with patch.object(download_requests_repo, '_update_download_request_conn', side_effect=RuntimeError('fixture')):
+            self.assertEqual(self.scan_moved_stage('second'), [])
+        self.assertEqual(self.job()['status'], 'retry')
+        self.assertEqual(assert_present(organize_confirmations_repo.get_organize_confirmation('waiting'))['status'], 'pending')
+        self.assertEqual(self.scan_moved_stage('second'), [self.request_id])
+        self.assertEqual(assert_present(organize_confirmations_repo.get_organize_confirmation('waiting'))['status'], 'expired')
+        self.assertEqual(self.job()['status'], 'retained')
+        self.assertIn('来源', self.job()['last_error'])
+        reads_after_scan = list(self.cloud.reads)
+        self.due_now()
+        self.assertEqual(self.drain()['processed'], 0)
+        self.assertEqual(self.cloud.reads, reads_after_scan)
+        self.assertEqual(self.cloud.deleted, [])
+
+    def test_second_relocation_ignores_stale_cleanup_block_but_checks_current_block_and_delete(self):
+        self.enqueue()
+        # 模拟早期版本首次换绑后仍留在队列中的旧任务。
+        download_requests_repo.update_download_request(
+            self.request_id, gy_staging_parent_dir='second', organize_task_id='second-task',
+            organize_status='requires_manual',
+        )
+        self.drain()
+        self.assertEqual(self.job()['status'], 'blocked')
+        self.assertEqual(self.cloud.reads, [])
+
+        self.confirm('waiting', status='pending', payload={**self.payload, 'files': [{'file_id': 'awaiting-review'}]})
+        self.confirm('current')
+        self.enqueue('current')
+        self.assertTrue(queue.finish_cleanup_intent(self.job('current'), status='blocked'))
+        self.assertEqual(self.scan_moved_stage('third'), [])
+        self.assertEqual(assert_present(organize_confirmations_repo.get_organize_confirmation('waiting'))['status'], 'pending')
+        self.assertTrue(queue.finish_cleanup_intent(self.job('current'), status='retained'))
+        audit_id = db.add_organize_delete_audit(
+            trigger='download_staging_cleanup', reason='云盘回收回执未确认',
+            status='interrupted', file_id='child', parent_id='stage',
+        )
+        self.assertEqual(self.scan_moved_stage('third'), [])
+        row = assert_present(download_requests_repo.get_download_request(self.request_id))
+        self.assertEqual((row['gy_staging_parent_dir'], row['organize_status']), ('second', 'requires_manual'))
+        db.update_organize_delete_audit(audit_id, status='blocked')
+
+        self.assertEqual(self.scan_moved_stage('third'), [self.request_id])
+        row = assert_present(download_requests_repo.get_download_request(self.request_id))
+        self.assertEqual((row['gy_staging_parent_dir'], row['organize_status']), ('third', 'settling'))
+        self.assertEqual(assert_present(organize_confirmations_repo.get_organize_confirmation('waiting'))['status'], 'expired')
+        self.assertEqual(self.job()['status'], 'retained')
+        self.assertEqual(self.cloud.deleted, [])
 
     def test_three_legacy_completed_cards_without_business_ids_are_bounded_and_recovered(self):
         ids = [self.request_id]
@@ -177,6 +248,7 @@ class DownloadStagingReconciliationTests(IsolatedDatabaseTestCase):
 
     def test_exact_deleted_receipt_settles_old_manual_log_without_reclaim_or_rewrite(self):
         old_log = db.add_organize_log('guangya', '/', '', 'video', 'manual', '',
+                                     original_parent_id='stage', original_name='video.mkv',
                                      source_dir_id='stage', legacy_incomplete=False)
         db.add_organize_log_items(old_log, [{'file_id': 'video', 'role': 'video', 'status': 'manual'}])
         with db.get_conn() as conn:

@@ -106,11 +106,13 @@ from app.modules.organize_identity import (  # noqa: F401
     _MEDIA_IDENTITY_SEPARATORS_RE,
     _MEDIA_IDENTITY_TOKEN_RE,
     _SPECIAL_FILENAME_IDENTITY_MARKER_RE,
+    _confirmation_tmdb_scope,
     _directory_episode_identity_hint,
     _normalize_media_identity,
     _recognition_identity_year,
     _special_filename_identity_hint,
     _usable_filename_identity_hint,
+    mixed_confirmation_season_years,
 )
 
 # 各阶段只保留一份实现；此处直接导出，维持现行 Python 调用入口。
@@ -361,8 +363,12 @@ class Organizer:
         recognition_enabled: bool = True,
         traversal_limits: tuple[int, int, int] | None = None,
         before_plan_write: Callable[..., None] | None = None,
+        before_execute: Callable[[], None] | None = None,
+        verify_scanned_source: Callable[[OrganizeScanResult], None] | None = None,
     ):
         self._before_plan_write = before_plan_write
+        self._before_execute = before_execute
+        self._verify_scanned_source = verify_scanned_source
         self._owns_client = client is None and not local_only
         self._client = client if client is not None else (None if local_only else GuangYaClient())
         self._owned_scraper = TMDBScraper() if scraper is None and recognition_enabled else None
@@ -2665,6 +2671,10 @@ class Organizer:
             on_stage(GROUP_STAGE_EXECUTE)
         execute_started = time.monotonic()
         try:
+            if self._verify_scanned_source is not None and not context.cancelled():
+                self._verify_scanned_source(scan_result)
+            if self._before_execute is not None:
+                self._before_execute()
             execute_organize_plans(
                 self,
                 plans, rules, stats, companion_files, subtitle_plans_by_video,
@@ -3102,6 +3112,23 @@ class Organizer:
                 error=exc,
             )
 
+    def _record_group_scan_interruption(
+        self, error: OrganizeScanUnsafeError, stats: dict, group_stats: dict,
+        rows: dict[str, dict[str, Any]],
+    ) -> str:
+        if not any(stats.get(key) for key in ("moved", "metadata_moved", "duplicate_recycled")):
+            raise error
+        # 后续组的扫描或身份失效要阻断余下写入，前序已提交的变更仍需结算。
+        message = "来源成员变化或目录读取失败，已停止后续分组，请核对剩余文件"
+        # 来源复核未通过，预先生成的候选不能继续签发确认票据。
+        stats.pop("confirmation_groups", None)
+        group_stats.update(scan_complete=False, need_confirm=0, confirmations=[], confirmation_groups=[])
+        self._append_reason(group_stats, "scan_errors", message)
+        for row in rows.values():
+            if not is_terminal_group_status(row["status"]):
+                row.update(status=GROUP_STATUS_STOPPED, stage=GROUP_STAGE_DONE)
+        return message
+
     def _organize_groups_parallel(
         self,
         context: OrganizeContext,
@@ -3271,6 +3298,7 @@ class Organizer:
                 submit_next()
                 group_stats = prepared.stats
                 error = ""
+                scan_interrupted = False
                 started = time.monotonic()
 
                 def _stage(name: str, _row: dict = row) -> None:
@@ -3283,12 +3311,10 @@ class Organizer:
                     progress.current_file_total = total
                     self._publish_group_progress(context, stats, progress)
 
-                if prepared.error is not None:
-                    if isinstance(prepared.error, OrganizeScanUnsafeError):
-                        merge_group_stats(stats, group_stats)
-                        stats["source_groups"] = list(rows.values())
-                        stats["current_source_group"] = ""
-                        raise prepared.error
+                if isinstance(prepared.error, OrganizeScanUnsafeError):
+                    error = self._record_group_scan_interruption(prepared.error, stats, group_stats, rows)
+                    scan_interrupted = True
+                elif prepared.error is not None:
                     error = safe_organize_failure(prepared.error)
                     group_stats["failed"] = (
                         int(group_stats.get("failed", 0) or 0) or 1
@@ -3337,7 +3363,6 @@ class Organizer:
                                 target_inventory_loader=target_loader,
                                 identity_history_loader=history_loader,
                             )
-                            plans.extend(finalized.plans)
                             self._run_execution_stage(
                                 prepared.scan_result,
                                 finalized,
@@ -3347,11 +3372,10 @@ class Organizer:
                                 on_progress=_file_progress,
                                 on_stage=_stage,
                             )
-                    except OrganizeScanUnsafeError:
-                        merge_group_stats(stats, group_stats)
-                        stats["source_groups"] = list(rows.values())
-                        stats["current_source_group"] = ""
-                        raise
+                            plans.extend(finalized.plans)
+                    except OrganizeScanUnsafeError as exc:
+                        error = self._record_group_scan_interruption(exc, stats, group_stats, rows)
+                        scan_interrupted = True
                     except Exception as exc:
                         error = safe_organize_failure(exc)
                         group_stats["failed"] = (
@@ -3395,6 +3419,8 @@ class Organizer:
                     result.failed,
                     result.elapsed_seconds,
                 )
+                if scan_interrupted:
+                    break
         finally:
             for future in submitted_futures:
                 future.cancel()
@@ -3577,6 +3603,7 @@ class Organizer:
 
             group_stats = self._initial_stats()
             error = ""
+            scan_interrupted = False
             started = time.monotonic()
             # 上一组的移动会改变目标目录内容，目标列表缓存必须逐组失效。
             self._existing_variant_cache.clear()
@@ -3607,17 +3634,14 @@ class Organizer:
                 planning_result = self._build_plans(
                     scan_result, run_context, rules, group_stats, performance_before,
                 )
-                plans.extend(planning_result.plans)
                 self._run_execution_stage(
                     scan_result, planning_result, run_context, rules, group_stats,
                     on_progress=_file_progress, on_stage=_stage,
                 )
-            except OrganizeScanUnsafeError:
-                # 快照不可信属于来源级安全门，禁止被组级隔离降级为部分成功。
-                merge_group_stats(stats, group_stats)
-                stats["source_groups"] = list(rows.values())
-                stats["current_source_group"] = ""
-                raise
+                plans.extend(planning_result.plans)
+            except OrganizeScanUnsafeError as exc:
+                error = self._record_group_scan_interruption(exc, stats, group_stats, rows)
+                scan_interrupted = True
             except Exception as exc:
                 # 组间失败隔离：当前组停止剩余危险写入，后续组继续执行。
                 error = safe_organize_failure(exc)
@@ -3660,6 +3684,8 @@ class Organizer:
                 context.source_dir_id, task.group_path, task.index, task.total,
                 result.status, result.moved, result.failed, result.elapsed_seconds,
             )
+            if scan_interrupted:
+                break
 
         stats["group_results"] = [item.to_dict() for item in results]
         stats["source_groups"] = list(rows.values())
@@ -3905,6 +3931,8 @@ class Organizer:
         from app.modules.recognition_review_evidence import evidence_requirements
 
         groups: dict[tuple[str, ...], dict] = {}
+        scoped_plans = []
+        series_positions: dict[tuple[str, ...], list[tuple[int | None, str]]] = {}
         for plan in plans:
             match = plan.match
             if plan.action != "skip" or match is None or not match.need_confirm:
@@ -3922,16 +3950,22 @@ class Organizer:
                 identity = (match.title or plan.original_path or plan.original_name).strip()
             identity_key = _normalize_media_identity(identity) or plan.file_id
             is_nsfw = bool(rules and rules.nsfw_exclusive) or match.provider in {"metatube", "clean_title"}
-            # 作品名相同不等于同一作品。电影的来源年份、类型和显式 ID 都是
-            # 身份边界；电视剧的发布年份不参与分组，避免拆散跨年多季合集。
             source = extract_recognition_context(plan.original_name, plan.original_path)
             media_type = str(match.media_type or getattr(context, "media_type", "") or source.media_type)
-            source_year = (source.filename_year or source.folder_year) if media_type == "movie" and not is_nsfw else ""
-            explicit_id, id_conflict = _resolve_explicit_tmdb_marker(plan.original_name)
-            parent_id, parent_conflict = _resolve_explicit_tmdb_marker(plan.original_path, nearest_first=True)
-            id_conflict = id_conflict or parent_conflict or bool(explicit_id and parent_id and explicit_id != parent_id)
-            marker_scope = f"conflict:{plan.file_id}" if id_conflict else explicit_id or parent_id
-            key = ((plan.original_path or "/"), identity_key, media_type, source_year, marker_scope if not is_nsfw else "")
+            year = source.filename_year or source.folder_year or ""
+            explicit_id, id_conflict = _confirmation_tmdb_scope(plan.original_name, plan.original_path)
+            marker_scope = f"conflict:{plan.file_id}" if id_conflict else explicit_id
+            key = (plan.original_parent_id or "0", plan.original_path or "/", identity_key, media_type,
+                   year if media_type == "movie" and not is_nsfw else "", marker_scope if not is_nsfw else "")
+            scoped_plans.append((key, plan, match, context, identity, is_nsfw, source.season, year))
+            if media_type == "tv" and not is_nsfw:
+                series_positions.setdefault(key, []).append((source.season, year))
+
+        mixed_series = {key for key, positions in series_positions.items() if mixed_confirmation_season_years(positions)}
+        for key, plan, match, context, identity, is_nsfw, source_season, year in scoped_plans:
+            # 跨年不同季可同组；同季异年时按明确季年拆组，证据缺失者单列。
+            if key in mixed_series:
+                key = (*key, str(source_season), year) if source_season is not None and year else (*key, plan.file_id)
             group = groups.setdefault(key, {
                 "source_dir_id": source_dir_id,
                 "source_name": (source_name or ""),

@@ -21,6 +21,83 @@ _MAX_CORRECTION_LOGS = 50
 CORRECTION_STRM_KEY = "_organize_correction_receipt"
 ARCHIVE_SETTLEMENT_KEY = "_archive_settlement_pending"
 
+_CLOUD_PAYLOAD_SQL = "CASE WHEN json_valid(c.payload_json) THEN c.payload_json ELSE '{}' END"
+# c 是确认快照，f 是该快照的视频成员，l 是原扫描日志。
+CONFIRMATION_LOG_MEMBER_SQL = f"""
+    l.file_id=json_extract(CASE WHEN f.type='object' THEN f.value END,'$.file_id')
+    AND l.source_dir_id<>'' AND l.source_dir_id=json_extract({_CLOUD_PAYLOAD_SQL},'$.source_dir_id')
+    AND l.original_parent_id<>'' AND l.original_parent_id=json_extract(CASE WHEN f.type='object' THEN f.value END,'$.parent_id')
+    AND l.original_name<>'' AND l.original_name=json_extract(CASE WHEN f.type='object' THEN f.value END,'$.name')
+    AND COALESCE(NULLIF(l.current_parent_id,''),l.original_parent_id)=l.original_parent_id
+    AND COALESCE(NULLIF(l.current_name,''),l.original_name)=l.original_name
+    AND l.updated_at<=c.created_at AND (
+        (json_type({_CLOUD_PAYLOAD_SQL},'$._organize_log_ids')='array'
+         AND l.id IN (SELECT value FROM json_each({_CLOUD_PAYLOAD_SQL},'$._organize_log_ids')))
+        OR (json_type({_CLOUD_PAYLOAD_SQL},'$._organize_log_ids') IS NULL AND (
+            (json_type({_CLOUD_PAYLOAD_SQL},'$._organize_log_upper_bound')='integer'
+             AND l.id<=json_extract({_CLOUD_PAYLOAD_SQL},'$._organize_log_upper_bound'))
+            OR (json_type({_CLOUD_PAYLOAD_SQL},'$._organize_log_upper_bound') IS NULL AND l.updated_at<c.created_at)))
+    )
+"""
+_WAITING_LOG_SQL = """(l.status='manual' OR (l.status='skipped' AND (
+    instr(COALESCE(l.error,''),'人工确认')>0 OR instr(COALESCE(l.error,''),'待确认')>0)))"""
+
+_SAME_SCAN_OWNER_SQL = f"""
+    COALESCE(json_extract({_CLOUD_PAYLOAD_SQL},'$.kind'),'guangya')='guangya'
+    AND json_extract({_CLOUD_PAYLOAD_SQL},'$.source_dir_id')=?
+    AND EXISTS (SELECT 1 FROM json_each({_CLOUD_PAYLOAD_SQL},'$.files') f
+                WHERE json_extract(CASE WHEN f.type='object' THEN f.value END,'$.file_id')
+                    IN (SELECT value FROM json_each(?)))
+"""
+
+
+def confirmation_member_ids(payload: dict, *, companions: bool = True) -> set[str]:
+    files = payload.get("files") or []
+    items = (*files, *(payload.get("companions") or [])) if companions else files
+    return {item["file_id"] for item in items if isinstance(item, dict)
+            and isinstance(item.get("file_id"), str) and item["file_id"]}
+
+
+def _scan_owner(payload: dict) -> tuple[str, str]:
+    source = str(payload.get("source_dir_id") or "") if (payload.get("kind") or "guangya") == "guangya" else ""
+    return source, json.dumps(sorted(confirmation_member_ids(payload, companions=False)) if source else [])
+
+
+def _has_newer_scan_owner(conn: sqlite3.Connection, row: sqlite3.Row, payload: dict) -> bool:
+    source, members = _scan_owner(payload)
+    return (payload.get("kind") or "guangya") == "guangya" and conn.execute(
+        f"SELECT 1 FROM organize_confirmations c WHERE c.id>? "
+        f"AND (c.fingerprint=? OR ({_SAME_SCAN_OWNER_SQL})) LIMIT 1",
+        (row["id"], row["fingerprint"], source, members),
+    ).fetchone() is not None
+
+
+def _require_current_scan_owner(conn: sqlite3.Connection, row: sqlite3.Row, payload: dict) -> None:
+    if _has_newer_scan_owner(conn, row, payload):
+        raise ValueError("新的候选卡已替代本次确认，请刷新后重新选择")
+
+
+def require_cloud_confirmation_write(token: str, *, download_settlement: dict | None = None) -> None:
+    """在执行预演结束后复核原票仍拥有源成员，原回执的恢复不经过此入口。"""
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM organize_confirmations WHERE token=?", (token,)).fetchone()
+        if row is None or row["status"] != "running":
+            raise ValueError("确认操作已失效，请刷新后重新选择")
+        payload = json.loads(row["payload_json"])
+        _require_current_scan_owner(conn, row, payload)
+        if download_settlement is not None:
+            from app.repositories.download_staging import requests_for_download_confirmation, same_staging_identity
+
+            owners = requests_for_download_confirmation(payload, strict=True, conn=conn)
+            if len(owners) != 1 or not same_staging_identity(owners[0], download_settlement["download_staging_identity"]):
+                raise ValueError("原下载请求关联已变化，请重新核对整理任务")
+            conn.execute(
+                "UPDATE organize_confirmations SET result_json=?,updated_at=? WHERE id=?",
+                (json.dumps(download_settlement, ensure_ascii=False), db.now(), row["id"]),
+            )
+
+
 # review_status / review_result_json 是每组的“建议槽”，Agent 复核与人工审阅共用：
 # - Agent：waiting → pending → running → approved / abstained / failed；
 #   临时失败仍为 pending，review_result_json.retry.next_attempt_at 保存自动重试时间。
@@ -72,7 +149,7 @@ def create_organize_confirmation(
     error: str = "",
     conn: sqlite3.Connection | None = None,
 ) -> int:
-    """持久化一组 Telegram 整理候选，并使同指纹旧按钮失效。"""
+    """冻结原日志并原子替代已被重扫覆盖的候选。"""
     with (nullcontext(conn) if conn is not None else db.get_conn()) as connection:
         if conn is None:
             connection.execute("BEGIN IMMEDIATE")
@@ -86,25 +163,38 @@ def create_organize_confirmation(
         payload["_organize_step_upper_bound"] = connection.execute(
             "SELECT COALESCE(MAX(id),0) FROM organize_operation_steps"
         ).fetchone()[0]
+        source, members = _scan_owner(payload)
+        if "_organize_log_ids" not in payload and source:
+            payload["_organize_log_ids"] = [row["id"] for row in connection.execute(
+                f"""WITH c(payload_json,created_at) AS (VALUES (?,?))
+                SELECT DISTINCT l.id FROM c JOIN json_each(c.payload_json,'$.files') f
+                JOIN organize_log l ON ({CONFIRMATION_LOG_MEMBER_SQL})
+                WHERE l.source='guangya' AND {_WAITING_LOG_SQL} ORDER BY l.id""",
+                (json.dumps(payload, ensure_ascii=False), timestamp),
+            )]
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         _require_no_running_correction(connection, encoded)
-        connection.execute(
-            "UPDATE organize_confirmations SET status='expired',"
+        superseded = connection.execute(
+            "UPDATE organize_confirmations AS c SET status='expired',"
             "result_json=?,error='新的候选卡已替代本次确认',"
             "review_status=CASE WHEN review_status IN ('waiting','pending','running') "
             "THEN 'cancelled' ELSE review_status END,"
             "review_completed_at=CASE WHEN review_status IN ('waiting','pending','running') "
             "THEN ? ELSE review_completed_at END,"
             "completed_at=COALESCE(completed_at,?),rollup_applied=0,updated_at=? "
-            "WHERE fingerprint=? AND status='pending'",
+            # 旧票可能只有指纹。没有相同源文件的证据，不能撤销已接纳的排队任务。
+            f"WHERE status IN ('pending','queued') AND ((status='pending' AND fingerprint=?) OR ({_SAME_SCAN_OWNER_SQL})) "
+            "RETURNING *",
             (
                 json.dumps({"resolution": "superseded"}, ensure_ascii=False),
                 timestamp,
                 timestamp,
                 timestamp,
                 fingerprint,
+                source,
+                members,
             ),
-        )
+        ).fetchall()
         cursor = connection.execute(
             "INSERT INTO organize_confirmations("
             "token,fingerprint,chat_id,source_name,directory_path,payload_json,status,"
@@ -125,55 +215,37 @@ def create_organize_confirmation(
                 timestamp,
             ),
         )
+        if superseded:
+            from app.modules.organize_confirmations import enqueue_superseded_confirmation_delivery
+
+            for old in superseded:
+                enqueue_superseded_confirmation_delivery(connection, old, timestamp=timestamp)
         assert cursor.lastrowid is not None
         return cursor.lastrowid
 
 
 def _log_confirmation_owners(
     conn: sqlite3.Connection, log_ids: list[int], *, minimum_confirmation_id: int = 0,
-    correction_log_id: int | None = None,
 ) -> dict[int, sqlite3.Row]:
     if not log_ids:
         return {}
     rows = conn.execute(
-        """
-        WITH logs AS (
-            SELECT id,file_id,source_dir_id,updated_at FROM organize_log
-            WHERE id IN (SELECT value FROM json_each(?))
-              AND source='guangya' AND status='manual' AND file_id<>''
-        ), latest AS (
-            SELECT CAST(json_extract(CASE WHEN f.type='object' THEN f.value ELSE '{}' END,'$.file_id') AS TEXT)
-                   AS file_id,MAX(c.id) AS confirmation_id
-            FROM organize_confirmations c
-            JOIN json_each(CASE WHEN json_valid(c.payload_json)
-                               THEN c.payload_json ELSE '{}' END,'$.files') f
-            WHERE c.id>=?
-              AND COALESCE(json_extract(CASE WHEN json_valid(c.payload_json)
-                                       THEN c.payload_json ELSE '{}' END,'$.kind'),'guangya')='guangya'
-              AND CAST(json_extract(CASE WHEN f.type='object' THEN f.value ELSE '{}' END,'$.file_id') AS TEXT)
-                  IN (SELECT file_id FROM logs)
-              AND (? IS NULL OR CAST(json_extract(CASE WHEN json_valid(c.payload_json)
-                  THEN c.payload_json ELSE '{}' END,'$.source_dir_id') AS TEXT)=
-                  (SELECT source_dir_id FROM logs WHERE id=?))
-            GROUP BY 1
+        f"""
+        WITH matches AS (
+            SELECT l.id AS log_id,l.file_id,c.token,c.status,c.expires_at,
+                   json_type({_CLOUD_PAYLOAD_SQL},?) IS NOT NULL AS manual_season_correction,
+                   ROW_NUMBER() OVER (PARTITION BY l.id ORDER BY c.id DESC) AS latest
+            FROM organize_log l
+            JOIN organize_confirmations c ON c.id>=?
+            JOIN json_each({_CLOUD_PAYLOAD_SQL},'$.files') f ON ({CONFIRMATION_LOG_MEMBER_SQL})
+            WHERE l.id IN (SELECT value FROM json_each(?)) AND l.source='guangya' AND l.status='manual'
+              AND COALESCE(json_extract({_CLOUD_PAYLOAD_SQL},'$.kind'),'guangya')='guangya'
         )
-        SELECT l.id AS log_id,c.token,c.status,c.expires_at,
-               CASE WHEN json_valid(c.payload_json) THEN json_type(c.payload_json,?) IS NOT NULL ELSE 0 END
-                   AS manual_season_correction,
-               NOT EXISTS (
-                   SELECT 1 FROM organize_log newer
-                   WHERE newer.source='guangya' AND newer.file_id=l.file_id AND newer.id>l.id
-               ) AS latest_log
-        FROM logs l
-        JOIN latest ON latest.file_id=l.file_id
-        JOIN organize_confirmations c ON c.id=latest.confirmation_id
-        WHERE CASE WHEN json_valid(c.payload_json) THEN
-              ((json_type(c.payload_json,'$._organize_log_upper_bound')='integer'
-                AND l.id<=json_extract(c.payload_json,'$._organize_log_upper_bound') AND l.updated_at<=c.created_at)
-               OR (json_type(c.payload_json,'$._organize_log_upper_bound') IS NULL AND l.updated_at<c.created_at))
-          ELSE 0 END
-        """, (json.dumps(log_ids), minimum_confirmation_id, correction_log_id, correction_log_id,
-              f"$.{MANUAL_SEASON_CORRECTION_KEY}"),
+        SELECT *,NOT EXISTS (
+            SELECT 1 FROM organize_log newer
+            WHERE newer.source='guangya' AND newer.file_id=matches.file_id AND newer.id>matches.log_id
+        ) AS latest_log FROM matches WHERE latest=1
+        """, (f"$.{MANUAL_SEASON_CORRECTION_KEY}", minimum_confirmation_id, json.dumps(log_ids)),
     )
     return {row["log_id"]: row for row in rows}
 
@@ -206,7 +278,7 @@ def correction_log_confirmation(
                 return None
             minimum_id = expected["id"]
         return _log_confirmation_owners(
-            connection, [log_id], minimum_confirmation_id=minimum_id, correction_log_id=log_id,
+            connection, [log_id], minimum_confirmation_id=minimum_id,
         ).get(log_id)
 
 
@@ -825,9 +897,9 @@ def claim_organize_confirmation(
     normalized_actor = (actor or "human").strip().lower()
     if normalized_actor not in {"human", "agent"}:
         raise ValueError("确认执行者无效")
-    timestamp = db.now()
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        timestamp = db.now()
         # 入队顺序必须反映按钮实际点击顺序。全局 db.now() 只精确到秒，
         # 连续点击会退化成记录创建顺序，因此仅为队列时间保留微秒。
         queued_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
@@ -836,25 +908,23 @@ def claim_organize_confirmation(
             raise ValueError("确认材料已变化，请重新预览")
         expired = str(row["expires_at"] or "") <= timestamp
         if expired:
-            conn.execute(
-                "UPDATE organize_confirmations SET status='expired',selected_index=NULL,"
-                "queued_at=NULL,task_id='',result_json=?,error='确认操作已过期',"
-                "review_status=CASE WHEN review_status IN ('waiting','pending','running') "
-                "THEN 'cancelled' ELSE review_status END,"
-                "review_completed_at=CASE WHEN review_status IN ('waiting','pending','running') "
-                "THEN ? ELSE review_completed_at END,"
-                "completed_at=?,rollup_applied=0,updated_at=? WHERE id=?",
-                (
-                    json.dumps({"resolution": "expired"}, ensure_ascii=False),
-                    timestamp,
-                    timestamp,
-                    timestamp,
-                    int(row["id"]),
-                ),
-            )
+            _expire_pending_confirmation(conn, token, timestamp=timestamp)
             claimed = None
         else:
-            retry_index, _ = confirmation_retry(row, json.loads(row["payload_json"]), conn=conn)
+            payload = json.loads(row["payload_json"])
+            _require_current_scan_owner(conn, row, payload)
+            if (payload.get("kind") or "guangya") == "guangya" and conn.execute(
+                f"""SELECT 1 FROM organize_confirmations c
+                JOIN json_each({_CLOUD_PAYLOAD_SQL}) members ON members.key IN ('files','companions')
+                JOIN json_each(CASE WHEN members.type='array' THEN members.value ELSE '[]' END) f
+                WHERE c.id<>? AND c.status IN ('queued','running')
+                  AND COALESCE(json_extract({_CLOUD_PAYLOAD_SQL},'$.kind'),'guangya')='guangya'
+                  AND json_extract(CASE WHEN f.type='object' THEN f.value END,'$.file_id')
+                      IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                (row["id"], json.dumps(sorted(confirmation_member_ids(payload)))),
+            ).fetchone():
+                raise ValueError("本组与已入队或执行中的确认共享文件，请等待原操作结束")
+            retry_index, _ = confirmation_retry(row, payload, conn=conn)
             if retry_index is not None and retry_index != selected_index:
                 raise ValueError("该重试确认已绑定其他候选")
             _require_no_running_correction(conn, row["payload_json"])
@@ -927,33 +997,25 @@ def cancel_organize_confirmation(
     enqueue_delivery: bool = True,
     resolution: str = "cancelled",
     expected_skip_snapshot: str | None = None,
+    expected_log_ids: Iterable[int] = (),
 ) -> sqlite3.Row:
-    """原子取消待确认任务，并可在同一事务写入终态回执。"""
-    timestamp = db.now()
+    """原子取消待确认任务、结算原日志并写入可选终态回执。"""
+    from app.repositories.organize_history import settle_terminal_confirmation_logs
+
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        timestamp = db.now()
         row = _pending_confirmation_row(conn, token, chat_id)
         if expected_skip_snapshot is not None:
             require_organize_confirmation_skip_snapshot(row, expected_skip_snapshot)
         if str(row["expires_at"] or "") <= timestamp:
-            conn.execute(
-                "UPDATE organize_confirmations SET status='expired',selected_index=NULL,"
-                "queued_at=NULL,task_id='',result_json=?,error='确认操作已过期',"
-                "review_status=CASE WHEN review_status IN ('waiting','pending','running') "
-                "THEN 'cancelled' ELSE review_status END,"
-                "review_completed_at=CASE WHEN review_status IN ('waiting','pending','running') "
-                "THEN ? ELSE review_completed_at END,"
-                "completed_at=?,rollup_applied=0,updated_at=? WHERE id=?",
-                (
-                    json.dumps({"resolution": "expired"}, ensure_ascii=False),
-                    timestamp,
-                    timestamp,
-                    timestamp,
-                    int(row["id"]),
-                ),
-            )
+            _expire_pending_confirmation(conn, token, timestamp=timestamp)
             cancelled = None
         else:
+            log_ids = list(expected_log_ids)
+            if log_ids and _pending_log_owners(conn, log_ids, timestamp) != dict.fromkeys(log_ids, token):
+                raise ValueError("原日志的待确认归属已变化，请刷新后重新选择")
+            _require_current_scan_owner(conn, row, json.loads(row["payload_json"]))
             _require_no_running_correction(conn, row["payload_json"])
             cursor = conn.execute(
                 "UPDATE organize_confirmations SET status='cancelled',selected_index=NULL,"
@@ -980,6 +1042,8 @@ def cancel_organize_confirmation(
             )
             if cursor.rowcount != 1:
                 raise ValueError("该确认操作已处理")
+            if resolution in {"skipped", "deferred"}:
+                settle_terminal_confirmation_logs(conn, token=token)
             cancelled = conn.execute(
                 "SELECT * FROM organize_confirmations WHERE id=?", (int(row["id"]),)
             ).fetchone()
@@ -1019,51 +1083,33 @@ def list_due_pending_organize_confirmations(
         ).fetchall()
 
 
-def expire_organize_confirmation_with_delivery(
-    token: str,
-    *,
-    event_json: str,
-    chat_id: str,
-    message_id: int | None,
-    enqueue_delivery: bool = True,
-) -> sqlite3.Row | None:
-    """原子失效一张到期候选卡，并写入统一通知中心的事务桥。"""
-    timestamp = db.now()
+def _expire_pending_confirmation(conn: sqlite3.Connection, token: str, *, timestamp: str) -> sqlite3.Row | None:
+    """在持有写事务时一起结算到期状态、原日志和原消息回执。"""
+    from app.modules.organize_confirmations import enqueue_expired_confirmation_delivery
+    from app.repositories.organize_history import settle_terminal_confirmation_logs
+
+    expired = conn.execute(
+        "UPDATE organize_confirmations SET status='expired',selected_index=NULL,"
+        "queued_at=NULL,task_id='',result_json=?,error='确认操作已过期',"
+        "review_status=CASE WHEN review_status IN ('waiting','pending','running') "
+        "THEN 'cancelled' ELSE review_status END,"
+        "review_completed_at=CASE WHEN review_status IN ('waiting','pending','running') "
+        "THEN ? ELSE review_completed_at END,"
+        "completed_at=?,rollup_applied=0,updated_at=? "
+        "WHERE token=? AND status='pending' AND expires_at<=? RETURNING *",
+        (json.dumps({"resolution": "expired"}, ensure_ascii=False), timestamp, timestamp, timestamp, token, timestamp),
+    ).fetchone()
+    if expired is not None:
+        settle_terminal_confirmation_logs(conn, token=token)
+        enqueue_expired_confirmation_delivery(conn, expired, timestamp=timestamp)
+    return expired
+
+
+def expire_organize_confirmation_with_delivery(token: str) -> sqlite3.Row | None:
+    """定时收尾与点击到期使用同一个事务写入。"""
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        cursor = conn.execute(
-            "UPDATE organize_confirmations SET status='expired',selected_index=NULL,"
-            "queued_at=NULL,task_id='',result_json=?,error='确认操作已过期',"
-            "review_status=CASE WHEN review_status IN ('waiting','pending','running') "
-            "THEN 'cancelled' ELSE review_status END,"
-            "review_completed_at=CASE WHEN review_status IN ('waiting','pending','running') "
-            "THEN ? ELSE review_completed_at END,"
-            "completed_at=?,rollup_applied=0,updated_at=? "
-            "WHERE token=? AND status='pending' AND expires_at<=?",
-            (
-                json.dumps({"resolution": "expired"}, ensure_ascii=False),
-                timestamp,
-                timestamp,
-                timestamp,
-                (token or ""),
-                timestamp,
-            ),
-        )
-        if cursor.rowcount != 1:
-            return None
-        if enqueue_delivery:
-            telegram_notifications._enqueue_confirmation_delivery(
-                conn,
-                token=token,
-                event_json=event_json,
-                chat_id=chat_id,
-                message_id=message_id,
-                timestamp=timestamp,
-            )
-        return conn.execute(
-            "SELECT * FROM organize_confirmations WHERE token=?",
-            ((token or ""),),
-        ).fetchone()
+        return _expire_pending_confirmation(conn, token, timestamp=db.now())
 
 
 def get_next_queued_organize_confirmation() -> sqlite3.Row | None:
@@ -1283,12 +1329,14 @@ def cloud_archive_settlement_result(row: sqlite3.Row, *, conn: sqlite3.Connectio
             })
             metadata_moved += not is_video
             subtitle_moved += item["role"] == "subtitle"
+    recorded_download = result if isinstance(result, dict) else {}
     return {
         ARCHIVE_SETTLEMENT_KEY: True, "total": len(inputs), "moved": len(inputs),
         "failed": 0, "skipped": 0, "need_confirm": 0, "metadata_moved": metadata_moved,
         "subtitle_moved": subtitle_moved, "strm_changes": changes,
-        # 日志能证明归档，不能补授予原下载目录的清理权限。
-        "download_staging_identity": {},
+        # 只有写前冻结的请求可以继承收尾授权，旧票据不会从当前绑定反推。
+        "download_staging_identity": recorded_download.get("download_staging_identity", {}),
+        "download_staging_policy": recorded_download.get("download_staging_policy", "retained"),
     }
 
 
@@ -1319,9 +1367,9 @@ def complete_organize_confirmation_with_delivery(
         from app.repositories.download_staging_reconcile import (
             enqueue_confirmation_cleanup,
         )
-        from app.repositories.organize_history import settle_completed_confirmation_logs
+        from app.repositories.organize_history import settle_terminal_confirmation_logs
 
-        settle_completed_confirmation_logs(conn, token=token)
+        settle_terminal_confirmation_logs(conn, token=token)
         enqueue_confirmation_cleanup(conn, token=token, timestamp=timestamp)
         if enqueue_delivery:
             telegram_notifications._enqueue_confirmation_delivery(
@@ -1346,9 +1394,25 @@ def fail_organize_confirmation_with_delivery(
     retry: tuple[str, dict, str] | None = None,
 ) -> None:
     """原子保存失败状态、后续确认票及回执，或将原票退回待人工选季。"""
+    from app.repositories.organize_history import settle_terminal_confirmation_logs
+
     timestamp = db.now()
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if retry is not None or season_correction_expires_at:
+            original = conn.execute("SELECT * FROM organize_confirmations WHERE token=?", (token,)).fetchone()
+            if (original is not None and original["status"] == "running"
+                    and _has_newer_scan_owner(conn, original, json.loads(original["payload_json"]))):
+                conn.execute(
+                    "UPDATE organize_confirmations SET status='expired',result_json=?,error=?,"
+                    "completed_at=?,rollup_applied=0,updated_at=? WHERE token=?",
+                    (json.dumps({"resolution": "superseded"}), "新的候选卡已替代本次确认",
+                     timestamp, timestamp, token),
+                )
+                from app.modules.organize_confirmations import enqueue_superseded_confirmation_delivery
+
+                enqueue_superseded_confirmation_delivery(conn, original, timestamp=timestamp)
+                return
         if season_correction_expires_at:
             # 写前预演停在未知季号时，保留作品身份和原日志边界，撤销所有候选执行与复核入口。
             cursor = conn.execute(
@@ -1389,6 +1453,8 @@ def fail_organize_confirmation_with_delivery(
                 expires_at=expires_at, organize_task_id=original["organize_task_id"],
                 error="" if RETRY_SELECTED_INDEX_KEY in retry_payload else error, conn=conn,
             )
+        elif not season_correction_expires_at:
+            settle_terminal_confirmation_logs(conn, token=token)
         if enqueue_delivery:
             telegram_notifications._enqueue_confirmation_delivery(
                 conn,

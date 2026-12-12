@@ -93,44 +93,60 @@ def active_organize_confirmation_refs(conn: sqlite3.Connection) -> tuple[set[str
     return files, tasks, tokens
 
 
-def settle_completed_confirmation_logs(conn: sqlite3.Connection, *, token: str = "") -> int:
+def settle_terminal_confirmation_logs(conn: sqlite3.Connection, *, token: str = "") -> int:
     """确认终态与原待确认日志一起结算；启动恢复也使用同一规则。"""
+    scope = """
+        AND l.file_id IN (
+            SELECT json_extract(CASE WHEN m.type='object' THEN m.value ELSE '{}' END,'$.file_id')
+            FROM organize_confirmations owned,
+                 json_each(CASE WHEN json_valid(owned.payload_json)
+                           THEN owned.payload_json ELSE '{}' END,'$.files') m
+            WHERE owned.token=:token
+        )
+    """ if token else ""
     rows = conn.execute(
-        """
+        f"""
         WITH matches AS (
-            SELECT l.id AS log_id,l.file_id,l.updated_at AS log_updated_at,c.*,
+            SELECT l.id AS log_id,l.file_id,l.status AS log_status,l.error AS log_error,c.*,
+                   CASE WHEN c.status IN ('cancelled','expired') AND json_valid(c.result_json)
+                        THEN json_extract(c.result_json,'$.resolution') END AS resolution,
                    ROW_NUMBER() OVER (PARTITION BY l.id ORDER BY c.id DESC) AS latest
             FROM organize_log l JOIN organize_confirmations c
             JOIN json_each(CASE WHEN json_valid(c.payload_json)
-                           THEN c.payload_json ELSE '{}' END,'$.files') f
-              ON json_extract(CASE WHEN f.type='object' THEN f.value ELSE '{}' END,'$.file_id')=l.file_id
-            WHERE l.source='guangya' AND l.file_id<>'' AND (
-                l.status='manual' OR (l.status='skipped' AND (
-                    instr(COALESCE(l.error,''),'人工确认')>0 OR instr(COALESCE(l.error,''),'待确认')>0)))
+                           THEN c.payload_json ELSE '{{}}' END,'$.files') f
+              ON ({organize_confirmations_repo.CONFIRMATION_LOG_MEMBER_SQL})
+            WHERE l.source='guangya' AND {organize_confirmations_repo._WAITING_LOG_SQL}
               AND COALESCE(json_extract(CASE WHEN json_valid(c.payload_json)
-                                        THEN c.payload_json ELSE '{}' END,'$.kind'),'guangya')='guangya'
+                                        THEN c.payload_json ELSE '{{}}' END,'$.kind'),'guangya')='guangya'
+              {scope}
         )
-        SELECT * FROM matches WHERE latest=1 AND status='completed'
-          AND (?='' OR token=?) AND (
-              (json_type(payload_json,'$._organize_log_upper_bound')='integer'
-               AND log_id<=json_extract(payload_json,'$._organize_log_upper_bound') AND log_updated_at<=created_at)
-              OR (json_type(payload_json,'$._organize_log_upper_bound') IS NULL AND log_updated_at<created_at))
-        """, (token, token),
+        SELECT * FROM matches WHERE latest=1 AND (:token='' OR token=:token) AND (
+            status='completed' OR resolution IN ('skipped','deferred','expired')
+            OR (:token<>'' AND status='failed')
+        )
+        """, {"token": token},
     ).fetchall()
-    if not rows:
-        return 0
-    active_files, _, _ = active_organize_confirmation_refs(conn)
     settled = 0
     for row in rows:
-        if row["file_id"] in active_files:
-            continue
-        receipt = conn.execute(
-            "SELECT status FROM organize_log WHERE source='guangya' AND file_id=? AND id>? "
-            "AND operation_token=? ORDER BY id DESC LIMIT 1",
-            (row["file_id"], row["log_id"], "recognition-confirm:" + row["token"]),
-        ).fetchone()
         status, reason = "confirmed", ""
-        if receipt is None:
+        actor = row["confirmation_actor"]
+        if row["status"] == "cancelled":
+            status, actor = "skipped", "human"
+            reason = ("用户选择跳过：暂无可用元数据"
+                      if row["resolution"] == "skipped" else "用户选择暂不处理")
+            receipt = None
+        elif row["status"] in {"expired", "failed"}:
+            status = "skipped" if row["status"] == "expired" else "failed"
+            reason = "人工确认已过期" if status == "skipped" else row["error"]
+            actor = "" if status == "skipped" else row["confirmation_actor"]
+            receipt = None
+        else:
+            receipt = conn.execute(
+                "SELECT status FROM organize_log WHERE source='guangya' AND file_id=? AND id>? "
+                "AND operation_token=? ORDER BY id DESC LIMIT 1",
+                (row["file_id"], row["log_id"], "recognition-confirm:" + row["token"]),
+            ).fetchone()
+        if status == "confirmed" and receipt is None:
             # 旧版本的执行日志可能已清理。仅凭完整、无异常的组结果恢复跳过项，
             # 不把未知结果猜成成功，也不改写重新扫描后产生的新待确认记录。
             try:
@@ -158,12 +174,14 @@ def settle_completed_confirmation_logs(conn: sqlite3.Connection, *, token: str =
                 continue
             status = "skipped"
             reason = f"确认处理已结束；本组入库 {stats['moved']} 个、跳过 {stats['skipped']} 个"
-        elif receipt["status"] not in {"success", "skipped", "failed", "deleted"}:
+        elif receipt is not None and receipt["status"] not in {"success", "skipped", "failed", "deleted"}:
+            continue
+        if status == row["log_status"] and reason == row["log_error"]:
             continue
         stamp = row["completed_at"] or row["updated_at"]
         conn.execute(
             "UPDATE organize_log SET status=?,error=?,confirmation_actor=?,version=version+1,updated_at=? WHERE id=?",
-            (status, reason, row["confirmation_actor"], stamp, row["log_id"]),
+            (status, reason, actor, stamp, row["log_id"]),
         )
         conn.execute(
             "UPDATE organize_log_items SET status=?,error=?,updated_at=? "
@@ -461,6 +479,17 @@ def list_organize_operation_steps(log_id: int, limit: int = 300) -> list[sqlite3
             "SELECT * FROM organize_operation_steps WHERE log_id=? ORDER BY id DESC LIMIT ?",
             (log_id, max(1, min((limit or 300), 1000))),
         ).fetchall()
+
+
+def release_unstarted_correction(previous_log: sqlite3.Row, operation_token: str) -> None:
+    """释放未进入文件步骤的纠正认领，保留可由原确认单核对的扫描时间。"""
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE organize_log SET status=?,operation_token=?,updated_at=?,version=version+1 "
+            "WHERE id=? AND status='reorganizing' AND operation_token=? AND version=?",
+            (previous_log['status'], previous_log['operation_token'], previous_log['updated_at'],
+             previous_log['id'], operation_token, previous_log['version'] + 1),
+        )
 
 
 def add_organize_operation_step(
@@ -987,7 +1016,7 @@ def next_unsettled_organize_task_run(after_id: int = 0) -> sqlite3.Row | None:
 def _recover_after_restart(conn, timestamp: str) -> None:
     """恢复整理确认、写审计与版本化运行结果；回执使用同一事务。"""
     reconcile_reorganized_confirmations(conn=conn)
-    settle_completed_confirmation_logs(conn)
+    settle_terminal_confirmation_logs(conn)
     _recover_return_receipts_conn(conn, timestamp, limit=-1)
     for run in conn.execute(
         "SELECT id,result FROM task_runs WHERE task_name='guangya_organize' AND status='partial' "
