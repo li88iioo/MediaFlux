@@ -190,3 +190,126 @@ class FreeCalendarAPITests(_BaseClientTests):
         card = self.client.get("/api/discovery/calendar").json()["days"][0]["items"][0]
         self.assertIsNone(card["watchlist"])
         self.assertEqual(card["detail_url"], "")
+
+    def test_recovered_tmdb_identity_reads_and_removes_original_douban_favorite(self):
+        headers = self.authenticate()
+        data = copy.deepcopy(SNAPSHOT)
+        raw = data["days"][0]["items"][0]
+        raw.update(tmdb_id="", douban_id="1234", poster_key="")
+        same_title = dict(raw, stable_id="tencent:other", douban_id="1235")
+        data["days"][0]["items"].append(same_title)
+        self.service.get_week.side_effect = lambda **kw: data
+
+        def cards():
+            return self.client.get("/api/discovery/calendar").json()["days"][0]["items"]
+
+        def add(card):
+            response = self.client.post("/api/discovery/watchlist", headers=headers, json={"title": card["title"],
+                "calendar_id": card["stable_id"],
+                **{key: card["watchlist"][key] for key in ("provider", "media_type", "external_id", "poster_token")}})
+            self.assertEqual(response.status_code, 200, response.text)
+
+        for card in cards():
+            add(card)
+        raw["tmdb_id"] = "42"
+        recovered, other = cards()
+        self.assertEqual((recovered["stable_id"], recovered["tmdb_id"]), ("tencent:show", "42"))
+        self.assertTrue(recovered["watchlist"]["in_watchlist"])
+        self.assertEqual(recovered["watchlist"]["provider"], "tmdb")
+        self.assertTrue(other["watchlist"]["in_watchlist"])
+        add(recovered)  # 过期页面的重复收藏请求也不会新增第二条。
+        self.service.get_week.assert_called_with(cache_only=True)
+        saved = self.client.get("/api/discovery/watchlist").json()["items"]
+        self.assertCountEqual([(item["provider"], item["external_id"]) for item in saved],
+                              [("douban", "1234"), ("douban", "1235")])
+
+        path = "/api/discovery/watchlist/tmdb/tv/42"
+        self.service.get_week.reset_mock()
+        self.assertFalse(self.client.delete(path, headers=headers).json()["removed"])
+        params = {"calendar_token": recovered["watchlist"]["delete_token"]}
+        self.assertTrue(self.client.delete(path, headers=headers, params=params).json()["removed"])
+        self.assertFalse(self.client.delete(path, headers=headers, params=params).json()["removed"])
+        self.service.get_week.assert_not_called()
+        self.assertEqual([card["watchlist"]["in_watchlist"] for card in cards()], [False, True])
+
+    def test_calendar_add_rechecks_identity_when_waiting_to_commit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        from app.routes import discovery_api
+
+        headers = self.authenticate()
+        snapshot = copy.deepcopy(SNAPSHOT)
+        card = snapshot["days"][0]["items"][0]
+        card.update(tmdb_id="", douban_id="1234", poster_key="")
+        self.service.get_week.side_effect = lambda **_: copy.deepcopy(snapshot)
+        original = discovery_api._calendar_watchlist_alias
+        started, release = threading.Event(), threading.Event()
+
+        def interleave(card_id, provider, external_id, media_type):
+            alias = original(card_id, provider, external_id, media_type)
+            if provider == "douban" and alias is None:
+                started.set()
+                self.assertTrue(release.wait(5))
+            return alias
+
+        def save(provider, external_id):
+            return self.client.post("/api/discovery/watchlist", headers=headers, json={
+                "calendar_id": card["stable_id"], "provider": provider, "external_id": external_id,
+                "media_type": "tv", "title": card["title"],
+            })
+
+        with patch.object(discovery_api, "_calendar_watchlist_alias", side_effect=interleave), ThreadPoolExecutor(1) as pool:
+            old_request = pool.submit(save, "douban", "1234")
+            try:
+                self.assertTrue(started.wait(5))
+                card["tmdb_id"] = "42"
+                new_request = save("tmdb", "42")
+                self.assertEqual(new_request.status_code, 200, new_request.text)
+            finally:
+                release.set()
+            result = old_request.result(5)
+            self.assertEqual(result.status_code, 200, result.text)
+        saved = self.client.get("/api/discovery/watchlist").json()["items"]
+        ids = [(item["provider"], item["external_id"]) for item in saved]
+        self.assertEqual(ids, [("tmdb", "42")])
+        rendered = self.client.get("/api/discovery/calendar").json()["days"][0]["items"][0]
+        self.assertTrue(rendered["watchlist"]["in_watchlist"])
+        self.assertTrue(self.client.delete("/api/discovery/watchlist/douban/tv/1234", headers=headers,
+                                          params={"calendar_token": result.json()["delete_token"]}).json()["removed"])
+        self.assertEqual(self.client.get("/api/discovery/watchlist").json()["items"], [])
+
+    def test_calendar_delete_replay_does_not_remove_a_second_exact_favorite(self):
+        headers = self.authenticate()
+        data = copy.deepcopy(SNAPSHOT)
+        raw = data["days"][0]["items"][0]
+        raw["douban_id"] = "1234"
+        data["days"][0]["items"].append(dict(raw, stable_id="iqiyi:show", tmdb_id=""))
+        self.service.get_week.side_effect = lambda **kw: data
+        def items():
+            return self.client.get("/api/discovery/calendar").json()["days"][0]["items"]
+
+        self.assertEqual([card["watchlist"]["sync_key"] for card in items()], ["tmdb:tv:42"] * 2)
+        self.service.get_week.reset_mock()
+        for provider, external_id in (("tmdb", "42"), ("douban", "1234")):
+            result = self.client.post("/api/discovery/watchlist", headers=headers, json={
+                "provider": provider, "external_id": external_id, "media_type": "tv", "title": raw["title"],
+            })
+            self.assertEqual(result.status_code, 200, result.text)
+        self.service.get_week.assert_not_called()
+        card, duplicate = items()
+        self.assertEqual([entry["watchlist"]["sync_key"] for entry in (card, duplicate)],
+                         ["tmdb:tv:42", "douban:tv:1234"])
+        self.service.get_week.reset_mock()
+        params = {"calendar_token": card["watchlist"]["delete_token"]}
+        path = "/api/discovery/watchlist/tmdb/tv/42"
+        self.assertEqual(self.client.delete("/api/discovery/watchlist/tmdb/tv/43", headers=headers,
+                                            params=params).status_code, 400)
+        self.assertTrue(self.client.delete(path, headers=headers, params=params).json()["removed"])
+        self.assertFalse(self.client.delete(path, headers=headers, params=params).json()["removed"])
+        self.service.get_week.assert_not_called()
+        [remaining] = self.client.get("/api/discovery/watchlist").json()["items"]
+        self.assertEqual((remaining["provider"], remaining["external_id"]), ("douban", "1234"))
+        self.assertTrue(self.client.delete("/api/discovery/watchlist/douban/tv/1234", headers=headers,
+                                         params={"calendar_token": duplicate["watchlist"]["delete_token"]}).json()["removed"])
+        self.assertEqual(self.client.get("/api/discovery/watchlist").json()["items"], [])

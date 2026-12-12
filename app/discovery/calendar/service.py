@@ -18,6 +18,8 @@ from .models import CalendarEntry, SOURCE_NAMES, SourceResult, SourceUnavailable
 logger = get_logger(__name__)
 TIMEZONE = ZoneInfo("Asia/Shanghai")
 _ENTRY_FIELDS = {field.name for field in fields(CalendarEntry)}
+_PLATFORM_TTL = 3600
+_PLATFORM_STALE_TTL = 2 * 86400
 
 
 def calendar_dates(now: datetime | None = None) -> tuple[str, str]:
@@ -38,6 +40,27 @@ def _payload_week(payload: dict) -> str:
     except ValueError:
         return ""
     return (day - timedelta(days=day.weekday())).isoformat()
+
+
+def _merge_tencent_days(payload: dict, previous: dict) -> None:
+    if _payload_week(previous) != payload["week_start"]:
+        return
+    monday = date.fromisoformat(payload["week_start"])
+    week = {(monday + timedelta(days=i)).isoformat() for i in range(7)}
+    retained = (set(previous.get("covered_dates", ())) | set(previous.get("retained_dates", ()))) & week
+    retained.difference_update(payload["covered_dates"])
+    if not retained:
+        return
+    # 按节目身份合并，只沿用本次没有覆盖的日期。已核实为空的日期也会替换旧排期。
+    entries = {row["source_id"]: row for row in payload["entries"]}
+    for old in previous.get("entries", ()):
+        events = [event for event in old.get("events", ()) if event["date"] in retained]
+        if events:
+            row = entries.get(old["source_id"], old)
+            current_events = row["events"] if row is not old else ()
+            entries[old["source_id"]] = dict(row, events=[*current_events, *events][:50])
+    payload.update(entries=list(entries.values()), retained_dates=sorted(retained),
+                   message=payload["message"] + f" 另有{len(retained)}天本次未核验，沿用旧排期。")
 
 
 def default_providers():
@@ -86,7 +109,7 @@ class CalendarService:
         now = self.clock()
         return now.replace(tzinfo=TIMEZONE) if now.tzinfo is None else now.astimezone(TIMEZONE)
 
-    def get_week(self, *, source: str | None = None, force=False, wait_sources=(), cancelled=None):
+    def get_week(self, *, source: str | None = None, force=False, wait_sources=(), cancelled=None, cache_only=False):
         if self.closed:
             raise SourceUnavailable("日历服务正在停止")
         if source is not None and (not isinstance(source, str) or source not in SOURCE_NAMES):
@@ -98,7 +121,7 @@ class CalendarService:
         def current_facts(payload):
             return payload is not None and _payload_week(payload) == week_start and not self._empty_partial(payload)
 
-        for source_id in enabled_sources:
+        for source_id in (() if cache_only else enabled_sources):
             cached = self.cache.get(self.key(source_id))
             if (cached.status == "fresh" and not force and not cached.last_error and current_facts(cached.payload)
                     and not self._needs_platform_posters(cached.payload)):
@@ -109,7 +132,7 @@ class CalendarService:
         # 页面立即返回。对话复用平台采集；有当前事实的普通读取不等待可选补全。
         deadline = time.monotonic() + self.source_timeout + 1
         with self._guard:
-            waiting = set(wait_sources).intersection(enabled_sources)
+            waiting = set() if cache_only else set(wait_sources).intersection(enabled_sources)
             while waiting:
                 if self._closed or (cancelled is not None and cancelled()):
                     raise SourceUnavailable("日历查询已停止")
@@ -151,10 +174,13 @@ class CalendarService:
                     state["status"] = "loading" if pending else "unavailable"
                 if state["fetched_at"]:
                     updated.append(state["fetched_at"])
+                retained_dates = set(payload.get("retained_dates", ()))
+                if retained_dates:
+                    state["retained_dates"] = sorted(retained_dates)
                 raw_entries = payload.get("entries", [])
                 if not isinstance(raw_entries, list):
                     raw_entries = []
-                for raw in raw_entries[:100]:
+                for raw in raw_entries[:700 if retained_dates else 100]:
                     try:
                         if not isinstance(raw, dict) or raw.get("category") != "animation":
                             continue
@@ -178,7 +204,8 @@ class CalendarService:
                             displayed = [event for event in events if event.audience == "free"] or events
                             times = sorted({event.update_time for event in displayed if event.update_time})
                             audiences = {event.audience for event in displayed}
-                            day["items"].append({**card, "events": [event.to_dict() for event in events],
+                            day["items"].append({**card, "stale": stale or event_date in retained_dates,
+                                                 "events": [event.to_dict() for event in events],
                                                  "update_time": times[0] if times else "", "update_times": times,
                                                  "schedule": "；".join(dict.fromkeys(event.schedule for event in displayed)),
                                                  "schedule_audience": next(iter(audiences)) if len(audiences) == 1 else "unknown"})
@@ -228,7 +255,15 @@ class CalendarService:
 
     @classmethod
     def _empty_partial(cls, payload):
-        return isinstance(payload, dict) and payload.get("status") == "partial" and not cls._has_entries(payload)
+        return (isinstance(payload, dict) and payload.get("status") == "partial"
+                and not (payload.get("source") == "tencent" and payload.get("covered_dates") and not payload.get("ignored"))
+                and not cls._has_entries(payload))
+
+    def _platform_ttl(self, payload):
+        if (payload["source"] == "tencent" and payload["status"] == "partial"
+                and 0 < len(payload.get("covered_dates", ())) < 7):
+            return min(300, int(self.cooldown))
+        return _PLATFORM_TTL
 
     @staticmethod
     def _needs_platform_posters(payload):
@@ -356,10 +391,11 @@ class CalendarService:
         if not initial and not self._needs_metadata(payload):
             return
         rounds = 0 if initial else payload.get("metadata_rounds", 0) + 1
+        ttl = self._platform_ttl(payload)
         try:
             fetched_at = datetime.fromisoformat(payload["fetched_at"])
             age = max(0, int((self._now() - fetched_at).total_seconds()))
-            if age >= 3600:
+            if age >= ttl:
                 return
             # 首轮检查所有节目，续批仅处理 pending，避免已处理节目抢占预算。
             pending_rows = [row for row in payload["entries"]
@@ -387,9 +423,9 @@ class CalendarService:
         payload.update(entries=enriched, metadata_rounds=rounds)
         age = max(0, int((self._now() - fetched_at).total_seconds()))
         with self._guard:
-            if not self._closed and age < 3600:
+            if not self._closed and age < ttl:
                 self.cache.set_success(self.key(source), "calendar:" + source, payload,
-                                       ttl_seconds=3600 - age, stale_seconds=2 * 86400 - age)
+                                       ttl_seconds=ttl - age, stale_seconds=_PLATFORM_STALE_TTL - age)
 
     def _fetch_sync(self, source):
         # asyncio.run 会在已超时的请求之外 join 默认 executor，等待不可取消的 OS DNS。
@@ -408,8 +444,9 @@ class CalendarService:
             result = self._fetch_sync(source)
             if result.status == "unavailable":
                 raise SourceUnavailable(result.message or "公开数据源暂不可用")
-            if result.status == "partial" and not result.entries:
-                # 部分结构里没有可用记录不等于平台本周没有节目，不能正缓存一小时。
+            verified_empty = source == "tencent" and result.covered_dates and not result.ignored
+            if result.status == "partial" and not result.entries and not verified_empty:
+                # 缺少已核验的记录或空日时，保留旧事实。
                 raise SourceUnavailable("本次未取得可核验的动漫排期；" + result.message[:280])
             fetched_at = self._now().isoformat(timespec="seconds")
             payload = {"version": 1, "source": source,
@@ -421,9 +458,12 @@ class CalendarService:
             with self._guard:
                 if self._closed:
                     return
+                if source == "tencent" and result.status == "partial":
+                    previous = self.cache.get(self.key(source)).payload or {}
+                    _merge_tencent_days(payload, previous)
                 # 先发布平台事实；可选的TMDB查询不能阻挡免费进度进入页面。
                 self.cache.set_success(self.key(source), "calendar:" + source, payload,
-                                       ttl_seconds=3600, stale_seconds=2 * 86400)
+                                       ttl_seconds=self._platform_ttl(payload), stale_seconds=_PLATFORM_STALE_TTL)
         except Exception as exc:
             message = str(exc)[:400] if isinstance(exc, SourceUnavailable) else "平台更新日历获取失败，请稍后重试"
             logger.warning("日历来源刷新失败 source=%s type=%s", source, type(exc).__name__)

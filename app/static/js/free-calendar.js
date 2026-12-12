@@ -9,6 +9,7 @@
     const days = new Map();
     const cards = new Map();
     const watchStates = new Map();
+    const pendingWatchCards = new Map();
     let watchRevision = 0;
     const refresh = byId('calendar-refresh');
     const sourceToggle = byId('calendar-source-toggle');
@@ -85,6 +86,10 @@
             return profileURL(provider, expected);
         } catch (_) { return ''; }
     }
+    function watchDeletePath(provider, id, token) {
+        return /^[A-Za-z0-9_.-]{1,512}$/.test(text(token))
+            ? `/api/discovery/watchlist/${provider}/tv/${id}?calendar_token=${token}` : '';
+    }
     function watchIdentity(item) {
         const value = item.watchlist;
         const tmdb = mediaId(item.tmdb_id); const douban = mediaId(item.douban_id);
@@ -94,8 +99,11 @@
             || mediaId(value.external_id) !== id || typeof value.in_watchlist !== 'boolean') return null;
         const token = value.poster_token;
         if (typeof token !== 'string' || (token && !/^[A-Za-z0-9_.-]{1,2048}$/.test(token))) return null;
-        return {provider, external_id: id, media_type: 'tv', poster_token: token, in_watchlist: value.in_watchlist,
-            key: `${provider}:tv:${id}`};
+        const key = `${provider}:tv:${id}`;
+        const syncKey = /^(tmdb|douban):tv:[1-9][0-9]{0,19}$/.test(text(value.sync_key)) ? value.sync_key : key;
+        return {provider, external_id: id, poster_token: token, in_watchlist: value.in_watchlist, key, syncKey,
+            calendarId: item.stable_id, doubanKey: douban ? `douban:tv:${douban}` : '',
+            deletePath: watchDeletePath(provider, id, value.delete_token)};
     }
     function setStatus(message, tone = 'normal') {
         const status = byId('calendar-status');
@@ -132,52 +140,117 @@
         if (!candidates.length) record.image.removeAttribute('src');
         showPoster(record, next);
     }
-    function paintWatch(record) {
+    function paintWatch(record, groupPending) {
         const identity = record.watchIdentity;
-        const state = identity && watchStates.get(identity.key);
-        const active = Boolean(state?.active); const pending = Boolean(state?.pending);
+        const operation = pendingWatchCards.get(record.card.dataset.stableId);
+        const state = operation || watchStates.get(record.watchBinding);
+        const active = Boolean(state?.active);
+        const pending = record.watchPending = Boolean(operation || state?.pending || groupPending);
+        const canToggle = !state?.reconcile && (!active || Boolean(state?.deletePath));
         const button = record.watchButton;
-        // 仅缺少身份时原生禁用；保存期间保留键盘焦点，重复操作由 state.pending 拦截。
-        button.disabled = !identity;
-        button.setAttribute('aria-disabled', String(!identity || pending));
+        // 在途修改绑定排期卡并保留焦点，媒体身份补全时仍显示原操作的状态。
+        button.disabled = !identity && !pending;
+        button.setAttribute('aria-disabled', String(!identity || pending || !canToggle));
         button.dataset.watchlistKey = identity?.key || '';
         button.setAttribute('aria-pressed', String(active)); button.setAttribute('aria-busy', String(pending));
         button.classList.toggle('is-active', active); button.classList.toggle('is-pending', pending);
         record.card.classList.toggle('is-watchlisted', active);
-        button.title = !identity ? '需先匹配 TMDB 或豆瓣并取得收藏身份' : pending ? '正在保存收藏' : active ? '移出探索收藏' : '加入探索收藏';
+        button.title = pending ? '正在保存收藏' : !identity ? '需先匹配 TMDB 或豆瓣并取得收藏身份'
+            : !canToggle ? '请刷新日历以核实收藏状态' : active ? '移出探索收藏' : '加入探索收藏';
         button.setAttribute('aria-label', button.title);
         if (button.dataset.iconState !== String(active)) {
             const icon = node('i'); icon.dataset.lucide = active ? 'bookmark-check' : 'bookmark'; icon.setAttribute('aria-hidden', 'true');
             button.replaceChildren(icon); button.dataset.iconState = String(active);
         }
     }
-    function paintWatchIdentity(key) {
-        for (const record of cards.values()) if (record.watchIdentity?.key === key) paintWatch(record);
+    function paintWatches() {
+        const pendingBindings = new Set([...cards.values()]
+            .filter((record) => pendingWatchCards.has(record.card.dataset.stableId))
+            .map((record) => record.watchBinding));
+        for (const record of cards.values()) paintWatch(record, pendingBindings.has(record.watchBinding));
+    }
+    function syncWatchStates(requestRevision) {
+        const groups = new Map();
+        for (const {watchIdentity: identity} of cards.values()) {
+            if (!identity) continue;
+            if (!groups.has(identity.syncKey)) groups.set(identity.syncKey, new Set());
+            groups.get(identity.syncKey).add(JSON.stringify([identity.key, identity.doubanKey]));
+        }
+        // 同一共享键可能对应不同的映射集合。旧操作只拥有发起时的收藏关联。
+        const bindings = new Map([...groups].map(([key, pairs]) => [key, JSON.stringify([key, [...pairs].sort()])]));
+        const current = new Set(bindings.values());
+        for (const key of watchStates.keys()) if (!current.has(key)) watchStates.delete(key);
+        for (const record of cards.values()) {
+            const identity = record.watchIdentity;
+            record.watchBinding = bindings.get(identity?.syncKey);
+            if (!identity) continue;
+            const state = watchStates.get(record.watchBinding);
+            if (!state) watchStates.set(record.watchBinding, {active: identity.in_watchlist, pending: false, revision: 0,
+                deletePath: identity.deletePath});
+            else if (!state.pending && state.revision <= requestRevision) {
+                state.active = identity.in_watchlist;
+                state.deletePath = identity.deletePath;
+                state.reconcile = false;
+            }
+        }
+        paintWatches();
     }
     async function toggleWatch(record) {
         const identity = record.watchIdentity;
-        if (!identity) return;
-        const state = watchStates.get(identity.key);
-        if (!state || state.pending) return;
+        if (!identity || record.watchPending) return;
+        const binding = record.watchBinding;
+        const state = watchStates.get(binding);
+        if (!state || state.reconcile || (state.active && !state.deletePath)) return;
         const previous = state.active;
         state.active = !previous; state.pending = true; state.revision = ++watchRevision;
-        paintWatchIdentity(identity.key);
+        pendingWatchCards.set(identity.calendarId, state);
+        paintWatches();
         const abort = new AbortController(); const timeout = setTimeout(() => abort.abort(), 20000);
+        let watchNotice = '';
+        let result;
         try {
-            const path = previous ? `/api/discovery/watchlist/${identity.provider}/tv/${identity.external_id}` : '/api/discovery/watchlist';
+            const path = previous ? state.deletePath : '/api/discovery/watchlist';
             const response = await fetch(path, {
                 method: previous ? 'DELETE' : 'POST', credentials: 'same-origin', signal: abort.signal,
                 headers: {'Accept': 'application/json', 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name="csrf-token"]')?.content || ''},
                 ...(previous ? {} : {body: JSON.stringify({provider: identity.provider, media_type: 'tv', external_id: identity.external_id,
-                    title: record.watchTitle, year: record.watchYear, poster_token: identity.poster_token})}),
+                    title: record.watchTitle, year: record.watchYear, poster_token: identity.poster_token,
+                    calendar_id: identity.calendarId})}),
             });
-            if (!response.ok || (await response.json()).success !== true) throw new Error('watchlist failed');
-            setStatus(state.active ? '已加入探索收藏' : '已移出探索收藏');
+            result = await response.json();
+            if (response.status !== 409 && (!response.ok || result.success !== true
+                || (previous && typeof result.removed !== 'boolean'))) {
+                throw new Error('watchlist failed');
+            }
+            if (response.status === 409 || (previous && !result.removed)) {
+                state.active = previous;
+                state.deletePath = '';
+                watchNotice = response.status === 409 ? '日历资料已变化，已重新核对' : '收藏状态已变化，已重新核对';
+            } else {
+                state.deletePath = previous ? '' : watchDeletePath(identity.provider, identity.external_id, result.delete_token);
+                if (record.watchBinding !== binding || watchStates.get(binding) !== state) {
+                    const updated = watchStates.get(record.watchBinding);
+                    if (updated && updated !== state && !updated.pending) {
+                        updated.deletePath = '';
+                        updated.revision = ++watchRevision;
+                    }
+                    await load(false);
+                }
+                setStatus(state.active ? '已加入探索收藏' : '已移出探索收藏');
+            }
         } catch (_) {
             state.active = previous;
-            setStatus('收藏操作失败，已恢复原状态；请稍后重试', 'error');
+            if (result?.success === false || typeof result?.error === 'string') {
+                setStatus('收藏操作失败，已恢复原状态；请稍后重试', 'error');
+            } else {
+                state.reconcile = true;
+                watchNotice = '收藏回执未收到，已重新核对当前状态';
+            }
         } finally {
-            clearTimeout(timeout); state.pending = false; state.revision = ++watchRevision; paintWatchIdentity(identity.key);
+            clearTimeout(timeout); state.pending = false; state.revision = ++watchRevision;
+            if (watchNotice) await load(false, watchNotice);
+            pendingWatchCards.delete(identity.calendarId);
+            paintWatches();
         }
     }
     function setLink(link, href, description) {
@@ -240,7 +313,7 @@
         watchButton.addEventListener('click', (event) => { event.stopPropagation(); void toggleWatch(record); });
         cards.set(key, record); return record;
     }
-    function updateCard(item, day, requestWatchRevision, retryFailed) {
+    function updateCard(item, day, retryFailed) {
         const key = JSON.stringify([item.stable_id, day]);
         const r = cards.get(key) || createCard(key);
         const isStale = item.stale === true;
@@ -292,13 +365,6 @@
         r.mapping.setAttribute('aria-label', r.mapping.title);
         r.watchIdentity = watchIdentity(item); r.watchTitle = text(item.title);
         r.watchYear = /^\d{4}$/.test(text(item.year)) ? item.year : '';
-        if (r.watchIdentity) {
-            const identity = r.watchIdentity;
-            const state = watchStates.get(identity.key);
-            if (!state) watchStates.set(identity.key, {active: identity.in_watchlist, pending: false, revision: 0});
-            else if (!state.pending && state.revision <= requestWatchRevision) state.active = identity.in_watchlist;
-        }
-        paintWatch(r);
         return r;
     }
     function buildWeek(start, today) {
@@ -395,12 +461,13 @@
             const r = days.get(day.date); let cursor = r.grid.firstElementChild; const seen = new Set();
             for (const item of day.items) {
                 if (!eligible(item) || seen.has(item.stable_id)) continue;
-                seen.add(item.stable_id); const record = updateCard(item, day.date, requestWatchRevision, retryFailed); used.add(record.card.dataset.key);
+                seen.add(item.stable_id); const record = updateCard(item, day.date, retryFailed); used.add(record.card.dataset.key);
                 if (record.card !== cursor) r.grid.insertBefore(record.card, cursor);
                 cursor = record.card.nextElementSibling;
             }
         }
         for (const [key, record] of cards) if (!used.has(key)) { record.card.remove(); cards.delete(key); }
+        syncWatchStates(requestWatchRevision);
         renderSources(data.sources); applyFilters();
         // insertBefore 会让被移动节点的子控件失焦；仅恢复仍可见、可聚焦的同一控件。
         if (focused && document.activeElement === document.body && focused.isConnected && root.contains(focused)
@@ -434,7 +501,7 @@
         const seconds = Number(snapshot.retry_after);
         timer = setTimeout(() => load(false), Math.min(Math.max(5, Number.isFinite(seconds) ? seconds : 5) * 1000, 2147483647));
     }
-    async function load(force) {
+    async function load(force, watchNotice = '') {
         // ARIA 不阻止 click；刷新与重试入口共用真实状态守卫，不能依赖 DOM 属性单飞。
         if (force && isCalendarBusy()) return;
         if (document.hidden) { resumeNeeded = true; return; }
@@ -452,10 +519,12 @@
             const data = validate(await response.json());
             if (current !== version || document.hidden) return;
             resumeNeeded = false; render(data, requestWatchRevision, force);
+            if (watchNotice) setStatus(watchNotice, 'warning');
         } catch (_) {
             if (current !== version || document.hidden) return;
             failed = true;
-            setStatus(snapshot ? '同步失败 · 已保留上次内容，可重试' : '日历暂不可用，请重试', 'error');
+            setStatus(watchNotice ? '收藏状态尚未核实，请刷新日历'
+                : snapshot ? '同步失败 · 已保留上次内容，可重试' : '日历暂不可用，请重试', 'error');
             if (!snapshot) renderSources([]);
             sourceToggle.dataset.tone = 'error'; sourceToggle.title = '日历请求失败，点击查看来源状态';
             sourceToggle.setAttribute('aria-label', sourceToggle.title);

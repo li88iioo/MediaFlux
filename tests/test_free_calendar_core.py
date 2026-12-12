@@ -366,6 +366,41 @@ class CalendarCoreTests(unittest.TestCase):
         self.assertEqual(self.cache.get(self.service.key("tencent")).status, "expired")
         self.assertFalse(data["refreshing"])
 
+    def test_tencent_partial_empty_day_replaces_only_that_date_and_does_not_cross_weeks(self):
+        self.now = datetime(2026, 9, 13, 23, 45)
+        first, second = "2026-09-09", "2026-09-10"
+        programme = entry(events=(
+            CalendarEvent(first, "10:00", "周三更新"),
+            CalendarEvent(second, "10:00", "周四更新"),
+        ))
+        fetch = AsyncMock(return_value=SourceResult(
+            (programme,), "ok", covered_dates=(first, second), week_start="2026-09-07",
+        ))
+        self.source.fetch = fetch
+        self.assertEqual(self.service.get_week()["items_count"], 1)
+        self.now += timedelta(minutes=6)
+        self.tick += 360
+        fetch.return_value = SourceResult(
+            status="partial", covered_dates=(first,), week_start="2026-09-07",
+        )
+        partial = self.service.get_week(force=True)
+        self.assertEqual(partial["sources"][0]["status"], "partial")
+        self.assertEqual(partial["sources"][0]["covered_dates"], [first])
+        self.assertEqual(partial["sources"][0]["retained_dates"], [second])
+        self.assertEqual(partial["days"][2]["items"], [])
+        self.assertTrue(partial["days"][3]["items"][0]["stale"])
+
+        self.now += timedelta(minutes=10)
+        self.tick += 600
+        fetch.return_value = SourceResult(
+            status="partial", covered_dates=("2026-09-14",), week_start="2026-09-14",
+        )
+        new_week = self.service.get_week()
+        self.assertEqual(new_week["sources"][0]["status"], "partial")
+        self.assertEqual(new_week["items_count"], 0)
+        self.assertEqual(new_week["unscheduled"], [])
+        self.assertNotIn("retained_dates", new_week["sources"][0])
+
     def test_legacy_empty_success_is_refetched_and_replaced_with_short_error(self):
         self.source.entries = ()
         self.cache.set_success(self.service.key("tencent"), "calendar:tencent", {

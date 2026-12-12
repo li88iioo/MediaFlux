@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from app import database as db
 
@@ -231,6 +232,10 @@ class WatchlistIdentityChanged(ValueError):
         }
 
 
+class CalendarWatchlistChanged(ValueError):
+    pass
+
+
 def _get_media_watchlist(conn: sqlite3.Connection, provider: str, external_id: str, media_type: str) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT * FROM media_watchlist WHERE provider=? AND external_id=? AND media_type=?",
@@ -239,11 +244,15 @@ def _get_media_watchlist(conn: sqlite3.Connection, provider: str, external_id: s
 
 
 def list_media_watchlist_keys(identities: list[tuple[str, str, str]]) -> set[str]:
+    return set(list_media_watchlist_ids(identities))
+
+
+def list_media_watchlist_ids(identities: list[tuple[str, str, str]]) -> dict[str, int]:
     """先去重再有界分批；一个读事务保持整页收藏状态的一致快照。"""
     normalized = list(dict.fromkeys((p, e, m) for p, e, m in identities))
     if not normalized:
-        return set()
-    watched: set[str] = set()
+        return {}
+    watched: dict[str, int] = {}
     with db.get_conn() as conn:
         conn.execute("BEGIN")
         for offset in range(0, len(normalized), 300):
@@ -253,13 +262,13 @@ def list_media_watchlist_keys(identities: list[tuple[str, str, str]]) -> set[str
             )
             params = [value for identity in chunk for value in identity]
             rows = conn.execute(
-                f"SELECT provider,external_id,media_type FROM media_watchlist WHERE {clauses}",
+                f"SELECT id,provider,external_id,media_type FROM media_watchlist WHERE {clauses}",
                 params,
             )
-            watched.update(
-                _watchlist_key(row["provider"], row["external_id"], row["media_type"])
+            watched.update({
+                _watchlist_key(row["provider"], row["external_id"], row["media_type"]): int(row["id"])
                 for row in rows
-            )
+            })
     return watched
 
 
@@ -272,13 +281,28 @@ def add_media_watchlist(
     poster_key: str = "",
     *,
     expected_absent: bool = False,
+    calendar_alias: Callable[[], tuple[str, str] | None] | None = None,
 ) -> int | None:
     """普通添加更新元数据；冻结预览只允许首次插入，冲突返回 None。"""
     conflict = "DO NOTHING" if expected_absent else (
         "DO UPDATE SET title=excluded.title,year=excluded.year,poster_key=excluded.poster_key"
     )
     with db.get_conn() as conn:
-        if (provider, media_type) == ("douban", "movie"):
+        if calendar_alias is not None:
+            # 日历缓存刷新先持有服务锁，再写 SQLite。先读取关系，再在写锁内核对读取期间的版本。
+            for _ in range(3):
+                version = conn.execute("PRAGMA data_version").fetchone()[0]
+                alias = calendar_alias()
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("PRAGMA data_version").fetchone()[0] == version:
+                    break
+                conn.rollback()
+            else:
+                raise CalendarWatchlistChanged("日历资料已更新，请重新加载")
+            if alias is not None and not _get_media_watchlist(conn, provider, external_id, media_type):
+                if current := _get_media_watchlist(conn, *alias, media_type):
+                    return int(current["id"])
+        elif (provider, media_type) == ("douban", "movie"):
             conn.execute("BEGIN IMMEDIATE")
             if current := _get_media_watchlist(conn, provider, external_id, "tv"):
                 if expected_absent:
@@ -350,6 +374,13 @@ def delete_media_watchlist(
             if current := _get_media_watchlist(conn, provider, external_id, "tv"):
                 raise WatchlistIdentityChanged(current)
         return bool(cur.rowcount)
+
+
+def delete_calendar_watchlist(watchlist_id: int) -> bool:
+    """仅撤销日历响应选中的一条收藏，旧响应重放不会命中其他记录。"""
+    with db.get_conn() as conn:
+        cursor = conn.execute("DELETE FROM media_watchlist WHERE id=? AND media_type='tv'", (watchlist_id,))
+        return bool(cursor.rowcount)
 
 
 def list_media_watchlist(

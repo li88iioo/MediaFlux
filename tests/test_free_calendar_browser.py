@@ -1,4 +1,4 @@
-"""追漫日历浏览器回归：官方离线排期与合成元数据边界分开；无应用/DB/外网。"""
+"""追漫日历浏览器回归，使用官方离线排期、合成元数据和隔离缓存。"""
 from __future__ import annotations
 
 import copy
@@ -249,7 +249,12 @@ class FixtureNetwork:
             self.respond(route)
 
     def respond_watch(self, route):
-        route.fulfill(status=self.watch_status,content_type='application/json',body=json.dumps({'success':self.watch_success}))
+        body: dict[str, bool | str] = {'success': self.watch_success}
+        if route.request.method == 'POST':
+            body['delete_token'] = 'fixture-saved-record'
+        elif route.request.method == 'DELETE':
+            body['removed'] = self.watch_success
+        route.fulfill(status=self.watch_status, content_type='application/json', body=json.dumps(body))
 
     def release_watch(self):
         pending,self.watch_pending=self.watch_pending,[]
@@ -314,7 +319,8 @@ class FixtureNetwork:
         elif path == '/api/discovery/map':
             route.fulfill(status=200,content_type='application/json',body='{"candidates": []}')
         elif path.startswith('/api/discovery/watchlist'):
-            self.watch_calls.append({'method': request.method,'path': path,'headers': request.headers,'body': request.post_data})
+            self.watch_calls.append({'method': request.method, 'path': path, 'query': url.query,
+                                     'headers': request.headers, 'body': request.post_data})
             if self.watch_hold: self.watch_pending.append(route)
             else: self.respond_watch(route)
         elif path in self.static_paths:
@@ -746,6 +752,74 @@ class FreeCalendarBrowserTests(unittest.TestCase):
         self.assertEqual(page.locator('.wc-grid:visible').get_attribute('data-date'),'2026-09-11')
         self.assertEqual(page.locator('.wc-card:visible').count(),2)
         self.assertEqual(set(page.locator('.wc-card:visible').evaluate_all('(cards)=>cards.map(c=>c.dataset.source)')),{'iqiyi'})
+
+    def test_tencent_partial_refresh_keeps_unverified_days_until_automatic_recheck(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import datetime, timedelta
+
+        from app.discovery.cache import DiscoveryCache
+        from app.discovery.calendar.models import SourceUnavailable
+        from app.discovery.calendar.providers.tencent import TencentCalendarProvider
+        from app.discovery.calendar.service import CalendarService
+        from tests.support import isolated_test_database
+        from tests.test_free_calendar_core import RawMetadata
+        from tests.test_free_calendar_tencent import RecordedTencentHttp
+
+        class ReplayHttp(RecordedTencentHttp):
+            async def aclose(self):
+                pass
+
+        self.enterContext(isolated_test_database())
+        reader = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        now = datetime(2026, 9, 9, 21)
+        tick = 100.0
+        replay = ReplayHttp()
+        service = CalendarService(
+            providers={'tencent': TencentCalendarProvider(clock=lambda: now)},
+            cache=DiscoveryCache(clock=lambda: now), http_factory=lambda _hosts: replay,
+            metadata=RawMetadata(), submit=lambda fn: fn(), clock=lambda: now, monotonic=lambda: tick,
+        )
+        self.addCleanup(service.shutdown)
+
+        def read_week(*, force=False):
+            return reader.submit(service.get_week, force=force).result(timeout=10)
+
+        warm = read_week()
+        self.assertEqual((warm['items_count'], len(replay.calls)), (28, 7))
+        page, network = self.make_page(warm, width=390)
+        page.locator('.wc-weekday[data-date="2026-09-10"]').click()
+        thursday = page.locator('.wc-grid:visible .wc-card')
+        self.assertEqual(thursday.count(), 6)
+        page.evaluate('window.previousThursday = [...document.querySelectorAll(".wc-grid:not([hidden]) .wc-card")]')
+
+        now += timedelta(minutes=6)
+        tick += 360
+        replay.failure = SourceUnavailable('模拟第二个日期失败')
+        replay.fail_at = 9
+        network.data = partial = read_week(force=True)
+        self.assertEqual((partial['items_count'], len(replay.calls)), (28, 9))
+        source = partial['sources'][0]
+        self.assertEqual((source['status'], source['covered_dates']), ('partial', [TODAY]))
+        self.assertEqual(len(source['retained_dates']), 6)
+        self.assertFalse(any(card['stale'] for card in partial['days'][2]['items']))
+        page.locator('#calendar-refresh').click()
+        page.locator('.wc-grid:visible .wc-card[data-stale="true"]').first.wait_for()
+        self.assertEqual(page.locator('.wc-cache:visible').count(), 6)
+        self.assertEqual(thursday.count(), 6)
+        self.assertTrue(page.evaluate('previousThursday.length === 6 && previousThursday.every(card => card.isConnected)'))
+
+        replay.failure = None
+        now += timedelta(minutes=10)
+        tick += 600
+        network.data = recovered = read_week()
+        self.assertEqual((recovered['items_count'], len(replay.calls)), (28, 16))
+        self.assertEqual(recovered['sources'][0]['status'], 'ok')
+        self.assertNotIn('retained_dates', recovered['sources'][0])
+        page.reload(wait_until='domcontentloaded')
+        page.locator('.wc-weekday[data-date="2026-09-10"]').click()
+        thursday.first.wait_for()
+        self.assertEqual(thursday.count(), 6)
+        self.assertEqual(page.locator('.wc-cache:visible').count(), 0)
 
     def test_empty_partial_error_recovery_and_raw_json_contract(self):
         data=blank_payload(); data['sources'][0]['status']='partial'
@@ -1226,6 +1300,7 @@ class FreeCalendarBrowserTests(unittest.TestCase):
         self.assertEqual(key,'tmdb:tv:12301')
         self.assertEqual(body['external_id'],'12301')
         self.assertEqual(body['poster_token'],'tmdb-fixture-token')
+        self.assertEqual(body['calendar_id'], data['days'][2]['items'][0]['stable_id'])
         self.assertEqual(button.bounding_box(),geometry)
         network.release_watch()
         page.wait_for_function('document.querySelector(".wc-grid:not([hidden]) .discovery-watchlist-action").getAttribute("aria-busy") === "false"')
@@ -1235,8 +1310,116 @@ class FreeCalendarBrowserTests(unittest.TestCase):
         button.click()
         page.wait_for_function('document.querySelector(".wc-grid:not([hidden]) .discovery-watchlist-action").getAttribute("aria-busy")==="false"')
         self.assertEqual(network.watch_calls[-1]['path'],'/api/discovery/watchlist/tmdb/tv/12301')
+        self.assertEqual(network.watch_calls[-1]['query'], 'calendar_token=fixture-saved-record')
         self.assertEqual(network.watch_calls[-1]['method'],'DELETE')
         self.assertTrue(buttons.evaluate_all('(buttons)=>buttons.every(b=>b.getAttribute("aria-pressed")==="false")'))
+
+    def test_watchlist_identity_upgrade_keeps_one_pending_write(self):
+        from playwright.sync_api import expect
+
+        payload = blank_payload()
+        old = synthetic_entry(1, tmdb_id="", douban_id="1234")
+        payload["days"][2]["items"].append(old)
+        page, network = self.make_page(payload, width=390)
+        button = page.locator(f'[data-stable-id="{old["stable_id"]}"] .discovery-watchlist-action')
+        network.watch_hold = True
+        button.click()
+        expect(button).to_have_attribute("aria-busy", "true")
+        button.evaluate("(element) => element.click()")
+        self.assertEqual(len(network.watch_calls), 1)
+        new = synthetic_entry(1, tmdb_id="42", douban_id="1234")
+        watchlist = new["watchlist"]
+        assert isinstance(watchlist, dict)
+        watchlist["sync_key"] = "tmdb:tv:42"
+        network.data["days"][2]["items"] = [new]
+        page.locator("#calendar-refresh").click()
+        expect(button).to_have_attribute("data-watchlist-key", "tmdb:tv:42")
+        expect(button).to_have_attribute("aria-busy", "true", timeout=1500)
+        expect(button).to_have_attribute("aria-pressed", "true")
+        button.evaluate("(element) => element.click()")
+        self.assertEqual(len(network.watch_calls), 1)
+        self.assertEqual(json.loads(network.watch_calls[0]["body"])["provider"], "douban")
+        # The calendar read after the receipt projects the original saved record through TMDB.
+        watchlist.update(in_watchlist=True, delete_token="fixture-verified-douban-record")
+        with page.expect_response(lambda response: response.request.method == "GET" and response.url == ORIGIN + PATH):
+            network.release_watch()
+        expect(button).to_have_attribute("aria-busy", "false")
+        expect(button).to_have_attribute("aria-pressed", "true")
+        network.watch_hold = False
+        button.click()
+        expect(button).to_have_attribute("aria-busy", "false")
+        self.assertEqual([(call["method"], call["path"]) for call in network.watch_calls], [
+            ("POST", "/api/discovery/watchlist"), ("DELETE", "/api/discovery/watchlist/tmdb/tv/42"),
+        ])
+        self.assertEqual(network.watch_calls[-1]["query"], "calendar_token=fixture-verified-douban-record")
+
+    def test_calendar_alias_removal_uses_the_frozen_saved_record(self):
+        from playwright.sync_api import expect
+
+        data = synthetic_payload()
+        for day in data['days']:
+            card = day['items'][0]
+            card['douban_id'] = '77701'
+            card['watchlist'].update(in_watchlist=True, delete_token='fixture-original-douban-record')
+        page, network = self.make_page(data, width=390)
+        button = page.locator('.wc-grid:visible .discovery-watchlist-action').first
+        expect(button).to_have_attribute('aria-pressed', 'true')
+        expect(button).to_have_attribute('data-watchlist-key', 'tmdb:tv:12301')
+        button.click()
+        expect(button).to_have_attribute('aria-busy', 'false')
+        expect(button).to_have_attribute('aria-pressed', 'false')
+        [request] = network.watch_calls
+        self.assertEqual((request['method'], request['path'], request['query']), (
+            'DELETE', '/api/discovery/watchlist/tmdb/tv/12301', 'calendar_token=fixture-original-douban-record',
+        ))
+
+    def test_cross_platform_watchlist_shares_one_record_and_keeps_two_records_independent(self):
+        from playwright.sync_api import expect
+
+        for separate in (False, True):
+            with self.subTest(separate=separate):
+                data = blank_payload()
+                tmdb = synthetic_entry(1, tmdb_id=42, douban_id=1234)
+                douban = synthetic_entry(2, "iqiyi", tmdb_id="", douban_id=1234)
+                tmdb_watch, douban_watch = tmdb["watchlist"], douban["watchlist"]
+                assert isinstance(tmdb_watch, dict) and isinstance(douban_watch, dict)
+                tmdb_watch.update(sync_key="tmdb:tv:42", in_watchlist=separate, delete_token="tmdb-record")
+                douban_watch.update(sync_key="douban:tv:1234" if separate else "tmdb:tv:42",
+                                    in_watchlist=separate, delete_token="douban-record")
+                for day, card in zip(data["days"][2:4], (tmdb, douban), strict=True):
+                    day["items"].append(card)
+                page, network = self.make_page(data, width=390)
+                first, second = (page.locator(f'[data-stable-id="{card["stable_id"]}"] .discovery-watchlist-action')
+                                 for card in (tmdb, douban))
+
+                network.watch_hold = separate
+                first.click()
+                if separate:
+                    expect(first).to_have_attribute("aria-busy", "true")
+                    # 移除第一条的 HTTP 回执尚未返回，日历已看到只剩豆瓣记录。
+                    for day in network.data["days"][2:4]:
+                        day["items"][0]["watchlist"]["sync_key"] = "tmdb:tv:42"
+                    network.data["days"][2]["items"][0]["watchlist"]["delete_token"] = "douban-record-via-tmdb"
+                    with page.expect_response(lambda response: response.url == ORIGIN + PATH + "/refresh"):
+                        page.locator("#calendar-refresh").click()
+                    expect(page.locator("#calendar-refresh")).to_have_attribute("aria-busy", "false")
+                    expect(second).to_have_attribute("aria-pressed", "true")
+                    network.watch_hold = False
+                    network.release_watch()
+                expect(first).to_have_attribute("aria-busy", "false")
+                expect(first).to_have_attribute("aria-pressed", "true")
+                expect(second).to_have_attribute("aria-pressed", "true")
+                page.locator(f'.wc-weekday[data-date="{data["days"][3]["date"]}"]').click()
+                second.click()
+                expect(second).to_have_attribute("aria-busy", "false")
+                expect(first).to_have_attribute("aria-pressed", "false")
+                expect(second).to_have_attribute("aria-pressed", "false")
+                self.assertEqual([(req["method"], req["path"], req["query"]) for req in network.watch_calls],
+                                 ([("DELETE", "/api/discovery/watchlist/tmdb/tv/42", "calendar_token=tmdb-record"),
+                                   ("DELETE", "/api/discovery/watchlist/douban/tv/1234", "calendar_token=douban-record")]
+                                  if separate else
+                                  [("POST", "/api/discovery/watchlist", ""),
+                                   ("DELETE", "/api/discovery/watchlist/tmdb/tv/42", "calendar_token=fixture-saved-record")]))
 
     def test_watchlist_old_calendar_response_cannot_erase_click_and_failure_rolls_back(self):
         page,network=self.make_page()
@@ -1248,7 +1431,7 @@ class FreeCalendarBrowserTests(unittest.TestCase):
         network.release()
         page.wait_for_function('document.querySelector("#calendar-refresh").getAttribute("aria-busy") === "false"')
         self.assertEqual(button.get_attribute('aria-pressed'),'true')
-        network.watch_hold=False; network.watch_status=503
+        network.watch_hold=False; network.watch_status=503; network.watch_success=False
         button.click()
         page.wait_for_function('document.querySelector("#calendar-status").textContent.includes("收藏操作失败")')
         self.assertEqual(button.get_attribute('aria-pressed'),'true')
@@ -1544,13 +1727,14 @@ class FreeCalendarBrowserTests(unittest.TestCase):
             body = json.loads(network.watch_calls[index]['body'])
             self.assertEqual((body['provider'], body['external_id'], body['media_type'], body['poster_token']),
                              (provider, identity, 'tv', token))
+            self.assertEqual(body.pop('calendar_id'), data['days'][2]['items'][index]['stable_id'])
+            self.assertNotIn('fixture-260', json.dumps(body))
             link.click()
             page.locator('#discovery-detail-dialog[open]').wait_for()
             page.wait_for_function('(provider)=>document.querySelector("#discovery-detail-body").textContent.includes("详情夹具 " + provider)', arg=provider)
             page.locator('[data-discovery-dialog-close]').click()
             page.wait_for_function('!document.querySelector("#discovery-detail-dialog").open && document.querySelector("#calendar-refresh").getAttribute("aria-busy") === "false"')
         self.assertEqual(network.platform_calls, [])
-        self.assertFalse(any('fixture-260' in call['body'] for call in network.watch_calls))
         self.assertEqual(len(page.context.pages), 1)
 
     def test_platform_poster_failure_recovery_withdrawal_and_mapping_keep_elements(self):

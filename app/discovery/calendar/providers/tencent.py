@@ -70,7 +70,7 @@ def _children(module):
     children = module.get("children_list")
     group = children.get("list") if isinstance(children, dict) else None
     cards = group.get("cards") if isinstance(group, dict) else None
-    return [card for card in cards[:400] if isinstance(card, dict)] if isinstance(cards, list) else []
+    return cards if isinstance(cards, list) else None
 
 
 def _calendar(modules):
@@ -83,7 +83,9 @@ def _navigation(module, week):
     if not isinstance(module_id, str) or not _MODULE_ID.fullmatch(module_id):
         return {}, None
     days, selected = {}, set()
-    for child in _children(module):
+    for child in (_children(module) or [])[:400]:
+        if not isinstance(child, dict):
+            continue
         params = child.get("params")
         if child.get("type") != "navigation" or not isinstance(params, dict):
             continue
@@ -173,15 +175,11 @@ class TencentCalendarProvider:
         sampled, ignored, covered = set(), 0, set()
         failed = False
 
-        def add(params, events):
+        def add(programme, params, events):
             nonlocal ignored
-            programme = _programme(params)
-            if programme is None:
-                ignored += 1
-                return
             cid = programme["source_id"]
             sampled.add(cid)
-            if not events or (cid not in programmes and len(programmes) >= 100):
+            if cid not in programmes and len(programmes) >= 100:
                 ignored += 1
                 return
             previous = programmes.setdefault(cid, programme)
@@ -194,16 +192,41 @@ class TencentCalendarProvider:
             collected[cid].update(events)
 
         def read_day(module, day):
-            children = module.get("children_list")
-            group = children.get("list") if isinstance(children, dict) else None
-            if not isinstance(group, dict) or not isinstance(group.get("cards"), list):
+            nonlocal ignored
+            cards = _children(module)
+            if cards is None:
                 raise SourceUnavailable("腾讯当日排期结构无效")
-            covered.add(day)
-            for child in _children(module):
-                params = child.get("params")
-                if child.get("type") != "poster" or not isinstance(params, dict):
+            parsed, damaged = [], max(0, len(cards) - 400)
+            for child in cards[:400]:
+                if not isinstance(child, dict):
+                    damaged += 1
                     continue
-                add(params, _calendar_events(params, day, today))
+                kind, params = child.get("type"), child.get("params")
+                if kind == "navigation":
+                    continue
+                if kind != "poster" or not isinstance(params, dict):
+                    damaged += 1
+                    continue
+                programme = _programme(params)
+                events = _calendar_events(params, day, today) if programme else ()
+                if events:
+                    parsed.append((programme, params, events))
+                    continue
+                media_type = str(params.get("type", ""))
+                label = _text(params.get("update_notify_desc")) or _text(params.get("sub_title"))
+                if (media_type.isdecimal() and media_type != "3"
+                        or _NON_FEATURE.search(_text(params.get("title")))
+                        or programme and (params.get("is_trailer") == "1" or _NON_FEATURE.search(label)
+                                          or params.get("pay_time") == params.get("free_time") == "")):
+                    ignored += 1
+                else:
+                    damaged += 1
+            ignored += damaged
+            if damaged:
+                return
+            covered.add(day)
+            for programme, params, events in parsed:
+                add(programme, params, events)
 
         try:
             initial = _modules(await http.post_json(_API, json_body=_body()))
@@ -232,10 +255,10 @@ class TencentCalendarProvider:
                                       evidence="腾讯官方 channel_play_schedule：日期取官方 week 导航/查询，会员与非会员时刻分别取 pay_time/free_time；不把排期集数当已免费进度。",
                                       events=tuple(sorted(collected[cid], key=lambda e: (e.date, e.update_time, e.audience, e.schedule)))[:50])
                         for cid, programme in programmes.items())
-        if failed and not entries:
+        if failed and not covered:
             return SourceResult(status="unavailable", sampled=len(sampled), ignored=ignored,
                                 message="腾讯公开周排期读取失败或要求验证，已停止请求；未取得可用排期。")
-        failure_note = "后续接口读取失败或要求验证，已停止请求；仅保留已核验事件，覆盖不全。" if failed else ""
+        failure_note = "后续接口读取失败或要求验证，已停止请求；本次覆盖不全。" if failed else ""
         return SourceResult(entries=entries,
                             status="ok" if covered == set(week) and not ignored and not failed else "partial",
                             sampled=len(sampled), ignored=ignored,

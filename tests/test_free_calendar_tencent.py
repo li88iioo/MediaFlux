@@ -9,6 +9,7 @@ import unittest
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -17,6 +18,9 @@ import tests  # noqa: F401 -- 任何应用导入之前隔离 config/DB。
 from app.discovery.calendar.http import CalendarHttp
 from app.discovery.calendar.models import SourceUnavailable
 from app.discovery.calendar.providers.tencent import TencentCalendarProvider
+from app.discovery.calendar.service import CalendarService
+from app.discovery.cache import DiscoveryCache
+from tests.support import isolated_test_database
 
 FIXTURES = Path(__file__).parent / "fixtures" / "calendar" / "tencent"
 TODAY = datetime(2026, 9, 9, 21, 0)  # noqa: DTZ001 -- 刻意验证注入上海 naive datetime。
@@ -185,6 +189,22 @@ class TencentWeeklyFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({event.date for item in entries.values() for event in item.events},
                          {"2026-09-07", "2026-09-09"})
 
+    async def test_explicit_empty_day_survives_later_request_failure(self):
+        payload = fixture("calendar_20260909.json")
+        schedule = next(module for module in payload["data"]["CardList"]
+                        if module["type"] == "channel_play_schedule")
+        cards = schedule["children_list"]["list"]["cards"]
+        cards[:] = [card for card in cards if card["type"] != "poster"]
+        self.http.initial_override = payload
+        self.http.failure = SourceUnavailable("next date unavailable")
+        self.http.fail_at = 2
+
+        result, entries = await self.fetch("partial")
+
+        self.assertEqual(result.covered_dates, ("2026-09-09",))
+        self.assertEqual(entries, {})
+        self.assertEqual(result.ignored, 0)
+
     async def test_malformed_later_day_does_not_count_as_covered_or_discard_first_day(self):
         original = self.http.response
         def response(url, body):
@@ -198,6 +218,48 @@ class TencentWeeklyFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.http.calls), 2)
         self.assertIn("1/7", result.message)
         self.assertNotIn("7/7", result.message)
+
+    def test_refresh_retains_corrupt_day_and_clears_explicit_empty_day(self):
+        tick = TODAY
+        refresh = False
+
+        class Replay(RecordedTencentHttp):
+            def response(self, url, body):
+                payload = super().response(url, body)
+                day = body["page_params"].get("week")
+                if refresh and day in {"20260907", "20260908"}:
+                    module = next(row for row in payload["data"]["CardList"] if row["type"] == "channel_play_schedule")
+                    cards = module["children_list"]["list"]["cards"]
+                    cards[:] = [card for card in cards if card["type"] == "navigation"]
+                    if day == "20260907":
+                        cards.extend((None, {"type": "poster", "params": None}, {"type": "poster", "params": {}}))
+                return payload
+
+            async def aclose(self):
+                pass
+
+        http = Replay()
+        with isolated_test_database():
+            service = CalendarService(providers={"tencent": self.provider}, clock=lambda: tick,
+                monotonic=lambda: (tick - TODAY).total_seconds(), cache=DiscoveryCache(clock=lambda: tick),
+                metadata=SimpleNamespace(enrich=lambda entries: [entry.to_dict() for entry in entries]),
+                http_factory=lambda _: http, submit=lambda run: run())
+            self.addCleanup(service.shutdown)
+            before = service.get_week()["days"]
+            self.assertTrue(before[0]["items"] and before[1]["items"])
+            refresh = True
+            tick += timedelta(minutes=11)
+            result = service.get_week(force=True)
+            after = result["days"]
+            source = result["sources"][0]
+            self.assertEqual((source["status"], source["retained_dates"], source["ignored"]),
+                             ("partial", ["2026-09-07"], 3))
+            self.assertNotIn("2026-09-07", source["covered_dates"])
+            self.assertIn("2026-09-08", source["covered_dates"])
+            self.assertEqual(after[0]["items"], [dict(card, stale=True) for card in before[0]["items"]])
+            self.assertEqual(after[1]["items"], [])
+            self.assertEqual(after[2], before[2])
+            self.assertEqual(len(http.calls), 14)
 
     def test_fixtures_are_sanitized_real_responses_not_generated_positive_cases(self):
         provenance = fixture("provenance.json")

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from itsdangerous import BadSignature, URLSafeSerializer
 
 from app.discovery.calendar.models import SourceUnavailable
 from app.discovery.calendar.service import get_calendar_service
@@ -12,7 +14,9 @@ from app.discovery.models import MediaCard, ProviderError
 from app.discovery.registry import FILTER_QUERY_KEYS
 from app.discovery.search import discovery_provider_names, get_discovery_search_service
 from app.discovery.service import get_discovery_service
-from app.repositories.discovery import WatchlistIdentityChanged
+from app.modules.web_secret import WebSecretUnavailable, get_web_secret
+from app.repositories import discovery as discovery_repo
+from app.repositories.discovery import CalendarWatchlistChanged, WatchlistIdentityChanged
 from app.routes.discovery_image import decode_poster_token, encode_poster_token, require_discovery_page_enabled
 from app.web import api_error, api_response, require_api_login
 from app.discovery.models import DISCOVERY_PROVIDERS
@@ -29,6 +33,50 @@ _PROVIDER_MEDIA_TYPES = {
 _EXTERNAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _YEAR_RE = re.compile(r"^(?:18|19|20|21)\d{2}$")
 _TMDB_ID_RE = re.compile(r"^\d{1,20}$")
+_CALENDAR_ID_RE = re.compile(r"[1-9][0-9]{0,19}")
+_CALENDAR_PROVIDERS = ("tmdb", "douban")
+
+
+def _calendar_media_id(raw: dict, provider: str) -> str:
+    value = str(raw.get(provider + "_id") or "")
+    return value if _CALENDAR_ID_RE.fullmatch(value) else ""
+
+
+def _calendar_cards(snapshot: dict) -> list[dict]:
+    return [card for cards in [*(day["items"] for day in snapshot["days"]), snapshot.get("unscheduled", [])]
+            for card in cards if card.get("category") == "animation"]
+
+
+def _calendar_aliases(cards: list[dict]) -> dict[tuple[str, str], tuple[str, str]]:
+    counterparts = defaultdict(set)
+    for card in cards:
+        tmdb, douban = (_calendar_media_id(card, provider) for provider in _CALENDAR_PROVIDERS)
+        if tmdb and douban:
+            left, right = ("tmdb", tmdb), ("douban", douban)
+            counterparts[left].add(right)
+            counterparts[right].add(left)
+    return {identity: alias for identity, candidates in counterparts.items() if len(candidates) == 1
+            for alias in candidates if len(counterparts[alias]) == 1}
+
+
+def _calendar_watchlist_alias(card_id: str, provider: str, external_id: str, media_type: str) -> tuple[str, str] | None:
+    if media_type != "tv" or provider not in _CALENDAR_PROVIDERS or not _CALENDAR_ID_RE.fullmatch(external_id):
+        raise ValueError("日历收藏身份无效")
+    try:
+        snapshot = get_calendar_service().get_week(cache_only=True)
+    except SourceUnavailable as exc:
+        raise HTTPException(status_code=503, detail="日历暂不可用，请重新加载") from exc
+    cards = _calendar_cards(snapshot)
+    if not any(raw.get("stable_id") == card_id and _calendar_media_id(raw, provider) == external_id for raw in cards):
+        raise HTTPException(status_code=409, detail="日历资料已更新，请重新加载")
+    return _calendar_aliases(cards).get((provider, external_id))
+
+
+def _calendar_watchlist_serializer() -> URLSafeSerializer:
+    try:
+        return URLSafeSerializer(get_web_secret(), salt="mediaflux-calendar-watchlist-v1")
+    except WebSecretUnavailable as exc:
+        raise HTTPException(status_code=503, detail="日历收藏暂不可用") from exc
 
 
 def _provider_error(exc: ProviderError):
@@ -248,7 +296,7 @@ def add_watchlist(request: Request, data: Any = Body(default=None)):
     require_api_login(request)
     if not isinstance(data, dict):
         return api_error("收藏参数必须是 JSON 对象", 400)
-    allowed = {"provider", "external_id", "media_type", "title", "year", "poster_token"}
+    allowed = {"provider", "external_id", "media_type", "title", "year", "poster_token", "calendar_id"}
     unknown = set(data) - allowed
     if unknown:
         return api_error(f"包含不支持的收藏参数: {', '.join(sorted(unknown))}", 400)
@@ -265,10 +313,22 @@ def add_watchlist(request: Request, data: Any = Body(default=None)):
             title=_scalar(data, "title", required=True, max_length=300),
             year=_year(_scalar(data, "year", max_length=4)), poster_key=poster_key,
         )
-        get_discovery_service().add_watchlist(card)
-        return api_response({"success": True, "stable_id": card.stable_id})
+        calendar_id = _scalar(data, "calendar_id", max_length=150)
+        response: dict[str, Any] = {"success": True, "stable_id": card.stable_id}
+        if calendar_id:
+            serializer = _calendar_watchlist_serializer()
+            number = discovery_repo.add_media_watchlist(
+                provider, external_id, media_type, card.title, card.year, card.poster_key,
+                calendar_alias=lambda: _calendar_watchlist_alias(calendar_id, provider, external_id, media_type),
+            )
+            response["delete_token"] = serializer.dumps([card.stable_id, number])
+        else:
+            get_discovery_service().add_watchlist(card)
+        return api_response(response)
     except WatchlistIdentityChanged as exc:
         return _watchlist_identity_changed(exc)
+    except CalendarWatchlistChanged as exc:
+        return api_error(str(exc), 409)
     except (TypeError, ValueError) as exc:
         return api_error(str(exc), 400)
     except HTTPException as exc:
@@ -276,35 +336,35 @@ def add_watchlist(request: Request, data: Any = Body(default=None)):
 
 
 @router.delete("/watchlist/{provider}/{media_type}/{external_id}")
-def remove_watchlist(request: Request, provider: str, media_type: str, external_id: str):
+def remove_watchlist(request: Request, provider: str, media_type: str, external_id: str,
+                     calendar_token: str = Query(default="", max_length=512)):
     require_api_login(request)
     try:
         provider, media_type, external_id = _identity(provider, media_type, external_id)
-        removed = get_discovery_service().remove_watchlist(provider, media_type, external_id)
+        if calendar_token:
+            key, number = _calendar_watchlist_serializer().loads(calendar_token)
+            if media_type != "tv" or key != f"{provider}:tv:{external_id}" or type(number) is not int:
+                raise ValueError("日历收藏凭据与目标不一致")
+            removed = discovery_repo.delete_calendar_watchlist(number)
+        else:
+            removed = get_discovery_service().remove_watchlist(provider, media_type, external_id)
         return api_response({"success": True, "removed": removed})
     except WatchlistIdentityChanged as exc:
         return _watchlist_identity_changed(exc)
     except (TypeError, ValueError) as exc:
         return api_error(str(exc), 400)
+    except BadSignature:
+        return api_error("日历收藏凭据无效", 400)
 
 
 def _calendar_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
-    from app.repositories import discovery as discovery_repo
-
     profile_providers = discovery_provider_names() or DISCOVERY_PROVIDERS
-
-    def media_identity(raw):
-        for provider in ("tmdb", "douban"):
-            value = str(raw.get(provider + "_id") or "")
-            if re.fullmatch(r"[1-9][0-9]{0,19}", value):
-                return provider, value
-        return "", ""
-
-    all_cards = [card for day in snapshot["days"] for card in day["items"] if card.get("category") == "animation"]
-    all_cards += [card for card in snapshot.get("unscheduled", []) if card.get("category") == "animation"]
-    identities = {(provider, external_id, "tv") for raw in all_cards
-                  for provider, external_id in (media_identity(raw),) if provider}
-    watched = discovery_repo.list_media_watchlist_keys(list(identities)) if identities else set()
+    all_cards = _calendar_cards(snapshot)
+    aliases = _calendar_aliases(all_cards)
+    identities = {(provider, external_id, "tv") for raw in all_cards for provider in _CALENDAR_PROVIDERS
+                  if (external_id := _calendar_media_id(raw, provider))}
+    watched = discovery_repo.list_media_watchlist_ids(list(identities))
+    serializer = _calendar_watchlist_serializer() if watched else None
 
     def card_payload(raw):
         card = dict(raw)
@@ -344,18 +404,31 @@ def _calendar_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
                 if not card["poster_url"]:
                     card["poster_url"] = url
                     card["poster_provider"] = "calendar-" + source
-        for provider in ("tmdb", "douban"):
-            value = str(card.get(provider + "_id") or "")
-            card[provider + "_id"] = value if re.fullmatch(r"[1-9][0-9]{0,19}", value) else ""
-        provider, external_id = media_identity(card)
+        for provider in _CALENDAR_PROVIDERS:
+            card[provider + "_id"] = _calendar_media_id(card, provider)
+        provider, external_id = next(((provider, card[provider + "_id"]) for provider in _CALENDAR_PROVIDERS
+                                      if card[provider + "_id"]), ("", ""))
         card["detail_url"] = (
             f"/discovery?detail_provider={provider}&detail_type=tv&detail_id={external_id}"
             if provider in profile_providers else ""
         )
         # 收藏身份不随海报 CDN 回退变化；跨 provider 的图片 token 绝不冒充身份源。
-        card["watchlist"] = ({"provider": provider, "external_id": external_id, "media_type": "tv",
-                              "poster_token": tokens.get(provider, ""),
-                              "in_watchlist": f"{provider}:tv:{external_id}" in watched} if provider else None)
+        watchlist = None
+        if provider:
+            alias_provider, alias_id = aliases.get((provider, external_id), ("", ""))
+            key = f"{provider}:tv:{external_id}"
+            alias_key = f"{alias_provider}:tv:{alias_id}"
+            exact = watched.get(key)
+            alternate = watched.get(alias_key)
+            number = exact or alternate
+            # 同一作品没有独立收藏记录时，共享 TMDB 键。两条并存则仍各自操作。
+            sync_key = alias_key if alias_provider == "tmdb" and not (exact and alternate) else key
+            watchlist = {"provider": provider, "external_id": external_id, "media_type": "tv",
+                         "poster_token": tokens.get(provider, ""), "in_watchlist": number is not None,
+                         "sync_key": sync_key}
+            if serializer is not None and number is not None:
+                watchlist["delete_token"] = serializer.dumps([key, number])
+        card["watchlist"] = watchlist
         return card
     return {
         **snapshot,
