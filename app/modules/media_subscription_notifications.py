@@ -40,8 +40,15 @@ def _event(item: dict) -> tuple[NotificationEvent, NotificationImportance]:
             NOTIFICATION_SECTION_BREAK,
             ("待补内容", f"{missing} 项"),
         ]
+        scope = str(payload.get("search_status") or "")
+        if dates := int(payload.get("unverified_air_date_count") or 0):
+            fields.append(("待核实", f"{dates} 集播出日期未知"))
+        if seasons := int(payload.get("unverified_season_count") or 0):
+            fields.append(("待核实", f"{seasons} 季集数未知"))
         if candidates:
             fields.append(("候选", f"{candidates} 个"))
+            if scope == "partial":
+                fields.append(("检索范围", "仅部分结果已核实"))
         fields.extend(
             (label, f"{count} 项")
             for label, count in (
@@ -68,6 +75,16 @@ def _event(item: dict) -> tuple[NotificationEvent, NotificationImportance]:
         elif candidates:
             footer = "已找到可用候选，请在媒体追更中查看。"
             heading = "📺 追更发现待补内容"
+        elif action == "notify":
+            heading = "📺 追更发现待补内容"
+            footer = "当前设置为仅通知，本轮未搜索资源。"
+        elif scope != "complete":
+            heading = "📺 追更发现待补内容"
+            footer = {
+                "partial": "本轮只核实了部分资源，请稍后再查。",
+                "unavailable": "本轮未能核实资源站结果，请稍后重试。",
+                "not_run": "本轮未搜索资源。",
+            }.get(scope, "请在媒体追更中查看检查记录。")
         else:
             footer = "本轮未找到可用候选，可稍后重试或调整资源检索条件。"
             heading = "⚠️ 追更暂无可用资源"

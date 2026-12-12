@@ -524,6 +524,16 @@ def claim_due_notifications(
             tuple(params),
         ).fetchall()
         for row in rows:
+            if row["topic"] == "media_subscription" and (notice := re.fullmatch(
+                r"tg:event:media_subscription:media-subscription:([0-9]+):missing:[0-9a-f]+", row["event_key"]
+            )):
+                from app.repositories.media_experience import obsolete_candidate_notice
+                if obsolete_candidate_notice(conn, int(notice[1])):
+                    conn.execute(
+                        "UPDATE telegram_notification_outbox SET status='suppressed',"
+                        "last_error='CandidatesExpired',updated_at=? WHERE id=?", (stamp, row["id"]),
+                    )
+                    continue
             generation = int(row["lease_generation"] or 0)
             updated = conn.execute(
                 "UPDATE telegram_notification_outbox SET status='sending',"

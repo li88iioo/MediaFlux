@@ -283,6 +283,41 @@ def reset_notification_rule(
         return cur.rowcount == 1
 
 
+def obsolete_candidate_notice(conn: sqlite3.Connection, notification_id: int) -> bool:
+    """两级队列都只撤下已失效的操作提示，保留提交、处理中及需核对回执。"""
+    row = conn.execute(
+        "SELECT subscription_id,subscription_revision,payload_json "
+        "FROM media_subscription_notification_outbox WHERE id=? AND event_type='missing'",
+        (notification_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        payload = json.loads(row["payload_json"])
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    try:
+        if int(payload.get("candidate_count") or 0) <= 0 or any(
+            int(payload.get(key) or 0) > 0
+            for key in ("auto_submitted", "auto_existing", "auto_pending", "auto_review")
+        ):
+            return False
+    except (ValueError, TypeError, OverflowError):
+        # 损坏的历史计数沿用逐条投递异常处理，不当作已过期。
+        return False
+    # 新通知仅由本次发布的候选支撑，旧记录没有编号时仍核对订阅与有效期。
+    return conn.execute(
+        "SELECT 1 FROM media_subscriptions s JOIN media_subscription_candidates c ON c.subscription_id=s.id "
+        "WHERE s.id=? AND s.revision=? AND s.deleted_at IS NULL AND s.enabled=1 "
+        "AND (? OR c.id IN (SELECT value FROM json_each(?, '$.candidate_ids'))) "
+        "AND c.status='available' AND datetime(c.expires_at)>datetime('now','localtime') LIMIT 1",
+        (row["subscription_id"], row["subscription_revision"],
+         not payload.get("candidate_ids"), row["payload_json"]),
+    ).fetchone() is None
+
+
 def claim_due_notifications(*, limit: int = 20) -> list[dict[str, Any]]:
     stamp = db.now()
     try:
@@ -303,6 +338,12 @@ def claim_due_notifications(*, limit: int = 20) -> list[dict[str, Any]]:
             (stamp, max(1, min(limit, 50))),
         ).fetchall()
         for row in rows:
+            if row["event_type"] == "missing" and obsolete_candidate_notice(conn, row["id"]):
+                conn.execute(
+                    "UPDATE media_subscription_notification_outbox SET status='discarded',"
+                    "last_error='CandidatesExpired',updated_at=? WHERE id=?", (stamp, row["id"]),
+                )
+                continue
             generation = int(row["lease_generation"] or 0)
             cur = conn.execute(
                 "UPDATE media_subscription_notification_outbox SET status='sending',"

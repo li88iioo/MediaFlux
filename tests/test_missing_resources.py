@@ -568,13 +568,12 @@ def test_default_and_explicit_episode_scope_preserves_real_remaining(
 
 
 @pytest.mark.parametrize("at", ["before", "audit", "search", "blocked_search"])
-def test_cancel_never_starts_next_remote_call_and_retains_scope(backend, at):
+def test_cancel_never_starts_next_remote_call_and_retains_scope(backend, at, monkeypatch):
     import asyncio
     import threading
 
     stopped = [at == "before"]
     finished = threading.Event()
-    original = backend.service.search_media.side_effect
     if at == "audit":
 
         def audit(*args, **kwargs):
@@ -582,18 +581,24 @@ def test_cancel_never_starts_next_remote_call_and_retains_scope(backend, at):
             return audit_for()
 
         backend.audit.side_effect = audit
-    if at in {"search", "blocked_search"}:
+    if at == "search":
+        bridge = actions.run_indexer_awaitable_sync
+
+        def cancel_after_result(*args, **kwargs):
+            result = bridge(*args, **kwargs)
+            stopped[0] = True
+            return result
+
+        monkeypatch.setattr(actions, "run_indexer_awaitable_sync", cancel_after_result)
+
+    if at == "blocked_search":
 
         async def search(*args, **kwargs):
-            if at == "blocked_search":
-                stopped[0] = True
-                try:
-                    await asyncio.Event().wait()
-                finally:
-                    finished.set()
-            value = await original(*args, **kwargs)
             stopped[0] = True
-            return value
+            try:
+                await asyncio.Event().wait()
+            finally:
+                finished.set()
 
         backend.service.search_media.side_effect = search
     with sdk.call_owner("viewer", cancelled=lambda: stopped[0]):
@@ -805,6 +810,7 @@ class MissingResourceInventoryFreshnessTests(unittest.TestCase):
                 for episode in range(1, 4)
             ],
         }
+        self.tmdb = tmdb
         for patcher in (
             patch(
                 "app.services._configured_media_sources",
@@ -874,6 +880,44 @@ class MissingResourceInventoryFreshnessTests(unittest.TestCase):
 
     def test_single_search_refreshes_both_cached_inventory_verdicts(self):
         self._assert_freshness("single")
+
+    def test_exact_episode_preserves_unknown_airing_and_never_searches_without_evidence(self):
+        episodes = self.tmdb.tv_season_detail.return_value["episodes"]
+        for inventory, target_air_date, target_missing, status in (
+            ([(1, 1), (1, 3)], None, None, "inconclusive"),
+            ([(1, 1)], None, None, "inconclusive"),
+            ([(1, 1)], "2020-03-01", False, "not_missing"),
+            ([(1, 1), (1, 2)], None, False, "not_missing"),
+        ):
+            with self.subTest(inventory=inventory, target_air_date=target_air_date):
+                self.inventory[:] = inventory
+                episodes[1]["air_date"] = target_air_date
+                result = self._search("single")
+                group = result["groups"][0]
+                data = group["audit"]["data"]
+                self.assertEqual(group["status"], status)
+                self.assertIs(result["complete"], status == "not_missing")
+                self.assertIs(data["target_aired"], False if target_air_date else None)
+                self.assertIs(data["target_local"], (1, 2) in inventory)
+                self.assertIs(data["target_missing"], target_missing)
+                self.assertNotIn("workflow_id", group)
+                self.search.assert_not_awaited()
+
+    def test_mixed_missing_search_only_searches_verified_aired_episode(self):
+        self.inventory[:] = [(1, 1)]
+        self.tmdb.tv_season_detail.return_value["episodes"][1]["air_date"] = None
+        for requested in ({"episodes": [2, 3]}, {}):
+            with self.subTest(requested=requested), sdk.call_owner("freshness-owner"):
+                self.search.reset_mock()
+                result = sdk.resources.search_missing(
+                    [{**self.identity, **requested}], as_of=self.as_of,
+                )
+                group = result["groups"][0]
+                self.assertEqual(group["status"], "partial")
+                self.assertFalse(result["complete"])
+                self.assertEqual(group["unverified_episodes"], [2])
+                self.assertEqual(group["missing_total"], 1)
+                self.assertEqual([call.args[0].episode for call in self.search.await_args_list], [3])
 
     def test_season_search_refreshes_once_for_all_missing_episodes(self):
         self._assert_freshness("season")

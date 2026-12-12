@@ -100,7 +100,7 @@ class Fixture:
         self.details[str(tmdb_id)] = {
             "id": tmdb_id, "name": title, "original_name": original or title, "original_language": "en",
             "first_air_date": f"{year}-01-01", "seasons": [{"season_number": season,
-                  "episode_count": max(episodes), "air_date": f"{season_year or year}-01-01"}],
+                  "episode_count": len(episodes), "air_date": f"{season_year or year}-01-01"}],
             "alternative_titles": {"results": [{"title": alias} for alias in aliases]},
             "fixture_episodes": episodes,
         }
@@ -208,6 +208,22 @@ class Fixture:
 def runtime():
     with ExitStack() as stack:
         yield Fixture(stack)
+
+
+def test_incomplete_season_blocks_auto_search_until_complete(runtime):
+    runtime.register(202, "Star Echo", episodes=(2,), local=[(1, 1)])
+    runtime.details["202"]["seasons"][0]["episode_count"] = 2
+    source = Source(lambda _: [release("Star Echo (2024) S01E02 1080p WEB-DL", 2020)])
+    service = runtime.use_source(source)
+    sid = runtime.subscribe(202)
+    with patch.object(media_subscriptions, "get_indexer_service", return_value=service):
+        result = runtime.check(sid)
+        assert result["status"] == "inconclusive" and result["unverified_seasons"] == [1]
+        assert not source.queries and not runtime.calls
+        runtime.details["202"]["fixture_episodes"] = (1, 2)
+        result = runtime.check(sid)
+    assert result["auto_submitted"] == 1
+    assert [row["source"] for row in runtime.calls] == [magnet(2020)]
 
 
 def test_rejected_first_query_keeps_looking_for_a_submittable_result(runtime):

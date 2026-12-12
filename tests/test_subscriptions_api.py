@@ -565,7 +565,7 @@ class SubscriptionAPITests(IsolatedDatabaseTestCase):
             patch.object(media_subscriptions, "inspect_media_identity_sources", return_value=[{"status": "not_found"}]),
             patch.object(media_subscriptions, "inspect_series_episode_sources", return_value=[{"status": "not_found"}]),
             patch.object(media_subscriptions.MediaSubscriptionService, "_expected_tv", return_value=(
-                [media_subscriptions._ExpectedMedia("tmdb:42:tv:S01E001", 1, 1)], 0, 0,
+                [media_subscriptions._ExpectedMedia("tmdb:42:tv:S01E001", 1, 1)], 0, set(), [],
             )),
             patch("app.modules.media_subscription_notifications.drain_media_subscription_notifications"),
             patch("app.routes.subscriptions_api._wake_scheduler"),
@@ -812,7 +812,9 @@ class SubscriptionAPITests(IsolatedDatabaseTestCase):
         def finalize(run_id: int) -> None:
             self.assertTrue(media_subscriptions_repo.finalize_media_subscription_check(
                 sid, run_id, status="missing", run_status="missing", summary="发现缺失",
-                payload={"status": "missing", "candidate_count": 1}, interval_minutes=60,
+                payload={"status": "missing", "action": "auto", "candidate_count": 1,
+                         "auto_submitted": int(run_id == previous_run),
+                         "auto_existing": int(run_id != previous_run)}, interval_minutes=60,
                 expected_count=1, local_count=0, missing_count=1, missing_json="[]", result_json="{}",
                 subscription_revision=revision,
             ))

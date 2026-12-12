@@ -54,7 +54,7 @@ def test_completed_inventory_retires_available_candidates_and_keeps_submitted_hi
             "name": "Inventory Fixture", "title": "Inventory Fixture", "release_date": "2020-01-01",
         }))
         stack.enter_context(patch.object(service, "_expected_tv", AsyncMock(return_value=(
-            [_ExpectedMedia(key, season=season, episode=episode)], 0, 0,
+            [_ExpectedMedia(key, season=season, episode=episode)], 0, set(), [],
         ))))
         stack.enter_context(patch("app.modules.media_subscriptions.inspect_series_episode_sources", return_value=sources))
         stack.enter_context(patch("app.modules.media_subscriptions.inspect_media_identity_sources", return_value=sources))
@@ -103,7 +103,7 @@ def test_late_candidate_publication_cannot_cross_check_ownership(media_type, mut
         stack.enter_context(patch("app.modules.media_subscriptions._tmdb_detail", return_value={
             "name": "Publication Fixture", "title": "Publication Fixture", "release_date": "2020-01-01",
         }))
-        stack.enter_context(patch.object(service, "_expected_tv", AsyncMock(return_value=([target], 0, 0))))
+        stack.enter_context(patch.object(service, "_expected_tv", AsyncMock(return_value=([target], 0, set(), []))))
         stack.enter_context(patch("app.modules.media_subscriptions.inspect_series_episode_sources", return_value=[
             {"status": "ready", "server_type": "jellyfin", "episodes": []},
         ]))

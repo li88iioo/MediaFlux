@@ -181,24 +181,29 @@ def _season(
         "resource_search_attempted": False,
         "audit_status": audit.status,
     }
-    if not audit.ok or audit.status != "updates_available":
-        group["ok"] = audit.ok and audit.status == "up_to_date"
-        if group["ok"]:
-            group.update(missing_total=0, remaining=0, status="not_missing")
-        return group
-    missing: list[dict[str, int]]
     requested = item.get("episodes")
+    exact = bool(requested and len(requested) == 1)
+    if exact and "target_missing" in data and data["target_missing"] is None:
+        group.update(status="inconclusive", unverified_episodes=requested, stop_reason="unverified_episodes")
+        return group
+    if not audit.ok or audit.status not in {"up_to_date", "updates_available"}:
+        return group
+    missing: list[dict[str, int]] = []
+    unverified: list[int] = []
     # A single exact verdict is authoritative even when the display sample is bounded.
-    if requested and len(requested) == 1:
-        if data.get("target_missing") is False:
-            group.update(ok=True, status="not_missing", missing_total=0, remaining=0)
-            return group
-        missing = (
-            [{"season": item["season"], "episode": requested[0]}]
-            if data.get("target_missing") is True
-            else []
-        )
-    elif not data.get("missing_sample_truncated"):
+    if requested and exact:
+        verdict = data.get("target_missing")
+        if verdict is True:
+            missing = [{"season": item["season"], "episode": requested[0]}]
+        elif verdict is not False:
+            unverified = requested
+    elif "episodes" in data:
+        rows = [row for row in data["episodes"] if row["season"] == item["season"]]
+        scope = set(requested) if requested else {row["episode"] for row in rows}
+        verified = {row["episode"] for row in rows if row["aired"] is not None or row["local"] is True}
+        unverified = sorted(scope - verified)
+    truncated = audit.status == "updates_available" and bool(data.get("missing_sample_truncated"))
+    if not exact and audit.status == "updates_available" and not truncated:
         positions = sorted(
             {
                 (r["season"], r["episode"])
@@ -212,17 +217,15 @@ def _season(
             }
         )
         missing = [{"season": s, "episode": e} for s, e in positions]
-    else:
-        missing = []
+    if unverified:
+        group["unverified_episodes"] = unverified
     if not missing:
-        group["status"] = (
-            "inconclusive"
-            if data.get("missing_sample_truncated") or requested and len(requested) == 1
-            else "not_missing"
-        )
-        group["ok"] = group["status"] == "not_missing"
-        if group["ok"]:
-            group.update(missing_total=0, remaining=0)
+        if unverified:
+            group.update(status="inconclusive", stop_reason="unverified_episodes")
+        elif not exact and truncated:
+            group["status"] = "inconclusive"
+        else:
+            group.update(ok=True, status="not_missing", missing_total=0, remaining=0)
         return group
     proof = missing_episode_verification(audit, **missing[0])
     if proof is None:
@@ -388,10 +391,11 @@ def _season(
             if target["episode"] not in processed and not search(target["episode"]):
                 break
     group["stop_reason"] = group["stop_reason"] or (
-        "max_episodes" if group["remaining"] else ""
+        "max_episodes" if group["remaining"] else "unverified_episodes" if unverified else ""
     )
     partial = bool(
         group["remaining"]
+        or unverified
         or group["failed_episodes"]
         or any(
             r["partial"] or r["truncated"] or not r["complete"]
@@ -480,10 +484,14 @@ def _assemble(groups, *, page, items):
         if chosen
         else "empty"
     )
+    unverified_count = sum(len(g.get("unverified_episodes", [])) for g in groups)
+    summary = f"已核对{len(groups)}部/季，其中{sum(g['verification'].get('resource_search_attempted') is True for g in groups)}部执行资源检索，得到{len(chosen)}项匹配候选"
+    if unverified_count:
+        summary += f"。另有 {unverified_count} 集待核验"
     return {
         "ok": any(g["ok"] for g in groups),
         "status": status,
-        "summary": f"已核对{len(groups)}部/季，其中{sum(g['verification'].get('resource_search_attempted') is True for g in groups)}部执行资源检索，得到{len(chosen)}项匹配候选",
+        "summary": summary,
         "scope": {"owner": "current", "source": "configured_indexers"},
         "page": page,
         "partial": partial,

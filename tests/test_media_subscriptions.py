@@ -70,7 +70,7 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
                 indexer = SimpleNamespace(media_site_route=lambda **_: ["site", "failed-site"], search_media=AsyncMock(return_value=response))
                 with patch("app.modules.media_subscriptions.config.get_bool", return_value=True), patch(
                     "app.modules.media_subscriptions._tmdb_detail", return_value={"name": "Fixture"}
-                ), patch.object(service, "_expected_tv", new=AsyncMock(return_value=(expected, 0, 0))), patch(
+                ), patch.object(service, "_expected_tv", new=AsyncMock(return_value=(expected, 0, set(), []))), patch(
                     "app.modules.media_subscriptions.inspect_series_episode_sources", return_value=[{"server_type": "jellyfin", "status": "ready", "episodes": []}]
                 ), patch("app.modules.media_subscriptions.get_indexer_service", return_value=indexer), patch(
                     "app.modules.media_subscriptions.run_indexer_awaitable", new=run
@@ -94,6 +94,47 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
         self.assertEqual(len(results), 3)
         self.assertEqual(results[0], results[1])
         self.assertEqual(results[0], results[2])
+
+    def test_preview_search_items_distinguish_incomplete_and_empty_results(self):
+        service = MediaSubscriptionService()
+        tv = self._seed_subscription()
+        movie = self._seed_subscription(tmdb_id="7", media_type="movie")
+        source = {"server_type": "jellyfin", "status": "ready", "episodes": [], "present": False}
+        episode = _ExpectedMedia("tmdb:86034:tv:S01E001", season=1, episode=1)
+        for status, succeeded, partial in (("unavailable", (), True), ("partial", ("site",), True),
+                                            ("empty", ("site",), False)):
+            response = AggregatedIndexerResult(query="fixture", page=1, items=[], sites_attempted=("site",),
+                                               sites_succeeded=succeeded, partial=partial)
+            with (
+                self.subTest(status=status),
+                patch("app.modules.media_subscriptions._tmdb_detail", return_value={"release_date": "2000-01-01"}),
+                patch.object(service, "_expected_tv", new=AsyncMock(return_value=([episode], 0, set(), []))),
+                patch("app.modules.media_subscriptions.inspect_media_identity_sources", return_value=[source]),
+                patch("app.modules.media_subscriptions.inspect_series_episode_sources", return_value=[source]),
+                patch.object(service, "_search_resources", new=AsyncMock(return_value=response)),
+                patch("app.modules.media_subscriptions._resolve_search_sites", return_value=["site"]),
+            ):
+                for sid in (tv, movie):
+                    page = service.check_updates(subscription_id=sid)
+                    item, = page["items"]
+                    search = item["resource_search"]
+                    result, = search["items"]
+                    self.assertEqual((item["status"], search["status"], result["status"]),
+                                     ("missing", "partial" if partial else "empty", status))
+
+    def test_unavailable_movie_sites_do_not_imply_no_candidates(self):
+        service = MediaSubscriptionService()
+        sid = self._seed_subscription(tmdb_id="7", media_type="movie")
+        with patch("app.modules.media_subscriptions._tmdb_detail", return_value={"title": "Movie", "release_date": "2000-01-01"}), patch(
+            "app.modules.media_subscriptions.inspect_media_identity_sources",
+            return_value=[{"server_type": "jellyfin", "status": "ready", "present": False}],
+        ), patch("app.modules.media_subscriptions._resolve_search_sites", return_value=[]):
+            page = service.check_updates(subscription_id=sid)
+        self.assertEqual((page["status"], page["partial_search_count"]), ("partial", 1))
+        item, = page["items"]
+        self.assertEqual(item["status"], "missing")
+        self.assertEqual(item["resource_search"]["status"], "unavailable")
+        self.assertEqual(item["delivery"]["state"], "partial_unavailable")
 
     def test_movie_preview_and_live_share_facts_without_preview_writes(self):
         from datetime import date, timedelta
@@ -612,6 +653,30 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
         assert get_media_subscription_result_2 is not None
         self.assertEqual(get_media_subscription_result_2["status"], "new")
 
+    def test_queued_scheduler_yields_to_a_completed_manual_check(self):
+        from app.modules.media_subscription_scheduler import MediaSubscriptionScheduler
+
+        service = MediaSubscriptionService()
+        sid = self._seed_subscription(media_type="movie")
+        due, = media_subscriptions_repo.list_due_media_subscriptions()
+        self.assertEqual(due["id"], sid)
+        facts = {"status": "satisfied", "expected_count": 1, "local_count": 1, "missing_count": 0}
+        with patch.object(service, "_check_movie", new=AsyncMock(return_value=(facts, {}, []))) as inspect, patch(
+            "app.modules.media_subscription_scheduler.get_media_subscription_service", return_value=service,
+        ), patch("app.modules.media_subscription_notifications.drain_media_subscription_notifications"):
+            asyncio.run(service.check_subscription(sid))
+            self.assertFalse(media_subscriptions_repo.list_due_media_subscriptions())
+            # 周期线程在列表读取后才被调度，此时手动检查已推进下次运行时间。
+            MediaSubscriptionScheduler()._execute(due["id"])
+            self.assertEqual(inspect.await_count, 1)
+            asyncio.run(service.check_subscription(sid))
+            with db.get_conn() as conn:
+                conn.execute("UPDATE media_subscriptions SET next_check_at='2000-01-01 00:00:00' WHERE id=?", (sid,))
+            MediaSubscriptionScheduler()._execute(sid)
+            self.assertEqual(inspect.await_count, 3)
+        history = media_subscriptions_repo.list_media_subscription_runs(subscription_id=sid)
+        self.assertCountEqual([row["trigger_type"] for row in history], ["manual", "manual", "scheduler"])
+
     def test_stale_run_cannot_overwrite_or_dispatch_after_reclaim(self) -> None:
         subscription_id = self._seed_subscription()
         media_key = "tmdb:86034:tv:S01E001"
@@ -1060,7 +1125,7 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
         ), patch.object(
             service,
             "_expected_tv",
-            new=AsyncMock(return_value=([expected], 0, 0)),
+            new=AsyncMock(return_value=([expected], 0, set(), [])),
         ), patch(
             "app.modules.media_subscriptions.inspect_series_episode_sources",
             return_value=sources,
@@ -1314,6 +1379,7 @@ class MediaSubscriptionAutoCandidateSelectionTests(IsolatedDatabaseTestCase):
                 return await check_resource_candidates(service, row, {}, [_ExpectedMedia("tmdb:7:movie")])
 
         checked = asyncio.run(scenario())
+        self.assertEqual(checked["candidate_count"], 1)
         auto_submitted = checked["auto_submitted"]
         rows = media_subscriptions_repo.list_media_subscription_candidates(subscription_id, statuses=(), limit=20)
         by_result = {str(item["result_id"]): int(item["id"]) for item in rows}
@@ -1370,6 +1436,7 @@ class MediaSubscriptionAutoCandidateSelectionTests(IsolatedDatabaseTestCase):
                 )
 
         checked = asyncio.run(scenario())
+        self.assertEqual(checked["candidate_count"], 1)
         auto_submitted = checked["auto_submitted"]
         rows = media_subscriptions_repo.list_media_subscription_candidates(subscription_id, statuses=(), limit=20)
         by_result = {str(item["result_id"]): int(item["id"]) for item in rows}
@@ -1506,12 +1573,13 @@ class MediaSubscriptionTMDBLifecycleTests(IsolatedDatabaseTestCase):
         detail = {"seasons": [{"season_number": 1}]}
 
         with patch("app.modules.media_subscriptions.TMDBClient", return_value=client):
-            expected, future, unknown = asyncio.run(
+            expected, future, unknown, unverified = asyncio.run(
                 service._expected_tv(row, detail, require_active_check=False)
             )
 
         self.assertEqual(len(expected), 1)
-        self.assertEqual((future, unknown), (0, 0))
+        self.assertEqual((future, unknown), (0, set()))
+        self.assertEqual(unverified, [])
         client.close.assert_called_once_with()
 
     def test_cancelled_expected_tv_waits_for_request_before_closing_client(self) -> None:

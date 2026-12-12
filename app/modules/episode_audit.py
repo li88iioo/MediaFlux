@@ -206,7 +206,7 @@ def _base_data(arguments: dict[str, Any], sources: list[dict] | None = None) -> 
     }
 
 
-def _parse_air_date(value: object) -> date | None:
+def parse_air_date(value: object) -> date | None:
     try:
         return date.fromisoformat(str(value or "").strip())
     except ValueError:
@@ -221,7 +221,9 @@ def _tmdb_number(value: object) -> int | None:
     return None
 
 
-def _tmdb_season_manifest(details: dict[str, Any], tmdb_id: str) -> dict[int, int | None]:
+def tmdb_season_manifest(
+    details: dict[str, Any], tmdb_id: str, *, include_specials: bool = False, allow_empty: bool = False,
+) -> dict[int, int | None]:
     # 请求路径已经绑定身份；响应带有身份时须与请求一致。
     if "id" in details and _tmdb_number(details["id"]) != _tmdb_number(tmdb_id):
         raise ProviderInvalidResponse("TMDB 返回的作品标识与请求不符")
@@ -233,18 +235,20 @@ def _tmdb_season_manifest(details: dict[str, Any], tmdb_id: str) -> dict[int, in
         number = _tmdb_number(item.get("season_number")) if isinstance(item, dict) else None
         if number is None or number < 0:
             raise ProviderInvalidResponse("TMDB 季度清单包含无效季号")
-        if number > 0:
+        if number > 0 or include_specials:
             if number in manifest:
                 raise ProviderInvalidResponse("TMDB 季度清单含重复季号")
             manifest[number] = _tmdb_number(item.get("episode_count"))
-    if not manifest:
+    if not manifest and not allow_empty:
         raise ProviderInvalidResponse("TMDB 缺少普通季度清单")
     return dict(sorted(manifest.items()))
 
 
-def _tmdb_season_episodes(
+def tmdb_season_episodes(
     payload: dict[str, Any], season: int, advertised_count: int | None,
 ) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        raise ProviderInvalidResponse("TMDB 缺少有效的分集清单")
     if "season_number" in payload and _tmdb_number(payload["season_number"]) != season:
         raise ProviderInvalidResponse("TMDB 返回的季号与请求不符")
     episodes = payload.get("episodes")
@@ -263,18 +267,24 @@ def _tmdb_season_episodes(
     return episodes
 
 
+def tmdb_latest_aired(details: dict[str, Any], as_of: date) -> tuple[int, int] | None:
+    latest = details.get("last_episode_to_air")
+    if not isinstance(latest, dict):
+        return None
+    latest_season = _tmdb_number(latest.get("season_number"))
+    latest_episode = _tmdb_number(latest.get("episode_number"))
+    aired = parse_air_date(latest.get("air_date"))
+    if (latest_season and latest_season > 0 and latest_episode and latest_episode > 0
+            and aired and aired <= as_of):
+        return latest_season, latest_episode
+    return None
+
+
 def _require_listed_latest_aired(
     details: dict[str, Any], expected: set[tuple[int, int]], as_of: date, season: int | None,
 ) -> None:
-    latest = details.get("last_episode_to_air")
-    if not isinstance(latest, dict):
-        return
-    latest_season = _tmdb_number(latest.get("season_number"))
-    latest_episode = _tmdb_number(latest.get("episode_number"))
-    aired = _parse_air_date(latest.get("air_date"))
-    if (latest_season and latest_season > 0 and latest_episode and latest_episode > 0
-            and (season is None or season == latest_season) and aired and aired <= as_of
-            and (latest_season, latest_episode) not in expected):
+    latest = tmdb_latest_aired(details, as_of)
+    if latest and (season is None or season == latest[0]) and latest not in expected:
         raise ProviderInvalidResponse("TMDB 分集清单未覆盖截止日前已播的最近一集")
 
 
@@ -482,7 +492,7 @@ def _audit_steps(
                 )
             details = resolved_details
 
-        season_manifest = _tmdb_season_manifest(details, tmdb_id)
+        season_manifest = tmdb_season_manifest(details, tmdb_id)
         _bind_unmapped_sources(sources, tmdb_id, details)
         ready = [source for source in sources if source.get("status") == "ready"]
         if not ready:
@@ -501,7 +511,7 @@ def _audit_steps(
         data = _base_data(arguments, sources)
         data["tmdb_id"] = tmdb_id
         data["mapping_status"] = mapping_status
-        first_air = _parse_air_date(details.get("first_air_date"))
+        first_air = parse_air_date(details.get("first_air_date"))
         data["first_air_year"] = first_air.year if first_air and 1800 <= first_air.year <= 2200 else None
         raw_seasons = details["seasons"]
         season_numbers = list(season_manifest)
@@ -523,7 +533,7 @@ def _audit_steps(
         if season_reads is not None:
             latest = details.get("last_episode_to_air")
             latest = latest if isinstance(latest, dict) else {}
-            latest_date = _parse_air_date(latest.get("air_date"))
+            latest_date = parse_air_date(latest.get("air_date"))
             signature = {
                 "tmdb": _tmdb_config_digest(settings),
                 "manifest": [list(item) for item in season_manifest.items()],
@@ -549,7 +559,7 @@ def _audit_steps(
             fresh = season_key not in saved_seasons
             if fresh:
                 payload = client.tv_season_detail(tmdb_id, season_number)
-                episodes = _tmdb_season_episodes(payload, season_number, season_manifest[season_number])
+                episodes = tmdb_season_episodes(payload, season_number, season_manifest[season_number])
                 if requested_season == season_number:
                     mapping_context = {
                         "detail": {
@@ -585,7 +595,7 @@ def _audit_steps(
                     break
                 remote_count += 1
                 episode_number = int(item["episode_number"])
-                aired = _parse_air_date(item.get("air_date"))
+                aired = parse_air_date(item.get("air_date"))
                 if season_reads is not None and fresh:
                     retained.append({"episode_number": episode_number, "air_date": aired.isoformat() if aired else None})
                 episode_airing[(season_number, episode_number)] = None if aired is None else aired <= as_of
@@ -661,11 +671,13 @@ def _audit_steps(
     target_season = arguments.get("season")
     if isinstance(target_season, int) and isinstance(target_episode, int):
         target = (target_season, target_episode)
+        target_aired = episode_airing.get(target)
+        target_local = target in local
         data.update({
             "target_episode": target_episode,
-            "target_aired": target in expected,
-            "target_local": target in local,
-            "target_missing": target in missing,
+            "target_aired": target_aired,
+            "target_local": target_local,
+            "target_missing": False if target_local else target_aired,
         })
 
     statuses = {str(source.get("status") or "unavailable") for source in sources}
@@ -686,6 +698,14 @@ def _audit_steps(
                 data=data,
                 suggestions=["存在不可用、未映射、截断或无法编号的本地记录，请修复后重新审计。"],
             ),
+            mapping_context,
+        )
+    if "target_missing" in data and data["target_missing"] is None:
+        summary = "目标集播出状态尚待核验，暂时无法判断是否缺集"
+        if missing:
+            summary += f"。已确认同季另有 {len(missing)} 集缺失"
+        return _with_episode_mapping_context(
+            EpisodeAuditResult(ok=False, status="inconclusive", summary=summary, data=data),
             mapping_context,
         )
     if missing:
@@ -1076,7 +1096,7 @@ def _tmdb_snapshot(
             deadline_at=deadline_at,
             retries=0,
         )
-    season_manifest = _tmdb_season_manifest(details, tmdb_id)
+    season_manifest = tmdb_season_manifest(details, tmdb_id)
     season_numbers = list(season_manifest)
     truncated = len(season_numbers) > _MAX_TMDB_SEASONS
     expected: set[tuple[int, int]] = set()
@@ -1097,14 +1117,14 @@ def _tmdb_snapshot(
             deadline_at=deadline_at,
             retries=0,
         )
-        episodes = _tmdb_season_episodes(payload, season_number, season_manifest[season_number])
+        episodes = tmdb_season_episodes(payload, season_number, season_manifest[season_number])
         for item in episodes:
             if remote_count >= _MAX_TMDB_EPISODES:
                 truncated = True
                 break
             remote_count += 1
             episode_number = int(item["episode_number"])
-            aired = _parse_air_date(item.get("air_date"))
+            aired = parse_air_date(item.get("air_date"))
             if aired is None:
                 unknown_air_date_count += 1
             elif aired <= as_of:

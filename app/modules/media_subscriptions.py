@@ -23,7 +23,7 @@ from app.repositories import media_subscriptions as media_subscriptions_repo
 from app.repositories import discovery as discovery_repo
 from app.clients.http import HttpError
 from app.clients.tmdb import TMDBClient, close_tmdb_client
-from app.discovery.models import MediaCard, ProviderError, ProviderNotConfigured
+from app.discovery.models import MediaCard, ProviderError, ProviderInvalidResponse, ProviderNotConfigured
 from app.discovery.service import get_discovery_service
 from app.indexers.config import normalize_indexer_site_ids, tmdb_detail_is_animation
 from app.indexers.downloads import download_indexer_result_public
@@ -32,6 +32,7 @@ from app.indexers.ranking import rank_subscription_item, release_title_matches_m
 from app.indexers.runtime import get_indexer_service, run_indexer_awaitable, run_indexer_awaitable_sync
 from app.indexers.service import IndexerService
 from app.logger import get_logger
+from app.modules.episode_audit import parse_air_date, tmdb_latest_aired, tmdb_season_episodes, tmdb_season_manifest
 from app.modules.episode_resource_ranking import rank_episode_search
 from app.modules.media_identity import build_media_key, tmdb_alias_values
 from app.repositories.media_subscriptions import (
@@ -242,11 +243,24 @@ def _rotated_missing_targets(
     }
 
 
-def _parse_air_date(value: Any) -> date | None:
-    try:
-        return date.fromisoformat(str(value or "").strip())
-    except ValueError:
-        return None
+def _tv_check_outcome(
+    missing_count: int, *, inventory_complete: bool, inventory_reason: str,
+    review_summary: str, unverified_seasons: list[int], unresolved_dates: int,
+) -> tuple[str, str]:
+    if not inventory_complete:
+        status, summary = "inconclusive", inventory_reason
+    elif missing_count:
+        status, summary = "missing", f"发现 {missing_count} 集已播但尚未收录"
+    elif review_summary or unverified_seasons or unresolved_dates:
+        status, summary = "inconclusive", review_summary or "已核验范围暂无已播缺集"
+    else:
+        return "satisfied", "已播剧集均已收录或正在下载"
+    if unresolved_dates:
+        summary += f"。{unresolved_dates} 集播出日期未知，尚待核验"
+    if unverified_seasons:
+        seasons = "、".join(f"S{season:02d}" for season in unverified_seasons)
+        summary += f"。所选季度 {seasons} 尚待核验"
+    return status, summary
 
 
 def _movie_facts(
@@ -254,7 +268,7 @@ def _movie_facts(
     inventory_reason: str, unknown_summary: str,
 ) -> dict[str, Any]:
     """预览和巡检使用同一组观察事实；日期未知不是未来，库存不全不推断缺失。"""
-    release = _parse_air_date(release_date)
+    release = parse_air_date(release_date)
     released = release is not None and release <= date.today()
     missing = inventory_complete and released and not present and not covered
     if not inventory_complete:
@@ -402,6 +416,17 @@ def _public_run(row: Any) -> dict[str, Any]:
     return payload
 
 
+_INCOMPLETE_SEARCH = {"unavailable", "partial"}
+
+
+def _search_scope(result: AggregatedIndexerResult | None) -> str:
+    if result is None or (not result.sites_succeeded and not result.items):
+        return "unavailable"
+    if result.partial or result.errors or not result.complete or result.has_more:
+        return "partial"
+    return "complete"
+
+
 def _resolve_search_sites(
     configured: list | None, detail: dict[str, Any], service: Any,
 ) -> list | None:
@@ -442,7 +467,7 @@ def _subscription_search_request(
         year=row["year"], media_type=media_type, sort_mode=sort_mode, season=season, episode=episode,
     )
     season_date = next((
-        _parse_air_date(value.get("air_date")) for value in (detail.get("seasons") or ())
+        parse_air_date(value.get("air_date")) for value in (detail.get("seasons") or ())
         if isinstance(value, dict) and value.get("season_number") == season
     ), None) if season is not None else None
     return replace(request, auto_download=row["action"] == "auto", season_year=season_date.year if season_date else None)
@@ -1017,7 +1042,8 @@ class MediaSubscriptionService:
         updates = sum(item["status"] == "missing" for item in items)
         current = sum(item["status"] == "satisfied" for item in items)
         paused = sum(item["status"] == "paused" for item in items)
-        partial = sum(item["resource_search"]["status"] == "partial" for item in items)
+        partial = sum(item["resource_search"]["status"] in _INCOMPLETE_SEARCH for item in items)
+        incomplete_scope = any(item.get("unverified_seasons") or item.get("unverified_air_date_count") for item in items)
         ok = not uncertain or bool(updates or current or paused)
         if not items:
             status = "empty" if page["total"] else "not_configured"
@@ -1025,7 +1051,7 @@ class MediaSubscriptionService:
         elif paused == len(items):
             status, summary = "inconclusive", "本页媒体追更订阅均已暂停，未核对媒体库或资源站，无法判断是否有更新"
         else:
-            status = "unavailable" if not ok else "partial" if uncertain or partial or paused else "updates_available" if updates else "up_to_date"
+            status = "unavailable" if not ok else "partial" if uncertain or partial or paused or incomplete_scope else "updates_available" if updates else "up_to_date"
             summary = (f"本页 {paused} 项媒体追更订阅已暂停，未核对其库存；其余订阅检查结果见明细"
                        if paused else "已只读核对本页媒体追更订阅")
         return {"ok": ok, "status": status, "summary": summary,
@@ -1175,6 +1201,8 @@ class MediaSubscriptionService:
                 result, detail, targets = await self._check_tv(row, cancel_event=cancel_event, identity_batch=identity_batch)
             else:
                 result, detail, targets = await self._check_movie(row, cancel_event=cancel_event, identity_batch=identity_batch)
+            search_states: set[str] = set()
+            published_ids: set[int] = set()
             if targets and str(row["action"]) != "notify":
                 service = get_indexer_service()
                 sites = _resolve_search_sites(_loads(row["sites_json"], []), detail, service)
@@ -1188,6 +1216,7 @@ class MediaSubscriptionService:
                     aggregated = await self._search_resources(
                         row, service, request, sites=sites, revision=revision, cancel_event=cancel_event,
                     )
+                    search_states.add(_search_scope(aggregated))
                     if aggregated is None:
                         continue
                     candidates = self._select_candidates(aggregated, request)
@@ -1200,7 +1229,8 @@ class MediaSubscriptionService:
                         candidates=candidates, expires_at=self._candidate_expiry(),
                         replace_sites=replace_sites, superseded_result_ids=superseded,
                     )
-                    result["candidate_count"] += len(published)
+                    # 重查会命中已忽略、已提交的历史行，它们不属于本次新候选。
+                    published_ids.update(int(saved["id"]) for saved in published if saved["status"] == "available")
                     if str(row["action"]) != "auto":
                         continue
                     for saved, candidate in zip(published, candidates):
@@ -1242,7 +1272,12 @@ class MediaSubscriptionService:
                             break
                         result[counter] = result.get(counter, 0) + 1
                         break
+            result["candidate_count"] = len(published_ids)
             confirmed_library_keys = result.pop("_confirmed_library_keys", ())
+            # 资源核对范围只用于本轮通知，不改变库存结论和后续的缺集轮转。
+            search_status = next(iter(search_states), "not_run") if len(search_states) <= 1 else "partial"
+            if search_states and len(targets) < result.get("missing_count", 0):
+                search_status = "partial"
             stored_result = dict(result)
             public_result = dict(result)
             public_result.pop("_search_rotation", None)
@@ -1256,7 +1291,7 @@ class MediaSubscriptionService:
                     "inconclusive": "inconclusive",
                 }.get(status, "failed"),
                 summary=str(public_result.get("summary") or ""),
-                payload=public_result,
+                payload={**public_result, "search_status": search_status},
                 interval_minutes=interval,
                 expected_count=int(public_result.get("expected_count", 0)),
                 local_count=int(public_result.get("local_count", 0)),
@@ -1265,6 +1300,7 @@ class MediaSubscriptionService:
                 result_json=_dumps(stored_result),
                 subscription_revision=revision,
                 confirmed_library_keys=confirmed_library_keys,
+                notification_candidate_ids=published_ids,
             )
             if not committed:
                 raise MediaSubscriptionError(
@@ -1352,6 +1388,53 @@ class MediaSubscriptionService:
                 "订阅已暂停或检查状态已变化", status_code=409, code="cancelled"
             )
 
+    @staticmethod
+    def _tv_local_keys(tmdb_id: str, sources: list[dict[str, Any]]) -> set[str]:
+        return {
+            build_media_key(tmdb_id, "tv", int(item[0]), int(item[1]))
+            for source in sources if source.get("status") == "ready"
+            for item in source.get("episodes", [])
+            if isinstance(item, (list, tuple)) and len(item) == 2
+        }
+
+    def _tv_facts(
+        self, row: Any, sources: list[dict[str, Any]], local_keys: set[str],
+        expected: list[_ExpectedMedia], future_count: int, unknown_dates: set[str],
+        unverified_seasons: list[int],
+    ) -> tuple[dict[str, Any], list[_ExpectedMedia]]:
+        # 日期未知只影响完整性，不进入缺集检索。预览和巡检使用同一份覆盖判定。
+        complete, reason = self._inventory_complete(sources)
+        expected_keys = {item.media_key for item in expected}
+        coverage = _subscription_download_coverage(row, (expected_keys | unknown_dates) - local_keys)
+        covered = local_keys | coverage.covered_keys
+        unresolved = len(unknown_dates - covered)
+        missing = [item for item in expected if item.media_key not in covered]
+        review_requests = coverage.review_request_ids
+        status, summary = _tv_check_outcome(
+            len(missing), inventory_complete=complete, inventory_reason=reason,
+            review_summary=coverage.review_summary() if review_requests else "",
+            unverified_seasons=unverified_seasons, unresolved_dates=unresolved,
+        )
+        return {
+            "status": status,
+            "summary": summary,
+            "media_type": "tv",
+            "title": str(row["title"]),
+            "expected_count": len(expected),
+            "local_count": len(local_keys & expected_keys),
+            "missing_count": len(missing),
+            "missing": [item.public_dict() for item in missing],
+            "inflight_count": len(coverage.inflight_keys - local_keys),
+            "future_count": future_count,
+            "unknown_air_date_count": len(unknown_dates),
+            "unverified_air_date_count": unresolved,
+            "inventory_complete": complete,
+            "inventory_reason": reason,
+            "unverified_seasons": unverified_seasons,
+            "sources": self._public_sources(sources),
+            **({"review_request_ids": review_requests} if review_requests else {}),
+        }, missing
+
     async def _check_tv(
         self, row: Any, *, cancel_event: threading.Event | None = None,
         identity_batch: MediaIdentityBatch | None = None,
@@ -1364,7 +1447,7 @@ class MediaSubscriptionService:
         try:
             detail = await asyncio.to_thread(_tmdb_detail, tmdb_id, "tv", with_titles=row["action"] != "notify")
             self._ensure_active_check(int(row["id"]), revision, cancel_event)
-            expected, future_count, unknown_dates = await self._expected_tv(
+            expected, future_count, unknown_dates, unverified_seasons = await self._expected_tv(
                 row, detail, cancel_event=cancel_event
             )
         except ProviderNotConfigured as exc:
@@ -1381,67 +1464,20 @@ class MediaSubscriptionService:
             identity_batch=identity_batch,
         )
         self._ensure_active_check(int(row["id"]), revision, cancel_event)
-        inventory_complete, inventory_reason = self._inventory_complete(sources)
-        local_positions: set[tuple[int, int]] = set()
-        for source in sources:
-            if source.get("status") == "ready":
-                local_positions.update(
-                    (int(item[0]), int(item[1]))
-                    for item in source.get("episodes", [])
-                    if isinstance(item, (list, tuple)) and len(item) == 2
-                )
-        local_keys = {build_media_key(tmdb_id, "tv", season, episode) for season, episode in local_positions}
-        expected_keys = {item.media_key for item in expected}
+        local_keys = self._tv_local_keys(tmdb_id, sources)
         await self._sync_admissions(row, local_keys)
-        coverage = _subscription_download_coverage(row, expected_keys - local_keys)
-        review_requests = coverage.review_request_ids
-        missing_items = [
-            item for item in expected
-            if (item.season, item.episode) not in local_positions and item.media_key not in coverage.covered_keys
-        ]
-        missing = [item.public_dict() for item in missing_items]
-        base = {
-            "media_type": "tv",
+        facts, missing_items = self._tv_facts(
+            row, sources, local_keys, expected, future_count, unknown_dates, unverified_seasons,
+        )
+        inventory_complete = facts["inventory_complete"]
+        return {
+            **facts,
             "tmdb_id": tmdb_id,
-            "title": title,
-            "expected_count": len(expected),
-            "local_count": sum(
-                build_media_key(tmdb_id, "tv", *position) in expected_keys
-                for position in local_positions
-            ),
-            "missing_count": len(missing),
-            "missing": missing,
-            "inflight_count": len(coverage.inflight_keys),
-            "future_count": future_count,
-            "unknown_air_date_count": unknown_dates,
-            "inventory_complete": inventory_complete,
-            "inventory_reason": inventory_reason,
-            "sources": self._public_sources(sources),
             "candidate_count": 0,
             "auto_submitted": 0,
             "_confirmed_library_keys": local_keys if inventory_complete else (),
-            **({"review_request_ids": review_requests} if review_requests else {}),
-        }
-        if not inventory_complete:
-            return {
-                **base,
-                "status": "inconclusive",
-                "summary": inventory_reason,
-                "_search_rotation": search_rotation,
-            }, detail, []
-        if not missing_items:
-            return {
-                **base,
-                "status": "inconclusive" if review_requests else "satisfied",
-                "summary": coverage.review_summary() if review_requests else "已播剧集均已收录或正在下载",
-                "_search_rotation": None,
-            }, detail, []
-        return {
-            **base,
-            "status": "missing",
-            "summary": f"发现 {len(missing_items)} 集已播但尚未收录",
-            "_search_rotation": search_rotation,
-        }, detail, missing_items
+            "_search_rotation": search_rotation if not inventory_complete or missing_items else None,
+        }, detail, missing_items if inventory_complete else []
 
     async def _expected_tv(
         self,
@@ -1450,24 +1486,21 @@ class MediaSubscriptionService:
         *,
         cancel_event: threading.Event | None = None,
         require_active_check: bool = True,
-    ) -> tuple[list[_ExpectedMedia], int, int]:
-        raw_seasons = detail.get("seasons", [])
-        if not isinstance(raw_seasons, list):
-            raise MediaSubscriptionError("TMDB 季度数据无效", status_code=502, code="invalid_response")
-        available = sorted({
-            int(item.get("season_number", ""))
-            for item in raw_seasons
-            if isinstance(item, dict)
-            and str(item.get("season_number", "")).lstrip("-").isdigit()
-            and int(item.get("season_number", "")) >= 0
-        })
-        include_specials = bool(row["include_specials"])
-        if not include_specials:
-            available = [season for season in available if season > 0]
+    ) -> tuple[list[_ExpectedMedia], int, set[str], list[int]]:
         mode = str(row["monitor_mode"] or MEDIA_SUBSCRIPTION_DEFAULTS["monitor_mode"])
-        selected = [int(value) for value in _loads(row["seasons_json"], [])]
+        manifest = tmdb_season_manifest(
+            detail, str(row["tmdb_id"]), include_specials=bool(row["include_specials"]), allow_empty=mode == "selected",
+        )
+        today = date.today()
+        latest = tmdb_latest_aired(detail, today)
         if mode == "selected":
-            available = [season for season in available if season in selected]
+            scope = {int(value) for value in _loads(row["seasons_json"], [])}
+        else:
+            scope = set(manifest)
+            if latest:
+                scope.add(latest[0])
+        available = sorted(scope.intersection(manifest))
+        unverified_seasons = scope.difference(manifest)
         if len(available) > _MAX_TV_SEASONS:
             raise MediaSubscriptionError(
                 f"监控范围包含 {len(available)} 季，超过单次 {_MAX_TV_SEASONS} 季上限；"
@@ -1479,11 +1512,10 @@ class MediaSubscriptionService:
                 "TMDB 季号超出支持范围（0–100），请改用指定季度",
                 status_code=422, code="unsupported_season",
             )
-        today = date.today()
-        created_day = _parse_air_date(str(row["created_at"] or "")[:10]) or today
+        created_day = parse_air_date(str(row["created_at"] or "")[:10]) or today
         expected: list[_ExpectedMedia] = []
         future_count = 0
-        unknown_dates = 0
+        unknown_dates: set[str] = set()
         deadline = monotonic() + _TV_SEASON_BUDGET_SECONDS
         client = TMDBClient()
         try:
@@ -1506,23 +1538,21 @@ class MediaSubscriptionService:
                     self._ensure_active_check(
                         int(row["id"]), int(row["revision"] or 1), cancel_event
                     )
-                episodes = payload.get("episodes", [])
-                if not isinstance(episodes, list):
-                    raise MediaSubscriptionError(
-                        "TMDB 集数数据无效", status_code=502, code="invalid_response"
-                    )
-                for item in episodes:
-                    if not isinstance(item, dict):
+                try:
+                    episodes = tmdb_season_episodes(payload, season, manifest[season])
+                except ProviderInvalidResponse:
+                    unverified_seasons.add(season)
+                    continue
+                dates = {int(item["episode_number"]): parse_air_date(item.get("air_date")) for item in episodes}
+                # 先核对已播证据，再限定订阅起始日。异常季度不参与检索，其他季度照常检查。
+                if latest and latest[0] == season:
+                    last_date = dates.get(latest[1])
+                    if last_date is None or last_date > today:
+                        unverified_seasons.add(season)
                         continue
-                    try:
-                        episode = int(item.get("episode_number", ""))
-                    except (TypeError, ValueError):
-                        continue
-                    if episode <= 0:
-                        continue
-                    aired = _parse_air_date(item.get("air_date"))
+                for episode, aired in dates.items():
                     if aired is None:
-                        unknown_dates += 1
+                        unknown_dates.add(build_media_key(str(row["tmdb_id"]), "tv", season, episode))
                         continue
                     if aired > today:
                         future_count += 1
@@ -1537,7 +1567,7 @@ class MediaSubscriptionService:
                         episode=episode,
                         air_date=aired.isoformat(),
                     ))
-            return expected, future_count, unknown_dates
+            return expected, future_count, unknown_dates, sorted(unverified_seasons)
         finally:
             close_tmdb_client(client)
 
@@ -1553,7 +1583,7 @@ class MediaSubscriptionService:
         include_specials = bool(row["include_specials"])
         try:
             detail = await asyncio.to_thread(_tmdb_detail, tmdb_id, "tv", with_titles=max_search_episodes > 0)
-            expected, future_count, unknown_dates = await self._expected_tv(
+            expected, future_count, unknown_dates, unverified_seasons = await self._expected_tv(
                 row,
                 detail,
                 require_active_check=False,
@@ -1574,36 +1604,11 @@ class MediaSubscriptionService:
             max_episodes=2000,
             include_specials=include_specials,
         )
-        inventory_complete, inventory_reason = self._inventory_complete(sources)
-        local_positions: set[tuple[int, int]] = set()
-        for source in sources:
-            if source.get("status") != "ready":
-                continue
-            local_positions.update(
-                (int(item[0]), int(item[1]))
-                for item in source.get("episodes", [])
-                if isinstance(item, (list, tuple)) and len(item) == 2
-            )
-        local_keys = {
-            build_media_key(tmdb_id, "tv", season, episode)
-            for season, episode in local_positions
-        }
-        expected_keys = {item.media_key for item in expected}
-        coverage = _subscription_download_coverage(row, expected_keys - local_keys)
-        review_requests = coverage.review_request_ids
-        missing_items = [
-            item
-            for item in expected
-            if (item.season, item.episode) not in local_positions
-            and item.media_key not in coverage.covered_keys
-        ]
-        missing = [item.public_dict() for item in missing_items]
-        local_count = sum(
-            build_media_key(tmdb_id, "tv", *position) in expected_keys
-            for position in local_positions
+        facts, missing_items = self._tv_facts(
+            row, sources, self._tv_local_keys(tmdb_id, sources), expected, future_count, unknown_dates, unverified_seasons,
         )
         search = self._empty_preview_search("not_run")
-        if inventory_complete and missing_items and max_search_episodes > 0:
+        if facts["inventory_complete"] and missing_items and max_search_episodes > 0:
             search = await self._preview_search_missing_tv(
                 row,
                 detail,
@@ -1611,43 +1616,19 @@ class MediaSubscriptionService:
                 max_search_episodes=max_search_episodes,
                 limit_per_media=limit_per_media,
             )
-        if not inventory_complete:
-            status = "inconclusive"
-            summary = inventory_reason
-        elif missing_items:
-            status = "missing"
-            summary = f"发现 {len(missing_items)} 集已播但尚未收录"
-        elif review_requests:
-            status, summary = "inconclusive", coverage.review_summary()
-        else:
-            status = "satisfied"
-            summary = "已播剧集均已收录或正在下载"
         resources = self._preview_resource_items(search)
         return {
+            **facts,
             "subscription_number": int(row["id"]),
-            "title": title,
-            "media_type": "tv",
             "enabled": True,
-            "status": status,
-            "summary": summary,
-            "expected_count": len(expected),
-            "local_count": local_count,
-            "missing_count": len(missing),
-            "missing": missing,
-            "missing_truncated": len(missing) > 12,
-            "inflight_count": len(coverage.inflight_keys - local_keys),
-            **({"review_request_ids": review_requests} if review_requests else {}),
-            "future_count": future_count,
-            "unknown_air_date_count": unknown_dates,
-            "inventory_complete": inventory_complete,
-            "inventory_reason": inventory_reason,
-            "sources": self._public_sources(sources),
+            "missing_truncated": len(facts["missing"]) < facts["missing_count"],
             "resource_search": search,
             "delivery": self._preview_delivery(
                 row,
-                missing_count=len(missing),
+                missing_count=len(missing_items) if facts["inventory_complete"] else 0,
                 resources=resources,
                 search_status=str(search.get("status") or ""),
+                scope_pending=not facts["inventory_complete"] or bool(unverified_seasons or facts["unverified_air_date_count"]),
             ),
             "checked_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
@@ -1844,6 +1825,7 @@ class MediaSubscriptionService:
         missing_count: int,
         resources: list[dict[str, Any]],
         search_status: str = "",
+        scope_pending: bool = False,
     ) -> dict[str, Any]:
         mode = str(row["action"] or MEDIA_SUBSCRIPTION_DEFAULTS["action"])
         target = str(row["download_target"] or MEDIA_SUBSCRIPTION_DEFAULTS["download_target"])
@@ -1858,10 +1840,10 @@ class MediaSubscriptionService:
             "both": "qBittorrent + 光鸭",
         }.get(target, "光鸭")
 
-        search_partial = (search_status or "").strip().lower() == "partial"
+        search_partial = (search_status or "").strip().lower() in _INCOMPLETE_SEARCH
         if missing_count <= 0:
             state = "no_action"
-            summary = "当前不需要提交下载"
+            summary = "所选范围待核验，当前没有可提交的已确认缺集" if scope_pending else "当前不需要提交下载"
         elif not resources and search_partial:
             state = "partial_unavailable"
             summary = "已确认缺失，但资源站核对未完整完成，暂不能判定没有候选"
@@ -1943,6 +1925,19 @@ class MediaSubscriptionService:
             raise failure
         return aggregated
 
+    def _preview_search_item(
+        self, aggregated: AggregatedIndexerResult | None, request: IndexerMediaSearchRequest, limit: int,
+    ) -> dict[str, Any]:
+        scope = _search_scope(aggregated)
+        candidates = [] if aggregated is None else [
+            self._preview_candidate(item) for item in self._select_candidates(aggregated, request)[:limit]
+        ]
+        return {
+            "status": scope if scope in _INCOMPLETE_SEARCH else ("success" if candidates else "empty"),
+            "candidate_count": len(candidates),
+            "candidates": candidates,
+        }
+
     async def _preview_search_missing_tv(
         self,
         row: Any,
@@ -1969,29 +1964,14 @@ class MediaSubscriptionService:
             assert target.season is not None and target.episode is not None
             request = _subscription_search_request(row, detail, season=target.season, episode=target.episode)
             aggregated = await self._search_resources(row, service, request, sites=sites)
-            if aggregated is None:
-                partial = True
-                items.append({
-                    "season": target.season,
-                    "episode": target.episode,
-                    "label": f"S{target.season:02d}E{target.episode:02d}",
-                    "status": "unavailable",
-                    "candidate_count": 0,
-                    "candidates": [],
-                })
-                continue
-            candidates = [
-                self._preview_candidate(item) for item in self._select_candidates(aggregated, request)[:limit_per_media]
-            ]
-            candidate_total += len(candidates)
-            partial = partial or aggregated.partial
+            item = self._preview_search_item(aggregated, request, limit_per_media)
+            candidate_total += item["candidate_count"]
+            partial = partial or item["status"] in _INCOMPLETE_SEARCH
             items.append({
                 "season": target.season,
                 "episode": target.episode,
                 "label": f"S{target.season:02d}E{target.episode:02d}",
-                "status": "success" if candidates else "empty",
-                "candidate_count": len(candidates),
-                "candidates": candidates,
+                **item,
             })
         status = "partial" if partial else ("success" if candidate_total else "empty")
         return {
@@ -2015,18 +1995,13 @@ class MediaSubscriptionService:
         aggregated = await self._search_resources(row, service, request, sites=sites)
         if aggregated is None:
             return self._empty_preview_search("unavailable")
-        candidates = [self._preview_candidate(item) for item in self._select_candidates(aggregated, request)[:limit_per_media]]
+        item = self._preview_search_item(aggregated, request, limit_per_media)
         return {
-            "status": "partial" if aggregated.partial else ("success" if candidates else "empty"),
+            "status": "partial" if item["status"] in _INCOMPLETE_SEARCH else item["status"],
             "attempted_count": 1,
-            "candidate_count": len(candidates),
-            "truncated": len(aggregated.items) > len(candidates),
-            "items": [{
-                "label": "电影",
-                "status": "success" if candidates else "empty",
-                "candidate_count": len(candidates),
-                "candidates": candidates,
-            }],
+            "candidate_count": item["candidate_count"],
+            "truncated": len(aggregated.items) > item["candidate_count"],
+            "items": [{"label": "电影", **item}],
         }
 
     async def _sync_admissions(self, row: Any, local_keys: set[str]) -> None:

@@ -633,12 +633,17 @@ def delete_media_subscription(
         return bool(cur.rowcount)
 
 
+_CHECKABLE = "deleted_at IS NULL AND enabled=1 AND status!='checking'"
+_CHECK_DUE = (
+    f"{_CHECKABLE} AND (next_check_at IS NULL OR next_check_at='' "
+    "OR datetime(next_check_at)<=datetime('now','localtime'))"
+)
+
+
 def list_due_media_subscriptions(limit: int = 20) -> list[sqlite3.Row]:
     with get_conn() as conn:
         return conn.execute(
-            "SELECT * FROM media_subscriptions WHERE deleted_at IS NULL AND enabled=1 "
-            "AND status!='checking' AND (next_check_at IS NULL OR next_check_at='' "
-            "OR datetime(next_check_at)<=datetime('now','localtime')) "
+            f"SELECT * FROM media_subscriptions WHERE {_CHECK_DUE} "
             "ORDER BY COALESCE(next_check_at,created_at),id LIMIT ?",
             (max(1, min((limit or 20), 100)),),
         ).fetchall()
@@ -654,23 +659,17 @@ def claim_media_subscription_check_run(
     stamp = now()
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        # 列表与实际开工之间可能已有手动检查完成。只有周期任务需要重新核对到期时间。
+        eligible = _CHECK_DUE if trigger == "scheduler" else _CHECKABLE
         subscription = conn.execute(
-            "SELECT revision FROM media_subscriptions WHERE id=? AND deleted_at IS NULL "
-            "AND enabled=1 AND status!='checking'",
-            (subscription_id,),
+            "UPDATE media_subscriptions SET status='checking',updated_at=? "
+            f"WHERE id=? AND {eligible} RETURNING revision",
+            (stamp, subscription_id),
         ).fetchone()
         if subscription is None:
             conn.rollback()
             return None
         revision = int(subscription["revision"] or 1)
-        cur = conn.execute(
-            "UPDATE media_subscriptions SET status='checking',updated_at=? "
-            "WHERE id=? AND deleted_at IS NULL AND enabled=1 AND status!='checking' AND revision=?",
-            (stamp, subscription_id, revision),
-        )
-        if cur.rowcount != 1:
-            conn.rollback()
-            return None
         run = conn.execute(
             "INSERT INTO media_subscription_runs("
             "subscription_id,trigger_type,subscription_revision,status,started_at"
@@ -805,6 +804,7 @@ def finalize_media_subscription_check(
     result_json: str,
     subscription_revision: int,
     confirmed_library_keys: Iterable[str] = (),
+    notification_candidate_ids: Iterable[int] = (),
 ) -> bool:
     """提交当前巡检结果，同时撤下完整库存已证实入库的可用候选。"""
     stamp = now()
@@ -867,12 +867,13 @@ def finalize_media_subscription_check(
                         or (subscription["action"] if subscription else "notify")
                         or "notify"
                     ),
-                    "candidate_count": max(
-                        0, int(result_payload.get("candidate_count") or 0)
-                    ),
+                    "search_status": result_payload.get("search_status", ""),
+                    "candidate_ids": sorted(set(notification_candidate_ids)),
+                    "unverified_season_count": len(result_payload.get("unverified_seasons") or []),
                     **{
                         key: max(0, int(result_payload.get(key) or 0))
-                        for key in ("auto_submitted", "auto_existing", "auto_pending", "auto_review")
+                        for key in ("auto_submitted", "auto_existing", "auto_pending", "auto_review",
+                                    "candidate_count", "unverified_air_date_count")
                     },
                 },
                 stamp=stamp,

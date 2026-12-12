@@ -1,10 +1,12 @@
 """媒体追更通知规则、原子 outbox、重试与恢复回归。"""
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime
 from unittest.mock import patch
 
+from tests.support import seed_media_subscription_candidates
 from app import database as db
 from app.repositories import media_subscriptions as media_subscriptions_repo
 from app.modules.media_subscription_notifications import (
@@ -297,14 +299,95 @@ class MediaSubscriptionNotificationTests(IsolatedDatabaseTestCase):
         self.assertEqual(dict(event.fields)["提交处理中"], "3 项")
         self.assertEqual(dict(event.fields)["需处理"], "1 项")
 
-    def test_missing_confirm_candidates_are_reported_as_actionable(self) -> None:
+    def test_missing_notices_distinguish_scope_from_inventory(self):
         self._enable_rule(notify_on_missing=True)
-        self._finalize(payload={
-            "status": "missing",
-            "action": "confirm",
-            "candidate_count": 3,
-            "auto_submitted": 0,
-        })
+        for action, scope, hint in (
+            ("notify", "not_run", "仅通知"),
+            ("confirm", "unavailable", "未能核实"),
+            ("confirm", "partial", "部分"),
+            ("confirm", "complete", "未找到可用候选"),
+        ):
+            with self.subTest(scope=scope), patch(
+                "app.modules.telegram_notification_center.notification_target_chat_id", return_value="100",
+            ), patch(
+                "app.modules.telegram_notification_center.send_event_result",
+                return_value=TelegramSendResult(ok=True, message_id=55),
+            ) as send:
+                self._finalize(payload={"action": action, "search_status": scope, "unverified_air_date_count": 2})
+                self.assertTrue(drain_media_subscription_notifications())
+                body = render_event(send.call_args.args[0])
+                self.assertIn(hint, body)
+                self.assertIn("2 集播出日期", body)
+                if scope != "complete":
+                    self.assertNotIn("未找到可用候选", body)
+
+    def _pending_candidates(self):
+        self._enable_rule(notify_on_missing=True)
+        seed_media_subscription_candidates(
+            self.sid, "tmdb:54321:tv:S01E01", season=1, episode=1,
+            candidates=[{"result_id": f"id{i}", "site_id": "mikan", "title": f"资源{i}",
+                         "download_state": "available"} for i in range(3)],
+            expires_at="2099-01-01 00:00:00",
+        )
+        self._finalize(payload={"action": "confirm", "candidate_count": 3})
+
+    def test_deleted_subscription_cannot_prompt_for_confirmation(self):
+        self._pending_candidates()
+        self.assertTrue(media_subscriptions_repo.delete_media_subscription(self.sid))
+        self.assertEqual(claim_due_notifications(), [])
+        self.assertEqual(list_notification_outbox()[0]["status"], "discarded")
+
+    def test_unrelated_episode_cannot_revive_an_expired_candidate_notice(self):
+        from app.indexers.models import AggregatedIndexerResult, IndexerItem
+        from app.modules.media_subscriptions import MediaSubscriptionService, _ExpectedMedia
+        from tests.test_media_subscriptions import check_resource_candidates
+
+        self._enable_rule(notify_on_missing=True)
+        service = MediaSubscriptionService()
+        row = media_subscriptions_repo.get_media_subscription(self.sid)
+        runs = []
+        for episode in (1, 2):
+            number = f"S01E{episode:02d}"
+            target = _ExpectedMedia(f"tmdb:54321:tv:S01E{episode:03d}", season=1, episode=episode)
+            item = IndexerItem(
+                "mikan", "蜜柑", f"安全追更标题 (2026) {number} 1080p WEB-DL",
+                result_id=f"episode-candidate-{episode}", download_state="ready", download_kinds=("magnet",),
+                match_reasons=("title_exact", "year_match"), relevance_score=99,
+            )
+            response = AggregatedIndexerResult(
+                query="安全追更标题", page=1, items=[item], sites_attempted=("mikan",), sites_succeeded=("mikan",),
+            )
+            with patch("app.modules.media_subscriptions.get_indexer_service") as indexer, patch.object(
+                service, "_search_resources", return_value=response,
+            ):
+                indexer.return_value.site_ids_for_scope.return_value = ["mikan"]
+                result = asyncio.run(check_resource_candidates(service, row, {}, [target]))
+                self.assertEqual(result["candidate_count"], 1)
+            runs.append(max(row["id"] for row in list_notification_outbox()))
+        with db.get_conn() as conn:
+            conn.execute("UPDATE media_subscription_candidates SET status='dismissed' WHERE episode=1")
+        self.assertEqual([r["id"] for r in claim_due_notifications()], runs[1:])
+
+    def test_candidate_expiration_after_telegram_handoff_prevents_late_prompt(self):
+        from app.modules import telegram_notification_center as center
+        from app.repositories import telegram_notifications as telegram
+
+        self._pending_candidates()
+        with patch.object(center, "notification_target_chat_id", return_value="100"), patch.object(
+            center._dispatch_stop, "is_set", return_value=True
+        ):
+            self.assertTrue(drain_media_subscription_notifications())
+        with db.get_conn() as conn:
+            key = conn.execute("SELECT event_key FROM telegram_notification_outbox "
+                               "WHERE topic='media_subscription' AND status='pending'").fetchone()[0]
+            conn.execute("UPDATE media_subscription_candidates SET expires_at='2020-01-01 00:00:00'")
+        self.assertEqual(telegram.claim_due_notifications(event_key=key), [])
+        row = telegram.get_notification(key)
+        assert row is not None
+        self.assertEqual(row["status"], "suppressed")
+
+    def test_missing_confirm_candidates_are_reported_as_actionable(self) -> None:
+        self._pending_candidates()
         with patch(
             "app.modules.telegram_notification_center.notification_target_chat_id",
             return_value="100",

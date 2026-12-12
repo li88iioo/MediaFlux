@@ -88,13 +88,36 @@ def test_check_updates_pages_complete_results_without_persisting_runs(backend, m
     backend.publish.assert_not_called()
 
 
+@pytest.mark.parametrize("incomplete", [
+    {"status": "unavailable"}, {"status": "unmapped"},
+    {"status": "ready", "truncated": True}, {"status": "ready", "ignored_unknown": 1},
+])
+def test_incomplete_inventory_never_claims_confirmed_gaps(backend, monkeypatch, incomplete):
+    identifier = seed()
+    monkeypatch.setattr("app.modules.media_subscriptions._tmdb_detail", Mock(return_value={"name": "完整追更"}))
+    expected = [_ExpectedMedia("tmdb:123:tv:S01E002", season=1, episode=2)]
+    monkeypatch.setattr(backend.subscriptions, "_expected_tv", AsyncMock(return_value=(expected, 0, set(), [])))
+    monkeypatch.setattr("app.modules.media_subscriptions.inspect_series_episode_sources", Mock(return_value=[
+        {"server_type": "jellyfin", "status": "ready", "episodes": [[1, 1]]},
+        {"server_type": "emby", **incomplete},
+    ]))
+    search = AsyncMock()
+    monkeypatch.setattr(backend.subscriptions, "_preview_search_missing_tv", search)
+    item, = sdk.subscriptions.check_updates(identifier)["items"]
+    assert item["status"] == "inconclusive" and not item["inventory_complete"]
+    assert item["delivery"]["state"] == "no_action" and "待核验" in item["delivery"]["summary"]
+    assert item["resource_search"]["status"] == "not_run"
+    search.assert_not_awaited()
+
+
 @pytest.mark.parametrize("local_count", [1, 35], ids=["missing", "satisfied"])
 def test_real_read_preview_keeps_all_aired_missing_and_paused_saved_missing(backend, monkeypatch, local_count):
     identifier = seed()
     monkeypatch.setattr("app.modules.media_subscriptions._tmdb_detail", Mock(return_value={"name": "完整追更"}))
     expected = [_ExpectedMedia(f"tmdb:123:tv:S01E{i:03d}", season=1, episode=i) for i in range(1, 36)]
-    monkeypatch.setattr(backend.subscriptions, "_expected_tv", AsyncMock(return_value=(expected, 7, 2)))
-    monkeypatch.setattr("app.modules.media_subscriptions.inspect_series_episode_sources", lambda *a, **kw: [{"server_type": "jellyfin", "status": "ready", "episodes": [[1, i] for i in range(1, local_count + 1)]}])
+    undated = {"tmdb:123:tv:S01E036", "tmdb:123:tv:S01E037"}
+    monkeypatch.setattr(backend.subscriptions, "_expected_tv", AsyncMock(return_value=(expected, 7, undated, [])))
+    monkeypatch.setattr("app.modules.media_subscriptions.inspect_series_episode_sources", lambda *a, **kw: [{"server_type": "jellyfin", "status": "ready", "episodes": [[1, i] for i in range(1, local_count + 1)] + [[1, 36], [1, 37]]}])
     monkeypatch.setattr(backend.subscriptions, "_preview_search_missing_tv", AsyncMock(return_value=backend.subscriptions._empty_preview_search("empty")))
     checked = sdk.subscriptions.check_updates(identifier)
     item = checked["items"][0]
@@ -102,6 +125,7 @@ def test_real_read_preview_keeps_all_aired_missing_and_paused_saved_missing(back
     assert checked["updates_available_count"] == int(local_count < 35)
     assert checked["up_to_date_count"] == int(local_count == 35)
     assert item["expected_count"] == 35 and item["local_count"] == local_count and item["missing_count"] == 35 - local_count
+    assert not item["missing_truncated"]
     assert len(item["missing"]) == 35 - local_count and item["future_count"] == 7 and item["unknown_air_date_count"] == 2
     last_checked_at = "2026-09-04T12:00:00+08:00"
     with db.get_conn() as conn:

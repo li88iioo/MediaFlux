@@ -295,7 +295,7 @@ class Subscriptions:
     @sdk_method('read')
     def check_updates(subscription_id: int | None = None, limit: int = 8,
                       before_updated_at: str | None = None, before_id: int | None = None) -> dict:
-        """只读实时比较TMDB已播与媒体库库存，完整返回本页每个订阅的缺失、future/unknown日期、库存完整性及资源搜索。每项最多搜索首个缺集，候选仍有界；不会触发下载或后台检查。省略ID分页全部订阅，按next读完；失败/暂停/不完整库存与无缺失不同。"""
+        """只读实时比较TMDB已播与媒体库库存，完整返回本页每个订阅的缺失、future/unknown日期、库存完整性及资源搜索。每项最多搜索首个缺集，候选仍有界。资源子项 empty 表示已查无候选，partial 或 unavailable 表示尚未查全。不会触发下载或后台检查。省略ID分页全部订阅，按next读完；失败/暂停/不完整库存与无缺失不同。"""
         from app.modules.media_subscriptions import get_media_subscription_service
 
         return get_media_subscription_service().check_updates(subscription_id=subscription_id, limit=limit,

@@ -1,11 +1,12 @@
 """完整季度范围：串行、有预算、取消及状态回归。"""
 from __future__ import annotations
 
+import asyncio
 import threading
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from app import database as db
+from app import database as db, sdk
 from app.repositories import media_subscriptions as media_subscriptions_repo
 from app.modules.media_subscriptions import (
     MediaSubscriptionError,
@@ -23,6 +24,7 @@ class SeasonCompletenessTests(unittest.IsolatedAsyncioTestCase):
         )
         self.calls = []
         self.season_count = 31
+        self.inventory = [(i, 1) for i in range(1, 31)]
         owner = self
         class TMDB:
             def detail(self, *args):
@@ -37,7 +39,7 @@ class SeasonCompletenessTests(unittest.IsolatedAsyncioTestCase):
         self.close = self.enterContext(patch("app.modules.media_subscriptions.close_tmdb_client"))
         self.enterContext(patch(
             "app.modules.media_subscriptions.inspect_series_episode_sources",
-            return_value=[{"status": "ready", "truncated": False, "episodes": [(i, 1) for i in range(1, 31)]}],
+            side_effect=lambda *a, **kw: [{"status": "ready", "truncated": False, "episodes": self.inventory}],
         ))
         self.enterContext(patch("app.modules.media_subscription_notifications.drain_media_subscription_notifications"))
         self.enterContext(patch("app.modules.media_subscriptions.config.get_bool", return_value=True))
@@ -74,6 +76,131 @@ class SeasonCompletenessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["expected_count"], 1)
         self.assertEqual(result["missing"][0]["season"], 99)
         self.assertEqual(self.calls, [99])
+
+    async def test_selected_seasons_keep_unverified_scope_until_tmdb_includes_it(self):
+        service = MediaSubscriptionService()
+        self.season_count = 1
+        self.inventory = [(1, 1)]
+        media_subscriptions_repo.update_media_subscription_config(
+            self.sid, monitor_mode="selected", seasons_json="[1,2]",
+        )
+
+        async def check(status, unverified, missing):
+            checked = await service.check_subscription(self.sid)
+            preview = await service.preview_subscription_updates(self.sid, max_search_episodes=0)
+            run = service.list_runs(subscription_id=self.sid)[0]
+            self.assertEqual(checked["subscription"]["status"], status)
+            self.assertEqual(run["status"], status)
+            for payload in (checked["result"], checked["subscription"]["result"], run["payload"], preview):
+                self.assertEqual(payload["status"], status)
+                self.assertEqual(payload.get("unverified_seasons", []), unverified)
+                self.assertEqual([item["season"] for item in payload["missing"]], missing)
+
+        await check("inconclusive", [2], [])
+        self.assertEqual(self.calls, [1, 1])
+        self.search.assert_not_awaited()
+
+        self.inventory = []
+        await check("missing", [2], [1])
+        self.search.assert_awaited_once()
+        with patch.object(service, "_preview_search_missing_tv", new=AsyncMock(return_value={"status": "empty"})), patch(
+            "app.modules.media_subscriptions.get_media_subscription_service", return_value=service,
+        ):
+            sdk_result = await asyncio.to_thread(sdk.subscriptions.check_updates, self.sid)
+        self.assertEqual(sdk_result["status"], "partial")
+        self.assertEqual(sdk_result["items"][0]["unverified_seasons"], [2])
+        self.assertEqual([item["season"] for item in sdk_result["items"][0]["missing"]], [1])
+
+        self.season_count = 2
+        self.inventory = [(1, 1), (2, 1)]
+        await check("satisfied", [], [])
+        self.assertEqual(self.calls[-4:], [1, 2, 1, 2])
+
+    async def test_selected_season_with_missing_episode_list_stays_unverified(self):
+        self.season_count = 2
+        media_subscriptions_repo.update_media_subscription_config(
+            self.sid, monitor_mode="selected", seasons_json="[1,2]",
+        )
+        original = self.client.tv_season_detail
+        with patch.object(self.client, "tv_season_detail", side_effect=lambda tmdb_id, season: (
+            original(tmdb_id, season) if season == 1 else {"season_number": season, "episodes": []}
+        )):
+            result = (await MediaSubscriptionService().check_subscription(self.sid))["result"]
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(result["unverified_seasons"], [2])
+        self.search.assert_not_awaited()
+
+    async def test_undated_gap_only_blocks_uncovered_episodes(self):
+        service = MediaSubscriptionService()
+        episodes = [{"episode_number": n, "air_date": None if n == 2 else "2020-01-01"} for n in (1, 2, 3)]
+        detail = {"seasons": [{"season_number": 1, "episode_count": 3}],
+                  "last_episode_to_air": {"season_number": 1, **episodes[-1]}}
+        with (
+            patch("app.modules.media_subscriptions._tmdb_detail", return_value=detail),
+            patch.object(self.client, "tv_season_detail", return_value={"season_number": 1, "episodes": episodes}),
+        ):
+            for inventory, status, missing in (
+                ([1, 3], "inconclusive", []), ([1, 2, 3], "satisfied", []), ([1], "missing", [3]),
+            ):
+                with self.subTest(inventory=inventory):
+                    self.inventory = [(1, n) for n in inventory]
+                    live = await service.check_subscription(self.sid)
+                    preview = await service.preview_subscription_updates(self.sid, max_search_episodes=0)
+                    for view in (live["result"], preview, service.list_runs(subscription_id=self.sid)[0]["payload"]):
+                        self.assertEqual(view["status"], status)
+                        self.assertEqual(view["unknown_air_date_count"], 1)
+                        self.assertEqual([item["episode"] for item in view["missing"]], missing)
+                        if 2 not in inventory:
+                            self.assertIn("日期未知", view["summary"])
+
+    async def test_invalid_season_never_publishes_search_or_satisfied(self):
+        service = MediaSubscriptionService()
+        episode = {"episode_number": 1, "air_date": "2020-01-01"}
+        second = {"episode_number": 2, "air_date": "2020-01-02"}
+        detail = {
+            "seasons": [{"season_number": 1, "episode_count": 2}],
+            "last_episode_to_air": {"season_number": 1, **second},
+        }
+        self.inventory = [(1, 1)]
+        for mode, season, episodes in (
+            ("missing", 1, [episode]),
+            ("missing", 2, [episode, second]),
+            ("missing", 1, [episode, {**second, "season_number": 2}]),
+            ("missing", 1, [episode, second, second]),
+            ("selected", 1, [episode, {**second, "air_date": None}]),
+            ("future", 1, []),
+        ):
+            with (
+                self.subTest(mode=mode, season=season, episodes=episodes),
+                patch("app.modules.media_subscriptions._tmdb_detail", return_value=detail),
+                patch.object(self.client, "tv_season_detail", return_value={"season_number": season, "episodes": episodes}),
+            ):
+                media_subscriptions_repo.update_media_subscription_config(
+                    self.sid, monitor_mode=mode, seasons_json="[1]" if mode == "selected" else "[]",
+                )
+                result = await service.check_subscription(self.sid)
+                preview = await service.preview_subscription_updates(self.sid)
+                for view in (result["result"], preview, service.list_runs(subscription_id=self.sid)[0]["payload"]):
+                    self.assertEqual(view["status"], "inconclusive")
+                    self.assertEqual(view["unverified_seasons"], [1])
+                    self.assertEqual(view["missing_count"], 0)
+                self.search.assert_not_awaited()
+
+    async def test_partial_check_keeps_only_verified_seasons_and_specials(self):
+        self.inventory = []
+        media_subscriptions_repo.update_media_subscription_config(self.sid, include_specials=True)
+        detail = {"seasons": [{"season_number": n, "episode_count": 1} for n in (0, 1, 2)]}
+        original = self.client.tv_season_detail
+        with (
+            patch("app.modules.media_subscriptions._tmdb_detail", return_value=detail),
+            patch.object(self.client, "tv_season_detail", side_effect=lambda tid, n: (
+                {"episodes": []} if n == 1 else original(tid, n)
+            )),
+        ):
+            result = (await MediaSubscriptionService().check_subscription(self.sid))["result"]
+        self.assertEqual(result["unverified_seasons"], [1])
+        self.assertEqual([item["season"] for item in result["missing"]], [0, 2])
+        self.assertEqual(self.search.await_count, 2)
 
     async def test_time_budget_fails_instead_of_returning_partial_expected_set(self):
         with patch("app.modules.media_subscriptions.monotonic", Mock(side_effect=[0, 0, 61]), create=True):
