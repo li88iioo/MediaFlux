@@ -225,14 +225,14 @@ RSS 规则订阅和影视追更订阅是不同对象；本组也维护观看/下
 | `rss.update` | WRITE | 仅更新明确提供的配置字段；保留 False、0、空字符串语义，确认时原子复核配置快照，无关计数不使确认失效。 |
 | `rss.delete` | DANGER | 确认后删除指定订阅及其本地条目；运行中刷新/提交拒绝删除，不删除下载任务或媒体文件。 |
 | `subscriptions.list(status="", enabled=None, limit=200, before_updated_at=None, before_id=None)` | READ | 完整持久订阅、真实 id、revision、last_error、缺失与工作流；按 next 续读，不再裁成16条摘要。持久状态不等于实时库存。 |
-| `subscriptions.check_updates(subscription_id=None, limit=8, before_updated_at=None, before_id=None)` | READ | 分页实时比较 TMDB 已播与 Jellyfin/Emby 库存，保留全部缺失差异与不完整原因；每项资源搜索仍限首个缺集及有界候选，按 next 读完。不提交下载，不创建后台检查。 |
+| `subscriptions.check_updates(subscription_id=None, limit=8, before_updated_at=None, before_id=None)` | READ | 分页实时比较 TMDB 已播与 Jellyfin/Emby 库存，保留全部缺失差异与不完整原因；每项资源搜索仍限首个缺集及有界候选，按 next 读完。检索子项 `empty` 表示查无候选，`partial` 和 `unavailable` 表示未能查全。不提交下载，不创建后台检查。 |
 | `subscriptions.get(subscription_id)` | READ | 精确真实 ID 读取完整配置/策略、修订号、已保存错误与缺失；不存在直接报错。 |
 | `subscriptions.candidates(subscription_id, limit=50, offset=0)` | READ | 分页查看指定订阅的可用和已提交候选。续页把 `next_offset` 对象原样传给 `offset`。用候选编号选片，已提交项可用请求编号查询下载时间线。 |
 | `subscriptions.download_candidate(subscription_id, candidate_id, target="")` | WRITE | 预览并确认提交一个已保存的候选。默认沿用订阅下载目标；用户可以为本次指定目标。 |
 | `subscriptions.update(subscription_id, **显式变更)` | LOW_WRITE / DANGER | 启停与策略合并；未传字段保留，单独恢复启用保留在途工作；暂停/策略变化使未提交工作失效。完整配置/修订/准入作用域CAS，已进入提交阶段无法撤回，不立即检查下载。 |
 | `subscriptions.create(provider, external_id, media_type, season=None, check_interval_minutes=4320, action="confirm", download_target="guangya", sites=None, enabled=True)` | LOW_WRITE / WRITE | 唯一媒体追更创建/恢复入口；精确来源与已确认映射，支持单季、站点、策略、目标及启停。默认3天；原自动规则的每周语义显式传10080。auto确认后持续自动下载，仅沿已有整理/STRM联动，不支持固定星期或独立4K/字幕硬过滤。 |
 | `subscriptions.delete(subscription_id)` | DANGER | 确认后软删除并停止后续检查，失效未提交工作；保留下载、媒体文件和历史。 |
-| `library.history`（SDK） | READ | 读取媒体服务器用户的真实最近播放历史（播放事件/DatePlayed），limit为1–50；优先配置用户，否则沿用默认用户。auto使用当前身份已存首选服务器；保留真实ID、完整条目及用户范围，count仅为返回数，未知total/has_more/complete保持None；状态按本次窗口为success（有项）或empty（真实空）。 |
+| `library.history`（SDK） | READ | 读取媒体服务器用户的真实最近播放历史（播放事件/DatePlayed），limit为1–50；优先配置用户，否则沿用默认用户。auto使用当前身份已存首选服务器；保留真实ID、完整条目及用户范围，count仅为返回数，未知total/has_more/complete保持None；窗口内有项为 success，查无记录为 empty。Jellyfin 活动日志最多读取全站三页，仍有后页但未找到本人记录时按 DatePlayed 补查。达到上限仍未查全或读取遇到故障时，partial 表示结果可能不完整。 |
 | `library.resume`（SDK） | READ | 读取当前配置或默认用户的继续观看列表，limit为1–20，auto遵循首选服务器。完整条目保留真实ID及用户范围，可用时返回open_url；状态按本次窗口为success/empty，未知total/has_more/complete保持None，不能用返回数推算总量。 |
 | `preferences.get` | READ | 工作区读取当前身份显式保存的媒体服务器、下载目标、清晰度/HDR/编码/字幕/音轨/发布组/排除词/单集大小/题材与观看偏好及长期备忘；单次请求条件优先，不从聊天摘要推断。 |
 | `preferences.update` | WRITE | 工作区按命名字段预检并确认更新（如 `preferences.update(preferred_resolution="2160p")`），确认卡支持编辑；更新结构化媒体偏好与长期备忘 `memory_notes`（最多 20 条、每条 200 字，按完整列表替换）；保存后每轮对话都会作为用户数据带入上下文；本地推荐和资源排序使用这些默认偏好，单次显式参数（包括空数组、0、False）优先。 |
