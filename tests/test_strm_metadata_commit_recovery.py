@@ -124,6 +124,69 @@ class StrmMetadataCommitRecoveryTests(unittest.TestCase):
     def test_source_removed_during_download_cannot_publish_failure(self):
         self._assert_removed_source_download_is_discarded(download_fails=True)
 
+    def _assert_directory_rename_reversal_fences_inflight_metadata(self, *, incremental: bool):
+        metadata = GuangYaFile("meta", "Movie.nfo", False, 8, "m1", "folder")
+        client = _TreeClient({"folder": [metadata]})
+        self.worker._client = cast(GuangYaClient, client)
+
+        def rename_folder(name: str):
+            folder = GuangYaFile("folder", name, True, parent_id="source")
+            client.tree["source"] = [folder]
+            client.info[folder.file_id] = folder
+
+        options = dict(
+            source_dir_id="source", base_url="http://play.invalid", strm_root=str(self.root),
+            client=cast(GuangYaClient, client), metadata_exts={"nfo"},
+        )
+        rename_folder("Movie")
+        self.assertEqual(strm.sync_strm(**options)["metadata_queued"], 1)
+        with patch("app.modules.strm.requests.get", return_value=_Response()):
+            self.assertTrue(self.worker._process_one())
+        self.assertEqual(self.target.read_bytes(), b"metadata")
+        strm_repo.acknowledge_strm_refresh_paths(strm_repo.list_strm_refresh_entries())
+
+        rename_folder("Temporary")
+        self.assertEqual(strm.sync_strm(**options)["metadata_queued"], 1)
+        obsolete_target = self.target.parent.with_name("Temporary") / self.target.name
+        self.assertTrue(self.queue_row()["target_rel_path"].endswith("Temporary/Movie.nfo"))
+
+        prepare = strm.prepare_strm_metadata_job
+        scan_result = {}
+
+        def restore_directory_before_commit(*args, **kwargs):
+            prepared = prepare(*args, **kwargs)
+            self.assertEqual(self.queue_row()["status"], "running")
+            rename_folder("Movie")
+            if incremental:
+                result = strm.sync_strm_incremental(changes=[{
+                    "source_id": "source", "kind": "metadata", "action": "upsert", "file_id": "meta", "parent_id": "folder",
+                    "name": "Movie.nfo", "etag": "m1", "size": 8, "rel_dir": "Movie",
+                }], **options)
+            else:
+                result = strm.sync_strm(**options)
+            scan_result.update(result)
+            return prepared
+
+        with patch("app.modules.strm_metadata_worker.prepare_strm_metadata_job", side_effect=restore_directory_before_commit), \
+             patch("app.modules.strm.requests.get", return_value=_Response()):
+            self.assertTrue(self.worker._process_one())
+        self.assertEqual(scan_result["metadata_skipped"], 1)
+        self.assertFalse(scan_result.get("fallback_required"), scan_result.get("fallback_reason"))
+        self.assertFalse(obsolete_target.exists(), "旧任务复活了已经撤销的云端目录名")
+        self.assertEqual(self.target.read_bytes(), b"metadata")
+        index = strm_repo.list_strm_index("guangya-meta:source")
+        self.assertEqual([(row["file_id"], row["strm_path"]) for row in index], [("meta", str(self.target))])
+        self.assertEqual(self.queue_row()["status"], "cancelled")
+        self.assertEqual(strm_repo.list_strm_path_cleanup("guangya-meta:source"), [])
+        self.assertEqual(strm_repo.list_strm_refresh_entries(), [])
+        self.assertEqual(db.list_strm_failures(status="open"), [])
+
+    def test_full_scan_fences_inflight_metadata_after_directory_renamed_back(self):
+        self._assert_directory_rename_reversal_fences_inflight_metadata(incremental=False)
+
+    def test_incremental_fences_inflight_metadata_after_directory_renamed_back(self):
+        self._assert_directory_rename_reversal_fences_inflight_metadata(incremental=True)
+
     def test_manual_recovery_closes_failed_job_without_requeuing_installed_file(self):
         self.fail_manual_job()
         with patch("app.modules.strm.requests.get", return_value=_Response()) as download:

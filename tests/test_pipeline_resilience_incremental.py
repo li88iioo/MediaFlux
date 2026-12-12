@@ -719,7 +719,10 @@ class PipelineResilienceIncrementalTests(IsolatedDatabaseTestCase):
         client_stub = Mock(logged_in=True, download_url_cache_context=("fixture-account", False))
         client_stub.get_download_url.return_value = "https://storage.invalid/movie"
 
-        with patch("app.modules.media_proxy.GuangYaClient", return_value=client_stub):
+        with (
+            patch("app.modules.media_proxy.GuangYaClient", return_value=client_stub),
+            patch("app.routes.proxy._playgy_current_version", return_value=("etag", 123)),
+        ):
             with TestClient(app) as client:
                 response = client.head(
                     target,
@@ -762,7 +765,10 @@ class PipelineResilienceIncrementalTests(IsolatedDatabaseTestCase):
             "https://storage.invalid/matching-range-file"
         )
 
-        with patch("app.modules.media_proxy.GuangYaClient", return_value=client_stub):
+        with (
+            patch("app.modules.media_proxy.GuangYaClient", return_value=client_stub),
+            patch("app.routes.proxy._playgy_current_version", return_value=("etag", 123)),
+        ):
             with TestClient(app) as client:
                 metadata = client.head(target, follow_redirects=False)
                 response = client.head(
@@ -798,7 +804,10 @@ class PipelineResilienceIncrementalTests(IsolatedDatabaseTestCase):
             "https://storage.invalid/range-file"
         )
 
-        with patch("app.modules.media_proxy.GuangYaClient", return_value=client_stub):
+        with (
+            patch("app.modules.media_proxy.GuangYaClient", return_value=client_stub),
+            patch("app.routes.proxy._playgy_current_version", return_value=("etag", 123)),
+        ):
             with TestClient(app) as client:
                 response = client.head(
                     target,

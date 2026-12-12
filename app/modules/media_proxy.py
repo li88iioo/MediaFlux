@@ -691,6 +691,13 @@ class DynamicGuangYaMappings:
 
 
 _SignedUrlCacheKey = tuple[str, str, str, tuple[str, str] | None]
+_SignedFileVersion = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class _FileVersionObservation:
+    version: _SignedFileVersion | None = None
+    obsolete: tuple[_SignedFileVersion, ...] = ()
 
 
 class SignedUrlCache:
@@ -711,6 +718,7 @@ class SignedUrlCache:
         self._expiry_margin_seconds = max(0.0, float(expiry_margin_seconds))
         self._max_entries = max(1, max_entries)
         self._entries: OrderedDict[_SignedUrlCacheKey, tuple[str, float]] = OrderedDict()
+        self._observed_versions: OrderedDict[str, _FileVersionObservation] = OrderedDict()
         stripe_count = max(1, lock_stripes)
         self._sync_locks = tuple(threading.Lock() for _ in range(stripe_count))
         self._guard = threading.RLock()
@@ -797,21 +805,66 @@ class SignedUrlCache:
         # 同一对象不同版本共用取链锁，使在途旧式请求先于版本缓存替换结算。
         return self._sync_locks[hash(key[:3]) % len(self._sync_locks)]
 
-    def _remember(self, key: _SignedUrlCacheKey, url: str) -> bool:
+    def _remember_observation_locked(self, file_id: str, observation: _FileVersionObservation) -> None:
+        self._observed_versions[file_id] = observation
+        self._observed_versions.move_to_end(file_id)
+        if len(self._observed_versions) > self._max_entries:
+            self._observed_versions.popitem(last=False)
+
+    def file_version_snapshot(self, file_id: str) -> _FileVersionObservation:
+        normalized = file_id.strip()
         with self._guard:
-            now = self._clock()
-            self._prune_expired_locked(now)
-            expiry = self._cache_expiry(url, now)
-            if expiry <= now:
-                return False
-            if key[3] is not None:
-                self._entries.pop((*key[:3], None), None)
-            self._entries.pop(key, None)
-            self._entries[key] = (url, expiry)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
-                self._evictions += 1
-        return True
+            snapshot = self._observed_versions.get(normalized) or _FileVersionObservation()
+            self._remember_observation_locked(normalized, snapshot)
+            return snapshot
+
+    def observe_file_version(
+        self, file_id: str, version: _SignedFileVersion, previous: _SignedFileVersion, *,
+        expected: _FileVersionObservation | None = None,
+    ) -> _SignedFileVersion | None:
+        """复用已核实的当前版本，淘汰同一文件旧版本的直链。"""
+        normalized = file_id.strip()
+        with self._guard:
+            last = self._observed_versions.get(normalized)
+            if expected is not None and last is not expected:
+                # 按本文件的观测身份核对，覆盖换版后复用同一版本号以及缓存清空。
+                return last.version if last is not None else None
+            last = last or _FileVersionObservation()
+            versions = tuple(dict.fromkeys(
+                entry for entry in (previous, last.version, *last.obsolete) if entry is not None and entry != version
+            ))[:8]
+            observation = _FileVersionObservation(version, versions)
+            if observation != last:
+                self._remember_observation_locked(normalized, observation)
+                for key in tuple(self._entries):
+                    if key[1] == normalized and (key[3] is None or key[3] in versions):
+                        self._entries.pop(key)
+            return version
+
+    def _current_version_key(self, key: _SignedUrlCacheKey) -> _SignedUrlCacheKey:
+        observed = self._observed_versions.get(key[1])
+        if observed and key[3] in observed.obsolete:
+            return (*key[:3], observed.version)
+        return key
+
+    def is_file_version_current(self, file_id: str, version: _SignedFileVersion | None) -> bool:
+        """仅拒绝已确认淘汰的签名版本。"""
+        with self._guard:
+            observed = self._observed_versions.get(file_id.strip())
+            return observed is None or version not in observed.obsolete
+
+    def _remember_locked(self, key: _SignedUrlCacheKey, url: str) -> None:
+        now = self._clock()
+        self._prune_expired_locked(now)
+        expiry = self._cache_expiry(url, now)
+        if expiry <= now:
+            return
+        if key[3] is not None:
+            self._entries.pop((*key[:3], None), None)
+        self._entries[key] = (url, expiry)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+            self._evictions += 1
 
     @property
     def lock_count(self) -> int:
@@ -834,39 +887,47 @@ class SignedUrlCache:
         normalized = (file_id or "").strip()
         if not normalized:
             return SignedUrlCacheResult(None, False)
-        key = self._key(normalized, scope, user_agent, ua_bound, file_version)
-        cached = self._cached(key)
-        if cached:
-            with self._guard:
-                self._hits += 1
-            return SignedUrlCacheResult(cached, True)
+        requested_key = self._key(normalized, scope, user_agent, ua_bound, file_version)
         with self._guard:
+            key = self._current_version_key(requested_key)
+            cached = self._cached(key)
+            if cached:
+                self._hits += 1
+                return SignedUrlCacheResult(cached, True, key[3])
             self._misses += 1
         lock = self._sync_file_lock(key)
         if not lock.acquire(timeout=-1 if deadline is None else max(0.0, deadline - time.monotonic())):
             raise TimeoutError("媒体直链缓存等待超时")
         try:
-            cached = self._cached(key)
-            if cached:
-                with self._guard:
-                    self._hits += 1
-                return SignedUrlCacheResult(cached, True)
-            with self._guard:
-                self._fetches += 1
-            try:
-                url = fetcher()
+            while True:
                 if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError("媒体直链获取超时")
-            except Exception:
+                    raise TimeoutError("媒体直链缓存等待超时")
                 with self._guard:
-                    self._failures += 1
-                raise
-            if url:
-                self._remember(key, url)
-            else:
+                    key = self._current_version_key(requested_key)
+                    cached = self._cached(key)
+                    if cached:
+                        self._hits += 1
+                        return SignedUrlCacheResult(cached, True, key[3])
+                    observed = self._observed_versions.get(normalized)
+                    self._fetches += 1
+                try:
+                    url = fetcher()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("媒体直链获取超时")
+                except Exception:
+                    with self._guard:
+                        self._failures += 1
+                    raise
                 with self._guard:
-                    self._failures += 1
-            return SignedUrlCacheResult(url if url else None, False)
+                    if key != self._current_version_key(key) or (
+                        key[3] is None and observed != self._observed_versions.get(normalized)
+                    ):
+                        continue  # 换版后的请求与在途取链共用单飞锁和原超时预算。
+                    if url:
+                        self._remember_locked(key, url)
+                    else:
+                        self._failures += 1
+                    return SignedUrlCacheResult(url or None, False, key[3])
         finally:
             lock.release()
 
@@ -879,6 +940,7 @@ class SignedUrlCache:
     def clear(self) -> None:
         with self._guard:
             self._entries.clear()
+            self._observed_versions.clear()
 
     def clear_scope(self, scope_prefix: str) -> int:
         prefix = (scope_prefix or "")
@@ -896,6 +958,7 @@ class SignedUrlCache:
         user_agent: str = "",
         ua_bound: bool = False,
         file_version: tuple[str, str] | None = None,
+        resolve_version: bool = True,
     ) -> bool:
         """精确淘汰一条 signed URL，供 relay 收到 CDN 鉴权失败时单次重取。"""
         normalized = (file_id or "").strip()
@@ -903,6 +966,8 @@ class SignedUrlCache:
             return False
         key = self._key(normalized, scope, user_agent, ua_bound, file_version)
         with self._guard:
+            if resolve_version:
+                key = self._current_version_key(key)
             return self._entries.pop(key, None) is not None
 
     def metrics(self) -> dict[str, int]:
@@ -924,6 +989,22 @@ class SignedUrlCache:
 class SignedUrlCacheResult:
     url: str | None
     cache_hit: bool
+    file_version: tuple[str, str] | None = None
+
+
+# 对尚无换版证据的 GET，短 TTL 限制已缓存直链的复用窗口。
+_PLAYGY_SIGNED_URL_TTL_SECONDS = 10
+playgy_signed_urls = SignedUrlCache(ttl_seconds=_PLAYGY_SIGNED_URL_TTL_SECONDS, max_entries=512)
+
+
+def observe_playgy_file_version(
+    file_id: str, version: _SignedFileVersion, previous: _SignedFileVersion,
+) -> None:
+    with _signed_url_caches_lock:
+        playgy_signed_urls.observe_file_version(file_id, version, previous)
+        for cache in _signed_url_caches.values():
+            if cache is not playgy_signed_urls:
+                cache.observe_file_version(file_id, version, previous)
 
 
 def resolve_guangya_playback(
@@ -974,7 +1055,7 @@ def resolve_guangya_playback(
             result = cache.get_or_fetch_sync_result(file_id, fetch_url, deadline=deadline, **options)
             require_current_source()
         except _PlaybackSourceChanged:
-            cache.invalidate(file_id, **options)
+            cache.invalidate(file_id, resolve_version=False, **options)
             raise
         remaining()
         # freshness 可以轮换 token；不把新凭据的直链留在旧身份的缓存域。
@@ -4435,6 +4516,11 @@ def create_proxy_app(
         _SIGNED_MEDIA_PROBE_MAX_CONCURRENCY
     )
 
+    def version_is_current(file_id: str, version: _SignedFileVersion | None) -> bool:
+        return playgy_signed_urls.is_file_version_current(file_id, version) and signed_urls.is_file_version_current(
+            file_id, version,
+        )
+
     def renew_playback(entry: _PlaybackSessionLink | None, source_id: str = "", file_id: str = "") -> None:
         if entry is None or not entry.item_id:
             return
@@ -4442,7 +4528,9 @@ def create_proxy_app(
         if not source_id:
             return
         grant = playback_grants.resolve(entry.auth_scope, instance_id, entry.item_id, source_id, file_id=file_id)
-        if grant is None or not dynamic_mappings.is_current(
+        if grant is None or not version_is_current(
+            grant.file_id, grant.file_version,
+        ) or not dynamic_mappings.is_current(
             instance_id, entry.item_id, source_id, grant.file_id, grant.file_version,
         ):
             return
@@ -5104,6 +5192,9 @@ def create_proxy_app(
                     )
                 request.state.proxy_signed_media_authorized = True
 
+            if source_is_current is not None and not source_is_current():
+                return _playback_source_changed_response(request)
+
             async def fetch_url(*, refresh: bool = False) -> SignedUrlCacheResult | None:
                 provider_deadline = time.monotonic() + PLAYGY_SIGNED_URL_TIMEOUT_SECONDS
                 if request_deadline is not None:
@@ -5562,8 +5653,10 @@ def create_proxy_app(
             grant = playback_grants.resolve_file(auth_scope, instance_id, playgy_file_id)
             if auth_scope and grant is None:
                 return JSONResponse({"error": "当前凭据没有该文件的播放授权"}, status_code=403)
+            version = file_version or (grant.file_version if grant else None)
             return await guangya_redirect(
-                instance, request, playgy_file_id, file_version or (grant.file_version if grant else None),
+                instance, request, playgy_file_id, version,
+                source_is_current=partial(version_is_current, playgy_file_id, version) if grant else None,
             )
 
         match = _STREAM_RE.match(request.url.path)
@@ -5606,11 +5699,14 @@ def create_proxy_app(
                     source_is_current = partial(
                         dynamic_mappings.is_current, instance_id, item_id, source_key, grant.file_id, grant.file_version,
                     )
-                    if not source_is_current():
-                        return _playback_source_changed_response(request)
             if grant is not None and grant.source_type in {"guangya", "dynamic"}:
+                def granted_source_is_current() -> bool:
+                    return version_is_current(grant.file_id, grant.file_version) and (
+                        source_is_current is None or source_is_current()
+                    )
+
                 response = await guangya_redirect(
-                    instance, request, grant.file_id, grant.file_version, source_is_current=source_is_current,
+                    instance, request, grant.file_id, grant.file_version, source_is_current=granted_source_is_current,
                 )
                 cors = getattr(request.state, "proxy_playback_cors", None)
                 if (cors is not None and request.state.proxy_signed_media_authorized

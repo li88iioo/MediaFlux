@@ -1105,6 +1105,29 @@ def cancel_strm_metadata_job(
         return cur.rowcount == 1
 
 
+def cancel_obsolete_strm_metadata_jobs(
+    source_id: str, installed: Iterable[tuple[dict[str, Any], str]],
+) -> int:
+    """新扫描核验文件已就位时，撤销同一对象已过时的下载和租约。"""
+    stamp = db.now()
+    snapshots = ((item, path, _metadata_snapshot(item)) for item, path in installed)
+    with db.get_conn() as conn:
+        return conn.executemany(
+            _CANCEL_METADATA_JOB + " AND status IN ('queued','running','retry_wait','failed') AND ("
+            "(parent_id,filename,etag,size,rel_dir)<>(?,?,?,?,?) "
+            "OR target_rel_path NOT IN ('', ?, ?) "
+            "OR COALESCE(json_extract(NULLIF(refresh_policy_json,''),'$.media_root'),'') NOT IN ('', ?))",
+            (
+                (
+                    "元数据已核验，新快照取代旧任务", stamp, "guangya", source_id, item["file_id"],
+                    *snapshot[1:4], int(snapshot[4]), snapshot[5], snapshot[6],
+                    path, item["refresh_policy"]["media_root"],
+                )
+                for item, path, snapshot in snapshots
+            ),
+        ).rowcount
+
+
 def _cancel_competing_strm_metadata_jobs(
     conn: sqlite3.Connection, source_id: str, target_rel_path: str, winner_id: str, provider: str, stamp: str,
 ) -> int:

@@ -25,6 +25,7 @@ from app.clients.guangya import (
     GuangYaReadRejected,
     GuangYaWriteRejected,
     _to_file,
+    is_guangya_read_retryable,
 )
 from app.config import web_credentials
 from app.main import create_app
@@ -1398,9 +1399,6 @@ class GuangYaReadRetryPolicyTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    class _TransientError(RuntimeError):
-        pass
-
     def test_read_operation_retries_once_after_transient_network_error(self):
         client = object.__new__(GuangYaClient)
         calls = []
@@ -1408,12 +1406,11 @@ class GuangYaReadRetryPolicyTests(unittest.TestCase):
         def operation():
             calls.append(1)
             if len(calls) == 1:
-                raise self._TransientError("temporary")
+                raise TimeoutError("temporary")
             return {"ok": True}
 
         clock = [100.0]
         with (
-            patch.object(client, "_read_retryable", return_value=True),
             patch("app.clients.guangya.monotonic", side_effect=lambda: clock[0]),
             patch("app.clients.guangya.sleep", side_effect=lambda t: clock.__setitem__(0, clock[0] + t)) as sleep_mock,
         ):
@@ -1430,7 +1427,7 @@ class GuangYaReadRetryPolicyTests(unittest.TestCase):
         wrapped = RuntimeError("sdk wrapper")
         wrapped.__cause__ = transport
 
-        self.assertTrue(GuangYaClient._read_retryable(wrapped))
+        self.assertTrue(is_guangya_read_retryable(wrapped))
 
     def test_business_rate_limit_retries_twice_and_records_metrics(self):
         client = object.__new__(GuangYaClient)

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from app import database as db
 from app.repositories import strm as strm_repo
-from app.clients.guangya import GuangYaFile
+from app.clients.guangya import DirectoryEntryLimitError, GuangYaFile
 from app.modules.scheduler import STRMScheduler, _merge_organize_changes
 from app.modules.strm import (
     STRM_SUBDIR,
@@ -250,7 +250,7 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                                 conn.set_progress_handler(count, 1)
                                 yield conn
 
-                        needs_parent = (kind, action) in {("video", "remove"), ("metadata", "upsert")}
+                        needs_parent = action == "remove" or kind == "metadata"
                         client = _IncrementalClient(
                             {file.file_id: file} if action == "upsert" else {}, allow_list=needs_parent,
                         )
@@ -282,12 +282,12 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
         metadata_key = f"guangya-meta:{source_id}"
         large = GuangYaFile(
             "video-1", "Movie.mkv", False, 20 * 1024 * 1024,
-            "etag-large", "season-dir",
+            "etag-large", source_id,
         )
-        client = _IncrementalClient({large.file_id: large})
+        client = _IncrementalClient({large.file_id: large}, allow_list=True)
         change = {
             "source_id": source_id, "kind": "video", "action": "upsert",
-            "file_id": large.file_id, "rel_dir": "剧集/Season 01",
+            "file_id": large.file_id, "rel_dir": "",
             "name": large.name, "etag": large.etag, "size": large.size,
             "parent_id": large.parent_id,
         }
@@ -296,7 +296,7 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                 source_id, [change], "http://media.invalid", root,
                 client=cast(GuangYaClient, client), skip_threshold_mb=10,
             )
-            old_path = Path(root) / STRM_SUBDIR / "剧集" / "Season 01" / "Movie.strm"
+            old_path = Path(root) / STRM_SUBDIR / "Movie.strm"
             self.assertTrue(old_path.exists())
             metadata_path = old_path.with_suffix(".nfo")
             metadata_path.write_text("metadata", encoding="utf-8")
@@ -328,7 +328,65 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
         self.assertEqual(stats["cleaned"], 1)
         self.assertFalse(stats["fallback_required"])
         self.assertEqual(stats["changed_strm_paths"], [str(old_path)])
-        self.assertEqual(client.list_calls, 0)
+        self.assertEqual(client.list_calls, 1)
+
+    def test_incremental_threshold_reuses_full_scan_winner_or_preserves_old_target(self):
+        mb = 1024**2
+        folder = GuangYaFile("movies", "Movies", True, parent_id="source")
+        large = GuangYaFile("primary", "Movie.mkv", False, 30 * mb, "large", folder.file_id)
+        small = GuangYaFile(large.file_id, large.name, False, mb, "small", folder.file_id)
+        alternate = GuangYaFile("alternate", "Movie.mp4", False, 20 * mb, "alternate", folder.file_id)
+        fallback = GuangYaFile("fallback", "Movie.mkv", False, 15 * mb, "fallback", folder.file_id)
+        change = {"source_id": "source", "file_id": small.file_id, "rel_dir": "Movies",
+                  "parent_id": small.parent_id, "name": small.name, "etag": small.etag, "size": small.size}
+
+        for scenario in ("complete", "incomplete", "both_shrink", "rerank", "rerank_reversed", "rerank_fresh"):
+            with self.subTest(scenario=scenario), isolated_test_database(), tempfile.TemporaryDirectory() as root:
+                options = dict(source_dir_id="source", base_url="http://media.invalid", strm_root=root,
+                               skip_threshold_mb=10, video_exts={"mkv", "mp4"})
+                files = (folder, large, alternate, fallback)
+                client = _IncrementalClient({file.file_id: file for file in files}, allow_list=True)
+                baseline = sync_strm(**options, client=cast(GuangYaClient, client))
+                self.assertEqual(baseline["generated"], 1)
+                target = Path(root) / STRM_SUBDIR / "Movies" / "Movie.strm"
+                original = target.read_text()
+                self.assertIn("/playgy/primary/", original)
+                # 列表仍有缩小前的大小，单文件详情已经确认版本变化。
+                client.listed_files = dict(client.files)
+                client.files[small.file_id] = small
+                changes = [change]
+                incomplete = scenario == "incomplete"
+                if incomplete:
+                    client.list_error = DirectoryEntryLimitError("目录未读完")
+                winner = alternate
+                if scenario == "both_shrink" or scenario.startswith("rerank"):
+                    alternate_size = mb if scenario == "both_shrink" else 12 * mb
+                    client.files[alternate.file_id] = GuangYaFile(
+                        alternate.file_id, alternate.name, False, alternate_size, "small-alternate", alternate.parent_id,
+                    )
+                    changes.append({**change, "file_id": alternate.file_id, "name": alternate.name,
+                                    "etag": "small-alternate", "size": alternate_size})
+                    winner = fallback
+                if scenario == "rerank_reversed":
+                    changes.reverse()
+                if scenario == "rerank_fresh":
+                    client.listed_files = None
+
+                stats = sync_strm_incremental(**options, changes=changes, client=cast(GuangYaClient, client))
+                rows = strm_repo.list_strm_index("guangya:source")
+                self.assertEqual(stats["fallback_required"], incomplete, stats)
+                if incomplete:
+                    self.assertEqual([row["file_id"] for row in rows], [large.file_id])
+                    self.assertEqual(target.read_text(), original)
+                    self.assertEqual(stats["changed_strm_paths"], [])
+                else:
+                    self.assertEqual(stats["generated"], 1)
+                    self.assertEqual([row["file_id"] for row in rows], [winner.file_id])
+                    self.assertIn(f"/playgy/{winner.file_id}/", target.read_text())
+                    self.assertEqual(stats["changed_strm_paths"], [str(target)])
+                    client.listed_files = None
+                    full = sync_strm(**options, client=cast(GuangYaClient, client))
+                    self.assertEqual((full["generated"], full["cleaned"]), (0, 0))
 
     def test_incremental_threshold_without_index_is_idempotent_without_scan(self):
         source_id = "incremental-threshold-new"
@@ -369,12 +427,12 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
         source_key = f"guangya:{source_id}"
         large = GuangYaFile(
             "video-1", "Movie.mkv", False, 20 * 1024 * 1024,
-            "etag-large", "season-dir",
+            "etag-large", source_id,
         )
-        client = _IncrementalClient({large.file_id: large})
+        client = _IncrementalClient({large.file_id: large}, allow_list=True)
         change = {
             "source_id": source_id, "kind": "video", "action": "upsert",
-            "file_id": large.file_id, "rel_dir": "剧集/Season 01",
+            "file_id": large.file_id, "rel_dir": "",
             "name": large.name, "etag": large.etag, "size": large.size,
             "parent_id": large.parent_id,
         }
@@ -384,7 +442,7 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                 source_id, [change], "http://media.invalid", root,
                 client=cast(GuangYaClient, client), skip_threshold_mb=10,
             )
-            old_path = Path(root) / STRM_SUBDIR / "剧集" / "Season 01" / "Movie.strm"
+            old_path = Path(root) / STRM_SUBDIR / "Movie.strm"
             old_content = old_path.read_text(encoding="utf-8")
             small = GuangYaFile(
                 large.file_id, large.name, False, 1024 * 1024,
@@ -750,7 +808,7 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                 stats = sync_strm_incremental(
                     source_id, [{"source_id": source_id, "file_id": winner.file_id}],
                     "http://media.invalid", root,
-                    client=cast(GuangYaClient, _IncrementalClient({winner.file_id: winner})),
+                    client=cast(GuangYaClient, _IncrementalClient({winner.file_id: winner}, allow_list=True)),
                 ) if incremental else sync_strm(
                     source_id, "http://media.invalid", root,
                     client=cast(GuangYaClient, _TreeClient({source_id: [winner]})),
@@ -785,6 +843,44 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                 self.assertEqual(client.list_calls, 0)
                 self.assertEqual(sync_strm(**options, client=cast(GuangYaClient, full_client))["generated"], 0)
 
+    def test_incremental_reranks_when_live_index_owner_loses_ground(self):
+        for state in ("smaller", "deleted", "renamed"):
+            with self.subTest(state=state), isolated_test_database(), tempfile.TemporaryDirectory() as root:
+                owner = GuangYaFile("owner", "Movie.mkv", False, 300, "v1", "source")
+                alternate = GuangYaFile("alternate", "Movie.mp4", False, 250, "other", "source")
+                event = GuangYaFile("event", "Movie.avi", False, 200, "event", "source")
+                client = _IncrementalClient({file.file_id: file for file in (owner, alternate)}, allow_list=True)
+                options = dict(source_dir_id="source", base_url="http://media.invalid", strm_root=root,
+                               video_exts={"mkv", "mp4", "avi"}, client=cast(GuangYaClient, client))
+                self.assertEqual(sync_strm(**options)["generated"], 1)
+                target = Path(root) / STRM_SUBDIR / "Movie.strm"
+                self.assertIn("/playgy/owner/", target.read_text())
+                client.files[event.file_id] = event
+                changes = [{**vars(event), "source_id": "source", "rel_dir": ""}]
+                lists = client.list_calls
+                self.assertEqual(sync_strm_incremental(**options, changes=changes)["generated"], 0)
+                self.assertEqual(client.list_calls, lists)
+
+                # The directory list can still contain the old version when its detail has changed.
+                client.listed_files = dict(client.files)
+                if state == "deleted":
+                    del client.files[owner.file_id]
+                else:
+                    client.files[owner.file_id] = GuangYaFile(
+                        owner.file_id, "Other.mkv" if state == "renamed" else owner.name, False,
+                        150 if state == "smaller" else owner.size, "v2", "source",
+                    )
+                result = sync_strm_incremental(**options, changes=changes)
+                self.assertFalse(result["fallback_required"], result)
+                self.assertEqual(result["generated"], 1)
+                self.assertIn("/playgy/alternate/", target.read_text())
+                self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya:source")],
+                                 [alternate.file_id])
+                self.assertEqual(client.list_calls, lists + 1)
+                client.listed_files = None
+                sync_strm(**options)
+                self.assertIn("/playgy/alternate/", target.read_text())
+
     def test_incremental_uses_live_conflict_instead_of_stale_index_size(self):
         for state in ("deleted", "renamed", "smaller", "moved", "unreadable"):
             with self.subTest(state=state), isolated_test_database(), tempfile.TemporaryDirectory() as root:
@@ -800,7 +896,7 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                     files["old"] = GuangYaFile("old", "Other.mkv" if state == "renamed" else "Movie.mkv",
                                                False, 50 if state == "smaller" else 300, "fresh",
                                                "elsewhere" if state == "moved" else "source")
-                client = _IncrementalClient(files)
+                client = _IncrementalClient(files, allow_list=True)
                 original_info = client.file_info
 
                 def read_info(file_id):
@@ -832,7 +928,8 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                     old.size = 300
                 stats = sync_strm_incremental(**options, changes=[{
                     "source_id": "source", "file_id": "a",
-                }], client=cast(GuangYaClient, _IncrementalClient({"a": new, "z": old})))
+                }], client=cast(GuangYaClient, _IncrementalClient({"a": new, "z": old},
+                                                                  allow_list=reason == "old-type-excluded")))
                 self.assertFalse(stats["fallback_required"], stats)
                 self.assertEqual(stats["generated"], 1)
                 self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya:source")], ["a"])

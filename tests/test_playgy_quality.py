@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from time import time
+from time import monotonic, time
 from typing import Any, cast
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -132,7 +132,9 @@ class PlayGyQualityTests(unittest.TestCase):
         self.enterContext(patch.object(guangya_module, "sleep", side_effect=self._advance))
         self.factory = self.enterContext(patch.object(media_proxy, "GuangYaClient", return_value=self.client))
         self.enterContext(patch.object(media_proxy, "close_guangya_client"))
-        self.enterContext(patch.object(proxy, "_playgy_signed_urls", proxy.SignedUrlCache(max_entries=16)))
+        self.enterContext(patch.object(proxy, "GuangYaClient", return_value=self.client))
+        self.enterContext(patch.object(proxy, "close_guangya_client"))
+        self.enterContext(patch.object(proxy, "_playgy_signed_urls", media_proxy.SignedUrlCache(max_entries=16)))
         self.enterContext(patch("app.modules.playgy_signing.get_web_secret", return_value="quality-tests-isolated-signing-key"))
         app = FastAPI()
         app.include_router(proxy.router)
@@ -147,6 +149,51 @@ class PlayGyQualityTests(unittest.TestCase):
 
     def _calls(self):
         return [call["url"] for call in self.provider.calls]
+
+    def test_original_link_distinguishes_upstream_outage_from_missing_and_recovers(self):
+        original_payload = self.provider.original_response
+        for failure in ("503", "network", "provider-rate-limit"):
+            with self.subTest(failure=failure):
+                proxy._playgy_signed_urls.clear()
+                self.provider.calls.clear()
+
+                def fail_original(call):
+                    if call["url"] != _ORIGINAL_URL:
+                        return
+                    request = httpx.Request("POST", _ORIGINAL_URL)
+                    if failure == "503":
+                        httpx.Response(503, request=request).raise_for_status()
+                    if failure == "network":
+                        raise httpx.ConnectError(_PRIVATE_DETAIL, request=request)
+
+                if failure == "provider-rate-limit":
+                    self.provider.original_response = {"code": 429, "msg": _PRIVATE_DETAIL, "data": {}}
+                self.provider.on_request = fail_original
+                try:
+                    outage = self.http.get(self.strm_url)
+                    self.assertEqual(outage.status_code, 503)
+                    self.assertNotIn(_PRIVATE_DETAIL, outage.text)
+                    self.assertGreaterEqual(self._calls().count(_ORIGINAL_URL), 2)
+
+                    deadline = monotonic() + media_proxy.PLAYGY_SIGNED_URL_TIMEOUT_SECONDS
+                    shared = media_proxy.run_signed_media_probe_sync(
+                        lambda: media_proxy.resolve_guangya_playback(
+                            _FILE_ID, cache=media_proxy.SignedUrlCache(), deadline=deadline,
+                        ),
+                        deadline=deadline,
+                    )
+                    self.assertIsInstance(shared, media_proxy.SignedUrlCacheResult)
+                    self.assertIsNone(shared.url)
+                finally:
+                    self.provider.on_request = None
+
+                self.provider.original_response = {"code": 0, "msg": "success", "data": {}}
+                missing = self.http.get(self.strm_url)
+                self.assertEqual((missing.status_code, missing.json()), (404, {"error": "无法获取直链"}))
+                self.provider.original_response = original_payload
+                recovered = self.http.get(self.strm_url)
+                self.assertEqual((recovered.status_code, recovered.headers["location"]),
+                                 (302, self.provider.original_url))
 
     @contextmanager
     def _proxy_http(
@@ -443,6 +490,7 @@ class PlayGyQualityTests(unittest.TestCase):
             pointer = build_play_url("http://testserver", _FILE_ID, "new/版本", new_size, _FILENAME)
             self.assertIn("enc=b64", pointer)
             self.provider.original_response["data"]["signedURL"] = replacement
+            self.provider.detail["data"]["fileInfo"].update(etag="new/版本", fileSize=new_size)
             new_direct, new_stream = playback_sources(http)
             stale = http.get(old_stream, headers={"X-Emby-Token": token, "Range": "bytes=0-4"})
             self.assertEqual(stale.status_code, 409, stale.text)
@@ -461,6 +509,7 @@ class PlayGyQualityTests(unittest.TestCase):
             self.assertEqual(self._calls(), [_ORIGINAL_URL, _ORIGINAL_URL])
             self.assertEqual(self.http.get(pointer).headers["location"], replacement)
             self.assertEqual(self.http.head(pointer).headers["content-length"], str(new_size))
+            self.assertEqual(self._calls(), [_ORIGINAL_URL] * 3 + [_DETAIL])
 
             reject_replacement = True
             self.provider.original_response["data"]["signedURL"] = renewed
@@ -468,7 +517,7 @@ class PlayGyQualityTests(unittest.TestCase):
             self.assertEqual((head.status_code, head.headers["content-length"]), (200, str(new_size)))
             self.assertEqual(cdn_paths, ["/replacement.mp4", "/replacement.mp4", "/renewed.mp4"])
             self.assertEqual(http.get(new_stream, headers={"X-Emby-Token": token}).headers["location"], renewed)
-            self.assertEqual(self._calls(), [_ORIGINAL_URL] * 4)
+            self.assertEqual(self._calls(), [_ORIGINAL_URL] * 3 + [_DETAIL, _ORIGINAL_URL])
 
     def test_negotiated_stream_never_switches_to_another_cloud_file(self):
         pointer = self.strm_url
@@ -818,7 +867,7 @@ class PlayGyQualityTests(unittest.TestCase):
 
     def test_b64_signed_strm_keeps_original_signature_redirect_and_local_head_range(self):
         file_id, etag = "目录/文件-id", "etag/片段"
-        self.provider.detail["data"]["fileInfo"]["fileId"] = file_id
+        self.provider.detail["data"]["fileInfo"].update(fileId=file_id, etag=etag)
         base = build_play_url("http://testserver", file_id, etag, _SIZE, _FILENAME)
         query = parse_qs(urlsplit(base).query)
         self.assertEqual(query, {"v": ["1"], "sig": [sign_playgy(file_id, etag, _SIZE)], "enc": ["b64"]})
@@ -835,8 +884,136 @@ class PlayGyQualityTests(unittest.TestCase):
         self.assertEqual(head.headers["content-range"], f"bytes 0-0/{_SIZE}")
         self.assertNotIn("location", head.headers)
         self.assertEqual(head.content, b"")
-        self.assertEqual(self._calls(), [_DETAIL, _VOD_URL, _ORIGINAL_URL])
+        self.assertEqual(self._calls(), [_DETAIL, _VOD_URL, _ORIGINAL_URL, _DETAIL])
         self.assertTrue(all(call["json"]["fileId"] == file_id for call in self.provider.calls))
+
+    def test_zero_size_strm_defers_head_and_range_to_the_cdn(self):
+        listing = guangya_module._to_file({"fileId": _FILE_ID, "fileName": _FILENAME, "etag": _ETAG})
+        url = build_play_url("http://testserver", listing.file_id, listing.etag, listing.size, listing.name)
+
+        for actual_size in (20, 0):
+            with self.subTest(actual_size=actual_size):
+                def serve(request):
+                    self.assertEqual(str(request.url), self.provider.original_url)
+                    self.assertEqual(request.method, "HEAD")
+                    if not request.headers.get("range"):
+                        return httpx.Response(200, headers={"Content-Length": str(actual_size)})
+                    self.assertEqual(request.headers["range"], "bytes=0-0")
+                    if actual_size:
+                        return httpx.Response(206, headers={"Content-Length": "1", "Content-Range": f"bytes 0-0/{actual_size}"})
+                    return httpx.Response(416, headers={"Content-Range": "bytes */0"})
+
+                with httpx.Client(transport=httpx.MockTransport(serve)) as cdn:
+                    head = self.http.head(url)
+                    ranged = self.http.head(url, headers={"Range": "bytes=0-0"})
+                    self.assertEqual((head.status_code, ranged.status_code), (307, 307))
+                    self.assertNotIn("content-range", ranged.headers)
+                    assert head.next_request is not None and ranged.next_request is not None
+                    full, part = [
+                        cdn.request(redirect.method, str(redirect.url), headers=list(redirect.headers.items()))
+                        for redirect in (head.next_request, ranged.next_request)
+                    ]
+                    self.assertEqual((full.status_code, full.headers["content-length"]), (200, str(actual_size)))
+                    expected_range = f"bytes 0-0/{actual_size}" if actual_size else "bytes */0"
+                    self.assertEqual((part.status_code, part.headers["content-range"]),
+                                     (206 if actual_size else 416, expected_range))
+
+        direct = self.http.get(url)
+        self.assertEqual((direct.status_code, direct.headers["location"]), (302, self.provider.original_url))
+        self.assertEqual(self._calls(), [_ORIGINAL_URL])
+
+    def test_old_positive_pointer_defers_head_after_current_version_changes(self):
+        info = self.provider.detail["data"]["fileInfo"]
+        info.update(etag="v1", fileSize=20)
+        old = build_play_url("http://testserver", _FILE_ID, "v1", 20, _FILENAME)
+        current = build_play_url("http://testserver", _FILE_ID, "v2", 40, _FILENAME)
+        headers = {"Range": "bytes=25-25"}
+        initial = self.http.head(old, headers=headers)
+        self.assertEqual((initial.status_code, initial.headers["content-range"]), (416, "bytes */20"))
+
+        for etag, size in (("v1", 40), ("v2", 20), ("v2", 40)):
+            with self.subTest(etag=etag, size=size):
+                info.update(etag=etag, fileSize=size)
+                new_url = f"https://storage.invalid/{etag}-{size}.mp4"
+                self.provider.original_response["data"]["signedURL"] = new_url
+                stale = self.http.head(old, headers=headers)
+                self.assertEqual((stale.status_code, stale.headers["location"]), (307, new_url))
+                self.assertNotIn("content-range", stale.headers)
+
+        get = self.http.get(old, headers=headers)
+        self.assertEqual((get.status_code, get.headers["location"]), (302, new_url))
+        assert stale.next_request is not None
+
+        def serve(request):
+            self.assertEqual(request.headers["range"], "bytes=25-25")
+            return httpx.Response(206, headers={"Content-Range": "bytes 25-25/40"})
+
+        with httpx.Client(transport=httpx.MockTransport(serve)) as cdn:
+            redirected = cdn.request(stale.next_request.method, str(stale.next_request.url),
+                                     headers=stale.next_request.headers)
+            self.assertEqual(redirected.headers["content-range"], "bytes 25-25/40")
+            self.assertEqual(cdn.get(get.headers["location"], headers=headers).headers["content-range"], "bytes 25-25/40")
+
+        fresh = self.http.head(current, headers=headers)
+        self.assertEqual((fresh.status_code, fresh.headers["content-range"]), (206, "bytes 25-25/40"))
+        self.assertNotIn("location", fresh.headers)
+        self.assertEqual(self._calls(), [_ORIGINAL_URL, _DETAIL] + [_DETAIL, _ORIGINAL_URL] * 3 + [_DETAIL])
+        self.assertTrue(all(0 < call["timeout"] <= 2.0 for call in self.provider.calls if call["url"] == _DETAIL))
+
+    def test_first_old_get_after_strm_version_update_reuses_the_new_link(self):
+        from app.clients.guangya import GuangYaFile
+        from app.modules.strm import sync_strm_incremental
+        from tests.support import isolated_test_database
+        from tests.test_strm_p2_incremental import _IncrementalClient
+
+        client = _IncrementalClient({})
+        with isolated_test_database(), TemporaryDirectory() as root, patch.object(
+            media_proxy, "playgy_signed_urls", proxy._playgy_signed_urls,
+        ):
+            def sync(etag, size):
+                file = client.files[_FILE_ID] = GuangYaFile(_FILE_ID, _FILENAME, False, size, etag, "s")
+                change = {**vars(file), "source_id": "s", "action": "upsert", "rel_dir": ""}
+                result = sync_strm_incremental("s", [change], "http://testserver", root,
+                                               client=cast(GuangYaClient, client))
+                self.assertEqual(result["generated"], 1)
+                return Path(result["changed_strm_paths"][0]).read_text().strip()
+
+            old = sync("v1", 20)
+            self.assertEqual(self.http.get(old).headers["location"], self.provider.original_url)
+            current = sync("v2", 40)
+            new_url = "https://storage.invalid/replacement.mp4"
+            self.provider.original_response["data"]["signedURL"] = new_url
+            for url in (old, current, old):
+                self.assertEqual(self.http.get(url).headers["location"], new_url)
+            self.assertEqual(self._calls(), [_ORIGINAL_URL, _ORIGINAL_URL])
+
+    def test_get_without_version_event_uses_a_bounded_cache_and_accepts_new_signed_version(self):
+        now = [100.0]
+        ttl = media_proxy._PLAYGY_SIGNED_URL_TTL_SECONDS
+        cache = media_proxy.SignedUrlCache(ttl_seconds=ttl, clock=lambda: now[0])
+        old = build_play_url("http://testserver", _FILE_ID, "v1", 20, _FILENAME)
+        with patch.object(proxy, "_playgy_signed_urls", cache):
+            self.assertEqual(self.http.get(old).headers["location"], self.provider.original_url)
+            cache.observe_file_version(_FILE_ID, ("v1", "20"), ("v0", "10"))
+            new_url = "https://storage.invalid/out-of-band.mp4"
+            self.provider.original_response["data"]["signedURL"] = new_url
+            self.assertEqual(self.http.get(old).headers["location"], self.provider.original_url)
+            current = build_play_url("http://testserver", _FILE_ID, "v2", 40, _FILENAME)
+            self.assertEqual(self.http.get(current).headers["location"], new_url)
+            now[0] += ttl
+            self.assertEqual(self.http.get(old).headers["location"], new_url)
+        self.assertEqual(self._calls(), [_ORIGINAL_URL] * 3)
+
+    def test_unverified_positive_pointer_defers_head_without_claiming_length(self):
+        def fail_detail(call):
+            if call["url"] == _DETAIL:
+                raise httpx.ReadTimeout("simulated file detail timeout")
+
+        self.provider.on_request = fail_detail
+        result = self.http.head(self.strm_url, headers={"Range": "bytes=0-0"})
+        self.assertEqual((result.status_code, result.headers["location"]), (307, self.provider.original_url))
+        self.assertNotIn("content-range", result.headers)
+        self.assertNotIn("etag", result.headers)
 
     def test_original_redirect_cache_uses_the_signed_etag_and_size(self):
         for etag, size, variant in (
@@ -847,6 +1024,7 @@ class PlayGyQualityTests(unittest.TestCase):
             with self.subTest(etag=etag, size=size):
                 url = f"https://storage.invalid/{variant}.mp4?signature=local-fixture"
                 self.provider.original_response["data"]["signedURL"] = url
+                self.provider.detail["data"]["fileInfo"].update(etag=etag, fileSize=size)
                 pointer = build_play_url("http://testserver", _FILE_ID, etag, size, _FILENAME)
 
                 head = self.http.head(pointer)
@@ -856,7 +1034,7 @@ class PlayGyQualityTests(unittest.TestCase):
                     redirect = self.http.get(pointer)
                     self.assertEqual(redirect.status_code, 302, redirect.text)
                     self.assertEqual(redirect.headers["location"], url)
-        self.assertEqual(self._calls(), [_ORIGINAL_URL] * 3)
+        self.assertEqual(self._calls(), [_ORIGINAL_URL, _DETAIL] * 3)
 
     def test_provider_failures_are_502_without_diagnostics_credentials_or_empty_success(self):
         valid = deepcopy(self.provider.detail)
@@ -939,7 +1117,7 @@ class PlayGyQualityTests(unittest.TestCase):
         ):
             with self.subTest(view=view, sequence=sequence), patch.object(
                 self.client, "_refresh_after_unauthorized",
-            ) as refresh, patch.object(proxy, "_playgy_signed_urls", proxy.SignedUrlCache()):
+            ) as refresh, patch.object(proxy, "_playgy_signed_urls", media_proxy.SignedUrlCache()):
                 # 每项从实际取址开始，包括相邻的两次原画请求。
                 responses = iter(sequence)
                 upstream = self.provider.request

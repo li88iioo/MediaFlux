@@ -4,33 +4,53 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
-from functools import partial
 
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
-from app.clients.guangya import is_guangya_unauthorized
+from app.clients.guangya import (
+    GuangYaClient,
+    close_guangya_client,
+    is_guangya_read_retryable,
+    is_guangya_unauthorized,
+    propagate_guangya_download_url_failures,
+)
 from app.logger import get_logger, log_throttled
 from app.modules.media_proxy import (
     PLAYGY_SIGNED_URL_TIMEOUT_SECONDS,
-    SignedUrlCache,
     SignedUrlCacheResult,
     _SignedMediaProbeCapacityError,
     _parse_range,
     media_content_type,
+    playgy_signed_urls as _playgy_signed_urls,
     resolve_guangya_playback,
     run_signed_media_probe_sync,
 )
 
 logger = get_logger(__name__)
 router = APIRouter()
-_playgy_signed_urls = SignedUrlCache(max_entries=512)
+_PLAYGY_HEAD_VERSION_TIMEOUT = 2.0
 
 
 def _playgy_response_etag(value: str) -> str:
     digest = hashlib.sha256((value or "").encode("utf-8")).hexdigest()
     return f'"mf-{digest}"'
+
+
+def _playgy_current_version(file_id: str, deadline: float) -> tuple[str, int] | None:
+    client = None
+    try:
+        client = GuangYaClient()
+        remaining = deadline - time.monotonic()
+        if not client.logged_in or remaining <= 0:
+            return None
+        return client.playback_file_version(file_id, timeout=remaining)
+    except Exception as exc:
+        logger.debug("[HEAD] 光鸭版本核对不可用 type=%s", type(exc).__name__)
+        return None
+    finally:
+        close_guangya_client(client)
 
 
 def play_gy(
@@ -66,16 +86,20 @@ def play_gy(
             return JSONResponse({"error": "播放文件大小无效"}, status_code=400)
     try:
         deadline = time.monotonic() + PLAYGY_SIGNED_URL_TIMEOUT_SECONDS
-        result = run_signed_media_probe_sync(
-            partial(
-                resolve_guangya_playback, file_id, deadline=deadline,
-                cache=None if view else _playgy_signed_urls,
-                file_version=(etag, size),
-                quality=quality if view == "resolve" else None,
-                user_agent=request.headers.get("user-agent", "") if request is not None else "",
-            ),
-            deadline=deadline,
-        )
+        signed_version = (etag, size)
+        snapshot = _playgy_signed_urls.file_version_snapshot(file_id) if content_length else None
+
+        def resolve(
+            file_version: tuple[str, str] = signed_version, *, refresh: bool = False,
+        ) -> SignedUrlCacheResult | dict | None:
+            with propagate_guangya_download_url_failures():
+                return resolve_guangya_playback(
+                    file_id, deadline=deadline, cache=None if view else _playgy_signed_urls,
+                    file_version=file_version, refresh=refresh, quality=quality if view == "resolve" else None,
+                    user_agent=request.headers.get("user-agent", "") if request is not None else "",
+                )
+
+        result = run_signed_media_probe_sync(resolve, deadline=deadline)
         if result is None:
             logger.warning("playgy 被访问但光鸭未登录")
             _playgy_signed_urls.clear()
@@ -87,7 +111,31 @@ def play_gy(
             )
         assert isinstance(result, SignedUrlCacheResult)
         if result.url:
-            if is_head:
+            verified_version = None
+            if snapshot is not None:
+                version_deadline = min(deadline, time.monotonic() + _PLAYGY_HEAD_VERSION_TIMEOUT)
+                try:
+                    current_version = run_signed_media_probe_sync(
+                        _playgy_current_version, file_id, version_deadline, deadline=version_deadline,
+                    )
+                except (TimeoutError, _SignedMediaProbeCapacityError):
+                    current_version = None
+                if current_version is not None:
+                    observed = (current_version[0], str(current_version[1]))
+                    latest = _playgy_signed_urls.observe_file_version(file_id, observed, signed_version, expected=snapshot)
+                    if latest == observed:
+                        verified_version = observed
+                    if latest is None or result.file_version != latest:
+                        result = run_signed_media_probe_sync(
+                            resolve, latest or signed_version, refresh=latest is None, deadline=deadline,
+                        )
+                        if result is None:
+                            return JSONResponse({"error": "光鸭未登录"}, status_code=503)
+                        assert isinstance(result, SignedUrlCacheResult)
+                        if not result.url:
+                            return JSONResponse({"error": "无法获取直链"}, status_code=404)
+            # 正长度只在当前对象的版本和大小都吻合时用于本地范围计算。
+            if verified_version == (etag, str(content_length)) == result.file_version:
                 logger.debug(
                     "[HEAD] 光鸭 file_id=%s cache_hit=%s",
                     file_id,
@@ -140,10 +188,11 @@ def play_gy(
                     status_code=206,
                     headers=response_headers,
                 )
-            logger.debug("[302] 光鸭 file_id=%s cache_hit=%s", file_id, result.cache_hit)
+            status_code = 307 if is_head else 302
+            logger.debug("[%s] 光鸭 file_id=%s cache_hit=%s", status_code, file_id, result.cache_hit)
             return RedirectResponse(
                 result.url,
-                status_code=302,
+                status_code=status_code,
                 headers={
                     "Cache-Control": "no-store",
                     "Pragma": "no-cache",
@@ -172,6 +221,12 @@ def play_gy(
             logger, logging.ERROR, f"playgy-error:{stage}:{type(exc).__name__}:{upstream_status}",
             "playgy 异常 stage=%s upstream_http=%s type=%s", stage, upstream_status, type(exc).__name__,
         )
+        if not view and is_guangya_read_retryable(exc):
+            return JSONResponse(
+                {"error": "光鸭直链服务暂不可用，请稍后重试"},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
         return JSONResponse({"error": "光鸭播放地址获取失败"}, status_code=502 if view or is_guangya_unauthorized(exc) else 500)
 
 _PLAYGY_PATH = "/playgy/{file_id}/{etag}/{size}/{filename:path}"

@@ -107,6 +107,46 @@ def test_strm_scheduler_applies_default_size_filter_and_preserves_unlimited(tmp_
         assert (tmp_path / strm.STRM_SUBDIR / "Movie.strm").is_file() is generated
 
 
+@pytest.mark.parametrize("batch_competitor", [False, True])
+def test_eligible_owner_shrinks_and_promotes_unindexed_sibling(tmp_path, batch_competitor):
+    mib = 1024**2
+    primary = GuangYaFile("101", "Movie.mkv", False, 30 * mib, "v1", "s")
+    standby = GuangYaFile("102", "Movie.mp4", False, 20 * mib, "standby", "s")
+    client = _TreeClient({"s": [primary, standby]})
+    options = dict(source_dir_id="s", base_url="http://play.invalid", strm_root=str(tmp_path),
+                   client=cast(GuangYaClient, client), video_exts={"mkv", "mp4"},
+                   metadata_exts=set(), skip_threshold_mb=10)
+    pointer = tmp_path / strm.STRM_SUBDIR / "Movie.strm"
+
+    def fast(files):
+        return strm.sync_strm_incremental(changes=[
+            {**vars(file), "source_id": "s", "kind": "video", "action": "upsert", "rel_dir": ""}
+            for file in files
+        ], **options)
+
+    def index_ids():
+        return [row["file_id"] for row in repository.list_strm_index("guangya:s")]
+
+    with isolated_test_database():
+        assert strm.sync_strm(**options)["generated"] == 1
+        assert index_ids() == ["101"]
+        still_best = replace(primary, size=25 * mib, etag="v2")
+        client.tree["s"] = [still_best, standby]
+        assert fast([still_best])["generated"] == 1
+        assert index_ids() == ["101"]
+        smaller = replace(primary, size=15 * mib, etag="v3")
+        arriving = GuangYaFile("103", "Movie .mkv", False, 18 * mib, "third", "s")
+        incoming = [arriving, smaller] if batch_competitor else [smaller]
+        client.tree["s"] = [*incoming, standby]
+        result = fast(incoming)
+        assert not result["fallback_required"], result
+        assert result["generated"] == 1
+        assert index_ids() == ["102"]
+        assert "/playgy/102/standby/" in pointer.read_text()
+        assert strm.sync_strm(**options)["generated"] == 0
+        assert index_ids() == ["102"]
+
+
 @contextmanager
 def _providers(*names):
     with media_refresh_providers(*names), patch.object(refresh, "get_media_refresh_coordinator", return_value=Mock()):

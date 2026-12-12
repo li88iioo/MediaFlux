@@ -21,6 +21,7 @@ import threading
 from base64 import b64decode
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -648,6 +649,34 @@ def _http_status_code(exc: BaseException) -> int:
         return int(getattr(response, "status_code", 0) or 0)
     except (TypeError, ValueError):
         return 0
+
+
+_propagate_download_url_failures = ContextVar("guangya_propagate_download_url_failures", default=False)
+
+
+@contextmanager
+def propagate_guangya_download_url_failures() -> Generator[None]:
+    """在本次取链 worker 调用内保留暂时故障，供 PlayGy 区分 HTTP 响应。"""
+    token = _propagate_download_url_failures.set(True)
+    try:
+        yield
+    finally:
+        _propagate_download_url_failures.reset(token)
+
+
+def is_guangya_read_retryable(exc: Exception) -> bool:
+    for current in _exception_chain(exc):
+        if isinstance(current, GuangYaReadRejected) and current.retryable:
+            return True
+        status_code = _http_status_code(current)
+        if status_code in {408, 425, 429, 500, 502, 503, 504}:
+            return True
+        if isinstance(current, httpx.TransportError):
+            return True
+        name = type(current).__name__.lower()
+        if any(token in name for token in ("timeout", "connect", "network", "transport")):
+            return True
+    return False
 
 
 def is_guangya_unauthorized(exc: BaseException) -> bool:
@@ -1779,21 +1808,6 @@ class GuangYaClient:
         return delay
 
     @staticmethod
-    def _read_retryable(exc: Exception) -> bool:
-        for current in _exception_chain(exc):
-            if isinstance(current, GuangYaReadRejected) and current.retryable:
-                return True
-            status_code = _http_status_code(current)
-            if status_code in {408, 425, 429, 500, 502, 503, 504}:
-                return True
-            if isinstance(current, httpx.TransportError):
-                return True
-            name = type(current).__name__.lower()
-            if any(token in name for token in ("timeout", "connect", "network", "transport")):
-                return True
-        return False
-
-    @staticmethod
     def _is_timeout_error(exc: BaseException) -> bool:
         return any(
             isinstance(current, (TimeoutError, httpx.TimeoutException))
@@ -1847,7 +1861,7 @@ class GuangYaClient:
                     refresh_unauthorized = False
                     status_code = 401
                 else:
-                    if attempt >= retry_limit or not self._read_retryable(exc):
+                    if attempt >= retry_limit or not is_guangya_read_retryable(exc):
                         raise
                     attempt += 1
                     status_code = _http_status_code(exc)
@@ -2391,9 +2405,27 @@ class GuangYaClient:
                 fid = str(res.get("fileId") or res.get("resID") or res.get("file_id") or res.get("id") or "")
         return fid
 
-    def file_info(self, file_id: str) -> Optional[GuangYaFile]:
-        res = self._call_read("file_info", lambda: self.raw.fs_detail(file_id))
+    def _read_file_detail(
+        self, file_id: str, *, deadline: float | None = None, refresh_unauthorized: bool | None = None,
+    ) -> dict:
+        def fetch():
+            if deadline is None:
+                return self.raw.fs_detail(file_id)
+            return self._request_playback_resource(
+                "userres/v1/file/get_file_detail", {"fileId": file_id}, deadline=deadline,
+            )
+
+        try:
+            res = self._call_read("file_info", fetch, deadline=deadline, refresh_unauthorized=refresh_unauthorized)
+        except Exception as exc:
+            if deadline is not None and self._is_timeout_error(exc):
+                raise TimeoutError("光鸭文件详情读取超时") from exc
+            raise
         _validate_read_response(res)
+        return res
+
+    def _file_detail_entry(self, file_id: str, *, deadline: float | None = None) -> GuangYaFile | None:
+        res = self._read_file_detail(file_id, deadline=deadline)
         payload = _detail_file_payload(res)
         if not payload:
             data = res.get("data") if isinstance(res, dict) else None
@@ -2405,6 +2437,9 @@ class GuangYaClient:
                 return None
             raise RuntimeError("光鸭文件详情响应不完整，无法确认对象不存在")
         return _to_file(payload)
+
+    def file_info(self, file_id: str) -> Optional[GuangYaFile]:
+        return self._file_detail_entry(file_id)
 
     def move(self, file_ids: list[str], parent_id: str) -> bool:
         response = self.raw.fs_move(file_ids, None if parent_id == "0" else parent_id)
@@ -3391,6 +3426,22 @@ class GuangYaClient:
         return result
 
     # ===== 直链（STRM 302 反代用）=====
+    def playback_file_version(self, file_id: str, *, timeout: float) -> tuple[str, int] | None:
+        """当次核对原画对象的版本与已知大小，供 HEAD 计算范围。"""
+        file = self._file_detail_entry(file_id, deadline=monotonic() + max(0.001, timeout))
+        if file and file.file_id == file_id and not file.is_dir and file.etag and file.size > 0:
+            return file.etag, file.size
+        return None
+
+    def _request_playback_resource(self, endpoint: str, payload: dict, *, deadline: float) -> dict:
+        raw = self.raw
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("光鸭播放资源读取超时")
+        return raw.request(
+            f"https://api.guangyapan.com/{endpoint}", method="POST", json=payload, timeout=remaining,
+        ).json()
+
     def playback_info(
         self, file_id: str, *, quality: str | None = None, timeout: float = 8.0,
     ) -> dict:
@@ -3403,14 +3454,7 @@ class GuangYaClient:
 
         def read(endpoint: str, payload: dict, operation: str) -> dict:
             def fetch():
-                raw = self.raw
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("光鸭画质读取超时")
-                return raw.request(
-                    f"https://api.guangyapan.com/{endpoint}", method="POST",
-                    json=payload, timeout=remaining,
-                ).json()
+                return self._request_playback_resource(endpoint, payload, deadline=deadline)
 
             try:
                 result = self._call_read(operation, fetch, deadline=deadline, refresh_unauthorized=True)
@@ -3424,7 +3468,9 @@ class GuangYaClient:
                 raise TypeError("光鸭播放响应不完整")
             return data
 
-        detail = read("userres/v1/file/get_file_detail", {"fileId": file_id}, "file_info")
+        detail = self._read_file_detail(file_id, deadline=deadline, refresh_unauthorized=True).get("data")
+        if not isinstance(detail, dict):
+            raise TypeError("光鸭播放响应不完整")
         file = detail.get("fileInfo")
         if not isinstance(file, dict) or str(file.get("fileId") or "") != file_id:
             raise RuntimeError("光鸭播放文件详情不完整")
@@ -3518,7 +3564,9 @@ class GuangYaClient:
             )
             if raise_timeout and self._is_timeout_error(exc):
                 raise TimeoutError("光鸭获取媒体直链超时") from exc
-            if refresh_unauthorized and is_guangya_unauthorized(exc):
+            if (refresh_unauthorized and is_guangya_unauthorized(exc)) or (
+                _propagate_download_url_failures.get() and is_guangya_read_retryable(exc)
+            ):
                 raise
             return None
 

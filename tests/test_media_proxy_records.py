@@ -1349,6 +1349,10 @@ class ProxyRouteRecordIntegrationTests(IsolatedDatabaseTestCase):
             calls = 0
             download_url_cache_context = ("fixture-account", False)
 
+            def playback_file_version(self, file_id, *, timeout):
+                assert file_id == "file" and timeout > 0
+                return "etag", 123
+
             def get_download_url(self, _file_id, **_kwargs):
                 type(self).calls += 1
                 return f"https://signed.invalid/file?ts={int(time.time())}&s=fixture"
@@ -1362,6 +1366,7 @@ class ProxyRouteRecordIntegrationTests(IsolatedDatabaseTestCase):
         target = url.path + "?" + url.query
         with (
             patch.object(media_proxy, "GuangYaClient", Client),
+            patch.object(proxy, "GuangYaClient", Client),
             patch.object(proxy, "_playgy_signed_urls", media_proxy.SignedUrlCache()),
             TestClient(app) as http,
         ):
