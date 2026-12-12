@@ -13,7 +13,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from app import config
@@ -35,10 +35,19 @@ from app.modules.download_staging_cleanup import (
     source_inside_protected_staging,
     staging_roots_in_source,
 )
+from app.modules.download_staging_snapshot import (
+    STAGING_SETTLE_MAX_ATTEMPTS,
+    SettledDownloadSource,
+    read_staging_snapshot,
+    staging_member,
+    staging_settle_delay,
+)
 from app.modules.media_probe import resolve_media_probe_workers
 from app.modules.organize import Organizer, OrganizeRules, resolve_organize_workers
 from app.modules.organize_results import build_organize_result, organize_strm_error, read_organize_result
 from app.modules.organize_runtime import OrganizeTaskRuntime
+from app.modules.organize_models import OrganizeScanUnsafeError
+from app.modules.organize_scan import OrganizeScanResult
 from app.modules.organize_sources import normalize_organize_sources
 from app.modules.process_lock import CrossProcessLock
 from app.repositories.download_staging import (
@@ -73,6 +82,84 @@ from app.repositories.organize_operation_jobs import (
 
 logger = get_logger(__name__)
 DEFAULT_DURABLE_OPERATION_TTL_SECONDS = 3_600
+
+
+class _DownloadSourceNotSettled(OrganizeScanUnsafeError):
+    pass
+
+
+class _SettledDownloadWriteGuard:
+    """核对整源落稳范围，后续各组仍按实时扫描和原对象写前核验执行。"""
+
+    def __init__(self, source: SettledDownloadSource, client: GuangYaClient,
+                 task_id: str, run_id: int):
+        self.source = source
+        self.client = client
+        self.task_id = task_id
+        self.run_id = run_id
+        self.entered_execution = False
+        self.members: dict[str, tuple] = {}
+        self._verify_request()
+
+    def _verify_directory(self, directory_id: str, parent_id: str, name: str) -> None:
+        error = OrganizeScanUnsafeError if self.entered_execution else _DownloadSourceNotSettled
+        try:
+            directory = self.client.file_info(directory_id)
+        except Exception as exc:
+            raise error("无法核实下载目录身份") from exc
+        if (directory is None or not directory.is_dir or directory.file_id != directory_id
+                or (parent_id and directory.parent_id != parent_id)
+                or (name and directory.name != name)):
+            raise error("下载目录身份已变化")
+
+    def _observe(self) -> tuple[int, str, dict[str, tuple]]:
+        source = self.source
+        self._verify_directory(source.directory_id, source.parent_id, source.name)
+        try:
+            snapshot = read_staging_snapshot(self.client, source.directory_id)
+        except Exception as exc:
+            raise _DownloadSourceNotSettled("整理前无法核实下载目录，等待重新落稳") from exc
+        self._verify_request()
+        return snapshot
+
+    def _verify_request(self) -> None:
+        row = download_requests_repo.get_download_request(self.source.request_id)
+        if (row is None or row["status"] == "cancelled" or row["gy_status"] != "completed"
+                or not row["gy_isolated"] or row["attention_cleared_at"]
+                or row["organize_status"] != "running"
+                or row["organize_task_id"] != self.task_id or row["organize_run_id"] != self.run_id
+                or SettledDownloadSource.from_request(row) != self.source):
+            error = OrganizeScanUnsafeError if self.entered_execution else _DownloadSourceNotSettled
+            raise error("下载整理的来源归属已变化")
+
+    def verify(self, scan: OrganizeScanResult | None = None) -> None:
+        # 首次写入前核对整棵树，后续组只允许执行原落稳范围内的成员。
+        if not self.entered_execution:
+            count, digest, self.members = self._observe()
+            if not count or digest != self.source.digest:
+                raise _DownloadSourceNotSettled("整理前下载目录或成员已变化，等待重新落稳")
+        else:
+            self._verify_request()
+            source = self.source
+            self._verify_directory(source.directory_id, source.parent_id, source.name)
+        if scan is not None:
+            items = [video.file for video in scan.scanned_videos]
+            items.extend(item for group in scan.companion_files.values() for item in group)
+            directories = {directory_id for directory_id, *_ in scan.scanned_dirs} - {self.source.directory_id}
+            if (any(self.members.get(item.file_id) != staging_member(item.parent_id, item) for item in items)
+                    or any(directory_id not in self.members for directory_id in directories)):
+                error = OrganizeScanUnsafeError if self.entered_execution else _DownloadSourceNotSettled
+                raise error("下载整理扫描超出原落稳成员范围")
+            if self.entered_execution:
+                for directory_id in directories:
+                    parent_id, _, name, *_ = self.members[directory_id]
+                    self._verify_directory(directory_id, parent_id, name)
+        self.entered_execution = True
+
+    def has_unsettled_files(self) -> bool:
+        _, _, members = self._observe()
+        # 已移出的文件和随之变化的目录版本都不构成新增成员。
+        return any(not member[3] and self.members.get(file_id) != member for file_id, member in members.items())
 
 
 class _OrderedSourceWriteCoordinator:
@@ -453,6 +540,7 @@ class OrganizeTaskManager:
         client: Any | None = None,
         expected_credential_generation: int | None = None,
         take_client_ownership: bool = False,
+        settled_download_source: SettledDownloadSource | None = None,
     ) -> dict:
         if not sources:
             return {"ok": False, "error": "至少选择一个源目录"}
@@ -470,6 +558,11 @@ class OrganizeTaskManager:
             ))
         except (TypeError, ValueError):
             return {"ok": False, "error": "下载请求标识无效"}
+        if settled_download_source is not None and (
+            trigger_type != "download" or request_ids != [settled_download_source.request_id]
+            or [source.get("id") for source in sources] != [settled_download_source.directory_id]
+        ):
+            return {"ok": False, "error": "光鸭下载整理范围无效"}
         task_id = uuid.uuid4().hex
         owns_client = client is None or take_client_ownership
 
@@ -604,13 +697,19 @@ class OrganizeTaskManager:
                 }
             task_initialized = True
             for request_id in request_ids:
-                download_requests_repo.update_download_request(
-                    request_id, organize_started=1, organize_task_id=task_id,
+                fields = dict(
+                    organize_started=1, organize_task_id=task_id,
                     organize_run_id=run_id or None, organize_status="running",
                     organize_attempts=0, organize_next_retry_at=None,
                     organize_error="", organize_finished_at=None,
                     strm_status="pending", strm_error="", strm_finished_at=None,
                 )
+                if settled_download_source is None:
+                    download_requests_repo.update_download_request(request_id, **fields)
+                else:
+                    download_requests_repo.bind_claimed_staging_organize_run(
+                        request_id, staging=settled_download_source.binding, **fields,
+                    )
             _publish_download_lifecycles(request_ids)
             worker = threading.Thread(
                 target=self._run,
@@ -627,6 +726,7 @@ class OrganizeTaskManager:
                     owns_client,
                     route,
                 ),
+                kwargs={"settled_download_source": settled_download_source} if settled_download_source else {},
                 name=f"organize-{task_id[:8]}",
                 daemon=False,
             )
@@ -1689,6 +1789,8 @@ class OrganizeTaskManager:
         expected_credential_generation: int | None = None,
         owns_client: bool = False,
         delivery_route: Mapping[str, Any] | None = None,
+        *,
+        settled_download_source: SettledDownloadSource | None = None,
     ) -> None:
         aggregate: dict[str, Any] = (
             {"delivery_route": dict(delivery_route)} if delivery_route else {}
@@ -1700,7 +1802,14 @@ class OrganizeTaskManager:
         try:
             if not _credential_snapshot_is_current(client, expected_credential_generation):
                 raise RuntimeError("光鸭登录凭据已变化，已拒绝执行整理")
-            organizer = Organizer(client=client) if client is not None else Organizer()
+            source_guard = None
+            if settled_download_source is not None:
+                if client is None:
+                    raise _DownloadSourceNotSettled("整理前无法建立光鸭下载来源核验")
+                source_guard = _SettledDownloadWriteGuard(settled_download_source, client, task_id, run_id)
+                organizer = Organizer(client=client, verify_scanned_source=source_guard.verify)
+            else:
+                organizer = Organizer(client=client) if client is not None else Organizer()
             protected_staging_ids = download_requests_repo.list_protected_guangya_staging_ids()
             protected_source_ids = _protected_source_ids(sources, staging_ids=protected_staging_ids)
             worker_budget = resolve_organize_workers()
@@ -1804,7 +1913,7 @@ class OrganizeTaskManager:
                         (
                             item for item in source_runtime
                             if item["status"] not in {
-                                "completed", "failed", "stopped"
+                                "completed", "partial", "failed", "stopped"
                             }
                         ),
                         None,
@@ -1888,6 +1997,8 @@ class OrganizeTaskManager:
                         task_runtime=task_runtime,
                         notification_context=source_notification_contexts[index],
                     )
+                    if source_guard is not None and not source_guard.entered_execution and not self._cancel_event.is_set():
+                        source_guard.verify()
                     # 身份失败的 skip 与合法重复文件不同：记录在对应来源，
                     # 不能把同批其它已完成下载一起标记失败。
                     stats = dict(stats)
@@ -1909,7 +2020,7 @@ class OrganizeTaskManager:
                         )
                     terminal = (
                         "stopped" if self._cancel_event.is_set()
-                        else "partial" if stats.get("protected_staging_dirs") else "completed"
+                        else "partial" if stats.get("protected_staging_dirs") or stats.get("scan_errors") else "completed"
                     )
                     _publish_source_runtime(index, status=terminal)
                     return index, source, stats, None
@@ -1943,7 +2054,7 @@ class OrganizeTaskManager:
                 if stats is None:
                     return
                 completed[index] = {**source, "stats": stats}
-                if stats.get("protected_staging_dirs"):
+                if stats.get("protected_staging_dirs") or stats.get("scan_errors"):
                     completed[index]["status"] = "partial"
                 _merge_source_stats(aggregate, stats)
                 with self._state_lock:
@@ -2058,7 +2169,7 @@ class OrganizeTaskManager:
                 or int(aggregate.get("audit_failures", 0) or 0)
             )
             pending_downloads: dict[int, int] = {}
-            unresolved_downloads: dict[int, tuple[int, int]] = {}
+            unresolved_downloads: dict[int, tuple[int, int, int]] = {}
             if not stopped:
                 stats_by_root: dict[str, dict[str, int]] = {}
                 for item in source_results:
@@ -2069,12 +2180,12 @@ class OrganizeTaskManager:
                 for request_id in download_request_ids or []:
                     source_stats = stats_by_root.get(request_sources.get(request_id, ""), {})
                     unresolved = max(0, (source_stats.get("unresolved_skipped") or 0))
+                    pending_count = max(0, (source_stats.get("need_confirm") or 0))
                     if unresolved:
                         unresolved_downloads[request_id] = (
-                            unresolved, max(0, (source_stats.get("moved") or 0)),
+                            unresolved, max(0, (source_stats.get("moved") or 0)), pending_count,
                         )
-                    pending_count = max(0, (source_stats.get("need_confirm") or 0))
-                    if not partial and pending_count:
+                    elif not partial and pending_count:
                         pending_downloads[request_id] = pending_count
             notification_sent = False
             if source_results or stopped:
@@ -2122,6 +2233,7 @@ class OrganizeTaskManager:
                 message = f"整理任务部分完成，{len(blocked)} 个受保护下载目录未扫描：{blocked[0]['path']}"
                 if aggregate.get('resumed_download_ids'):
                     message += f"；已恢复 {len(aggregate['resumed_download_ids'])} 个下载整理任务，等待后台落稳核验"
+            cleanup: dict = {}
             if status == "completed":
                 cleanup = self._cleanup_download_staging(
                     organizer.client, download_request_ids or [], sources, rules=rules,
@@ -2136,13 +2248,36 @@ class OrganizeTaskManager:
                     if cleanup_failures:
                         aggregate["empty_dir_cleanup_failed"] = int(aggregate.get("empty_dir_cleanup_failed") or 0) + cleanup_failures
                         status, message = "partial", "整理已结束，下载目录清理仍需核验"
+            staging_error = ""
+            resettle = False
+            if (status == "completed" and source_guard is not None
+                    and source_guard.source.directory_id not in cleanup.get("_cleaned_roots", ())):
+                # 同一 Writer 内复核实际余量。整源枚举之后出现的新组不在本次计划里。
+                try:
+                    if source_guard.has_unsettled_files():
+                        resettle = not (pending_downloads or unresolved_downloads or cleanup.get("_blocked"))
+                        staging_error = (
+                            "下载目录出现新增或变化的文件，后台重新核验落稳后继续" if resettle
+                            else "下载目录出现新增或变化的文件，请核对剩余文件和整理日志"
+                        )
+                except OrganizeScanUnsafeError:
+                    staging_error = "无法核实下载目录剩余文件，请核对整理日志和云盘目录"
+                if self._cancel_event.is_set():
+                    stopped = True
+                    aggregate["stopped"] = 1
+                    status, message = "stopped", "整理任务已停止"
+                elif staging_error:
+                    source_results[0]["status"] = "partial"
+                    status, message, blocked_reason = "partial", f"整理任务部分完成，{staging_error}", staging_error
             # 任务汇总可以是 partial，但单个下载仍按自己的来源结果收尾。
             request_base_status = status
             # 变更已结算：联动拒绝只能补同步，不能反向标记移动失败或重跑下载整理。
             if not stopped and (handoff_error := organize_strm_error(aggregate)):
-                status, message = "partial", "云端整理已结束，STRM 联动未受理；无需重复整理"
+                status = "partial"
+                if not staging_error:
+                    message = "云端整理已结束，STRM 联动未受理；无需重复整理"
                 blocked_reason = "；".join(filter(None, (blocked_reason, handoff_error)))
-            if not stopped and int(aggregate.get("unresolved_skipped") or 0):
+            if not stopped and not staging_error and int(aggregate.get("unresolved_skipped") or 0):
                 status, message = "partial", "部分媒体未匹配到元数据，请核对整理日志"
             structured_result = build_organize_result(
                 aggregate,
@@ -2175,10 +2310,20 @@ class OrganizeTaskManager:
                             "请先核对整理日志，勿直接重复执行"
                         ),
                     })
-                elif request_id in unresolved_downloads and request_id not in pending_downloads:
-                    unresolved, moved = unresolved_downloads[request_id]
+                elif resettle:
+                    fields.update(
+                        organize_status="settling", organize_started=0, organize_error=staging_error,
+                        organize_finished_at=None, organize_next_retry_at=None,
+                        gy_expected_file_count=0, gy_settle_snapshot="", gy_settle_stable_count=0,
+                        gy_settle_observed_file_count=0, gy_settle_attempts=0,
+                    )
+                elif staging_error:
+                    fields.update(organize_status="partial", organize_started=-1,
+                                  organize_error=staging_error, organize_finished_at=db.now())
+                elif request_id in unresolved_downloads:
+                    unresolved, moved, pending_count = unresolved_downloads[request_id]
                     fields.update({
-                        "organize_status": "partial" if moved or request_base_status == "partial" else "failed",
+                        "organize_status": "partial" if moved or pending_count or request_base_status == "partial" else "failed",
                         "organize_started": -1,
                         "organize_error": (
                             f"仍有 {unresolved} 项媒体未匹配到元数据，未完成入库；"
@@ -2227,6 +2372,42 @@ class OrganizeTaskManager:
                 "requests": request_updates,
             }
             self._settle_task_result(run_id, structured_result)
+        except _DownloadSourceNotSettled as exc:
+            assert settled_download_source is not None
+            request_id = settled_download_source.request_id
+            row = download_requests_repo.get_download_request(request_id)
+            attempts = int(row["gy_settle_attempts"] or 0) + 1 if row else 1
+            exhausted = attempts > STAGING_SETTLE_MAX_ATTEMPTS
+            message = str(exc)
+            if exhausted:
+                message = "云端文件长时间未落稳，请核对下载目录"
+            fields = {
+                "_strm_generation": int(row["strm_generation"] or 0) if row else 0,
+                "organize_started": -1 if exhausted else 0,
+                "organize_status": "failed" if exhausted else "settling",
+                "organize_error": message,
+                "organize_finished_at": db.now() if exhausted else None,
+                "organize_next_retry_at": None if exhausted else (
+                    datetime.now() + timedelta(seconds=staging_settle_delay(attempts))
+                ).strftime("%Y-%m-%d %H:%M:%S"),
+                "gy_settle_attempts": attempts,
+                "gy_settle_snapshot": "",
+                "gy_settle_stable_count": 0,
+                "gy_settle_observed_file_count": 0,
+                "strm_status": "skipped" if exhausted else "",
+                "strm_error": message if exhausted else "",
+                "strm_finished_at": db.now() if exhausted else None,
+                "error": message if exhausted else "",
+            }
+            status = "failed" if exhausted else "stopped"
+            result = build_organize_result(aggregate, status=status, source_results=source_results,
+                                           task_id=task_id, error=message)
+            result.update(stats=aggregate, message=message)
+            result["request_settlement"] = {
+                "status": status, "error": message, "message": message,
+                "requests": {str(request_id): fields},
+            }
+            self._settle_task_result(run_id, result)
         except Exception as exc:
             logger.exception(
                 "整理后台任务失败 task_id=%s source=%s type=%s",

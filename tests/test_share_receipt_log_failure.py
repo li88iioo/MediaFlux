@@ -106,8 +106,9 @@ def test_web_share_receipt_after_known_provider_acceptance(monkeypatch, reject_l
         monkeypatch.setattr(cold_tracker, "_run_torrent_data_cleanup_if_due", lambda: 0)
         monkeypatch.setattr(cold_tracker, "_notify_completion", Mock())
         monkeypatch.setattr(cold_tracker, "_publish_lifecycle", Mock())
-        monkeypatch.setattr(cold_tracker, "_settle_delay", lambda _attempt: 0)
-        scans = [cold_tracker.run_once(), cold_tracker.run_once()]
+        first_scan = cold_tracker.run_once()
+        downloads.update_download_request(rid, organize_next_retry_at=None)
+        scans = [first_scan, cold_tracker.run_once()]
         assert scans == [1, 1] and len(reads) == 2
         manager.start.assert_called_once()
         assert manager.start.call_args.kwargs["download_request_ids"] == [rid]

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from app import database as db
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import media_subscriptions as media_subscriptions_repo
-from app.clients.guangya import GuangYaClient
+from app.clients.guangya import GuangYaClient, GuangYaFile
 from app.modules import download_dispatcher
 from app.modules.download_tracker import DownloadTracker, _QBTaskIndex
 from app.modules.telegram_download_lifecycle import build_download_lifecycle_event
@@ -861,9 +861,11 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
             gy_staging_name="stage", gy_expected_file_count=1,
             notification_delivery_status="sent",
         )
-        cloud = SimpleNamespace(logged_in=True,
-            file_info=lambda _: SimpleNamespace(is_dir=True, parent_id="parent", name="stage"),
-            list_dir=lambda _: [SimpleNamespace(file_id="file", size=100, etag="stable", updated_at="", name="media.mkv", is_dir=False)])
+        cloud = SimpleNamespace(
+            logged_in=True,
+            file_info=lambda _: GuangYaFile("stage", "stage", True, parent_id="parent"),
+            list_dir=lambda _: [GuangYaFile("file", "media.mkv", False, size=100, etag="stable", parent_id="stage")],
+        )
         self.staging.side_effect = lambda row: DownloadTracker._staging_ready_for_organize(self.tracker, row)
         self.organize.side_effect = lambda row: download_requests_repo.claim_download_request_organize(int(row["id"]))
         with (

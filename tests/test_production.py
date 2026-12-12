@@ -6354,6 +6354,7 @@ class SecurityTests(InitializedWebTestCase):
             rules,
             trigger_type="download",
             download_request_ids=[42],
+            settled_download_source=None,
         )
         self.assertTrue(
             any(

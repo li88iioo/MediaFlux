@@ -15,8 +15,11 @@ from app.repositories import local_media as local_media_repo
 from app.repositories import media_subscriptions as media_subscriptions_repo
 from app.clients.guangya import (
     GuangYaClient,
+    GuangYaFile,
     close_guangya_client,
+    file_info_or_none,
     guangya_offline_task_state,
+    is_guangya_read_retryable,
 )
 from app.clients.qbittorrent import (
     QBittorrentClient,
@@ -31,6 +34,12 @@ from app.defaults import (
 )
 from app.logger import get_logger, log_throttled
 from app.modules.local_media_models import qb_torrent_identity
+from app.modules.download_staging_snapshot import (
+    STAGING_SETTLE_MAX_ATTEMPTS,
+    SettledDownloadSource,
+    read_staging_snapshot,
+    staging_settle_delay,
+)
 from app.modules.offline import DEFAULT_TARGET_DIR_NAME
 from app.modules.naming import sanitize_name
 from app.modules.organize import OrganizeRules
@@ -48,6 +57,10 @@ _QB_FAILURE_REASONS = {
     "error": "原 qB 下载任务处于错误状态",
     "missingfiles": "原 qB 下载任务的文件缺失",
 }
+_ORGANIZE_RETRY_DELAYS = (30, 60, 120, 300)
+_RENAME_PENDING = "rename:v1:"
+_MOVE_PENDING = "move:v1:"
+_MOVE_RECYCLE_TRIGGER = "download_staging_finalize"
 _TRACKER_CURSOR_KEY = "download_tracker.active_cursor_id"
 _DEFAULT_MISSING_GRACE_SECONDS = 900
 _MAX_LOCAL_IMPORT_PROBE_ATTEMPTS = 8
@@ -566,7 +579,9 @@ class DownloadTracker:
             and not int(row["organize_started"] or 0)
             and self._organize_retry_due(row)
         ):
-            if self._staging_ready_for_organize(row):
+            if self._finalize_receipt(row):
+                self._finalize_staging_without_organize(row)
+            elif self._staging_ready_for_organize(row):
                 self._start_organize(row)
         self._notify_completion(row, effective_qb, effective_gy, {})
 
@@ -739,11 +754,6 @@ class DownloadTracker:
                 request_id, attempts, _MAX_LOCAL_IMPORT_PROBE_ATTEMPTS, message,
             )
 
-    @staticmethod
-    def _settle_delay(attempt: int) -> int:
-        delays = (30, 30, 30, 60, 120, 300, 600, 900)
-        return delays[min(max(1, attempt) - 1, len(delays) - 1)]
-
     def _staging_ready_for_organize(self, row) -> bool:
         """等待隔离目录中的异步云端写入落稳，避免只整理首批可见文件。"""
         if not int(row_value(row, "gy_isolated", 0) or 0):
@@ -762,13 +772,13 @@ class DownloadTracker:
             expected_parent = str(row_value(row, "gy_staging_parent_dir", "") or "")
             expected_name = str(row_value(row, "gy_staging_name", "") or "")
             if (
-                info is None or not info.is_dir
+                info is None or not info.is_dir or info.file_id != staging_id
                 or (expected_parent and (info.parent_id or "") != expected_parent)
                 or (expected_name and (info.name or "") != expected_name)
             ):
                 self._fail_settle(row, "下载隔离目录身份已变化，已停止自动整理")
                 return False
-            count, snapshot = self._scan_staging_snapshot(client, staging_id)
+            count, snapshot, _members = read_staging_snapshot(client, staging_id)
         except Exception as exc:
             self._schedule_settle(row, observed=0, snapshot="", error=f"读取隔离目录失败: {type(exc).__name__}")
             return False
@@ -783,11 +793,12 @@ class DownloadTracker:
         # 随后继续更新大小/etag。统一要求两次快照一致，避免整理到半写入文件。
         ready = bool(count and stable_count >= 2 and (expected <= 0 or count >= expected))
         if ready:
-            download_requests_repo.update_download_request(
-                request_id, gy_settle_observed_file_count=count, gy_settle_snapshot=snapshot,
+            if apply_download_tracker_update(
+                row, gy_settle_observed_file_count=count, gy_settle_snapshot=snapshot,
                 gy_settle_stable_count=stable_count, organize_status="queued",
                 organize_next_retry_at=None, organize_error="", error="",
-            )
+            ) is None:
+                return False
             logger.info(
                 "光鸭下载目录已落稳 request=%s observed=%s expected=%s stable=%s",
                 request_id, count, expected or "unknown", stable_count,
@@ -801,53 +812,30 @@ class DownloadTracker:
         self._schedule_settle(row, observed=count, snapshot=snapshot, error=detail, stable_count=stable_count)
         return False
 
-    @staticmethod
-    def _scan_staging_snapshot(client: GuangYaClient, root_id: str) -> tuple[int, str]:
-        max_entries = max(100, int(get("DOWNLOAD_GY_SETTLE_MAX_ENTRIES", "20000") or 20000))
-        stack = [root_id]
-        leaves: list[str] = []
-        visited: set[str] = set()
-        while stack:
-            directory_id = stack.pop()
-            if directory_id in visited:
-                continue
-            visited.add(directory_id)
-            for item in client.list_dir(directory_id):
-                if len(visited) + len(leaves) >= max_entries:
-                    raise RuntimeError("隔离目录项目超过落稳检查上限")
-                if item.is_dir:
-                    if item.file_id:
-                        stack.append(item.file_id)
-                    continue
-                leaves.append(
-                    f"{item.file_id}|{item.size}|{item.etag}|{item.updated_at}|{item.name}"
-                )
-        digest = hashlib.sha256("\n".join(sorted(leaves)).encode("utf-8")).hexdigest() if leaves else ""
-        return len(leaves), digest
-
     def _schedule_settle(
         self, row, *, observed: int, snapshot: str, error: str, stable_count: int = 0,
     ) -> None:
         request_id = int(row["id"])
         attempts = int(row_value(row, "gy_settle_attempts", 0) or 0) + 1
-        if attempts > 8:
+        if attempts > STAGING_SETTLE_MAX_ATTEMPTS:
             self._fail_settle(row, f"云端文件长时间未落稳；{error}")
             return
-        delay = self._settle_delay(attempts)
+        delay = staging_settle_delay(attempts)
         next_retry = (datetime.now() + timedelta(seconds=delay)).strftime("%Y-%m-%d %H:%M:%S")
         first_notice = str(row_value(row, "organize_status", "") or "") != "settling"
-        download_requests_repo.update_download_request(
-            request_id, organize_started=0, organize_status="settling", organize_error=error,
+        if apply_download_tracker_update(
+            row, organize_started=0, organize_status="settling", organize_error=error,
             organize_next_retry_at=next_retry, gy_settle_attempts=attempts,
             gy_settle_observed_file_count=max(0, observed),
             gy_settle_snapshot=(snapshot or ""), gy_settle_stable_count=max(0, stable_count),
             # STRM 尚未入队，不能标为 pending；否则服务重启恢复会把它误判为
             # “上次 STRM 排队期间中断”，产生虚假的待处理记录。
             strm_status="", strm_error="", strm_finished_at=None, error="",
-        )
+        ) is None:
+            return
         logger.info(
-            "光鸭下载完成但文件尚未落稳 request=%s attempt=%s delay=%ss observed=%s detail=%s",
-            request_id, attempts, delay, observed, error,
+            "光鸭下载完成但文件尚未落稳 request=%s attempt=%s next=%s observed=%s detail=%s",
+            request_id, attempts, next_retry, observed, error,
         )
         if first_notice:
             self._publish_lifecycle(request_id)
@@ -855,26 +843,27 @@ class DownloadTracker:
     @staticmethod
     def _fail_settle(row, message: str) -> None:
         request_id = int(row["id"])
-        download_requests_repo.update_download_request(
-            request_id, organize_started=-1, organize_status="failed",
+        if apply_download_tracker_update(
+            row, organize_started=-1, organize_status="failed",
             organize_error=message, organize_finished_at=db.now(), organize_next_retry_at=None,
             strm_status="skipped", strm_error=message, strm_finished_at=db.now(), error=message,
-        )
+        ) is None:
+            return
         logger.warning("光鸭下载落稳检查失败 request=%s detail=%s", request_id, message)
         DownloadTracker._publish_lifecycle(request_id)
 
     def _retain_staging_without_organize(self, row, reason: str) -> None:
         """保留无法安全收口的隔离目录，并让待处理页给出明确原因。"""
         message = (reason or "下载目录需要人工核验")[:500]
-        download_requests_repo.update_download_request(
-            int(row["id"]),
+        if apply_download_tracker_update(
+            row,
             organize_started=-1, organize_status="skipped", organize_error="",
             organize_finished_at=db.now(), organize_next_retry_at=None,
             strm_status="skipped", strm_error="",
             strm_finished_at=db.now(), error="",
             gy_staging_cleanup_status="retained", gy_staging_cleanup_error=message,
-        )
-        logger.warning("光鸭下载暂存目录已保留 request=%s reason=%s", int(row["id"]), message)
+        ) is not None:
+            logger.warning("光鸭下载暂存目录已保留 request=%s reason=%s", int(row["id"]), message)
 
     def _finalize_staging_without_organize(self, row) -> bool:
         """通过统一光鸭 Writer 收口未配置自动入库的隔离目录。"""
@@ -955,6 +944,82 @@ class DownloadTracker:
             )
         return True
 
+    @staticmethod
+    def _finalize_receipt(row) -> str:
+        value = str(row_value(row, "gy_settle_snapshot", "") or "")
+        return value if value.startswith((_RENAME_PENDING, _MOVE_PENDING)) else ""
+
+    @staticmethod
+    def _move_snapshot(row, child: GuangYaFile) -> str:
+        # 移动后父目录和修改时间会变化，只保留核验原成员所需的稳定信息。
+        identity = [row["id"], row["gy_target_dir"], row["gy_staging_parent_dir"], row["gy_staging_name"],
+                    child.file_id, child.name, child.is_dir, child.size, child.etag]
+        return _MOVE_PENDING + child.file_id + ":" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    @staticmethod
+    def _rename_snapshot(row, final_name: str, children: list[GuangYaFile]) -> str:
+        # 落稳后改用改名凭据。绑定原目录与全部直属成员，恢复时只验收，绝不重发改名。
+        members = sorted((item.file_id, item.name, item.is_dir, item.size, item.etag, item.updated_at)
+                         for item in children)
+        identity = [row["id"], row["gy_target_dir"], row["gy_staging_parent_dir"],
+                    row["gy_staging_name"], final_name, members]
+        return _RENAME_PENDING + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    def _staging_read_failed(self, row, exc: Exception) -> bool:
+        receipt = self._finalize_receipt(row)
+        action = "核对暂存目录移动结果" if receipt.startswith(_MOVE_PENDING) else (
+            "核对暂存目录改名结果" if receipt else "读取暂存目录"
+        )
+        message = f"{action}失败: {type(exc).__name__}"
+        attempts = int(row_value(row, "organize_attempts", 0) or 0) + 1
+        if is_guangya_read_retryable(exc):
+            if attempts <= len(_ORGANIZE_RETRY_DELAYS):
+                delay = _ORGANIZE_RETRY_DELAYS[attempts - 1]
+                apply_download_tracker_update(
+                    row, organize_attempts=attempts, organize_error=message,
+                    organize_next_retry_at=(datetime.now() + timedelta(seconds=delay)).strftime("%Y-%m-%d %H:%M:%S"),
+                )
+                return True
+            message = f"{action}重试已达上限；{message}"
+        self._retain_staging_without_organize(row, message)
+        return True
+
+    def _read_staging_directory(
+        self, row, client: GuangYaClient, staging_id: str, parent_id: str, check_name: str,
+    ) -> tuple[list[GuangYaFile], set[str]] | None:
+        try:
+            if not client.logged_in:
+                raise RuntimeError("光鸭未登录")
+            info = client.file_info(staging_id)
+            if (
+                info is None or not info.is_dir
+                or info.file_id != staging_id
+                or (info.parent_id or "0") != parent_id
+                or (info.name or "") != check_name
+            ):
+                self._retain_staging_without_organize(row, "暂存目录身份已变化，未自动移动")
+                return None
+            children = client.list_dir(staging_id)
+            if not self._finalize_receipt(row):
+                count, digest, _members = read_staging_snapshot(client, staging_id, children)
+                if not count or digest != row_value(row, "gy_settle_snapshot", ""):
+                    self._schedule_settle(row, observed=count, snapshot=digest, stable_count=int(bool(count)),
+                                          error="收口前暂存目录内容变化，等待重新落稳")
+                    return None
+            parent_entries = client.list_dir(parent_id)
+        except Exception as exc:
+            self._staging_read_failed(row, exc)
+            return None
+
+        members = [item for item in parent_entries if item.file_id == staging_id]
+        if len(members) != 1 or not members[0].is_dir or members[0].name != check_name:
+            self._retain_staging_without_organize(row, "无法确认暂存目录仍在原父目录，未自动移动")
+            return None
+
+        return children, {
+            (item.name or "").strip().casefold() for item in parent_entries if item.file_id != staging_id
+        }
+
     def _finalize_staging_without_organize_with_client(
         self,
         row,
@@ -967,132 +1032,60 @@ class DownloadTracker:
     ) -> bool:
         """使用调用期客户端完成暂存目录收口。"""
         try:
-            if not client.logged_in:
-                raise RuntimeError("光鸭未登录")
-            info = client.file_info(staging_id)
-            if (
-                info is None or not info.is_dir
-                or (info.parent_id or "0") != parent_id
-                or (info.name or "") != expected_name
-            ):
-                self._retain_staging_without_organize(row, "暂存目录身份已变化，未自动移动")
-                return True
-            children = client.list_dir(staging_id)
-            if not children:
-                self._retain_staging_without_organize(row, "暂存目录为空，未找到可收口的下载内容")
-                return True
-            parent_entries = client.list_dir(parent_id)
-        except Exception as exc:
-            self._retain_staging_without_organize(
-                row, f"读取暂存目录失败: {type(exc).__name__}"
-            )
-            return True
-
-        def has_conflict(name: str, *, ignore_id: str = "") -> bool:
-            key = (name or "").strip().casefold()
-            return any(
-                (item.file_id or "") != ignore_id
-                and (item.name or "").strip().casefold() == key
-                for item in parent_entries
-            )
-
-        if len(children) == 1:
-            child = children[0]
-            if not child.file_id or has_conflict(child.name, ignore_id=staging_id):
-                self._retain_staging_without_organize(
-                    row, f"目标目录已存在同名内容：{child.name or '未命名对象'}"
-                )
-                return True
-            try:
-                client.move([child.file_id], parent_id)
-                moved = client.file_info(child.file_id)
-                if moved is None or (moved.parent_id or "0") != parent_id:
-                    raise RuntimeError("移动后未能确认目标位置")
-                latest = client.file_info(staging_id)
-                if (
-                    latest is None or not latest.is_dir
-                    or (latest.parent_id or "0") != parent_id
-                    or (latest.name or "") != expected_name
-                ):
-                    raise RuntimeError("移动后暂存目录身份已变化")
-                if not client.supports_guarded_empty_directory_delete:
-                    self._retain_staging_without_organize(
-                        row, "下载内容已移入目标目录，但 Provider 不支持安全删除空暂存目录"
-                    )
-                    return True
-                from app.modules.organize_delete_audit import (
-                    DeleteCandidate,
-                    execute_recycle_bin_delete,
-                )
-
-                execute_recycle_bin_delete(
-                    client,
-                    trigger="download_staging_finalize",
-                    reason="下载内容已安全提升，清理已复核为空的隔离暂存目录",
-                    candidate=DeleteCandidate(
-                        file_id=staging_id,
-                        name=(latest.name or expected_name),
-                        parent_id=(latest.parent_id or parent_id),
-                        size=max(0, (latest.size or 0)),
-                        gcid=(latest.etag or ""),
-                    ),
-                    safe_failure_message="隔离暂存目录清理失败，目录已保留",
-                    delete_operation=lambda: client.delete_empty_directory(
-                        staging_id,
-                        expected_etag=(latest.etag or ""),
-                        expected_updated_at=(latest.updated_at or 0),
-                    ),
-                )
-            except Exception as exc:
-                self._retain_staging_without_organize(
-                    row, f"暂存内容收口失败: {type(exc).__name__}"
-                )
-                return True
-            download_requests_repo.update_download_request(
-                request_id,
-                gy_target_dir=parent_id, gy_target_name=str(
-                    row_value(row, "gy_staging_parent_name", "")
-                    or get("OFFLINE_TARGET_DIR_NAME", DEFAULT_TARGET_DIR_NAME)
-                ),
-                gy_isolated=0, gy_staging_cleanup_status="completed",
-                gy_staging_cleanup_error="",
-                organize_started=-1, organize_status="skipped", organize_error="",
-                organize_finished_at=db.now(), organize_next_retry_at=None,
-                strm_status="skipped", strm_error="",
-                strm_finished_at=db.now(), error="",
-            )
-            logger.info(
-                "光鸭单项下载已移入目标目录 request=%s item=%s",
-                request_id, child.file_id,
-            )
-            return True
-
-        try:
             final_name = sanitize_name(str(row_value(row, "title", "") or "离线下载"))[:180]
         except ValueError:
             final_name = f"离线下载-{request_id}"
-        if has_conflict(final_name, ignore_id=staging_id):
-            self._retain_staging_without_organize(
-                row, f"目标目录已存在同名资源目录：{final_name}"
+        receipt = self._finalize_receipt(row)
+        if receipt.startswith(_MOVE_PENDING):
+            return self._finish_staging_move(row, client, staging_id, parent_id, expected_name)
+        if not receipt:
+            directory = self._read_staging_directory(row, client, staging_id, parent_id, expected_name)
+            if directory is None:
+                return True
+            children, occupied = directory
+            if len(children) == 1:
+                child = children[0]
+                if not child.file_id or (child.name or "").strip().casefold() in occupied:
+                    self._retain_staging_without_organize(row, f"目标目录已存在同名内容：{child.name or '未命名对象'}")
+                    return True
+                pending = apply_download_tracker_update(row, gy_settle_snapshot=self._move_snapshot(row, child))
+                if pending is None:
+                    return True
+                try:
+                    client.move([child.file_id], parent_id)
+                except Exception as exc:
+                    return self._staging_read_failed(pending, exc)
+                return self._finish_staging_move(pending, client, staging_id, parent_id, expected_name)
+            if final_name.strip().casefold() in occupied:
+                self._retain_staging_without_organize(
+                    row, f"目标目录已存在同名资源目录：{final_name}"
+                )
+                return True
+            if len({item.file_id for item in children if item.file_id}) != len(children):
+                self._retain_staging_without_organize(row, "暂存目录成员身份不完整，未自动改名")
+                return True
+            pending = apply_download_tracker_update(
+                row, gy_settle_snapshot=self._rename_snapshot(row, final_name, children),
             )
-            return True
-        try:
+            if pending is None:
+                return True
             if final_name != expected_name:
-                client.rename(staging_id, final_name)
-            renamed = client.file_info(staging_id)
-            if (
-                renamed is None or not renamed.is_dir
-                or (renamed.parent_id or "0") != parent_id
-                or (renamed.name or "") != final_name
-            ):
-                raise RuntimeError("重命名后未能确认目录身份")
-        except Exception as exc:
-            self._retain_staging_without_organize(
-                row, f"资源目录收口失败: {type(exc).__name__}"
-            )
+                try:
+                    client.rename(staging_id, final_name)
+                except Exception as exc:
+                    return self._staging_read_failed(pending, exc)
+            row = pending
+
+        directory = self._read_staging_directory(row, client, staging_id, parent_id, final_name)
+        if directory is None:
             return True
-        download_requests_repo.update_download_request(
-            request_id,
+        children, occupied = directory
+        if (final_name.strip().casefold() in occupied
+                or self._rename_snapshot(row, final_name, children) != row["gy_settle_snapshot"]):
+            self._retain_staging_without_organize(row, "改名后目录同名冲突或内容已变化，请人工核对")
+            return True
+        if apply_download_tracker_update(
+            row, gy_settle_snapshot="",
             gy_target_dir=staging_id, gy_target_name=final_name,
             gy_isolated=0, gy_staging_name=final_name,
             gy_staging_cleanup_status="completed", gy_staging_cleanup_error="",
@@ -1100,12 +1093,114 @@ class DownloadTracker:
             organize_finished_at=db.now(), organize_next_retry_at=None,
             strm_status="skipped", strm_error="",
             strm_finished_at=db.now(), error="",
-        )
+        ) is None:
+            return True
         logger.info(
             "光鸭多项下载目录已完成可读化收口 request=%s name=%s",
             request_id, final_name,
         )
         return True
+
+    def _finish_staging_move(
+        self, row, client: GuangYaClient, staging_id: str, parent_id: str, expected_name: str,
+    ) -> bool:
+        """首次移动和重启后的收尾都只核对原 ID，不重发移动。"""
+        receipt = self._finalize_receipt(row)
+        move_receipt, audit_suffix, audit_value = receipt.rpartition(":audit:")
+        if not audit_suffix:
+            move_receipt = receipt
+        child_id = move_receipt[len(_MOVE_PENDING):].rpartition(":")[0]
+        try:
+            moved = client.file_info(child_id) if child_id and client.logged_in else None
+            if (moved is None or (moved.parent_id or "0") != parent_id
+                    or self._move_snapshot(row, moved) != move_receipt):
+                self._retain_staging_without_organize(row, "无法核实原文件的移动结果，请检查目标与暂存目录，未再次移动")
+                return True
+            latest = file_info_or_none(client.file_info, staging_id)
+        except Exception as exc:
+            return self._staging_read_failed(row, exc)
+        if audit_suffix:
+            audit_id = int(audit_value) if audit_value.isascii() and audit_value.isdecimal() and len(audit_value) < 19 else 0
+            try:
+                audit = db.get_organize_delete_audit(audit_id) if audit_id else None
+            except Exception as exc:
+                return self._staging_read_failed(row, exc)
+            if (latest is not None or audit is None
+                    or (audit["provider"], audit["trigger"], audit["status"], audit["file_id"],
+                        audit["parent_id"], audit["file_name"])
+                    != ("guangya", _MOVE_RECYCLE_TRIGGER, "success", staging_id, parent_id, expected_name)):
+                self._retain_staging_without_organize(row, "下载已移动，原暂存目录回收结果待核验")
+                return True
+        else:
+            if (latest is None or not latest.is_dir or latest.file_id != staging_id
+                    or (latest.parent_id or "0") != parent_id or latest.name != expected_name):
+                self._retain_staging_without_organize(row, "下载内容已移入目标目录，原暂存目录身份无法核实")
+                return True
+            pending = self._recycle_empty_staging_after_move(row, client, latest, parent_id, move_receipt)
+            if pending is None:
+                return True
+            row = pending
+        if apply_download_tracker_update(
+            row, gy_settle_snapshot="",
+            gy_target_dir=parent_id, gy_target_name=str(
+                row_value(row, "gy_staging_parent_name", "")
+                or get("OFFLINE_TARGET_DIR_NAME", DEFAULT_TARGET_DIR_NAME)
+            ),
+            gy_isolated=0, gy_staging_cleanup_status="completed",
+            gy_staging_cleanup_error="",
+            organize_started=-1, organize_status="skipped", organize_error="",
+            organize_finished_at=db.now(), organize_next_retry_at=None,
+            strm_status="skipped", strm_error="",
+            strm_finished_at=db.now(), error="",
+        ) is not None:
+            logger.info("光鸭单项下载已移入目标目录 request=%s item=%s", row["id"], child_id)
+            self._publish_lifecycle(int(row["id"]))
+        return True
+
+    def _recycle_empty_staging_after_move(
+        self, row, client: GuangYaClient, latest: GuangYaFile, parent_id: str, receipt: str,
+    ):
+        """先绑定本次下载的审计 ID，冷恢复只核对已提交的原审计。"""
+        def bind_audit(audit_id: int, _generation: int | None) -> None:
+            nonlocal row
+            pending = apply_download_tracker_update(row, gy_settle_snapshot=f"{receipt}:audit:{audit_id}")
+            if pending is None:
+                raise ValueError("下载收口身份已变化")
+            row = pending
+
+        try:
+            if not client.supports_guarded_empty_directory_delete:
+                self._retain_staging_without_organize(
+                    row, "下载内容已移入目标目录，但 Provider 不支持安全删除空暂存目录"
+                )
+                return None
+            from app.modules.organize_delete_audit import (
+                DeleteCandidate,
+                execute_recycle_bin_delete,
+            )
+            execute_recycle_bin_delete(
+                client,
+                trigger=_MOVE_RECYCLE_TRIGGER,
+                reason="下载内容已安全提升，清理已复核为空的隔离暂存目录",
+                candidate=DeleteCandidate(
+                    file_id=latest.file_id,
+                    name=latest.name,
+                    parent_id=(latest.parent_id or parent_id),
+                    size=max(0, (latest.size or 0)),
+                    gcid=(latest.etag or ""),
+                ),
+                safe_failure_message="隔离暂存目录清理失败，目录已保留",
+                delete_operation=lambda: client.delete_empty_directory(
+                    latest.file_id,
+                    expected_etag=(latest.etag or ""),
+                    expected_updated_at=(latest.updated_at or 0),
+                ),
+                on_intent=bind_audit,
+            )
+        except Exception as exc:
+            self._retain_staging_without_organize(row, f"下载内容已移入目标目录，暂存目录清理待核验: {type(exc).__name__}")
+            return None
+        return row
 
     def _start_organize(self, row) -> None:
         source_id = str(row["gy_target_dir"] or get("OFFLINE_TARGET_DIR", "0") or "0")
@@ -1122,7 +1217,9 @@ class DownloadTracker:
             )
             self._publish_lifecycle(int(row["id"]))
             return
-        if not download_requests_repo.claim_download_request_organize(int(row["id"])):
+        settled = SettledDownloadSource.from_request(row) if row_value(row, "gy_isolated", 0) else None
+        staging = settled.binding if settled is not None else None
+        if not download_requests_repo.claim_download_request_organize(int(row["id"]), staging=staging):
             logger.info(
                 "跳过已失效或已被认领的下载整理请求 request=%s",
                 int(row["id"]),
@@ -1133,6 +1230,7 @@ class DownloadTracker:
             OrganizeRules.from_config(target_id),
             trigger_type="download",
             download_request_ids=[int(row["id"])],
+            settled_download_source=settled,
         )
         if result.get("ok"):
             self._publish_lifecycle(int(row["id"]))
@@ -1155,8 +1253,8 @@ class DownloadTracker:
                     "目标目录不能", "无法校验光鸭整理目录", "至少选择一个源目录",
                     "未配置", "无效的光鸭整理",
                 ))
-                if not permanent and attempts <= 4:
-                    delay = (30, 60, 120, 300)[attempts - 1]
+                if not permanent and attempts <= len(_ORGANIZE_RETRY_DELAYS):
+                    delay = _ORGANIZE_RETRY_DELAYS[attempts - 1]
                     next_retry = (datetime.now() + timedelta(seconds=delay)).strftime("%Y-%m-%d %H:%M:%S")
                     download_requests_repo.update_download_request(
                         int(row["id"]), organize_started=0, organize_status="queued",

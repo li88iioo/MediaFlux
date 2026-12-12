@@ -22,6 +22,7 @@ from app.clients.ai_recognition import AIRecognitionInput, AIRecognitionResult
 from app.clients.guangya import GuangYaClient, GuangYaFile
 from app.discovery.models import ProviderTimeout
 from app.modules.download_tracker import DownloadTracker
+from app.modules.download_staging_snapshot import read_staging_snapshot
 from app.modules.media_probe import ProbeBudget, probe_media_profile
 from app.modules.organize import OrganizePlan, OrganizeRules, Organizer
 from app.modules.organize_tasks import OrganizeTaskManager
@@ -91,7 +92,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
         )
         with patch("app.modules.download_tracker.GuangYaClient", return_value=cloud), patch.object(
             tracker, "_fail_settle",
-        ) as fail, patch.object(tracker, "_scan_staging_snapshot") as scan:
+        ) as fail, patch("app.modules.download_tracker.read_staging_snapshot") as scan:
             self.assertFalse(tracker._staging_ready_for_organize(row))
 
         scan.assert_not_called()
@@ -307,9 +308,10 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
         )
         with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch.object(
             tracker, "_start_organize"
-        ) as start, patch.object(tracker, "_update_backend_log"), patch.object(
-            download_requests_repo, "update_download_request"
-        ) as update, patch("app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}), patch("app.modules.download_tracker.DownloadTracker._publish_lifecycle"):
+        ) as start, patch.object(tracker, "_update_backend_log"), patch(
+            "app.modules.download_tracker.apply_download_tracker_update",
+            side_effect=lambda snapshot, **fields: {**snapshot, **fields},
+        ) as update, patch("app.modules.download_tracker.DownloadTracker._publish_lifecycle"):
             tracker._update_request(row, [], done)
 
         start.assert_not_called()
@@ -325,7 +327,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             for index in range(3)
         ]
         snapshot_client = SimpleNamespace(list_dir=Mock(return_value=files))
-        _, settled_snapshot = tracker._scan_staging_snapshot(cast(GuangYaClient, snapshot_client), "staging")
+        _, settled_snapshot, _ = read_staging_snapshot(cast(GuangYaClient, snapshot_client), "staging")
         row = {
             "id": 72, "title": "Batch", "status": "downloading", "chat_id": "100",
             "qb_status": "", "gy_status": "downloading", "qb_task_id": "",
@@ -348,12 +350,16 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
         )
         with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch.object(
             tracker, "_start_organize"
-        ) as start, patch.object(tracker, "_update_backend_log"), patch.object(
-            download_requests_repo, "update_download_request"
-        ), patch("app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}) as persist, patch("app.modules.download_tracker.DownloadTracker._publish_lifecycle"):
+        ) as start, patch.object(tracker, "_update_backend_log"), patch(
+            "app.modules.download_tracker.apply_download_tracker_update",
+            side_effect=lambda snapshot, **fields: {**snapshot, **fields},
+        ) as persist, patch("app.modules.download_tracker.DownloadTracker._publish_lifecycle"):
             tracker._update_request(row, [], done)
 
-        start.assert_called_once_with({**row, **persist.call_args.kwargs})
+        completed, settled = persist.call_args_list
+        start.assert_called_once_with({**row, **completed.kwargs})
+        self.assertEqual(settled.args[0], start.call_args.args[0])
+        self.assertEqual(settled.kwargs["organize_status"], "queued")
 
     def test_tracker_does_not_start_when_expected_count_is_visible_but_snapshot_is_new(self):
         tracker = DownloadTracker()
@@ -382,9 +388,10 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
         )
         with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch.object(
             tracker, "_start_organize"
-        ) as start, patch.object(tracker, "_update_backend_log"), patch.object(
-            download_requests_repo, "update_download_request"
-        ) as update, patch("app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}), patch("app.modules.download_tracker.DownloadTracker._publish_lifecycle"):
+        ) as start, patch.object(tracker, "_update_backend_log"), patch(
+            "app.modules.download_tracker.apply_download_tracker_update",
+            side_effect=lambda snapshot, **fields: {**snapshot, **fields},
+        ) as update, patch("app.modules.download_tracker.DownloadTracker._publish_lifecycle"):
             tracker._update_request(row, [], done)
 
         start.assert_not_called()
@@ -435,14 +442,15 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             supports_guarded_empty_directory_delete=True,
             delete_empty_directory=Mock(return_value=True),
         )
+        _, row["gy_settle_snapshot"], _ = read_staging_snapshot(cast(GuangYaClient, client), "staging", [child])
         manager = _immediate_operation_manager()
         with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch(
             "app.modules.download_tracker.get",
             side_effect=lambda key, default="": "" if key == "GY_ORGANIZE_TARGET_DIR" else default,
         ), patch("app.modules.download_tracker.get_organize_manager", return_value=manager), patch.object(
             download_requests_repo, "claim_download_request_staging_finalize", return_value=True,
-        ), patch.object(download_requests_repo, "get_download_request", return_value=row), patch.object(
-            download_requests_repo, "update_download_request"
+        ), patch.object(download_requests_repo, "get_download_request", return_value=row), patch(
+            "app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda row, **fields: {**row, **fields}
         ) as update:
             tracker._start_organize(row)
 
@@ -477,18 +485,19 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
         client = SimpleNamespace(
             logged_in=True,
             file_info=Mock(side_effect=[before, after]),
-            list_dir=Mock(side_effect=[children, [before]]),
+            list_dir=Mock(side_effect=[children, [before], children, [after]]),
             move=Mock(return_value=True),
             rename=Mock(return_value=True),
         )
+        _, row["gy_settle_snapshot"], _ = read_staging_snapshot(cast(GuangYaClient, client), "staging", children)
         manager = _immediate_operation_manager()
         with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch(
             "app.modules.download_tracker.get",
             side_effect=lambda key, default="": "" if key == "GY_ORGANIZE_TARGET_DIR" else default,
         ), patch("app.modules.download_tracker.get_organize_manager", return_value=manager), patch.object(
             download_requests_repo, "claim_download_request_staging_finalize", return_value=True,
-        ), patch.object(download_requests_repo, "get_download_request", return_value=row), patch.object(
-            download_requests_repo, "update_download_request"
+        ), patch.object(download_requests_repo, "get_download_request", return_value=row), patch(
+            "app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda row, **fields: {**row, **fields}
         ) as update:
             tracker._start_organize(row)
 
@@ -522,14 +531,15 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             list_dir=Mock(side_effect=[children, [staging, conflict]]),
             move=Mock(), rename=Mock(),
         )
+        _, row["gy_settle_snapshot"], _ = read_staging_snapshot(cast(GuangYaClient, client), "staging", children)
         manager = _immediate_operation_manager()
         with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch(
             "app.modules.download_tracker.get",
             side_effect=lambda key, default="": "" if key == "GY_ORGANIZE_TARGET_DIR" else default,
         ), patch("app.modules.download_tracker.get_organize_manager", return_value=manager), patch.object(
             download_requests_repo, "claim_download_request_staging_finalize", return_value=True,
-        ), patch.object(download_requests_repo, "get_download_request", return_value=row), patch.object(
-            download_requests_repo, "update_download_request"
+        ), patch.object(download_requests_repo, "get_download_request", return_value=row), patch(
+            "app.modules.download_tracker.apply_download_tracker_update"
         ) as update:
             tracker._start_organize(row)
 
@@ -563,6 +573,187 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
         self.assertEqual(update.call_args.kwargs["organize_status"], "queued")
         self.assertIn("正在运行", update.call_args.kwargs["organize_error"])
         assert (update.call_args.kwargs["organize_next_retry_at"]) is not None
+
+    def test_staging_closeout_retries_only_transient_reads_and_rechecks_after_restart(self):
+        after_write = {"uncertain_write", "readback_timeout", "changed_members", "late_collision", "old_name"}
+        for case in ("recovered", "collision", "relocated", "exhausted", "permanent_read", *sorted(after_write)):
+            with self.subTest(case=case):
+                rid, _ = download_requests_repo.create_download_request(f"stage-closeout-{case}", "magnet", title="Release")
+                stage = GuangYaFile(f"stage-{rid}", f"MF-{rid}", True, parent_id="parent")
+                children = [GuangYaFile(str(i), f"Episode-{i}.mkv", False, size=i, parent_id=stage.file_id) for i in (1, 2)]
+                current = stage
+                parent_reads = 0
+
+                def list_dir(parent_id):
+                    nonlocal parent_reads
+                    if parent_id == stage.file_id:
+                        return children
+                    self.assertEqual(parent_id, stage.parent_id)
+                    parent_reads += 1
+                    if case == "permanent_read":
+                        raise ValueError("invalid parent response")
+                    if case == "exhausted" or (parent_reads == 1 and case not in after_write):
+                        raise TimeoutError("parent read failed")
+                    if case == "collision" or (case == "late_collision" and parent_reads > 1):
+                        return [current, GuangYaFile("other", "Release", True, parent_id="parent")]
+                    return [current]
+
+                def rename(file_id, name):
+                    nonlocal current
+                    self.assertEqual((file_id, name), (stage.file_id, "Release"))
+                    if case != "old_name":
+                        current = GuangYaFile(file_id, name, True, parent_id="parent")
+                    if case in after_write - {"readback_timeout"}:
+                        raise TimeoutError("rename was applied but response lost")
+                    return True
+
+                def file_info(_id):
+                    if case == "readback_timeout" and current.name == "Release" and client.file_info.call_count == 3:
+                        raise TimeoutError("post-write check unavailable")
+                    return current
+
+                client = SimpleNamespace(
+                    logged_in=True, file_info=Mock(side_effect=file_info), list_dir=list_dir,
+                    rename=Mock(side_effect=rename), move=Mock(),
+                )
+                _, snapshot, _ = read_staging_snapshot(cast(GuangYaClient, client), stage.file_id)
+                download_requests_repo.update_download_request(
+                    rid, targets="guangya", status="completed", gy_status="completed",
+                    organize_status="queued", gy_target_dir=stage.file_id, gy_isolated=1,
+                    gy_staging_parent_dir=stage.parent_id, gy_staging_name=stage.name,
+                    gy_settle_stable_count=2, gy_settle_snapshot=snapshot,
+                )
+
+                def row():
+                    value = download_requests_repo.get_download_request(rid)
+                    assert value is not None
+                    return value
+
+                with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch(
+                    "app.modules.download_tracker.get_organize_manager", return_value=_immediate_operation_manager(),
+                ), patch("app.modules.download_tracker.get", side_effect=lambda _key, default="": default), patch.object(
+                    DownloadTracker, "_notify_completion",
+                ):
+                    old_snapshot = row()
+                    self.assertEqual(DownloadTracker().run_once(), 1)
+                    if case != "permanent_read":
+                        waiting = row()
+                        self.assertEqual((waiting["organize_status"], waiting["organize_attempts"]), ("queued", 1))
+                        self.assertIn("TimeoutError", waiting["organize_error"])
+                        self.assertTrue(waiting["organize_next_retry_at"])
+                        self.assertEqual(DownloadTracker().run_once(), 0)
+                        if case == "readback_timeout":
+                            # 先前轮次的落稳回执晚到，不得覆盖已记录的改名凭据。
+                            DownloadTracker()._schedule_settle(
+                                old_snapshot, observed=0, snapshot="", error="late response",
+                            )
+                            DownloadTracker()._retain_staging_without_organize(old_snapshot, "late failure")
+                            self.assertEqual(dict(row()), dict(waiting))
+                        if case == "changed_members":
+                            children.pop()
+                        if case == "relocated":
+                            current = GuangYaFile(stage.file_id, stage.name, True, parent_id="other-parent")
+                        db.init_db()
+                        for _ in range(4 if case == "exhausted" else 1):
+                            download_requests_repo.update_download_request(rid, organize_next_retry_at=None)
+                            self.assertEqual(DownloadTracker().run_once(), 1)
+                    final = row()
+                    self.assertEqual(DownloadTracker().run_once(), 0)
+                    self.assertEqual(dict(row()), dict(final))
+
+                client.move.assert_not_called()
+                self.assertEqual(client.rename.call_count, int(case in after_write or case == "recovered"))
+                self.assertEqual(final["gy_status"], "completed")
+                if case in {"recovered", "uncertain_write", "readback_timeout"}:
+                    self.assertEqual(final["gy_target_name"], "Release")
+                    self.assertEqual((final["gy_staging_cleanup_status"], final["gy_isolated"]), ("completed", 0))
+                elif case == "relocated":
+                    self.assertIn("身份", final["organize_error"])
+                else:
+                    self.assertEqual((final["gy_staging_cleanup_status"], final["gy_isolated"]), ("retained", 1))
+                    if case == "exhausted":
+                        self.assertEqual(parent_reads, 5)
+                    elif case == "collision":
+                        self.assertIn("同名", final["gy_staging_cleanup_error"])
+
+    def test_staging_writer_rechecks_settled_members_and_recovers_single_move(self):
+        for case in ("replaced", "missing", "new_parent", "timeout", "read_failed", "moved_again"):
+            with self.subTest(case=case):
+                rid, _ = download_requests_repo.create_download_request(f"staging-{case}", "magnet", title="Release")
+                stage = GuangYaFile(f"stage-{rid}", f"MF-{rid}", True, parent_id="parent")
+                video = GuangYaFile("video", "Movie.mkv", False, size=41, etag="original", parent_id=stage.file_id)
+                extra = GuangYaFile("extra", "Second.mkv", False, parent_id=stage.file_id)
+                changed = case in ("replaced", "missing", "new_parent")
+                children = [video, extra] if changed else [video]
+                replacement = GuangYaFile("other", video.name, False, size=video.size, parent_id=stage.file_id)
+                published = GuangYaFile(video.file_id, video.name, False, size=video.size, etag=video.etag,
+                                        parent_id="other-parent" if case == "moved_again" else "parent")
+                def move(ids, parent):
+                    self.assertEqual((ids, parent), (["video"], "parent"))
+                    children.clear()
+                    if case != "read_failed":
+                        raise TimeoutError("lost response")
+
+                def info(fid):
+                    if fid == stage.file_id:
+                        return stage
+                    if case == "read_failed" and client.file_info.call_count == 3:
+                        raise TimeoutError("read unavailable")
+                    return published
+
+                def list_dir(fid):
+                    if fid == stage.file_id:
+                        return list(children)
+                    if fid == "folder":
+                        return [video, extra]
+                    return [stage]
+
+                client = SimpleNamespace(logged_in=True, list_dir=list_dir, file_info=Mock(side_effect=info),
+                    move=Mock(side_effect=move), rename=Mock(), supports_guarded_empty_directory_delete=True,
+                    delete_empty_directory=Mock(return_value=True))
+                _, digest, _ = read_staging_snapshot(cast(GuangYaClient, client), stage.file_id)
+                download_requests_repo.update_download_request(
+                    rid, targets="guangya", status="completed", gy_status="completed", organize_status="queued",
+                    gy_target_dir=stage.file_id, gy_isolated=1, gy_staging_parent_dir=stage.parent_id,
+                    gy_staging_name=stage.name, gy_settle_stable_count=2, gy_settle_snapshot=digest,
+                    gy_expected_file_count=len(children),
+                )
+
+                def row():
+                    result = download_requests_repo.get_download_request(rid)
+                    assert result is not None
+                    return result
+
+                with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch(
+                    "app.modules.download_tracker.get_organize_manager", return_value=_immediate_operation_manager(),
+                ), patch("app.modules.download_tracker.get", side_effect=lambda _key, default="": default), patch.object(
+                    DownloadTracker, "_notify_completion",
+                ):
+                    tracker = DownloadTracker()
+                    self.assertTrue(tracker._staging_ready_for_organize(row()))
+                    if changed:
+                        children[:] = {"replaced": [replacement, extra], "missing": [video],
+                                       "new_parent": [GuangYaFile("folder", "Folder", True, parent_id=stage.file_id)]}[case]
+                    tracker._start_organize(row())
+                    client.rename.assert_not_called()
+                    if changed:
+                        client.move.assert_not_called()
+                        self.assertEqual((row()["organize_status"], row()["gy_settle_stable_count"]), ("settling", 1))
+                        client.delete_empty_directory.assert_not_called()
+                    else:
+                        self.assertTrue(row()["organize_next_retry_at"])
+                        db.init_db()
+                        download_requests_repo.update_download_request(rid, organize_next_retry_at=None)
+                        DownloadTracker().run_once()
+                        client.move.assert_called_once()
+                        if case == "moved_again":
+                            self.assertEqual(row()["gy_staging_cleanup_status"], "retained")
+                            client.delete_empty_directory.assert_not_called()
+                        else:
+                            self.assertEqual((row()["gy_target_dir"], row()["gy_isolated"]), ("parent", 0))
+                            self.assertEqual(row()["gy_staging_cleanup_status"], "completed")
+                            client.delete_empty_directory.assert_called_once()
+                    download_requests_repo.update_download_request(rid, organize_started=-1)
 
     def test_tracker_does_not_write_stale_staging_snapshot(self):
         tracker = DownloadTracker()

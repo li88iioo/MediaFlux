@@ -1804,7 +1804,20 @@ class NsfwDownloadSourceTests(IsolatedDatabaseTestCase):
         with patch("app.modules.download_tracker.get_organize_manager", return_value=manager), patch(
             "app.modules.download_tracker.get", side_effect=lambda key, default="": "archive" if key == "GY_ORGANIZE_TARGET_DIR" else default,
         ), patch.object(OrganizeRules, "from_config", return_value=self.rules), patch.object(DownloadTracker, "_publish_lifecycle"):
-            DownloadTracker()._start_organize(download_requests_repo.get_download_request(request_id))
+            tracker = DownloadTracker()
+            client = MagicMock(logged_in=True)
+            client.file_info.return_value = GuangYaFile(
+                "isolated-download", "download-task", True, 0, "", "adult-source",
+            )
+            client.list_dir.return_value = [GuangYaFile("video", "SSIS-001.mp4", False, 1024, "etag", "isolated-download")]
+            with patch("app.modules.download_tracker.GuangYaClient", return_value=client):
+                row = download_requests_repo.get_download_request(request_id)
+                tracker._start_organize(row)
+                manager.start.assert_not_called()
+                self.assertFalse(tracker._staging_ready_for_organize(row))
+                observed = download_requests_repo.get_download_request(request_id)
+                self.assertTrue(tracker._staging_ready_for_organize(observed))
+            tracker._start_organize(observed)
             DownloadTracker()._start_organize(download_requests_repo.get_download_request(request_id))
         manager.start.assert_called_once()
         self.assertTrue(seen[0].nsfw_exclusive)

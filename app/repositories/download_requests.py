@@ -1490,22 +1490,41 @@ _GUANGYA_FOLLOWUP_ALLOWED_SQL = (
     "AND COALESCE(attention_cleared_at,'')=''"
 )
 _GUANGYA_FOLLOWUP_READY_SQL = _GUANGYA_FOLLOWUP_ALLOWED_SQL + " AND organize_started=0"
+_SETTLED_STAGING_MATCH_SQL = (
+    " AND gy_isolated=1 AND gy_target_dir=? AND COALESCE(gy_staging_parent_dir,'')=? "
+    "AND COALESCE(gy_staging_name,'')=? AND gy_settle_snapshot=? AND gy_settle_stable_count>=2"
+)
 # STRM 的在途归属不因 qB 单端重提而撤销；重提后的光鸭资格沿用整理准入。
 _STRM_REQUEST_ACTIVE_SQL = (
     "(status NOT IN ('cancelled','resubmitted','failed') OR (" + _GUANGYA_FOLLOWUP_ALLOWED_SQL + "))"
 )
 
 
-def claim_download_request_organize(request_id: int) -> bool:
+def claim_download_request_organize(
+    request_id: int, *, staging: tuple[str, str, str, str] | None = None,
+) -> bool:
     """原子认领光鸭下载后的整理阶段，阻止旧记录或并发跟踪重复启动。"""
+    condition = _SETTLED_STAGING_MATCH_SQL + " AND organize_status='queued'" if staging is not None else ""
     with db.get_conn() as conn:
         cur = conn.execute(
             "UPDATE download_requests SET organize_started=1,organize_status='starting',"
             "organize_error='',updated_at=? WHERE id=? "
-            f"AND {_GUANGYA_FOLLOWUP_READY_SQL}",
-            (db.now(), request_id),
+            f"AND {_GUANGYA_FOLLOWUP_READY_SQL}" + condition,
+            (db.now(), request_id, *(staging or ())),
         )
         return cur.rowcount == 1
+
+
+def bind_claimed_staging_organize_run(request_id: int, *, staging: tuple[str, str, str, str], **fields) -> bool:
+    """在同一写事务内只按光鸭认领与落稳身份挂接运行，允许另一后端或通知独立推进。"""
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        claimed = conn.execute(
+            "SELECT 1 FROM download_requests WHERE id=? AND organize_started=1 AND organize_status='starting' "
+            f"AND {_GUANGYA_FOLLOWUP_ALLOWED_SQL}" + _SETTLED_STAGING_MATCH_SQL,
+            (request_id, *staging),
+        ).fetchone()
+        return claimed is not None and _update_download_request_conn(conn, request_id, fields, db.now())
 
 
 def claim_download_request_staging_finalize(
