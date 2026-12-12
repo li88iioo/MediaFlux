@@ -110,6 +110,18 @@ class LocalMoveTransaction:
         digest = hashlib.sha256(os.fsencode(f"{self.operation_token}\0{path.name}")).hexdigest()
         return path.with_name(f".{digest[:16]}.mediaflux-{kind}-{digest[16:28]}")
 
+    def verify_restored_move(self, source: Path, target: Path) -> None:
+        """已还原的普通移动必须没有目标文件或此操作留下的临时文件。"""
+        source = self._within_any(source, self.source_roots)
+        target = self._within_any(target, self.target_roots)
+        for path in (target, self._temporary_path(target, "partial"),
+                     self._temporary_path(source, "retire"), self._temporary_path(source, "rollback")):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise LocalMoveError(f"旧移动目标仍被占用或有临时文件残留: {path.name}")
+
     @staticmethod
     def _within_any(path: Path, roots: Sequence[Path]) -> Path:
         declared = path.expanduser().absolute()
@@ -340,10 +352,14 @@ class LocalMoveTransaction:
         local_media_repo.update_local_media_operation_step(step_id, "running")
         self._step_ids[index] = step_id
 
-    def _finish_step(self, index: int, status: str, error: str = "") -> None:
+    def _finish_step(
+        self, index: int, status: str, error: str = "", *, published_identity: tuple[int, int, int, int] | None = None,
+    ) -> None:
         step_id = self._step_ids.get(index)
-        if step_id is not None:
-            local_media_repo.update_local_media_operation_step(step_id, status, error=error)
+        if step_id is not None and not local_media_repo.update_local_media_operation_step(
+            step_id, status, error=error, published_identity=published_identity,
+        ):
+            raise LocalMoveError("本地媒体移动步骤记录已变化")
 
     def _finish_compensation_step(self, index: int, status: str, error: str, errors: list[str]) -> None:
         try:
@@ -614,7 +630,8 @@ class LocalMoveTransaction:
                             raise LocalMoveError(
                                 f"源文件在最终移动前发生变化: {plan.source.relative_path}"
                             )
-                        self._verify_target(source_fingerprint, target, plan.source.size)
+                        if self._verify_target(source_fingerprint, target, plan.source.size) != published_identity:
+                            raise LocalMoveError(f"已发布的目标文件已变化: {target_display.name}")
                 if not same_fs:
                     with self._copy_to_partial(
                         plan.source, source, target
@@ -626,7 +643,8 @@ class LocalMoveTransaction:
                         published_identity = self._publish_no_replace(partial, target)
                         target_created = True
                         self._require_identity(target, published_identity, label="事务目标")
-                        self._verify_target(source_fingerprint, target, plan.source.size)
+                        if self._verify_target(source_fingerprint, target, plan.source.size) != published_identity:
+                            raise LocalMoveError(f"已发布的目标文件已变化: {target_display.name}")
                         self._retire_copied_source(plan.source, source)
                     moved = MovedItem(
                         source=source_display,
@@ -638,7 +656,7 @@ class LocalMoveTransaction:
                     self._moved.append(moved)
                     self._moved_steps[target_display] = index
                 assert moved is not None
-                self._finish_step(index, "completed")
+                self._finish_step(index, "completed", published_identity=moved.published_identity)
                 return moved
             except Exception as exc:
                 cleanup_errors = list(getattr(exc, "rollback_errors", ()))

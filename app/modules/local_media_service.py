@@ -2533,6 +2533,7 @@ class LocalMediaService:
         if receipt is None and any(step["action"] == "replace" for step in steps):
             raise LocalMediaServiceError("旧归档缺少替换提交的记录，需先人工核验替换备份")
 
+        steps_by_path = {(step["source_path"], step["target_path"]): step for step in steps}
         source_root = require_container_absolute_path(source.local_root, label="来源目录")
         target_roots = sorted(targets, key=lambda item: len(Path(item.path).parts), reverse=True)
         plans: list[LocalMovePlan] = []
@@ -2554,8 +2555,21 @@ class LocalMediaService:
                 original, original.relative_to(source_root).as_posix(),
                 item["size"], item["mtime_ns"], item["device"], item["inode"], item["role"],
             )
+            step = steps_by_path[(item["source_path"], item["target_path"])]
+            if receipt is not None:
+                expected = receipt.published[str(target)]
+            elif step["published_identity"]:
+                saved_identity = json.loads(step["published_identity"])
+                if not isinstance(saved_identity, list) or len(saved_identity) != 4 or any(
+                    type(value) is not int for value in saved_identity
+                ):
+                    raise LocalMediaServiceError(f"归档目标文件身份无效: {target.name}")
+                expected = tuple(saved_identity)
+            elif step["action"] == "rename":
+                expected = snapshot.identity
+            else:
+                raise LocalMediaServiceError(f"归档缺少已核验的目标文件身份: {target.name}")
             identity = LocalFilesystemAdapter.regular_file_identity(target)
-            expected = receipt.published[str(target)] if receipt is not None else snapshot.identity
             if identity != expected:
                 raise LocalMediaServiceError(f"归档目标文件与已写入的记录不一致: {target.name}")
             plans.append(LocalMovePlan(
@@ -2564,8 +2578,46 @@ class LocalMediaService:
                 library_name=target_config.library_name, local_target_root=target_config.path,
                 server_path=target_config.server_path,
             ))
-            moved.append(MovedItem(original, target, item["role"], identity[2] != snapshot.device, identity))
+            copied = step["action"] == "copy_verify_delete" or identity[2] != snapshot.device
+            moved.append(MovedItem(original, target, item["role"], copied, identity))
         return plans, moved
+
+    def _verify_restored_qb_plan(
+        self, task: LocalMediaTask, source: LocalMediaSource, diagnostic: str,
+    ) -> set[tuple[str, str, str, str]] | None:
+        if (not task.qb_hash or task.qb_binding_released
+                or not diagnostic.startswith(db.LOCAL_MEDIA_INTERRUPTED_WRITE_ERROR_PREFIX)
+                or self._read_archive_receipt(task) is not None):
+            return None
+        items = local_media_repo.list_local_media_task_items(task.id, owner=task.owner)
+        moves = {(row["source_path"], row["target_path"]) for row in items if row["action"] == "move"}
+        # 历史替换没有冻结被替换路径和旧版本身份，不能按普通移动重试。
+        if not moves or any(row["action"] not in {"move", "skip"} for row in items):
+            return None
+        steps = [step for step in local_media_repo.list_local_media_operation_steps(task.id, owner=task.owner)
+                 if step["operation_token"] == task.operation_token]
+        if not steps or any(
+            step["action"] not in {"rename", "copy_verify_delete"}
+            or (step["source_path"], step["target_path"]) not in moves for step in steps
+        ):
+            return None
+        root = require_container_absolute_path(source.local_root, label="来源目录")
+        for item in items:
+            original = Path(item["source_path"])
+            if not original.is_relative_to(task.content_path) or assert_within(original, root) != original:
+                raise LocalMediaServiceError(f"原整理来源范围已变化: {original.name}")
+            try:
+                identity = LocalFilesystemAdapter.regular_file_identity(original)
+            except LocalContentChanged:
+                return None  # 尚未全部还原，只能核验归档。
+            if identity != (item["size"], item["mtime_ns"], item["device"], item["inode"]):
+                raise LocalMediaServiceError(f"原文件身份已变化: {original.name}")
+        targets = local_media_repo.list_local_library_targets(task.source_id, owner=task.owner)
+        transaction = LocalMoveTransaction([root], [Path(item.path) for item in targets],
+                                           operation_token=task.operation_token)
+        for original, target in sorted(moves):
+            transaction.verify_restored_move(Path(original), Path(target))
+        return {(row["source_path"], row["target_path"], row["action"], row["media_group"]) for row in items}
 
     @_local_media_operation
     def retry_qb_retirement(self, owner: str, task_id: int, *, qb_client) -> dict[str, Any]:
@@ -2666,10 +2718,12 @@ class LocalMediaService:
                     resumed=True, original_qb_endpoint=receipt.qb_endpoint if receipt is not None else "",
                 )
         except Exception as exc:
-            reason = f"{diagnostic.partition('；收尾待核验：')[0]}；收尾待核验：{exc}"[:4000]
-            self._persist_committed_move_failure(task.owner, task.id, reason)
-            return {"status": "requires_manual", "task_id": task.id, "reason": reason}
+            return self._defer_archive_recovery(task, diagnostic, exc)
 
+    def _defer_archive_recovery(self, task: LocalMediaTask, diagnostic: str, exc: Exception) -> dict[str, Any]:
+        reason = f"{diagnostic.partition('；收尾待核验：')[0]}；收尾待核验：{exc}"[:4000]
+        self._persist_committed_move_failure(task.owner, task.id, reason)
+        return {"status": "requires_manual", "task_id": task.id, "reason": reason}
 
     @staticmethod
     def _qb_cleanup_paths(
@@ -2707,6 +2761,19 @@ class LocalMediaService:
                     torrents, absent = self._archived_qb_snapshot(
                         qb_client, task, source, in_place=in_place, original_qb_endpoint=original_qb_endpoint,
                     )
+                    if resumed and not archive_snapshot:
+                        # 此时原种子仍存在且已按归档步骤核验，可保存下一次重启所需的退役凭据。
+                        archive_snapshot = self._save_archive_receipt(task.rules_snapshot or "{}", _LocalArchiveReceipt(
+                            operation_token=task.operation_token,
+                            published={str(item.target): item.published_identity for item in result.moved},
+                            cleanup_candidates=cleanup_candidates, warnings=warnings,
+                            directory=selected_directory, qb_endpoint=self._qb_endpoint_fingerprint(qb_client),
+                            file_status="completed",
+                        ))
+                        if not local_media_repo.update_local_media_task(
+                            task.id, owner=task.owner, rules_snapshot=archive_snapshot,
+                        ):
+                            raise LocalMediaServiceError("原整理记录已变化")
                     active_qb_paths.update(self._qb_protected_paths(
                         source, qb_client, torrents, in_place=in_place, exclude_hash=task.qb_hash,
                         touched_paths=self._qb_cleanup_paths(task, rules, cleanup_candidates, moved_parent_dirs),
@@ -2820,10 +2887,16 @@ class LocalMediaService:
         if source is None:
             raise LocalMediaServiceError("本地媒体来源不存在")
         review_error = db.local_media_write_review_error(task.error, task.warning)
+        restored_plan = None
         if review_error:
             if task.status not in {"waiting_stable", "recognizing"}:
                 return {"status": "requires_manual", "task_id": task_id, "reason": review_error}
-            return self._resume_archive_closeout(task, source, review_error, qb_client=qb_client)
+            try:
+                restored_plan = self._verify_restored_qb_plan(task, source, review_error)
+            except Exception as exc:
+                return self._defer_archive_recovery(task, review_error, exc)
+            if restored_plan is None:
+                return self._resume_archive_closeout(task, source, review_error, qb_client=qb_client)
         rules = self._restore_rules_snapshot(task.rules_snapshot)[0] if task.rules_snapshot else OrganizeRules.from_config()
         stop_requested = False
         stop_acknowledged = False
@@ -2833,7 +2906,12 @@ class LocalMediaService:
         archive_snapshot = ""
         inspection: dict[str, Any] = {}
         owned: _QBOwnedFiles | None = None
+        resumed_qb: tuple[TorrentTask, list[TorrentTask]] | None = None
         explicit_preview = task.snapshot_digest.startswith("preview:")
+        # 自动归档会把识别结果写回 tmdb_id。重跑同一种规划，让旧计划再核对作品、路径和动作。
+        restore_automatic = (restored_plan is not None and task.trigger == "qb_completed" and not explicit_preview
+                             and not task.confirmation_actor and task.season_override is None
+                             and task.episode_override is None and task.numbering_mode == "auto")
         in_place = False
         qb_scope = ExitStack()
         try:
@@ -2850,7 +2928,8 @@ class LocalMediaService:
                     if explicit_preview and task.snapshot_digest.split(":", 2)[1] != inspection["digest"]:
                         raise LocalContentChanged("源文件范围或文件身份在确认后已变化")
                     preview = self.preview(
-                        owner, inspection["inspection_id"], task.tmdb_id, task.media_type,
+                        owner, inspection["inspection_id"], "" if restore_automatic else task.tmdb_id,
+                        "" if restore_automatic else task.media_type,
                         rules_snapshot=task.rules_snapshot,
                         automatic=not explicit_preview and task.trigger in {"scan", "qb_completed"},
                         season_override=task.season_override, episode_override=task.episode_override,
@@ -2861,7 +2940,9 @@ class LocalMediaService:
                         raise
                     preview = {"status": "requires_manual", "repreview_required": True,
                                "reason": f"预览前检查失败：{exc}；请重新检查并生成预览"}
-            expected_digest = task.snapshot_digest if explicit_preview or task.confirmation_actor or task.tmdb_id else ""
+            expected_digest = task.snapshot_digest if (
+                restored_plan is not None or explicit_preview or task.confirmation_actor or task.tmdb_id
+            ) else ""
             current_digest = preview.get("preview_digest") if explicit_preview else inspection.get("digest")
             if not explicit_preview and (in_place or preview.get("_in_place")):
                 preview = {"status": "requires_manual", "repreview_required": True, "reason": _IN_PLACE_PREVIEW_REQUIRED}
@@ -2880,6 +2961,20 @@ class LocalMediaService:
             execution_digest = expected_digest or str(preview.get("digest") or inspection.get("digest") or "")
             pending_confirmations = list(preview.get("pending_confirmations") or [])
             unplanned = preview.get("status") != "planned"
+            if restored_plan is not None:
+                replanned = {(str(item.source.path), str(item.target), item.action, item.media_group)
+                             for item in preview.get("_move_plans", [])}
+                if not expected_digest or unplanned or pending_confirmations or replanned != restored_plan:
+                    raise LocalMediaServiceError("原文件范围或整理计划已变化，已保留原文件、种子和中断记录")
+                qb_scope.enter_context(qb_control_write_lease())
+                torrent, torrents = self._completed_qb_snapshot(qb_client, task, source, in_place=in_place)
+                if (torrent.state.strip().casefold() not in _QB_STOPPED_COMPLETE_STATES
+                        or self._qb_owned_files(qb_client, task, torrent) != owned):
+                    raise LocalMediaServiceError("原 qB 种子暂停状态或文件清单已变化")
+                renewed = local_media_repo.restart_restored_local_media_attempt(task)
+                if renewed is None:
+                    raise LocalMediaServiceError("原整理记录已变化")
+                task, resumed_qb, review_error = renewed, (torrent, torrents), ""
             if unplanned or pending_confirmations:
                 reason = (
                     str(preview.get("reason") or "TMDB 结果需要人工确认") if unplanned else
@@ -2953,7 +3048,8 @@ class LocalMediaService:
             active_qb_paths = _QBProtectedPaths()
             if manage_qb or in_place or qb_settings is not None:
                 # 锁序：本地媒体 writer -> qB writer。路径核验和文件移动共享 qB 锁。
-                qb_scope.enter_context(qb_control_write_lease())
+                if resumed_qb is None:
+                    qb_scope.enter_context(qb_control_write_lease())
                 latest = local_media_repo.get_local_media_task(task_id, owner=owner)
                 if (latest is None or latest.qb_hash != task.qb_hash or latest.qb_identity != task.qb_identity
                         or latest.operation_token != task.operation_token):
@@ -2961,7 +3057,9 @@ class LocalMediaService:
                 torrent = None
                 torrents: list[TorrentTask] = []
                 guard_client = qb_client
-                if manage_qb:
+                if resumed_qb is not None:
+                    torrent, torrents = resumed_qb
+                elif manage_qb:
                     torrent, torrents = self._completed_qb_snapshot(qb_client, task, source, in_place=in_place)
                     if self._qb_owned_files(qb_client, task, torrent) != owned:
                         raise _LocalQBWriteBlocked("原 qB 文件清单在预览后已变化，已保留源文件，请重新确认")
@@ -3049,6 +3147,8 @@ class LocalMediaService:
         except LocalMediaPostMoveError:
             raise
         except Exception as exc:
+            if review_error:
+                return self._defer_archive_recovery(task, review_error, exc)
             rollback_incomplete = bool(getattr(exc, "rollback_errors", None))
             if move_committed or rollback_incomplete:
                 qb_scope.close()

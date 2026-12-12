@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 from app import database as db
-from app.modules.local_media_models import LOCAL_ARCHIVED_QB_HASH_FIELD, archived_qb_hash
+from app.modules.local_media_models import LOCAL_ARCHIVED_QB_HASH_FIELD, LocalMediaTask, archived_qb_hash
 from app.modules.local_media_outcomes import has_pending_qb_retirement
 from app.repositories import organize_history as organize_history_repo
 from app.repositories import download_requests as download_requests_repo
@@ -1545,7 +1545,7 @@ def add_local_media_operation_step(
             "source_path,target_path,status) VALUES(?,?,?,?,?,?,'pending') "
             "ON CONFLICT(task_id,operation_token,step_index) DO UPDATE SET "
             "action=excluded.action,source_path=excluded.source_path,target_path=excluded.target_path,"
-            "status='pending',error='',started_at=NULL,finished_at=NULL",
+            "status='pending',error='',started_at=NULL,finished_at=NULL,published_identity=''",
             (
                 task_id,
                 operation_token,
@@ -1567,6 +1567,7 @@ def update_local_media_operation_step(
     status: str,
     *,
     error: str = "",
+    published_identity: tuple[int, int, int, int] | None = None,
 ) -> bool:
     safe_status = (status or "").strip().lower()
     if safe_status not in {"pending", "running", "completed", "failed", "rolled_back"}:
@@ -1578,8 +1579,9 @@ def update_local_media_operation_step(
         assignments.append("started_at=COALESCE(started_at,?)")
         params.append(timestamp)
     if safe_status in {"completed", "failed", "rolled_back"}:
-        assignments.append("finished_at=?")
-        params.append(timestamp)
+        assignments.extend(["finished_at=?", "published_identity=?"])
+        params.extend([timestamp, json.dumps(published_identity)
+                       if safe_status == "completed" and published_identity is not None else ""])
     params.append(step_id)
     with db.get_conn() as conn:
         cur = conn.execute(
@@ -1858,6 +1860,27 @@ def reset_local_media_task(
         return True
 
 
+def restart_restored_local_media_attempt(task: LocalMediaTask) -> LocalMediaTask | None:
+    """由 writer 核验全部原文件及目标后开启新 attempt，保留旧步骤审计。"""
+    from app.modules.local_media_models import renew_local_media_operation_token
+
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "UPDATE local_media_tasks SET status='recognizing',operation_token=?,error='',warning='',"
+            "version=version+1,updated_at=? "
+            "WHERE id=? AND owner=? AND version=? AND operation_token=? AND qb_hash<>'' "
+            "AND status IN ('waiting_stable','recognizing') RETURNING *",
+            (
+                renew_local_media_operation_token(task.operation_token), db.now(),
+                task.id, task.owner, task.version, task.operation_token,
+            ),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute("DELETE FROM local_media_task_items WHERE task_id=?", (task.id,))
+        return LocalMediaTask.from_row(row)
+
+
 class LocalMediaTaskChanged(ValueError):
     """任务确认后持久业务事实发生变化。"""
 
@@ -1874,7 +1897,9 @@ def local_media_task_snapshot(conn, task_id: int, *, owner: str = "admin") -> di
             "items": [dict(item) for item in conn.execute(
                 "SELECT * FROM local_media_task_items WHERE task_id=? AND owner=? ORDER BY id", (task_id, owner))],
             "steps": [dict(item) for item in conn.execute(
-                "SELECT s.* FROM local_media_operation_steps s JOIN local_media_tasks t ON t.id=s.task_id "
+                "SELECT s.id,s.task_id,s.operation_token,s.step_index,s.action,s.source_path,s.target_path,"
+                "s.status,s.error,s.started_at,s.finished_at "
+                "FROM local_media_operation_steps s JOIN local_media_tasks t ON t.id=s.task_id "
                 "WHERE s.task_id=? AND t.owner=? ORDER BY s.id", (task_id, owner))]}
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import errno
+import json
 import socket
 import sqlite3
 from dataclasses import replace
@@ -30,6 +31,7 @@ from app.modules.local_media_models import qb_torrent_identity
 from app.modules.local_media_scheduler import LocalMediaScheduler
 from app.modules.local_media_service import LocalMediaService
 from app.modules.local_move_transaction import LocalMoveTransaction
+from app.modules.local_storage import LocalFilesystemAdapter
 from app.modules.scraper import MatchResult, TMDBScraper
 from app.repositories import download_requests as downloads
 from app.repositories import local_media as media
@@ -1698,6 +1700,211 @@ def test_confirmed_postwrite_retry_keeps_the_same_file_commit_and_resumes_closeo
         assert destinations[subtitle.name].read_bytes() == b"original subtitle"
         writer.delete_torrents.assert_called_once_with(finished.hash, delete_files=False)
         assert not junk.exists()
+
+
+@pytest.mark.parametrize(("scenario", "completed"), [
+    ("restored", True),
+    ("mixed", False),
+    ("restored_residue", False),
+    ("restored_drift", False),
+    ("restored_new_seed", False),
+    ("copied", True),
+    ("copied_drift", False),
+    ("copied_legacy", False),
+    ("copied_unfinished", False),
+    ("copied_with_receipt", True),
+])
+def test_interrupted_qb_import_recovers_only_verified_files(tmp_path, pipeline, monkeypatch, scenario, completed):
+    tracker, scheduler, reader, writer = pipeline
+    incoming, archive = tmp_path / "incoming", tmp_path / "archive"
+    source_id = source(incoming, archive)
+    release = incoming / "Release"
+    release.mkdir()
+    video = release / "First.Movie.2026.mkv"
+    subtitle = video.with_suffix(".zh.ass")
+    originals = {video: b"original video", subtitle: b"original subtitle"}
+    for path, content in originals.items():
+        path.write_bytes(content)
+    seed = torrent(347, release.name)
+    rid = request(seed)
+    reader.list_torrents.return_value = [seed]
+    actions = tmp_path / "qb-actions.txt"
+    actions.touch()
+
+    def record(action):
+        with actions.open("a") as output:
+            output.write(action + "\n")
+        return True
+
+    def list_torrents():
+        history = actions.read_text().splitlines()
+        if "remove" in history:
+            return []
+        return [replace(task, state="stoppedUP" if history[-1:] == ["pause"] else "uploading")
+                for task in reader.list_torrents.return_value]
+
+    def remove(qb_hash, *, delete_files):
+        assert qb_hash == seed.hash and not delete_files
+        saved = media.get_local_media_task(queued.id)
+        assert saved is not None and LocalMediaService._read_archive_receipt(saved) is not None
+        return record("remove")
+
+    writer.list_torrents.side_effect = list_torrents
+    writer.pause_torrents.side_effect = lambda _qb_hash: record("pause")
+    writer.resume_torrents.side_effect = lambda _qb_hash: record("resume")
+    writer.delete_torrents.side_effect = remove
+    assert tracker.run_once() == 1
+    queued, = media.list_local_media_tasks()
+
+    copied = scenario.startswith("copied")
+    child = os.fork()
+    if child == 0:
+        with monkeypatch.context() as crash:
+            if copied:
+                # 实际复制、核验、删除源，只强制进入不同文件系统分支。
+                crash.setattr(LocalFilesystemAdapter, "same_filesystem", staticmethod(lambda *_: False))
+                if scenario == "copied_with_receipt":
+                    update = media.update_local_media_task
+
+                    def update_then_exit(*args, **kwargs):
+                        updated = update(*args, **kwargs)
+                        if kwargs.get("status") == "verifying":
+                            os._exit(71)
+                        return updated
+
+                    crash.setattr(media, "update_local_media_task", update_then_exit)
+                elif scenario == "copied_unfinished":
+                    finish = LocalMoveTransaction._finish_step
+
+                    def exit_before_last_step(self, index, status, *args, **kwargs):
+                        if index == 2 and status == "completed":
+                            os._exit(71)
+                        finish(self, index, status, *args, **kwargs)
+
+                    crash.setattr(LocalMoveTransaction, "_finish_step", exit_before_last_step)
+                else:
+                    crash.setattr(LocalMediaService, "_finish_archive", lambda *_a, **_k: os._exit(71))
+            else:
+                finish = LocalMoveTransaction._finish_step
+
+                def exit_after_video(self, index, status, *args, **kwargs):
+                    finish(self, index, status, *args, **kwargs)
+                    if index == 1 and status == "completed":
+                        os._exit(71)
+
+                crash.setattr(LocalMoveTransaction, "_finish_step", exit_after_video)
+            scheduler.run_once()
+        os._exit(72)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 71
+
+    steps = [dict(step) for step in media.list_local_media_operation_steps(queued.id)]
+    assert len(steps) == (2 if copied else 1)
+    assert [step["status"] for step in steps] == (
+        ["completed", "running"] if scenario == "copied_unfinished" else ["completed"] * len(steps)
+    )
+    for step in steps:
+        if step["status"] != "completed":
+            assert not step["published_identity"]
+            continue
+        assert tuple(json.loads(step["published_identity"])) == LocalFilesystemAdapter.regular_file_identity(
+            Path(step["target_path"]),
+        )
+    items = media.list_local_media_task_items(queued.id)
+    destinations = {Path(item["source_path"]): Path(item["target_path"]) for item in items}
+    identities = {Path(item["source_path"]): item["inode"] for item in items}
+    video_target = destinations[video]
+    assert video_target.read_bytes() == originals[video] and not video.exists()
+    assert (video_target.stat().st_ino != identities[video]) == copied
+    db.init_db()
+    interrupted = media.get_local_media_task(queued.id)
+    assert interrupted is not None and interrupted.status == "requires_manual"
+    if scenario == "copied_unfinished":
+        steps = [dict(step) for step in media.list_local_media_operation_steps(queued.id)]
+        assert steps[-1]["status"] == "failed" and not steps[-1]["published_identity"]
+    assert (LocalMediaService._read_archive_receipt(interrupted) is not None) == (scenario == "copied_with_receipt")
+    assert actions.read_text().splitlines() == ["pause"]
+
+    residue = None
+    if scenario.startswith("restored"):
+        video_target.rename(video)
+        assert video.stat().st_ino == identities[video] and subtitle.read_bytes() == originals[subtitle]
+        if scenario == "restored_residue":
+            transaction = LocalMoveTransaction([incoming], [archive], operation_token=queued.operation_token)
+            residue = transaction._temporary_path(video_target, "partial")
+            residue.write_bytes(b"leftover copy")
+    if scenario in {"restored_drift", "copied_drift"}:
+        path = video_target if copied else video
+        replacement = path.with_name("replacement.mkv")
+        current = path.stat()
+        replacement.write_bytes(b"x" * current.st_size)
+        os.utime(replacement, ns=(current.st_atime_ns, current.st_mtime_ns))
+        replacement.replace(path)
+        assert path.stat().st_ino != current.st_ino
+    if scenario in {"copied_legacy", "copied_with_receipt"}:
+        with db.get_conn() as conn:
+            conn.execute("UPDATE local_media_operation_steps SET published_identity='' WHERE task_id=?", (queued.id,))
+        steps = [dict(step) for step in media.list_local_media_operation_steps(queued.id)]
+    if scenario == "restored_new_seed":
+        reader.list_torrents.return_value = [replace(seed, added_on=seed.added_on + 1)]
+
+    cold = LocalMediaScheduler(service=LocalMediaService(scraper=scheduler.service.scraper), qb_factory=lambda: writer)
+    app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key="offline-interrupted-import")
+    app.include_router(local_media_api.router)
+    monkeypatch.setattr(local_media_api, "get_local_media_scheduler", lambda: cold)
+
+    @app.post("/__fixture_login")
+    def login(req: Request):
+        req.session.update(authenticated_session(csrf_token="offline-interrupted-import"))
+        return {"ok": True}
+
+    paths = {*originals, *destinations.values()}
+    before = {path: path.read_bytes() for path in paths if path.is_file()}
+    try:
+        with TestClient(app) as web:
+            assert web.post("/__fixture_login").status_code == 200
+            url = f"/api/local-media/tasks/{queued.id}"
+            headers = {"X-CSRF-Token": "offline-interrupted-import"}
+            assert web.post(f"{url}/retry", headers=headers, json={}).status_code == 409
+            confirmed = {"confirm_interrupted_write": True}
+            assert web.post(f"{url}/retry", headers=headers, json=confirmed).status_code == 200
+            cold.run_once()
+            actual = media.get_local_media_task(queued.id)
+            tracked = downloads.get_download_request(rid)
+            assert actual is not None and tracked is not None
+            assert tracked["local_import_target"] == f"local-media-task:{queued.id}"
+            response = web.get(url).json()
+            detail = response["task"]
+            assert all("published_identity" not in step for step in response["steps"])
+            agent_task = local_media_tasks.local_task_completion(queued.id)["data"]["task"]
+            assert agent_task["steps"]
+            assert all("published_identity" not in step for step in agent_task["steps"])
+            after_steps = [dict(step) for step in media.list_local_media_operation_steps(queued.id)]
+            if completed:
+                assert actual.status == tracked["local_import_status"] == "completed", actual.error
+                assert detail["clearable"] and not detail["interrupted_write"]
+                assert actions.read_text().splitlines() == ["pause", "remove"]
+                assert all(destinations[path].read_bytes() == content and not path.exists()
+                           for path, content in originals.items())
+                if copied:
+                    assert actual.operation_token == queued.operation_token and after_steps == steps
+                else:
+                    assert actual.operation_token != queued.operation_token and after_steps[:1] == steps
+                    assert [(step["operation_token"], step["status"]) for step in after_steps[1:]] == [
+                        (actual.operation_token, "completed"), (actual.operation_token, "completed"),
+                    ]
+                assert web.post(f"{url}/retry", headers=headers, json=confirmed).status_code == 409
+                assert media.update_local_media_source(source_id, mode="preview_only")
+            else:
+                assert actual.status == tracked["local_import_status"] == "requires_manual"
+                assert detail["interrupted_write"] and not detail["clearable"]
+                assert actual.operation_token == queued.operation_token and after_steps == steps
+                assert actions.read_text().splitlines() == ["pause"]
+                assert {path: path.read_bytes() for path in paths if path.is_file()} == before
+                if residue is not None:
+                    assert residue.read_bytes() == b"leftover copy"
+    finally:
+        cold.service.close()
 
 
 @pytest.mark.parametrize("layout", ["file", "directory", "second_video"])
