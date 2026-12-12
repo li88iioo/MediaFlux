@@ -19,6 +19,7 @@ from app.clients.qbittorrent import (
 from app.logger import get_logger, log_throttled, redact_sensitive_text
 from app.modules.download_dispatcher import (
     download_resubmit_capabilities,
+    public_dispatch_summary,
     resubmit_download_request,
 )
 from app.modules.qb_control import (
@@ -159,18 +160,18 @@ def _attention_json(row) -> dict:
 
 
 def _public_resubmit_result(result: dict, *, source_request_id: int, target: str) -> dict:
-    succeeded = set(result.get("succeeded") or [])
-    failed = set(result.get("failed") or [])
+    public = public_dispatch_summary(result)
+    if not public.get("review_required"):
+        public.update(
+            ok=bool(result.get("ok")),
+            status=str(result.get("status") or "failed"),
+            error=redact_sensitive_text(str(result.get("error") or ""))[:500],
+        )
     return {
-        "ok": bool(result.get("ok")),
-        "duplicate": bool(result.get("duplicate")),
+        **public,
         "source_request_id": source_request_id,
         "request_id": int(result.get("request_id") or 0),
         "target": target,
-        "status": str(result.get("status") or "failed"),
-        "succeeded": [item for item in ("qb", "guangya") if item in succeeded],
-        "failed": [item for item in ("qb", "guangya") if item in failed],
-        "error": redact_sensitive_text(str(result.get("error") or ""))[:500],
     }
 
 
@@ -365,7 +366,7 @@ def resubmit_issues_batch(request: Request, data: dict | None = Body(default=Non
         return api_error(str(exc), 400)
 
     items: list[dict] = []
-    counts = {"succeeded": 0, "partial": 0, "failed": 0, "skipped": 0}
+    counts = {"succeeded": 0, "partial": 0, "failed": 0, "skipped": 0, "manual_review": 0}
     for request_id in request_ids:
         row = download_requests_repo.get_download_request(request_id)
         if not row:
@@ -406,13 +407,7 @@ def resubmit_issues_batch(request: Request, data: dict | None = Body(default=Non
                 target,
                 type(exc).__name__,
             )
-            counts["failed"] += 1
-            items.append({
-                "source_request_id": request_id,
-                "outcome": "failed",
-                "error": "重新提交失败，请核对下载服务状态",
-            })
-            continue
+            result = {"review_required": True}
 
         public_result = _public_resubmit_result(
             result,
@@ -421,6 +416,8 @@ def resubmit_issues_batch(request: Request, data: dict | None = Body(default=Non
         )
         if public_result["duplicate"]:
             outcome = "skipped"
+        elif public_result.get("review_required"):
+            outcome = "manual_review"
         elif not public_result["ok"]:
             outcome = "failed"
         elif public_result["failed"]:
@@ -431,10 +428,12 @@ def resubmit_issues_batch(request: Request, data: dict | None = Body(default=Non
         items.append({**public_result, "outcome": outcome})
 
     completed = counts["succeeded"] + counts["partial"]
+    review_required = counts.pop("manual_review")
     return api_response({
-        "ok": completed > 0 and counts["failed"] == 0,
+        "ok": completed > 0 and counts["failed"] == 0 and review_required == 0,
         "target": target,
         "requested": len(request_ids),
+        "review_required": review_required,
         **counts,
         "items": items,
     })
@@ -512,7 +511,7 @@ def resubmit_issue(
             target,
             type(exc).__name__,
         )
-        return api_error("重新提交失败，请先核对下载服务状态", 502)
+        result = {"review_required": True}
 
     public_result = _public_resubmit_result(
         result,

@@ -625,6 +625,23 @@ function syncIssueActionButtons(requestId){
     });
 }
 
+const resubmitReviewInstruction='请刷新待处理列表并核对下载器，勿直接重复提交。';
+
+async function readIssueResubmitReceipt(path,payload,matches){
+    try{
+        const response=await api(path,{method:'POST',body:JSON.stringify(payload)});
+        const data=await response.json().catch(()=>null);
+        if(matches(data))return data;
+        if([400,401,403,404,409,422].includes(response.status)||
+            (response.ok&&data?.ok===false&&typeof data.error==='string')){
+            return {ok:false,error:data?.error||data?.detail};
+        }
+    }catch{
+        return null;
+    }
+    return null;
+}
+
 async function resubmitIssue(requestId,target){
     const id=Number(requestId)||0;
     if(!id||issueBatchBusy||issueActionBusy.has(id))return false;
@@ -640,12 +657,19 @@ async function resubmitIssue(requestId,target){
     issueActionBusy.add(id);
     syncIssueActionButtons(id);
     syncIssueSelectionControls();
-    let receivedResponse=false;
     try{
-        const response=await api(`/api/downloads/issues/${id}/resubmit`,{method:'POST',body:JSON.stringify({target})});
-        receivedResponse=true;
-        const data=await response.json().catch(()=>({}));
-        if(!response.ok||!data.ok)throw new Error(data.error||'重新提交失败');
+        const data=await readIssueResubmitReceipt(`/api/downloads/issues/${id}/resubmit`,{target},receipt=>
+            receipt?.source_request_id===id&&receipt.target===target&&typeof receipt.ok==='boolean');
+        if(!data||data.review_required){
+            appAlert({
+                type:'warning',
+                title:'重新下载结果待核对',
+                message:[`请求 #${data?.request_id||id}`,data?.error,resubmitReviewInstruction].filter(Boolean).join('\n'),
+            });
+            await loadOverview(true);
+            return false;
+        }
+        if(!data.ok)throw new Error(data.error||'下载服务拒绝了本次提交');
         const succeeded=(data.succeeded||[]).map(item=>item==='qb'?'qB':item==='guangya'?'光鸭':item);
         const failed=(data.failed||[]).map(item=>item==='qb'?'qB':item==='guangya'?'光鸭':item);
         const partial=failed.length>0;
@@ -660,7 +684,7 @@ async function resubmitIssue(requestId,target){
         appAlert({
             type:'error',
             title:'重新下载失败',
-            message:receivedResponse?(error.message||'下载服务拒绝了本次提交'):'提交状态未知，请先刷新待处理列表核对，不要立即重复提交。',
+            message:error.message||'下载服务拒绝了本次提交',
         });
         return false;
     }finally{
@@ -759,27 +783,44 @@ async function resubmitIssuesBatch(target){
     issueBatchBusy=true;
     syncIssueSelectionControls();
     syncVisibleIssueActions();
-    let receivedResponse=false;
     try{
-        const response=await api('/api/downloads/issues/batch/resubmit',{method:'POST',body:JSON.stringify({request_ids:requestIds,target})});
-        receivedResponse=true;
-        const data=await response.json().catch(()=>({}));
-        const items=Array.isArray(data.items)?data.items:[];
-        if(!response.ok||(data.ok===false&&!items.length))throw new Error(data.error||'批量重新提交失败');
-        items.forEach(item=>{
-            if(['succeeded','partial'].includes(item.outcome))selectedIssueIds.delete(Number(item.source_request_id));
+        const data=await readIssueResubmitReceipt('/api/downloads/issues/batch/resubmit',{request_ids:requestIds,target},receipt=>{
+            if(!Array.isArray(receipt?.items)||receipt.items.length!==requestIds.length)return false;
+            const returnedIds=new Set(receipt.items.filter(item=>
+                ['succeeded','partial','manual_review','failed','skipped'].includes(item?.outcome)
+            ).map(item=>item.source_request_id));
+            return requestIds.every(id=>returnedIds.has(id));
         });
-        const completed=Number(data.succeeded||0)+Number(data.partial||0);
+        if(!data){
+            requestIds.forEach(id=>selectedIssueIds.delete(id));
+            appAlert({type:'warning',title:'批量重新提交待核对',message:resubmitReviewInstruction});
+            await loadOverview(true);
+            return false;
+        }
+        const items=Array.isArray(data.items)?data.items:[];
+        if(data.ok===false&&!items.length)throw new Error(data.error||'下载服务拒绝了本次批量提交');
+        items.forEach(item=>{
+            if(['succeeded','partial','manual_review'].includes(item.outcome))selectedIssueIds.delete(Number(item.source_request_id));
+        });
+        const succeeded=Number(data.succeeded||0);
+        const partial=Number(data.partial||0);
+        const completed=succeeded+partial;
+        const review=Number(data.review_required||0);
         const failed=Number(data.failed||0);
         const skipped=Number(data.skipped||0);
-        const type=failed?(completed?'warning':'error'):((!completed||Number(data.partial||0)||skipped)?'warning':'success');
-        const reasons=items
-            .filter(item=>item.error&&['skipped','failed','partial'].includes(item.outcome))
-            .slice(0,3).map(item=>`请求 #${item.source_request_id}：${item.error}`);
+        const type=failed&&!completed&&!review?'error':(!completed||failed||review||partial||skipped?'warning':'success');
+        const reviewReasons=items.filter(item=>item.outcome==='manual_review').map(item=>
+            `请求 #${item.request_id||item.source_request_id}：${item.error||'请先核对下载器，勿直接重复提交。'}`);
+        const otherReasons=items.filter(item=>item.error&&['skipped','failed','partial'].includes(item.outcome))
+            .map(item=>`请求 #${item.source_request_id}：${item.error}`);
+        const reasons=[...reviewReasons,...otherReasons].slice(0,3);
+        const counts=[`成功 ${succeeded} 条`,`部分成功 ${partial} 条`,`跳过 ${skipped} 条`];
+        if(review)counts.push(`待核对 ${review} 条`);
+        counts.push(`失败 ${failed} 条`);
         appAlert({
             type,
-            title:type==='success'?'批量重新提交完成':type==='error'?'批量重新提交失败':'批量重新提交已处理',
-            message:`成功 ${Number(data.succeeded||0)} 条 · 部分成功 ${Number(data.partial||0)} 条 · 跳过 ${skipped} 条 · 失败 ${failed} 条${reasons.length?'\n'+reasons.join('\n'):''}`,
+            title:review?'批量重新提交待核对':type==='success'?'批量重新提交完成':type==='error'?'批量重新提交失败':'批量重新提交已处理',
+            message:[counts.join(' · '),...reasons,...(review?[resubmitReviewInstruction]:[])].join('\n'),
         });
         await loadOverview(true);
         return completed>0;
@@ -787,7 +828,7 @@ async function resubmitIssuesBatch(target){
         appAlert({
             type:'error',
             title:'批量重新提交失败',
-            message:receivedResponse?(error.message||'下载服务拒绝了本次批量提交'):'提交状态未知，请刷新待处理列表核对，不要立即重复提交。',
+            message:error.message||'下载服务拒绝了本次批量提交',
         });
         return false;
     }finally{

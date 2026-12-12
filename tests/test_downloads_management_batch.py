@@ -397,7 +397,9 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
         succeeded_id = self._attention("batch-resubmit:succeeded")
         disabled_id = self._attention("batch-resubmit:disabled")
         partial_id = self._attention("batch-resubmit:partial")
+        review_id = self._attention("batch-resubmit:review")
         failed_id = self._attention("batch-resubmit:failed")
+        interrupted_id = self._attention("batch-resubmit:interrupted")
 
         def capabilities(row):
             enabled = int(row["id"]) != disabled_id
@@ -428,6 +430,19 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
                     "failed": ["guangya"],
                     "error": "guangya failed",
                 }
+            if request_id == review_id:
+                return {
+                    "ok": True,
+                    "request_id": 103,
+                    "status": "submitted",
+                    "succeeded": ["qb"],
+                    "failed": ["guangya"],
+                    "review_required": True,
+                    "unknown_targets": ["guangya"],
+                    "error": "private backend failure",
+                }
+            if request_id == failed_id:
+                return {"ok": False, "status": "failed", "error": "下载器明确拒绝"}
             raise RuntimeError("private backend failure")
 
         with (
@@ -442,7 +457,9 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
                         succeeded_id,
                         disabled_id,
                         partial_id,
+                        review_id,
                         failed_id,
+                        interrupted_id,
                         999999,
                     ],
                     "target": "both",
@@ -452,20 +469,186 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertFalse(payload["ok"])
-        self.assertEqual(payload["requested"], 5)
+        self.assertEqual(payload["requested"], 7)
         self.assertEqual(payload["succeeded"], 1)
         self.assertEqual(payload["partial"], 1)
+        self.assertEqual(payload["review_required"], 2)
         self.assertEqual(payload["failed"], 1)
         self.assertEqual(payload["skipped"], 2)
         self.assertEqual(
             [item["outcome"] for item in payload["items"]],
-            ["succeeded", "skipped", "partial", "failed", "skipped"],
+            ["succeeded", "skipped", "partial", "manual_review", "failed", "manual_review", "skipped"],
         )
+        review = payload["items"][3]
+        self.assertEqual(review["succeeded"], ["qb"])
+        self.assertEqual(review["unknown_targets"], ["guangya"])
         self.assertEqual(
             [call.args for call in submit.call_args_list],
-            [(succeeded_id, "both"), (partial_id, "both"), (failed_id, "both")],
+            [(request_id, "both") for request_id in (succeeded_id, partial_id, review_id, failed_id, interrupted_id)],
         )
         self.assertNotIn("private backend failure", str(payload))
+
+    def test_browser_batch_resubmit_reports_unknown_backend_receipt(self):
+        from urllib.parse import urlsplit
+
+        from playwright.sync_api import expect, sync_playwright
+
+        from app.modules import download_dispatcher
+        from tests.test_free_calendar_browser import _chromium_executable
+
+        headers = self._headers()
+        unknown_id, failed_id = (
+            self._attention(f"待核对批次-{number}") for number in (1, 2)
+        )
+        for number, request_id in enumerate((unknown_id, failed_id), start=1):
+            download_requests_repo.update_download_request(
+                request_id, source_value=f"magnet:?xt=urn:btih:{number:040x}",
+            )
+        receipts = []
+        delivery = "full"
+        configured_get = download_dispatcher.get
+
+        def submit(row, **_options):
+            if row["title"].startswith("已受理"):
+                return {"ok": True, "task_id": row["source_value"][-40:]}
+            if row["title"] in {"待核对批次-2", "明确拒绝单条"}:
+                return {"ok": False, "error": "下载器明确拒绝"}
+            raise TimeoutError("下载器已接受，但回执超时")
+
+        def route_request(route):
+            request = route.request
+            url = urlsplit(request.url)
+            if url.netloc != "testserver":
+                route.abort()
+                return
+            if url.path == "/api/downloads/overview":
+                route.fulfill(json={"qb": {"tasks": []}})
+                return
+            response = self.client.request(
+                request.method, url.path + (f"?{url.query}" if url.query else ""),
+                content=request.post_data_buffer, headers={
+                    **headers, "Content-Type": request.headers.get("content-type", "application/json"),
+                },
+            )
+            if url.path.endswith("/resubmit"):
+                receipts.append((response.status_code, response.json()))
+                if delivery == "truncated":
+                    route.fulfill(status=response.status_code, body=response.content[:len(response.content) // 2],
+                                  content_type="application/json")
+                    return
+                if delivery == "gateway":
+                    route.fulfill(status=502, json={"error": "网关无法读取响应"})
+                    return
+            route.fulfill(status=response.status_code, body=response.content,
+                          content_type=response.headers.get("content-type"))
+
+        with (
+            patch.object(download_dispatcher, "get", side_effect=lambda key, default="":
+                         "http://qb.invalid" if key == "QB_URL" else configured_get(key, default)),
+            patch.object(download_dispatcher, "_submit_qb", side_effect=submit) as submit_qb,
+            sync_playwright() as playwright,
+        ):
+            browser = playwright.chromium.launch(
+                executable_path=_chromium_executable(playwright), headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking"],
+            )
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 860},
+                                              service_workers="block")
+                context.route("**/*", route_request)
+                context.route_web_socket("**/*", lambda socket: socket.close())
+                page = context.new_page()
+                page.set_default_timeout(3000)
+                page.goto("http://testserver/downloads?view=issues", wait_until="domcontentloaded")
+                page.locator("#issueSelectAll").check()
+                page.locator("#issueBulkQb").click()
+                page.locator("#appConfirmSubmit").click()
+                expect(page.locator("#appMessageModal")).to_be_visible()
+                (status, receipt), = receipts
+                self.assertEqual(status, 200)
+                items = {item["source_request_id"]: item for item in receipt["items"]}
+                successor = items[unknown_id]["request_id"]
+                row = assert_present(download_requests_repo.get_download_request(successor))
+                self.assertEqual(row["qb_status"], "outcome_unknown")
+                self.assertEqual(submit_qb.call_count, 2)
+                with self.subTest(surface="HTTP"):
+                    self.assertEqual(items[unknown_id]["outcome"], "manual_review")
+                    self.assertEqual(items[unknown_id]["unknown_targets"], ["qb"])
+                    self.assertEqual(items[failed_id]["outcome"], "failed")
+                    self.assertEqual((receipt["review_required"], receipt["failed"]), (1, 1))
+                with self.subTest(surface="Chromium"):
+                    expect(page.locator("#appMessageTitle")).to_have_text("批量重新提交待核对")
+                    expect(page.locator("#appMessageText")).to_contain_text("待核对 1 条 · 失败 1 条")
+                    expect(page.locator("#appMessageText")).to_contain_text(f"请求 #{successor}")
+                    page.locator("#appMessageClose").click()
+                    expect(page.locator(f'[data-issue-id="{successor}"] [data-issue-resubmit="qb"]')).to_be_disabled()
+                    expect(page.locator(f'[data-issue-id="{unknown_id}"] [data-issue-select]')).not_to_be_checked()
+
+                blocked = self.client.post(
+                    "/api/downloads/issues/batch/resubmit", headers=headers,
+                    json={"request_ids": [successor], "target": "qb"},
+                )
+                self.assertEqual(blocked.json()["skipped"], 1)
+                self.assertEqual(submit_qb.call_count, 2)
+
+                single_id = self._attention("待核对单条")
+                page.locator("#refreshBtn").click()
+                page.locator(f'[data-issue-id="{single_id}"] [data-issue-resubmit="qb"]').click()
+                page.locator("#appConfirmSubmit").click()
+                expect(page.locator("#appMessageTitle")).to_have_text("重新下载结果待核对")
+                single_status, single_receipt = receipts[-1]
+                self.assertEqual(single_status, 502)
+                self.assertTrue(single_receipt["review_required"])
+                expect(page.locator("#appMessageText")).to_contain_text(f"请求 #{single_receipt['request_id']}")
+                self.assertEqual(submit_qb.call_count, 3)
+                page.locator("#appMessageClose").click()
+
+                for number, (batch, delivery) in enumerate((
+                    (False, "truncated"), (True, "truncated"), (False, "gateway"), (True, "gateway"),
+                ), start=10):
+                    request_id = self._attention(f"已受理-{number}")
+                    download_requests_repo.update_download_request(
+                        request_id, source_value=f"magnet:?xt=urn:btih:{number:040x}",
+                    )
+                    page.locator("#refreshBtn").click()
+                    source = page.locator(f'[data-issue-id="{request_id}"]')
+                    if batch:
+                        for checked in page.locator('#issueList [data-issue-select]:checked').all():
+                            checked.uncheck()
+                        source.locator('[data-issue-select]').check()
+                        page.locator("#issueBulkQb").click()
+                    else:
+                        source.locator('[data-issue-resubmit="qb"]').click()
+                    page.locator("#appConfirmSubmit").click()
+                    expect(page.locator("#appMessageModal")).to_be_visible()
+                    title = page.locator("#appMessageTitle").inner_text()
+                    message = page.locator("#appMessageText").inner_text()
+                    page.locator("#appMessageClose").click()
+
+                    actual_status, actual_receipt = receipts[-1]
+                    self.assertEqual(actual_status, 200)
+                    accepted = actual_receipt["items"][0] if batch else actual_receipt
+                    row = assert_present(download_requests_repo.get_download_request(accepted["request_id"]))
+                    self.assertEqual(row["qb_status"], "submitted")
+                    with self.subTest(batch=batch, delivery=delivery):
+                        self.assertIn("待核对", title)
+                        self.assertIn("刷新待处理列表", message)
+                self.assertEqual(submit_qb.call_count, 7)
+
+                delivery = "full"
+                rejected_id = self._attention("明确拒绝单条")
+                download_requests_repo.update_download_request(
+                    rejected_id, source_value=f"magnet:?xt=urn:btih:{20:040x}",
+                )
+                page.locator("#refreshBtn").click()
+                page.locator(f'[data-issue-id="{rejected_id}"] [data-issue-resubmit="qb"]').click()
+                page.locator("#appConfirmSubmit").click()
+                expect(page.locator("#appMessageTitle")).to_have_text("重新下载失败")
+                expect(page.locator("#appMessageText")).to_contain_text("下载器明确拒绝")
+                self.assertEqual(receipts[-1][0], 502)
+                self.assertEqual(submit_qb.call_count, 8)
+            finally:
+                browser.close()
 
     def test_batch_endpoints_validate_ids_and_target_before_processing(self):
         headers = self._headers()
