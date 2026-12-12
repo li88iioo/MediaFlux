@@ -256,6 +256,51 @@ def test_recommendation_does_not_treat_namesakes_as_watched(native, server, excl
     assert result["status"] == "success" and result["partial"] is False
 
 
+def test_jellyfin_recommendation_marks_partial_playback_evidence(native):
+    add, _, responses, calls = native
+    add()
+    first = media("episode-a", SeriesId="series-a")
+    second = media("episode-b", SeriesId="series-b")
+    candidates = [media(key, Type="Series", Name=key, CommunityRating=9, UserData={})
+                  for key in ("series-a", "series-b", "unseen")]
+    continuation_available = False
+
+    def activity(params):
+        if not params.get("StartIndex"):
+            ids = ["episode-a"]
+        elif not continuation_available:
+            raise requests.ReadTimeout("simulated activity continuation failure")
+        else:
+            ids = ["episode-b"]
+        return {"Items": [{"UserId": "viewer", "Type": "VideoPlaybackStopped", "ItemId": key} for key in ids],
+                "TotalRecordCount": 2}
+
+    def played_details(params):
+        assert params["UserId"] == "viewer"
+        ids = params["Ids"].split(",")
+        return {"Items": [episode for episode in (first, second) if episode["Id"] in ids]}
+
+    responses["/System/ActivityLog/Entries"] = activity
+    responses["/Items"] = played_details
+    responses["/Users/viewer/Items"] = {"Items": candidates, "TotalRecordCount": len(candidates)}
+    assert sdk.library.history(limit=2)["status"] == "partial"
+    partial = sdk.library.recommend(media_type="tv", exclude_played=True)
+    assert partial["status"] == "partial" and partial["partial"] is True
+    assert partial["history"]["partial"] is True and partial["history"]["records_used"] == 1
+    assert partial["total"] is None and partial["inventory_total_exact"] is True
+    assert {row["id"] for row in partial["items"]} == {"series-b", "unseen"}
+    assert partial["excluded"]["played_or_started"] == 1
+    assert "已看排除可能不完整" in partial["scope_note"]
+
+    continuation_available = True
+    recovered = sdk.library.recommend(media_type="tv", exclude_played=True)
+    assert recovered["status"] == "success" and recovered["history"]["partial"] is False
+    assert recovered["total"] == 1 and recovered["excluded"]["played_or_started"] == 2
+    assert [row["id"] for row in recovered["items"]] == ["unseen"]
+    assert [params.get("StartIndex", 0) for path, params in calls
+            if path == "/System/ActivityLog/Entries"] == [0, 1, 0, 1, 0, 1]
+
+
 @pytest.mark.parametrize("server", ["jellyfin", "emby"])
 @pytest.mark.parametrize("failure,total", [("timeout", 205), ("error_json", None), ("error_json", 205)])
 def test_recommendation_page_failure_is_not_an_empty_or_successful_inventory(native, server, failure, total):
@@ -521,3 +566,99 @@ print(r["resume"]["scope"]["user_id"])
 
     asyncio.run(check())
     assert calls and all("unused-viewer" not in path for path, _ in calls)
+
+
+@pytest.mark.parametrize("position,total,fallback_id,offsets", [
+    (1, 601, None, [0]), (201, 601, None, [0, 200]),
+    (600, 601, None, [0, 200, 400]), (None, 600, None, [0, 200, 400]),
+    (601, 601, None, [0, 200, 400]), (601, 601, "mine", [0, 200, 400]),
+])
+def test_jellyfin_playback_pages_until_visible_limit_or_window(native, position, total, fallback_id, offsets):
+    add, _, responses, calls = native
+    add()
+    events = [{"UserId": "other", "ItemId": "other", "Type": "VideoPlayback"}] * total
+    if position:
+        events[position - 1] = {"UserId": "viewer", "ItemId": "mine", "Type": "VideoPlaybackStopped"}
+
+    def page(params):
+        start = params.get("StartIndex", 0)
+        return {"Items": events[start:start + params["Limit"]], "TotalRecordCount": len(events)}
+
+    responses["/System/ActivityLog/Entries"] = page
+    def details(params):
+        assert params["UserId"] == "viewer"
+        if params.get("SortBy") == "DatePlayed":
+            return {"Items": [media(fallback_id)] if fallback_id else []}
+        return {"Items": [media(key) for key in params["Ids"].split(",")]}
+
+    responses["/Items"] = details
+    result = sdk.library.history(server="jellyfin", limit=1)
+    assert [entry["id"] for entry in result["items"]] == (["mine"] if (position and position <= 600) or fallback_id else [])
+    assert [p.get("StartIndex", 0) for path, p in calls if path == "/System/ActivityLog/Entries"] == offsets
+    assert result["complete"] is None
+    clipped = position == 601
+    assert result["partial"] is clipped
+    assert sum(p.get("SortBy") == "DatePlayed" for _, p in calls) == int(clipped)
+    if clipped:
+        assert result["status"] == "partial" and "三页" in result["scope_note"]
+
+
+@pytest.mark.parametrize("visible,fallback_id", [(True, None), (False, "fallback"), (False, None)])
+def test_jellyfin_history_marks_failed_continuation_partial(native, visible, fallback_id):
+    add, _, responses, calls = native
+    add()
+    events = [{"UserId": "other", "Type": "VideoPlayback", "ItemId": "foreign"}] * 200
+    if visible:
+        events[0] = {"UserId": "viewer", "Type": "VideoPlaybackStopped", "ItemId": "mine"}
+
+    def page(params):
+        if params.get("StartIndex") == 200:
+            raise requests.ReadTimeout("simulated activity-page timeout")
+        return {"Items": events, "TotalRecordCount": 201}
+
+    def details(params):
+        assert params["UserId"] == "viewer"
+        if params.get("SortBy") == "DatePlayed":
+            return {"Items": [media(fallback_id)] if fallback_id else []}
+        assert params["Ids"] == "mine"
+        return {"Items": [media("mine")]}
+
+    responses["/System/ActivityLog/Entries"] = page
+    responses["/Items"] = details
+    result = sdk.library.history(server="jellyfin", limit=2)
+    expected = ["mine"] if visible else ([fallback_id] if fallback_id else [])
+    assert [item["id"] for item in result["items"]] == expected
+    assert result["count"] == result["returned"] == len(expected)
+    assert result["status"] == "partial" and result["partial"] is True
+    assert result["total"] is result["complete"] is result["has_more"] is None
+    assert "续页读取失败" in result["scope_note"]
+    assert [p.get("StartIndex", 0) for path, p in calls if path == "/System/ActivityLog/Entries"] == [0, 200]
+    assert any(params.get("SortBy") == "DatePlayed" for path, params in calls if path == "/Items") is not visible
+
+
+@pytest.mark.parametrize("failure", ["none", "later", "first"])
+def test_jellyfin_history_preserves_verified_items_when_details_fail(native, failure):
+    add, _, responses, calls = native
+    add()
+    responses["/System/ActivityLog/Entries"] = {"TotalRecordCount": 3, "Items": [
+        {"UserId": "viewer", "Type": "VideoPlaybackStopped", "ItemId": key}
+        for key in ("visible", "removed", "later")
+    ]}
+
+    def details(params):
+        assert params["UserId"] == "viewer"
+        if params.get("SortBy") == "DatePlayed":
+            return {"Items": [media("fallback")]}
+        if params["Ids"] == "visible,removed" and failure != "first":
+            return {"Items": [media("visible")]}
+        if params["Ids"] == "later" and failure == "none":
+            return {"Items": [media("later")]}
+        raise requests.HTTPError("simulated details 503")
+
+    responses["/Items"] = details
+    result = sdk.library.history(server="jellyfin", limit=2)
+    expected = {"none": ["visible", "later"], "later": ["visible"], "first": ["fallback"]}
+    assert [item["id"] for item in result["items"]] == expected[failure]
+    assert result["status"] == ("success" if failure == "none" else "partial")
+    assert result["partial"] is (failure != "none")
+    assert any(params.get("SortBy") == "DatePlayed" for path, params in calls if path == "/Items") is (failure == "first")

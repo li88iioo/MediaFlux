@@ -965,7 +965,7 @@ class Library:
     @staticmethod
     @sdk_method('read')
     def history(server: str = "auto", limit: int = 8) -> dict:
-        """读取真实播放事件/DatePlayed；不能用继续观看列表代替。limit为1–50；保留完整条目、真实ID及用户范围。count仅为本次返回数；状态按本次窗口为success/empty，total/has_more/complete未知为None，不推算全部记录。auto采用当前身份已存首选服务器；用户优先配置、否则服务器默认。"""
+        """读取真实播放事件/DatePlayed；不能用继续观看列表代替。limit为1–50；保留完整条目、真实ID及用户范围。count仅为本次返回数。窗口内有记录为success，查无记录为empty，窗口被截断或读取不完整为partial。total/has_more/complete未知为None，不推算全部记录。auto采用当前身份已存首选服务器；用户优先配置、否则服务器默认。"""
         from app.modules.media_library import history
         return history(Library._server(server), limit=limit)
 

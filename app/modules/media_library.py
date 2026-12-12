@@ -9,7 +9,8 @@ from collections.abc import Callable
 from types import EllipsisType
 from typing import Any
 
-from app.clients.base import normalize_explicit_media_user_id
+from app.clients.base import MediaItem, MediaServerClient, normalize_explicit_media_user_id
+from app.clients.jellyfin import JellyfinClient
 from app.modules.library_quality import LibraryQualityError
 from app.modules.media_server_profiles import list_configured_profiles
 
@@ -118,6 +119,14 @@ def playback_scope(profile, user_id, selection) -> dict:
             "scope": {"kind": "user", "profile": profile.source, "user_id": user_id}}
 
 
+def _read_playback_history(client: MediaServerClient, user_id: str, limit: int) -> tuple[list[MediaItem], bool]:
+    if isinstance(client, JellyfinClient):
+        items, partial = client.recent_playback_window(user_id, limit=limit)
+    else:
+        items, partial = client.recently_played(user_id, limit=limit), False
+    return client.enrich_media_genres(user_id, items), partial
+
+
 def _watching(server, limit, *, history: bool) -> dict:
     maximum = 50 if history else 20
     if type(limit) is not int or not 1 <= limit <= maximum:
@@ -130,19 +139,24 @@ def _watching(server, limit, *, history: bool) -> dict:
     server = str(server or "auto").strip().casefold()
     with _client(server) as (profile, client):
         user_id, selection = playback_user(profile, client)
+        partial = False
         if history:
-            items = client.enrich_media_genres(user_id, client.recently_played(user_id, limit=limit))
+            items, partial = _read_playback_history(client, user_id, limit)
         else:
             items = client.continue_watching(user_id, limit=limit)
         resolve = media_open_url_resolver(server_type=profile.server_type, server_url=profile.url)
         rows = [{**_library_search_item(item), "open_url": resolve(item.web_url or item.series_web_url)}
                 for item in items]
-        result = {**playback_scope(profile, user_id, selection), "status": "success" if rows else "empty",
+        result = {**playback_scope(profile, user_id, selection), "status": "partial" if partial else ("success" if rows else "empty"),
                   "history_kind": "最近播放" if history else "继续观看", "items": rows,
                   "count": len(rows), "returned": len(rows), "limit": limit,
-                  "total": None, "has_more": None, "complete": None, "partial": False,
+                  "total": None, "has_more": None, "complete": None, "partial": partial,
                   "scope_note": "当前用户的有界观看记录；客户端不提供总数或续页，返回数不代表全部记录数"}
         if history:
+            if partial:
+                result["scope_note"] = "Jellyfin 活动日志达到三页上限、首页或续页读取失败，或播放条目详情未读完。当前用户的最近播放记录可能不完整。"
+            elif profile.server_type == "jellyfin":
+                result["scope_note"] = "最近播放按当前用户筛选，活动日志最多读取全站最近三页。无结果不代表没有更早记录。"
             result["preference_signals"] = {
                 "recent_titles": [name for name, _ in Counter(item.display_name.strip() for item in items if item.display_name.strip()).most_common()],
                 "top_genres": [name for name, _ in Counter(g.strip() for item in items for g in item.genres if g.strip()).most_common()],
@@ -230,7 +244,7 @@ def recommend(server="auto", *, media_type="any", must_match: list[str] | Ellips
         raise MediaLibraryError("媒体库查询已停止", code="cancelled")
     with _client(server) as (profile, client):
         user_id, selection = playback_user(profile, client)
-        played = client.enrich_media_genres(user_id, client.recently_played(user_id, limit=50))
+        played, history_partial = _read_playback_history(client, user_id, limit=50)
         inventory = client.list_recommendation_candidates(user_id, media_type=media_type,
                                                          max_items=5_000, page_size=200, cancelled=cancelled)
         result = rank_local_recommendations(inventory.candidates, played, must_match=must_match,
@@ -239,17 +253,23 @@ def recommend(server="auto", *, media_type="any", must_match: list[str] | Ellips
         resolve = media_open_url_resolver(server_type=profile.server_type, server_url=profile.url)
         for item in result["items"]:
             item["open_url"] = resolve(client.media_web_url(item["id"]))
-        partial = inventory.truncated or inventory.total is None
+        inventory_partial = inventory.truncated or inventory.total is None
+        partial = inventory_partial or history_partial
+        scope_note = "排名与排除计数仅覆盖本次读取的库存；库存截断时inventory_total可能只是下界；观看历史最多50条，不代表完整历史"
+        if history_partial:
+            scope_note += "。本次 Jellyfin 播放历史未读全，排序仅使用已核实记录"
+            if exclude_played:
+                scope_note += "，已看排除可能不完整"
         result.update(playback_scope(profile, user_id, selection))
         result["scope"].update(media_type=media_type, max_items=5_000, page_size=200)
-        result["history"].update(total=None, complete=None, limit=50)
+        result["history"].update(total=None, complete=None, limit=50, partial=history_partial)
         result.update(status="partial" if partial else ("success" if result["count"] else "empty"),
                       partial=partial, inventory_total=inventory.total, inventory_truncated=inventory.truncated,
-                      inventory_total_exact=not partial,
+                      inventory_total_exact=not inventory_partial,
                       total=None if partial else result["matched_count"],
                       criteria=normalized, limit=limit, returned=result["count"],
                       matched_count_scope="scanned_candidates",
-                      scope_note="排名与排除计数仅覆盖本次读取的库存；库存截断时inventory_total可能只是下界；观看历史最多50条，不代表完整历史")
+                      scope_note=scope_note)
         return result
 
 

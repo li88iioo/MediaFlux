@@ -1,17 +1,20 @@
 """Jellyfin 客户端（适配 Jellyfin 12）。
 
 使用 API Key 鉴权。看板查询优先采用用户视图、Items/Counts 与活动日志中的
-真实播放事件；旧版服务不支持活动日志时才降级到 DatePlayed 用户数据查询。
+真实播放事件；活动日志不可用时降级到 DatePlayed 用户数据查询。
 """
 from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from itertools import islice
 from typing import Any
 from urllib.parse import quote
+
+from requests import HTTPError
 
 from app.clients.base import (
     DashboardData,
@@ -27,6 +30,10 @@ from app.logger import get_logger, log_throttled
 from app.modules.media_server_path_mapping import MediaServerPathMapping
 
 logger = get_logger(__name__)
+
+
+class _PlaybackWindowIncomplete(Exception):
+    pass
 
 
 class JellyfinClient(MediaServerClient):
@@ -277,69 +284,90 @@ class JellyfinClient(MediaServerClient):
             genres=genres,
         )
 
-    def _recent_played_from_activity(
-        self, user_id: str, normalized_limit: int,
-    ) -> list[MediaItem]:
-        """从 Jellyfin 活动日志读取真实播放事件，排除批量“标记已观看”。"""
-        data = self._request(
-            "/System/ActivityLog/Entries",
-            params={"Limit": max(200, normalized_limit * 20)},
-        )
-        if not isinstance(data, dict) or not isinstance(data.get("Items"), list):
-            raise ValueError("Jellyfin 活动日志响应格式无效")
-
-        # Jellyfin 活动日志以无连字符小写 GUID 输出用户 ID。
+    def _playback_events(self, user_id: str, page_size: int) -> Iterator[tuple[str, str]]:
+        """活动日志为全站共享。按需续读至多三页，跨页保留每部作品最新的一次播放。"""
         activity_user = user_id
         if re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", user_id, re.I):
             activity_user = user_id.replace("-", "").lower()
-        activities = sorted(
-            (
-                item for item in data["Items"]
-                if isinstance(item, dict)
-                and str(item.get("UserId") or "") in (user_id, activity_user)
-                and str(item.get("Type") or "") in {
-                    "VideoPlayback", "VideoPlaybackStopped",
-                }
-                and str(item.get("ItemId") or "")
-            ),
-            key=lambda item: str(item.get("Date") or ""),
-            reverse=True,
-        )
-        activity_dates: dict[str, str] = {}
-        for activity in activities:
-            item_id = str(activity.get("ItemId") or "")
-            activity_dates.setdefault(item_id, str(activity.get("Date") or ""))
+        seen: set[str] = set()
+        offset = 0
+        for _ in range(3):
+            params = {"Limit": page_size}
+            if offset:
+                params["StartIndex"] = offset
+            try:
+                data = self._request("/System/ActivityLog/Entries", params=params)
+                if not isinstance(data, dict) or not isinstance(data.get("Items"), list):
+                    raise ValueError("Jellyfin 活动日志响应格式无效")
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                if not offset:
+                    raise
+                raise _PlaybackWindowIncomplete from exc
+            events = (item for item in data["Items"] if isinstance(item, dict)
+                      and item.get("UserId") in (user_id, activity_user)
+                      and item.get("Type") in ("VideoPlayback", "VideoPlaybackStopped"))
+            for event in sorted(events, key=lambda row: str(row.get("Date") or ""), reverse=True):
+                item_id = str(event.get("ItemId") or "")
+                if item_id and item_id not in seen:
+                    seen.add(item_id)
+                    yield item_id, str(event.get("Date") or "")
+            offset += len(data["Items"])
+            if not data["Items"] or offset >= (self._record_count(data) or 0):
+                return
+        # 全站仍有后续页，但三页内未满足当前用户所需的条数。
+        raise _PlaybackWindowIncomplete
 
+    def _recent_played_from_activity(
+        self, user_id: str, normalized_limit: int,
+    ) -> tuple[list[MediaItem], bool]:
         items: list[MediaItem] = []
+        partial = False
         # 活动记录可能属于已移除的条目；按可见详情填满结果，每批最多查询 50 个 ID。
-        remaining = iter(activity_dates)
+        remaining = self._playback_events(user_id, max(200, normalized_limit * 20))
         batch_size = normalized_limit
-        while batch := tuple(islice(remaining, batch_size)):
-            details = self._request(
-                "/Items",
-                params={
-                    "UserId": user_id,
-                    "Ids": ",".join(batch),
-                    "Fields": (
-                        "DateCreated,Overview,SeriesId,SeriesName,IndexNumber,"
-                        "ParentIndexNumber,ImageTags,SeriesPrimaryImageTag,"
-                        "ProductionYear,Genres,UserData"
-                    ),
-                    "EnableUserData": "true",
-                    "EnableTotalRecordCount": "false",
-                },
-            )
-            raw_items, _total = self._items_payload(details)
+        while not partial:
+            batch: dict[str, str] = {}
+            try:
+                for item_id, date in islice(remaining, batch_size):
+                    batch[item_id] = date
+            except _PlaybackWindowIncomplete:
+                partial = True
+                logger.debug("[Jellyfin] 活动日志未读完，保留已读取的播放记录")
+            if not batch:
+                break
+            try:
+                details = self._request(
+                    "/Items",
+                    params={
+                        "UserId": user_id,
+                        "Ids": ",".join(batch),
+                        "Fields": (
+                            "DateCreated,Overview,SeriesId,SeriesName,IndexNumber,"
+                            "ParentIndexNumber,ImageTags,SeriesPrimaryImageTag,"
+                            "ProductionYear,Genres,UserData"
+                        ),
+                        "EnableUserData": "true",
+                        "EnableTotalRecordCount": "false",
+                    },
+                )
+                raw_items, _total = self._items_payload(details)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                logger.debug("[Jellyfin] 播放条目详情批次读取失败 type=%s", type(exc).__name__)
+                return items, True
             by_id = {str(item.get("Id") or ""): item for item in raw_items}
             for item_id in batch:
                 if item_id in by_id:
                     media = self._media_item(by_id[item_id], played=True)
-                    media.last_played = self._local_datetime(activity_dates[item_id]) or media.last_played
+                    media.last_played = self._local_datetime(batch[item_id]) or media.last_played
                     items.append(media)
                     if len(items) == normalized_limit:
-                        return items
+                        return items, partial
             batch_size = 50
-        return items
+        return items, partial
 
     def _recent_played_from_user_data(
         self, user_id: str, normalized_limit: int,
@@ -388,17 +416,29 @@ class JellyfinClient(MediaServerClient):
         return items
 
     def recently_played(self, user_id: str, *, limit: int = 12) -> list[MediaItem]:
+        return self.recent_playback_window(user_id, limit=limit)[0]
+
+    def recent_playback_window(self, user_id: str, *, limit: int = 12) -> tuple[list[MediaItem], bool]:
         """读取显式用户的真实播放历史；不可用时兼容 DatePlayed 查询。"""
         selected = normalize_explicit_media_user_id(user_id)
         normalized_limit = max(1, min((limit or 12), 50))
         try:
-            return self._recent_played_from_activity(selected, normalized_limit)
+            items, partial = self._recent_played_from_activity(selected, normalized_limit)
+        except InterruptedError:
+            raise
         except Exception as exc:
-            logger.debug(
-                "[Jellyfin] 活动日志不可用，降级 DatePlayed 查询 type=%s",
-                type(exc).__name__,
+            unsupported = (
+                isinstance(exc, HTTPError) and exc.response is not None
+                and exc.response.status_code in {404, 405, 501}
             )
-            return self._recent_played_from_user_data(selected, normalized_limit)
+            logger.debug(
+                "[Jellyfin] 活动日志首页不可用，降级 DatePlayed 查询 partial=%s type=%s",
+                not unsupported, type(exc).__name__,
+            )
+            return self._recent_played_from_user_data(selected, normalized_limit), not unsupported
+        if partial and not items:
+            items = self._recent_played_from_user_data(selected, normalized_limit)
+        return items, partial
 
     def enrich_media_genres(
         self, user_id: str, items: list[MediaItem]
