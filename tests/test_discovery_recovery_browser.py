@@ -1,12 +1,11 @@
 """Chromium regressions through the discovery pages, HTTP routes, and SQLite."""
 import json
+import unittest
 from contextlib import contextmanager
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
-
-from playwright.sync_api import expect, sync_playwright
 
 from app import config, database
 from app.indexers import downloads
@@ -19,8 +18,12 @@ from app.modules import download_dispatcher
 from app.modules.download_dispatcher import DownloadInput
 from app.repositories import discovery
 from app.repositories.download_requests import get_download_request, update_download_request
+from tests.test_agent_kernel_browser import _chromium_executable, sync_playwright
 from tests.test_discovery_api import FakeDiscoveryService, _BaseClientTests
-from tests.test_free_calendar_browser import _chromium_executable, blank_payload, synthetic_entry
+from tests.test_free_calendar_browser import blank_payload, synthetic_entry
+
+if sync_playwright is not None:
+    from playwright.sync_api import expect
 
 
 class Site(DirectResultAdapter):
@@ -67,6 +70,7 @@ class SortSite(Site):
         return page
 
 
+@unittest.skipIf(sync_playwright is None, "系统环境未安装 Playwright")
 class TestSearchBrowser(_BaseClientTests):
     def setUp(self):
         super().setUp()
@@ -83,6 +87,7 @@ class TestSearchBrowser(_BaseClientTests):
 
     @contextmanager
     def browser(self, path, *, width=390, touch=False):
+        assert sync_playwright is not None
         with sync_playwright() as playwright:
             executable = _chromium_executable(playwright)
             browser = playwright.chromium.launch(executable_path=executable, headless=True, args=[
