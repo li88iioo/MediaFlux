@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -93,6 +94,21 @@ def test_worker_detects_swallowed_network_failure(monkeypatch):
         bench._offline_worker()
 
 
+def test_worker_uses_private_temp_directory_without_inheriting_deployment(tmp_path, monkeypatch):
+    # 只替换工作进程入口，仍以实际传递给子进程的环境启动 Python。
+    launch = subprocess.run
+
+    def inspect_worker(_command, **options):
+        return launch([sys.executable, "-B", "-c",
+                       "import json, os, tempfile; print(json.dumps(dict(tmp=tempfile.gettempdir(), "
+                       "data=os.getenv('MEDIAFLUX_DATA_DIR'))))"], **options)
+
+    monkeypatch.setenv("MEDIAFLUX_DATA_DIR", "production")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(subprocess, "run", inspect_worker)
+    assert bench.evaluate_batch() == {"tmp": str(tmp_path), "data": None}
+
+
 @pytest.fixture(scope="module")
 def report():
     return bench.evaluate_batch()
@@ -103,7 +119,8 @@ def test_cli_repeats_in_private_runtime_with_separate_task_denominators(tmp_path
                "--batch-review", "--json"]
     completed = subprocess.run(command, cwd=tmp_path,
                                env={"MEDIAFLUX_DATA_DIR": str(tmp_path), "MEDIAFLUX_CONFIG_DIR": str(tmp_path),
-                                    "MEDIAFLUX_STRM_DIR": str(tmp_path), "PYTHONIOENCODING": "utf-8"},
+                                    "MEDIAFLUX_STRM_DIR": str(tmp_path), "PYTHONIOENCODING": "utf-8",
+                                    "TMPDIR": tempfile.gettempdir()},
                                check=True, capture_output=True, timeout=120)
     assert not list(tmp_path.iterdir())
     assert json.loads(completed.stdout) == report

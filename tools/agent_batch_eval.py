@@ -200,7 +200,9 @@ def _offline_worker() -> dict:
 
 
 def evaluate_batch() -> dict:
-    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL") if key in os.environ}
+    # 继承测试进程指定的临时卷，避免 SQLite 和工作区退回容量不足的系统临时目录。
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP")
+           if key in os.environ}
     env.update(PYTHONHASHSEED="0", PYTHONIOENCODING="utf-8", TZ="UTC")
     proc = subprocess.run(
         [sys.executable, "-B", "-m", "tools.agent_batch_eval"], cwd=_ROOT, env=env,
