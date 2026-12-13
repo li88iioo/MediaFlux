@@ -14,7 +14,9 @@
 .gy-token-actions { display:flex; flex-wrap:wrap; gap:8px; }
 .gy-token-action { min-width:112px; height:38px; width:112px; justify-content:center; white-space:nowrap; }
 .gy-token-action.is-danger { background:rgba(239,68,68,.12); color:var(--danger); border-color:rgba(239,68,68,.32); }
-.gy-token-operation-status { min-height:22px; margin-top:8px; color:var(--text-muted); font-size:12px; line-height:22px; }
+.gy-token-feedback { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; column-gap:8px; min-height:34px; margin-top:8px; }
+.gy-token-operation-status { margin:0; color:var(--text-muted); font-size:13px; line-height:20px; overflow-wrap:anywhere; }
+.gy-token-recovery-actions:not([hidden]) { display:flex; gap:8px; }
 .gy-token-loading { min-height:220px; display:flex; align-items:center; justify-content:center; }
 
 /* 未登录态双栏认证工作台（仅作用于 #gyStatusLoggedOut） */
@@ -74,6 +76,16 @@
     font-size: 12.5px;
     color: var(--text-muted);
     line-height: 1.45;
+}
+.gy-auth-reason {
+    margin:0;
+    padding:10px 12px;
+    border:1px solid var(--border-soft);
+    border-radius:8px;
+    background:var(--bg-elevated);
+    color:var(--text-primary);
+    font-size:13px;
+    line-height:1.5;
 }
 .gy-auth-steps {
     display: grid;
@@ -307,9 +319,12 @@
     #gyCapabilityBadge { min-width:0; white-space:normal; }
     #gyCapabilityBadge .dot { flex:none; }
     .gy-token-actions { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); width:100%; }
-    .gy-token-action { min-width:0; width:100%; }
+    .gy-token-action { min-width:0; width:100%; height:44px; }
+    .gy-token-feedback { min-height:44px; }
+    .gy-token-recovery-actions .jump-btn, #gyClearLoginTokenBtn { min-height:44px; }
     .gy-auth-input-group { grid-template-columns: 1fr; }
-    .gy-auth-btn { width: 100%; }
+    .gy-auth-btn { width:100%; height:44px; }
+    .gy-auth-input-group .form-input { height:44px; font-size:16px; }
     .gy-auth-cap-strip,
     .gy-auth-features { grid-template-columns: 1fr; }
 }
@@ -336,9 +351,16 @@
                     <button type="button" class="jump-btn gy-token-action is-danger" id="gyClearTokenBtn" onclick="gyClearToken()">清除 Token</button>
                 </div>
             </div>
+            <div class="gy-token-feedback">
+                <p id="gyTokenOperationStatus" class="gy-token-operation-status" role="status"></p>
+                <div id="gyTokenRecoveryActions" class="gy-token-recovery-actions" hidden>
+                    <button type="button" class="jump-btn" id="gyRetryTokenBtn">重试</button>
+                    <button type="button" class="jump-btn" id="gyManualLoginBtn" onclick="gyShowLogin('请通过短信验证码重新登录光鸭。')">短信重新登录</button>
+                </div>
+            </div>
         </div>
         
-        <div class="card card-pad" style="margin-bottom:18px;">
+        <div id="gyDirectoryCard" class="card card-pad" style="margin-bottom:18px;">
             <div class="dir-browser-header">
                 <div class="section-title">目录浏览</div>
                 <div class="dir-browser-actions">
@@ -410,6 +432,8 @@
                     <span class="badge offline"><span class="dot"></span>未登录</span>
                 </div>
 
+                <p id="gyLoginReason" class="gy-auth-reason" role="status" tabindex="-1" hidden></p>
+
                 <div class="gy-auth-steps" aria-label="登录步骤">
                     <div class="gy-auth-step is-active" id="gyStepPhone"><b>01</b><span>验证手机号</span></div>
                     <div class="gy-auth-step" id="gyStepCode"><b>02</b><span>短信码登录</span></div>
@@ -435,17 +459,20 @@
                             </div>
                             <div class="gy-auth-input-group">
                                 <input type="text" inputmode="numeric" autocomplete="one-time-code" class="form-input" id="gyCode" placeholder="收到的短信验证码" onkeydown="if(event.key==='Enter')gyLogin()">
-                                <button type="button" class="btn btn-primary gy-auth-btn" onclick="gyLogin()">登录</button>
+                                <button type="button" class="btn btn-primary gy-auth-btn" id="gyLoginBtn" onclick="gyLogin()">登录</button>
                             </div>
                         </div>
                     </div>
 
-                    <div id="gyMsg" class="gy-auth-msg"></div>
+                    <div id="gyMsg" class="gy-auth-msg" role="status"></div>
                 </div>
 
                 <div class="gy-auth-footnote">
                     <i data-lucide="lock"></i>
                     <span>Access / Refresh Token 仅以 0600 权限原子存储于本机，不经过任何第三方中转。</span>
+                </div>
+                <div id="gyLoginTokenActions" hidden>
+                    <button type="button" class="jump-btn" id="gyClearLoginTokenBtn" onclick="gyClearToken(this)">清除 Token</button>
                 </div>
             </div>
 
@@ -573,7 +600,11 @@
 function gyApi(path, opts){
     return fetch('/api/guangya'+path, opts).then(async response=>{
         const data = await response.json();
-        if(!response.ok) throw new Error(data.error || '请求失败');
+        if(!response.ok){
+            const error=new Error(data.error || '请求失败');
+            error.code=data.error_code;
+            throw error;
+        }
         return data;
     });
 }
@@ -612,11 +643,21 @@ const gyTokenLabels = {
     invalid:'访问令牌被拒绝',
     unknown:'访问令牌待确认',
 };
+const GY_LOGIN_REQUIRED = 'guangya_login_required';
+const GY_RELOGIN_REASON = '光鸭登录已失效，请通过短信验证码重新登录。';
+const GY_TOKEN_UNCERTAIN = '暂时无法确认光鸭登录状态。';
+const gyTokenStatus = document.getElementById('gyTokenOperationStatus');
+const gyRetryTokenBtn = document.getElementById('gyRetryTokenBtn');
+const gyManualLoginBtn = document.getElementById('gyManualLoginBtn');
+const gyDirectoryCard = document.getElementById('gyDirectoryCard');
+let gyAuthView='loading';
 let gyHasToken=false;
 let gyDirectoryReadVersion=0;
-let gyDirectoryFailed=false;
+let gyDirectoryNeedsLoad=true;
 let gyStatusRequest=null;
 let gyTokenOperationPending=false;
+// 凭证重新证明可用前，只发起一次自动续签。
+let gyRefreshAttempted=false;
 
 function renderGyTokenBadge(status, hasAccess=true){
     const badge=document.getElementById('gyTokenBadge');
@@ -626,29 +667,50 @@ function renderGyTokenBadge(status, hasAccess=true){
     document.getElementById('gyTokenBadgeText').textContent=label;
 }
 
-function renderGyTokenStatus(data, directoryReadVersion=gyDirectoryReadVersion){
-    // 较晚完成的目录读取已证明凭证可用，忽略较早发起的校验结果。
-    if(directoryReadVersion!==gyDirectoryReadVersion) return;
-    const hadToken=gyHasToken;
-    const hasToken=Boolean(data.has_access_token||data.has_refresh_token);
-    gyHasToken=hasToken;
-    document.getElementById('gyStatusLoading').style.display='none';
-    document.getElementById('gyStatusLoggedIn').style.display=hasToken?'block':'none';
-    document.getElementById('gyStatusLoggedOut').style.display=hasToken?'none':'block';
-    if(!hasToken){
-        if(hadToken){
-            gyNavigator.cancel();
-            gySearchInput.value='';
-            gyRequestedId='';
-            gySetFolderForm(false);
-            gyDirectoryFailed=false;
-            gyRenderItems([]);
-        }
-        return;
+function gySetAuthView(view){
+    gyAuthView=view;
+    document.getElementById('gyStatusLoading').style.display=view==='loading'?'block':'none';
+    document.getElementById('gyStatusLoggedIn').style.display=view==='drive'?'block':'none';
+    document.getElementById('gyStatusLoggedOut').style.display=view==='login'?'block':'none';
+}
+
+function gySetTokenFeedback(message='', retry=null){
+    gyTokenStatus.textContent=message;
+    gyRetryTokenBtn.onclick=retry;
+    document.getElementById('gyTokenRecoveryActions').hidden=!retry;
+}
+
+function gyShowUncertain(retry){
+    gySetAuthView('drive');
+    renderGyTokenBadge('unknown');
+    gySetTokenFeedback(GY_TOKEN_UNCERTAIN,retry);
+    if(!gyRequestedDirectory) gyDirList.replaceChildren(gyEmptyState('等待恢复光鸭登录'));
+}
+
+function gyCancelStatus(){
+    if(!gyStatusRequest) return;
+    gyStatusRequest.abort();
+    gyStatusRequest=null;
+    setGyTokenButtonLoading(document.getElementById('gyValidateTokenBtn'),false);
+}
+
+function gyShowLogin(reason){
+    const fromDrive=gyAuthView==='drive';
+    gyCancelStatus();
+    gyNavigator.cancel();
+    gySetAuthView('login');
+    gySetTokenFeedback();
+    gySetFolderForm(false);
+    const notice=document.getElementById('gyLoginReason');
+    notice.textContent=reason;
+    notice.hidden=!reason;
+    document.getElementById('gyLoginTokenActions').hidden=!gyHasToken;
+    if(fromDrive){
+        window.GuangYaDirectoryScrapeUI?.closeMenu();
+        document.getElementById('gyScrapeCloseBtn')?.click();
+        document.querySelector('#gyTransferTarget [data-dir-close]')?.click();
+        if(reason) notice.focus();
     }
-    const validationStatus=data.validation_status ?? (data.valid?'valid':'invalid');
-    renderGyTokenBadge(validationStatus,Boolean(data.has_access_token));
-    if(!hadToken) gyNavigator.root();
 }
 
 function setGyTokenButtonLoading(button, loading, pendingLabel=''){
@@ -666,93 +728,178 @@ function setGyTokenControlsBusy(loading, activeButton=null, pendingLabel=''){
             button===activeButton?pendingLabel:'',
         );
     });
+    [gyRetryTokenBtn,gyManualLoginBtn,document.getElementById('gyClearLoginTokenBtn')]
+        .forEach(button=>{ button.disabled=loading; });
 }
 
-async function gyTokenOperation(path, buttonId, pendingLabel){
-    if(gyTokenOperationPending) return;
-    gyStatusRequest?.abort();
-    gyStatusRequest=null;
+function gyBeginTokenOperation(button, pendingLabel){
+    if(gyTokenOperationPending) return false;
     gyTokenOperationPending=true;
-    const button=document.getElementById(buttonId);
-    const directoryReadVersion=gyDirectoryReadVersion;
-    const isValidation=path==='/token/validate';
+    gyCancelStatus();
     setGyTokenControlsBusy(true,button,pendingLabel);
-    try{
-        const data=await gyApi(path,{method:'POST'});
-        renderGyTokenStatus(data,isValidation?directoryReadVersion:undefined);
-        if(path==='/token/refresh'&&gyDirectoryFailed) gyNavigator.reload();
-    }catch(error){
-        if(isValidation&&directoryReadVersion===gyDirectoryReadVersion) renderGyTokenBadge('unknown');
-        await window.appAlert?.({type:'error', title:'操作失败', message: error.message||'未知错误', trigger:button});
-    }finally{
-        gyTokenOperationPending=false;
-        setGyTokenControlsBusy(false);
-    }
+    return true;
 }
 
-function gyRefreshToken(){
-    return gyTokenOperation('/token/refresh','gyRefreshTokenBtn','刷新中...');
+function gyPauseDirectory(){
+    gyDirectoryCard.inert=true;
+    gyNavigator.cancel();
+    gySetDirectoryLoading(false);
+}
+
+function gyEndTokenOperation(){
+    gyTokenOperationPending=false;
+    gyDirectoryCard.inert=false;
+    setGyTokenControlsBusy(false);
+}
+
+async function gyRefreshToken(automatic=false){
+    if(!gyBeginTokenOperation(document.getElementById('gyRefreshTokenBtn'),'刷新中...')) return;
+    gyRefreshAttempted=true;
+    gyPauseDirectory();
+    gyTokenStatus.textContent='正在刷新光鸭登录…';
+    try{
+        const data=await gyApi(automatic?'/token/refresh?automatic=true':'/token/refresh',{method:'POST'});
+        if(!data.has_access_token || !data.valid) throw new Error(GY_TOKEN_UNCERTAIN);
+        gyHasToken=true;
+        renderGyTokenBadge('valid');
+        gySetTokenFeedback();
+    }catch(error){
+        if(error.code===GY_LOGIN_REQUIRED) gyShowLogin(GY_RELOGIN_REASON);
+        else gyShowUncertain(()=>gyRefreshToken(automatic));
+        return;
+    }finally{
+        gyEndTokenOperation();
+    }
+    if(automatic || gyDirectoryNeedsLoad) gyReloadRequestedDirectory();
 }
 
 function gyValidateToken(){
-    return gyTokenOperation('/token/validate','gyValidateTokenBtn','校验中...');
+    return gyLoadStatus(true);
 }
 
-async function gyClearToken(){
-    const confirmed=await appConfirm({title:'清除光鸭 Token',message:'将删除本机保存的 Access Token 与 Refresh Token，需要重新短信登录才能继续访问。',confirmText:'清除 Token',danger:true});
-    if(!confirmed) return;
-    await gyTokenOperation('/token/clear','gyClearTokenBtn','清除中...');
-}
-
-async function gyLoadStatus(){
-    if(gyStatusRequest||gyTokenOperationPending) return;
-    const controller=new AbortController();
-    gyStatusRequest=controller;
-    const directoryReadVersion=gyDirectoryReadVersion;
+async function gyClearToken(button=document.getElementById('gyClearTokenBtn')){
+    if(!gyBeginTokenOperation(button,'清除中...')) return;
     try{
-        const data=await gyApi('/token/validate',{method:'POST',signal:controller.signal});
-        if(!controller.signal.aborted) renderGyTokenStatus(data,directoryReadVersion);
-    }catch{
-        if(controller.signal.aborted) return;
-        if(gyHasToken){
-            if(directoryReadVersion===gyDirectoryReadVersion) renderGyTokenBadge('unknown');
-        }else{
-            document.querySelector('#gyStatusLoading p').textContent='状态获取失败，请刷新页面';
-        }
+        const confirmed=await appConfirm({title:'清除光鸭 Token',message:'将删除本机保存的 Access Token 与 Refresh Token，需要重新短信登录才能继续访问。',confirmText:'清除 Token',danger:true});
+        if(!confirmed) return;
+        gyPauseDirectory();
+        await gyApi('/token/clear',{method:'POST'});
+        gyHasToken=false;
+        gyShowLogin('已清除光鸭 Token，请使用短信验证码登录。');
+    }catch(error){
+        await window.appAlert?.({type:'error', title:'操作失败', message:error.message||'未知错误', trigger:button});
     }finally{
-        if(gyStatusRequest===controller) gyStatusRequest=null;
+        gyEndTokenOperation();
     }
 }
 
-function gySendSms(){
-    const phone = document.getElementById('gyPhone').value.trim();
-    if(!phone){ document.getElementById('gyMsg').innerHTML='<span style="color:var(--danger)">请输入手机号</span>'; return; }
-    const btn = document.getElementById('gySendBtn');
-    btn.disabled = true; btn.textContent='发送中...';
-    document.getElementById('gyMsg').innerHTML='';
-    gyApi('/send_sms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone})}).then(d=>{
-        btn.disabled=false; btn.textContent='重新发送验证码';
-        if(d.success){
-            document.getElementById('gyCodeRow').style.display='block';
-            document.getElementById('gyStepCode')?.classList.add('is-active');
-            document.getElementById('gyCode')?.focus();
-            const hint = d.is_user ? '账号已注册' : '新账号';
-            document.getElementById('gyMsg').innerHTML = '<span style="color:var(--success)">验证码已发送（'+hint+'，'+d.expires_in+'秒有效）</span>';
-        } else {
-            document.getElementById('gyMsg').innerHTML = '<span style="color:var(--danger)">'+(d.error||'发送失败')+'</span>';
+function gyApplyValidation(data){
+    gyHasToken=Boolean(data.has_access_token||data.has_refresh_token);
+    const status=data.validation_status ?? (data.valid?'valid':'unknown');
+    if(status==='expired'||status==='invalid'){
+        if(!data.has_refresh_token){
+            const reason=status==='expired'
+                ? '光鸭访问令牌已过期，请通过短信验证码重新登录。' : GY_RELOGIN_REASON;
+            gyShowLogin(data.has_access_token?reason:'');
+        }else if(gyRefreshAttempted){
+            gyShowUncertain(()=>gyRefreshToken(true));
+        }else{
+            gySetAuthView('drive');
+            renderGyTokenBadge(status,Boolean(data.has_access_token));
+            gyRefreshToken(true);
         }
-    }).catch(()=>{ btn.disabled=false; btn.textContent='发送验证码'; document.getElementById('gyMsg').innerHTML='<span style="color:var(--danger)">请求失败</span>'; });
+        return;
+    }
+    if(status==='valid'){
+        gySetAuthView('drive');
+        gyRefreshAttempted=false;
+        renderGyTokenBadge('valid');
+        gySetTokenFeedback();
+        if(gyDirectoryNeedsLoad && !gyDirList.inert) gyReloadRequestedDirectory();
+    }else{
+        gyShowUncertain(gyValidateToken);
+        if(data.has_access_token && !gyRequestedDirectory) gyReloadRequestedDirectory();
+    }
 }
 
-function gyLogin(){
+async function gyLoadStatus(manual=false){
+    if(gyTokenOperationPending || gyAuthView==='login') return;
+    const button=document.getElementById('gyValidateTokenBtn');
+    if(manual) setGyTokenButtonLoading(button,true,'校验中...');
+    if(gyStatusRequest) return;
+    const controller=new AbortController();
+    gyStatusRequest=controller;
+    const directoryReadVersion=gyDirectoryReadVersion;
+    // 目录或搜索已成功读取时，先前启动的校验不能推翻该结果。
+    const isCurrent=()=>gyStatusRequest===controller && directoryReadVersion===gyDirectoryReadVersion;
+    try{
+        const data=await gyApi('/token/validate',{method:'POST',signal:controller.signal});
+        if(isCurrent()) gyApplyValidation(data);
+    }catch{
+        if(isCurrent()) gyShowUncertain(gyValidateToken);
+    }finally{
+        if(gyStatusRequest===controller){
+            gyStatusRequest=null;
+            setGyTokenButtonLoading(button,false);
+        }
+    }
+}
+
+async function gySendSms(){
+    const phone=document.getElementById('gyPhone').value.trim();
+    const button=document.getElementById('gySendBtn');
+    const message=document.getElementById('gyMsg');
+    if(gyAuthView!=='login'||gyTokenOperationPending) return;
+    message.style.color='var(--danger)';
+    if(!phone){ message.textContent='请输入手机号'; return; }
+    gyBeginTokenOperation();
+    button.disabled=true;
+    button.textContent='发送中…';
+    message.textContent='';
+    try{
+        const data=await gyApi('/send_sms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone})});
+        if(!data.success) throw new Error(data.error||'发送验证码失败');
+        document.getElementById('gyCodeRow').style.display='block';
+        document.getElementById('gyStepCode').classList.add('is-active');
+        const code=document.getElementById('gyCode');
+        code.value='';
+        code.focus();
+        message.style.color='var(--success)';
+        message.textContent='验证码已发送（'+(data.is_user?'账号已注册':'新账号')+'，'+data.expires_in+'秒有效）';
+        button.textContent='重新发送验证码';
+    }catch(error){
+        button.textContent='发送验证码';
+        message.textContent=error.message||'发送验证码失败，请重试';
+    }finally{
+        button.disabled=false;
+        gyEndTokenOperation();
+    }
+}
+
+async function gyLogin(){
     const phone = document.getElementById('gyPhone').value.trim();
     const code = document.getElementById('gyCode').value.trim();
-    if(!code){ document.getElementById('gyMsg').innerHTML='<span style="color:var(--danger)">请输入验证码</span>'; return; }
-    document.getElementById('gyMsg').innerHTML='<span class="text-muted">登录中...</span>';
-    gyApi('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,code})}).then(d=>{
-        if(d.success){ document.getElementById('gyMsg').innerHTML='<span style="color:var(--success)">登录成功</span>'; setTimeout(()=>location.reload(),800); }
-        else { document.getElementById('gyMsg').innerHTML='<span style="color:var(--danger)">'+(d.error||'登录失败')+'</span>'; }
-    }).catch(()=>{ document.getElementById('gyMsg').innerHTML='<span style="color:var(--danger)">请求失败</span>'; });
+    if(gyAuthView!=='login'||gyTokenOperationPending||document.getElementById('gySendBtn').disabled) return;
+    const button=document.getElementById('gyLoginBtn');
+    const message=document.getElementById('gyMsg');
+    message.style.color='var(--danger)';
+    if(!code){ message.textContent='请输入验证码'; return; }
+    message.style.color='';
+    gyBeginTokenOperation();
+    button.disabled=true;
+    message.textContent='登录中…';
+    try{
+        const data=await gyApi('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,code})});
+        if(!data.success) throw new Error(data.error||'登录失败');
+        // 短信登录可能切换账号，新页面从根目录开始。
+        location.reload();
+        return;
+    }catch(error){
+        message.style.color='var(--danger)';
+        message.textContent=error.message||'登录失败，请重试';
+    }
+    button.disabled=false;
+    gyEndTokenOperation();
 }
 
 const gyDirList = document.getElementById('gyDirList');
@@ -767,7 +914,7 @@ const gySearchPages = document.getElementById('gySearchPages');
 const gyPrevSearchPage = document.getElementById('gyPrevSearchPage');
 const gyNextSearchPage = document.getElementById('gyNextSearchPage');
 let gySearchHasMore = false;
-let gyRequestedId = '';
+let gyRequestedDirectory = null;
 
 function gySetFolderForm(open){
     gyFolderForm.hidden = !open;
@@ -1105,9 +1252,23 @@ function gyRenderItems(items){
     gyRenderNextBatch(gyRenderVersion);
 }
 
+function gySetDirectoryLoading(loading){
+    gyDirList.inert=loading;
+    gySearchPages.inert=loading;
+    if(loading) gyDirList.setAttribute('aria-busy','true');
+    else gyDirList.removeAttribute('aria-busy');
+    gyNewFolderBtn.disabled=loading || !gyDirectoryReadVersion || gyNavigator.state().id.startsWith(GY_SEARCH_PREFIX);
+}
+
+function gyReloadRequestedDirectory(){
+    if(gyRequestedDirectory) return gyNavigator.load(gyRequestedDirectory.id,gyRequestedDirectory.path);
+    return gyNavigator.root();
+}
+
 const gyNavigator = createGuangYaDirectoryNavigator({
     rootId: '0',
     fetchDirectory: (id,{signal}={})=>{
+        if(gyAuthView!=='drive'||gyDirectoryCard.inert) throw new DOMException('目录读取已暂停','AbortError');
         if(id.startsWith(GY_SEARCH_PREFIX)){
             return gyApi('/search?'+id.slice(GY_SEARCH_PREFIX.length), {signal}).then(result=>{
                 if(!signal.aborted) gySearchHasMore = result.has_more === true;
@@ -1116,22 +1277,21 @@ const gyNavigator = createGuangYaDirectoryNavigator({
         }
         return gyApi('/dirs?parent_id='+encodeURIComponent(id),{signal});
     },
-    onLoading: ({id})=>{
-        if(id !== gyRequestedId){
+    onLoading: (target)=>{
+        if(gyAuthView!=='drive'||gyDirectoryCard.inert) return;
+        const {id}=target;
+        if(id !== gyRequestedDirectory?.id){
             if(id.startsWith(GY_SEARCH_PREFIX)){
                 gySearchInput.value = new URLSearchParams(id.slice(GY_SEARCH_PREFIX.length)).get('keyword') || '';
-            } else if(gyRequestedId.startsWith(GY_SEARCH_PREFIX)){
+            } else if(gyRequestedDirectory?.id.startsWith(GY_SEARCH_PREFIX)){
                 gySearchInput.value = '';
             }
         }
-        gyRequestedId=id;
-        gyDirectoryFailed=false;
+        gyRequestedDirectory=target;
+        gyDirectoryNeedsLoad=true;
         gySetFolderForm(false);
-        gyNewFolderBtn.disabled=true;
-        gyDirList.setAttribute('aria-busy','true');
-        gyDirList.inert=true;
-        gySearchPages.inert=true;
-        if(!gyDirectoryItems.length) gyDirList.replaceChildren(gyEmptyState('加载中...'));
+        gySetDirectoryLoading(true);
+        if(!gyDirectoryReadVersion) gyDirList.replaceChildren(gyEmptyState('加载中...'));
     },
     onPathChange: (state)=>{
         renderDirectoryBreadcrumb(gyBreadcrumb, state.path, index=>gyNavigator.goTo(index));
@@ -1143,25 +1303,26 @@ const gyNavigator = createGuangYaDirectoryNavigator({
         document.getElementById('gySearchPageLabel').textContent = '第 '+page+' 页 · 仅排序本页';
         gyPrevSearchPage.disabled = page <= 1;
         gyNextSearchPage.disabled = !gySearchHasMore;
-        gySearchPages.inert=false;
-        gyNewFolderBtn.disabled = searching;
         gyNewFolderBtn.title = searching ? '请进入目标目录后新建文件夹' : '在当前目录新建文件夹';
     },
     onLoaded: (items)=>{
-        gyDirList.inert=false;
-        gyDirList.removeAttribute('aria-busy');
         gyDirectoryReadVersion+=1;
+        gyDirectoryNeedsLoad=false;
+        gyRefreshAttempted=false;
+        gyHasToken=true;
+        gySetDirectoryLoading(false);
+        gySetTokenFeedback();
         renderGyTokenBadge('valid');
         gyRenderItems(items);
     },
     onError: (error)=>{
-        gyDirList.inert=false;
-        gyDirList.removeAttribute('aria-busy');
-        gyDirectoryItems=[];
-        gySearchPages.hidden=true;
-        gyDirectoryFailed=true;
-        gyDirList.replaceChildren(gyEmptyState(error.message || '加载失败'));
-        if(document.getElementById('gyTokenBadge').classList.contains('online')) gyLoadStatus();
+        gySetDirectoryLoading(false);
+        if(error.code===GY_LOGIN_REQUIRED){
+            gyShowLogin(GY_RELOGIN_REASON);
+            return;
+        }
+        gySetTokenFeedback(error.message||'读取云盘失败，请重试。',gyReloadRequestedDirectory);
+        if(!gyDirectoryReadVersion) gyDirList.replaceChildren(gyEmptyState('暂时无法读取目录'));
     },
 });
 window.gyNavigator = gyNavigator;
@@ -1169,7 +1330,7 @@ window.gyNavigator = gyNavigator;
 function gyExitSearch(){
     const state=gyNavigator.state();
     if(state.id.startsWith(GY_SEARCH_PREFIX)) return gyNavigator.up();
-    if(gyRequestedId.startsWith(GY_SEARCH_PREFIX)) return gyNavigator.reload();
+    if(gyRequestedDirectory?.id.startsWith(GY_SEARCH_PREFIX)) return gyNavigator.reload();
 }
 function gyOpenSearch(term, page=1){
     const state=gyNavigator.state();

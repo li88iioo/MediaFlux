@@ -44,6 +44,13 @@ SUBSCRIPTIONS = [
 ]
 SCRAPE = "/api/guangya/directory-scrape"
 GY_VALIDATE = "/api/guangya/token/validate"
+GY_REFRESH = "/api/guangya/token/refresh"
+GY_CLEAR = "/api/guangya/token/clear"
+GY_DIRS = "/api/guangya/dirs"
+GY_SEARCH = "/api/guangya/search"
+GY_VALID = {"has_access_token": True, "has_refresh_token": True, "valid": True}
+GY_EXPIRED = {**GY_VALID, "valid": False, "validation_status": "expired"}
+GY_REQUIRED = {"error": "光鸭未登录", "error_code": "guangya_login_required"}
 MEDIA = "/api/subscriptions/media"
 PROXY = "/api/media-proxy"
 PROXY_INSTANCES = [
@@ -295,12 +302,12 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
                 route.fulfill(json={"items": [], "total": 0, "has_more": False, "next": None})
                 return
             if path == GY_VALIDATE:
-                route.fulfill(json={"has_access_token": True, "valid": True, "validation_status": "valid"})
+                route.fulfill(json={**GY_VALID, "validation_status": "valid"})
                 return
             if path == "/api/guangya/capabilities":
                 route.fulfill(json={})
                 return
-            if path == "/api/guangya/dirs":
+            if path == GY_DIRS:
                 route.fulfill(
                     json=[
                         dict(file_id=name, name=name, is_dir=True)
@@ -1102,20 +1109,21 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
         self.assertTrue(self.page.locator("#mediaMappingCandidates").is_hidden())
         self.assertTrue(self.page.locator("#appMessageModal").is_hidden())
 
-    def test_guangya_directory_renewal_updates_badge_without_waiting_for_capabilities(self):
-        expired = {
-            "has_access_token": True, "has_refresh_token": True,
-            "expires_at": 1_700_000_000, "valid": False, "validation_status": "expired",
-        }
-        self.replies[("POST", GY_VALIDATE)] = [(200, expired)]
-        self.hold_transport[("GET", "/api/guangya/capabilities")] = "capabilities"
-        self.hold_transport[("GET", "/api/guangya/dirs")] = "directory"
+    def guangya_posts(self):
+        return [(request["path"], request["query"]) for request in self.requests
+                if request["method"] == "POST" and request["path"].startswith("/api/guangya/")]
 
-        page = self.make_page("guangya", ready="#gyTokenBadge")
+    def test_guangya_automatic_refresh_before_first_read_ignores_stale_validation(self):
+        self.replies[("POST", GY_VALIDATE)] = [(200, GY_EXPIRED)]
+        self.replies[("POST", GY_REFRESH)] = [(200, GY_VALID)]
+        self.hold_transport[("GET", "/api/guangya/capabilities")] = "capabilities"
+        self.hold_transport[("GET", GY_DIRS)] = "directory"
+
+        page = self.make_page("guangya", ready='#gyDirList[aria-busy="true"]')
         badge = page.locator("#gyTokenBadge")
-        self.assertEqual(badge.inner_text(), "访问令牌已过期")
+        self.assertEqual(badge.inner_text(), "访问令牌有效")
         self.hold_reply(GY_VALIDATE, "before-renewal", {
-            "has_access_token": False, "has_refresh_token": False, "valid": False, "validation_status": "invalid",
+            **GY_EXPIRED, "validation_status": "invalid",
         })
         page.locator("#gyValidateTokenBtn").click()
         self.wait_reply("before-renewal")
@@ -1127,18 +1135,21 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
         self.assertEqual(badge.inner_text(), "访问令牌有效")
         self.assertIn("capabilities", self.pending)
         self.assertEqual(
-            [request["path"] for request in self.requests if request["path"].startswith("/api/guangya/token/")],
-            [GY_VALIDATE, GY_VALIDATE],
+            [request["path"] for request in self.requests if request["path"] in (GY_VALIDATE, GY_REFRESH, GY_DIRS)],
+            [GY_VALIDATE, GY_REFRESH, GY_DIRS, GY_VALIDATE],
         )
+        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, ""), (GY_REFRESH, "automatic=true"), (GY_VALIDATE, "")])
         self.pending.pop("capabilities").fulfill(json={})
 
-    def test_guangya_manual_validation_distinguishes_unknown_from_rejection_on_mobile(self):
+    def test_guangya_uncertain_refresh_can_retry_once_per_click_on_mobile(self):
         page = self.make_page("guangya", 320)
         measure = "els => els.map(el => [el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight])"
         actions = page.locator(".gy-token-action")
         before = actions.evaluate_all(measure)
+        directory = page.locator("#gyDirectoryCard")
+        directory_top = directory.evaluate("el => el.offsetTop")
         self.hold_reply(GY_VALIDATE, "validate", {
-            "has_access_token": True, "valid": False, "validation_status": "unknown",
+            **GY_VALID, "valid": False, "validation_status": "unknown",
         })
 
         page.locator("#gyValidateTokenBtn").click()
@@ -1147,17 +1158,182 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
         self.release_reply("validate")
 
         self.assertEqual(page.locator("#gyTokenBadge").inner_text(), "访问令牌待确认")
+        self.assertTrue(page.get_by_role("button", name="短信重新登录").is_visible())
         self.assertEqual(actions.evaluate_all(measure), before)
-        self.replies[("POST", GY_VALIDATE)] = [(200, {
-            "has_access_token": True, "has_refresh_token": True, "valid": False, "validation_status": "invalid",
-        })]
-        page.locator("#gyValidateTokenBtn").click()
-        page.get_by_text("访问令牌被拒绝", exact=True).wait_for()
+        self.hold_reply(GY_VALIDATE, "invalid", {
+            **GY_EXPIRED, "validation_status": "invalid",
+        })
+        self.hold_reply(GY_REFRESH, "refresh", {"error": "刷新结果暂时无法确认"}, 409)
+        retry = page.get_by_role("button", name="重试", exact=True)
+        retry.tap()
+        self.wait_reply("invalid")
+        retry.tap()
+        self.release_reply("invalid")
+        self.wait_reply("refresh")
         self.assertEqual(actions.evaluate_all(measure), before)
-        self.assertTrue(page.locator(".gy-token-heading").evaluate("el => el.scrollWidth === el.clientWidth"))
+        self.assertEqual(directory.evaluate("el => el.offsetTop"), directory_top)
         self.assertTrue(page.locator('[data-media-id="A"]').is_visible())
+        page.evaluate("""() => {
+            window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        self.release_reply("refresh")
+        self.assertEqual(page.locator("#gyTokenBadge").inner_text(), "访问令牌待确认")
+        self.assertEqual(actions.evaluate_all(measure), before)
+        self.assertEqual(directory.evaluate("el => el.offsetTop"), directory_top)
+        self.assertTrue(page.locator("#gyStatusLoggedOut").is_hidden())
+        self.assertTrue(page.locator(".gy-token-heading").evaluate("el => el.scrollWidth === el.clientWidth"))
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
         self.assertEqual(
-            sum(request["path"] == "/api/guangya/dirs" for request in self.requests), 1,
+            self.guangya_posts(),
+            [(GY_VALIDATE, ""), (GY_VALIDATE, ""), (GY_VALIDATE, ""), (GY_REFRESH, "automatic=true")],
+        )
+        self.hold_reply(GY_VALIDATE, "still-expired", GY_EXPIRED)
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+        self.wait_reply("still-expired")
+        self.release_reply("still-expired")
+        self.assertEqual(sum(path == GY_REFRESH for path, _ in self.guangya_posts()), 1)
+
+        self.replies[("POST", GY_REFRESH)] = [(200, GY_VALID)]
+        self.replies[("GET", GY_DIRS)] = [(200, [{"file_id": "recovered", "name": "已恢复"}])]
+        retry.tap()
+        page.locator('[data-media-id="recovered"]').wait_for()
+        self.assertEqual(self.guangya_posts()[-2:], [(GY_VALIDATE, ""), (GY_REFRESH, "automatic=true")])
+        self.assertTrue(page.get_by_role("button", name="短信重新登录").is_hidden())
+
+    def test_guangya_invalid_without_refresh_opens_sms_and_retains_explicit_clear(self):
+        self.replies[("POST", GY_VALIDATE)] = [(200, {
+            "has_access_token": True, "has_refresh_token": False, "valid": False, "validation_status": "invalid",
+        })]
+        page = self.make_page("guangya", 390, ready="#gyLoginReason")
+        self.assertIn("已失效", page.locator("#gyLoginReason").inner_text())
+        self.assertTrue(page.get_by_label("手机号", exact=True).is_visible())
+        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, "")])
+        self.assertFalse(any(request["path"] == GY_DIRS for request in self.requests))
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+
+        self.replies[("POST", GY_CLEAR)] = [(200, {
+            "has_access_token": False, "has_refresh_token": False, "valid": False,
+        })]
+        page.locator("#gyClearLoginTokenBtn").tap()
+        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, "")])
+        page.locator("#appConfirmSubmit").tap()
+        page.get_by_text("已清除光鸭 Token，请使用短信验证码登录。", exact=True).wait_for()
+        self.assertTrue(page.locator("#gyClearLoginTokenBtn").is_hidden())
+        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, ""), (GY_CLEAR, "")])
+
+    def test_guangya_definitive_automatic_refresh_rejection_opens_sms(self):
+        self.replies[("POST", GY_VALIDATE)] = [(200, GY_EXPIRED)]
+        self.replies[("POST", GY_REFRESH)] = [(409, GY_REQUIRED)]
+        page = self.make_page("guangya", ready="#gyLoginReason")
+        self.assertIn("已失效", page.locator("#gyLoginReason").inner_text())
+        self.assertTrue(page.get_by_role("button", name="发送验证码").is_visible())
+        self.assertTrue(page.locator("#gyStatusLoggedIn").is_hidden())
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+        self.settle()
+        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, ""), (GY_REFRESH, "automatic=true")])
+        self.assertFalse(any(request["path"] == GY_DIRS for request in self.requests))
+
+    def test_guangya_directory_error_waits_for_definitive_rejection_and_fences_old_status(self):
+        page = self.make_page("guangya")
+        self.replies[("GET", GY_DIRS)] = [(503, {"error": "光鸭未登录"})]
+        page.get_by_title("打开 A", exact=True).click()
+        page.get_by_text("光鸭未登录", exact=True).wait_for()
+        self.assertTrue(page.locator('[data-media-id="A"]').is_visible())
+        self.assertTrue(page.locator("#gyStatusLoggedOut").is_hidden())
+        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, "")])
+
+        self.hold_reply(GY_VALIDATE, "old-status", {**GY_VALID, "validation_status": "valid"})
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+        self.wait_reply("old-status")
+        self.replies[("GET", GY_DIRS)] = [(503, GY_REQUIRED)]
+        page.get_by_role("button", name="重试", exact=True).click()
+        page.locator("#gyLoginReason").wait_for()
+        self.release_reply("old-status")
+        self.assertIn("已失效", page.locator("#gyLoginReason").inner_text())
+        self.assertTrue(page.locator("#gyStatusLoggedIn").is_hidden())
+        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, ""), (GY_VALIDATE, "")])
+        self.assertEqual(
+            [request["query"] for request in self.requests if request["path"] == GY_DIRS],
+            ["parent_id=0", "parent_id=A", "parent_id=A"],
+        )
+
+    def test_guangya_refresh_resumes_pending_search_page_and_ignores_old_rejection(self):
+        page = self.make_page("guangya")
+        self.replies[("GET", GY_SEARCH)] = [(200, {
+            "items": [{"file_id": "one", "name": "第一项"}], "has_more": True,
+        })]
+        search = page.get_by_role("searchbox")
+        search.fill("fixture")
+        search.press("Enter")
+        page.locator('[data-media-id="one"]').wait_for()
+        self.hold_reply(GY_SEARCH, "old-search", GY_REQUIRED, 503, "GET")
+        page.get_by_role("button", name="下一页", exact=True).click()
+        self.wait_reply("old-search")
+        self.replies[("POST", GY_VALIDATE)] = [(200, GY_EXPIRED)]
+        self.replies[("POST", GY_REFRESH)] = [(200, GY_VALID)]
+        self.replies[("GET", GY_SEARCH)] = [(200, {
+            "items": [{"file_id": "two", "name": "第二项"}], "has_more": False,
+        })]
+
+        page.locator("#gyValidateTokenBtn").click()
+        page.locator('[data-media-id="two"]').wait_for()
+        self.release_reply("old-search")
+        self.assertTrue(page.locator("#gyStatusLoggedOut").is_hidden())
+        self.assertIn("第 2 页", page.locator("#gySearchPageLabel").inner_text())
+        self.assertEqual(
+            [request["query"] for request in self.requests if request["path"] == GY_SEARCH],
+            ["keyword=fixture", "keyword=fixture&page=2", "keyword=fixture&page=2"],
+        )
+        self.replies[("GET", GY_SEARCH)] = [(503, GY_REQUIRED)]
+        search.fill("current")
+        search.press("Enter")
+        page.locator("#gyLoginReason").wait_for()
+        self.assertIn("已失效", page.locator("#gyLoginReason").inner_text())
+        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, ""), (GY_VALIDATE, ""), (GY_REFRESH, "automatic=true")])
+
+    def test_guangya_manual_sms_switch_loads_root_without_resubmitting_write(self):
+        page = self.make_page("guangya", 390)
+        self.replies[("GET", GY_DIRS)] = [(200, [{"file_id": "old-file", "name": "旧账号文件"}])]
+        page.get_by_title("打开 A", exact=True).tap()
+        page.locator('[data-media-id="old-file"]').wait_for()
+        file_change = "/api/guangya/file-change"
+        self.replies[("POST", file_change)] = [(409, GY_REQUIRED)]
+        page.get_by_role("button", name="新建文件夹").tap()
+        page.get_by_label("文件夹名称").fill("测试目录")
+        with page.expect_response("**" + file_change):
+            page.get_by_role("button", name="创建", exact=True).tap()
+        self.assertTrue(page.locator("#gyStatusLoggedOut").is_hidden())
+
+        self.replies[("POST", GY_REFRESH)] = [(409, {"error": "暂时无法刷新"})]
+        page.locator("#gyRefreshTokenBtn").tap()
+        page.get_by_role("button", name="短信重新登录").tap()
+        self.assertTrue(page.locator("#gyLoginReason").is_visible())
+        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, ""), (file_change, ""), (GY_REFRESH, "")])
+        send_sms, login = "/api/guangya/send_sms", "/api/guangya/login"
+        self.replies[("POST", send_sms)] = [
+            (502, {"error": "未能发送验证码，请稍后重试"}),
+            (200, {"success": True, "is_user": True, "expires_in": 300}),
+        ]
+        self.replies[("POST", login)] = [(200, {"success": True, "logged_in": True})]
+        self.replies[("GET", GY_DIRS)] = [(200, [{"file_id": "new-root", "name": "新账号根目录"}])]
+        page.get_by_label("手机号", exact=True).fill("13000000000")
+        page.get_by_role("button", name="发送验证码").tap()
+        page.get_by_text("未能发送验证码，请稍后重试").wait_for()
+        self.assertTrue(page.locator("#gyCodeRow").is_hidden())
+        page.get_by_role("button", name="发送验证码").tap()
+        page.get_by_label("验证码", exact=True).fill("123456")
+        page.get_by_role("button", name="登录", exact=True).tap()
+        page.locator('[data-media-id="new-root"]').wait_for()
+        self.assertTrue(page.locator('[data-media-id="old-file"]').is_hidden())
+        self.assertEqual(page.locator("#gyBreadcrumb").inner_text(), "根目录")
+        self.assertEqual(
+            [request["query"] for request in self.requests if request["path"] == GY_DIRS],
+            ["parent_id=0", "parent_id=A", "parent_id=0"],
+        )
+        self.assertEqual(
+            self.guangya_posts(),
+            [(GY_VALIDATE, ""), (file_change, ""), (GY_REFRESH, ""), (send_sms, ""), (send_sms, ""), (login, ""), (GY_VALIDATE, "")],
         )
 
     def test_guangya_restored_page_checks_credentials_and_ignores_late_result_after_clear(self):
