@@ -12,7 +12,7 @@ from . import telegram_reference
 from .references import ReferenceError, ResultSnapshotReader
 from .session_guard import session_scope_guard
 from .state_types import StalePublicationError
-from .task_state import proposal, task_projection
+from .task_state import pending_reads, proposal, task_projection
 
 if TYPE_CHECKING:
     from .effects import EffectExecutor
@@ -89,7 +89,7 @@ class SessionService:
                              "confirmation": plan.public_dict().get("confirmation", {}),
                              **({"interaction": interaction} if interaction is not None else {})}}
 
-    async def _task(self, arguments: dict | None) -> dict:
+    async def _task(self, arguments: dict | None, *, use_ready: bool = False) -> dict:
         context = self.context
         context.cancellation.raise_if_cancelled()
         control = context.task_control
@@ -98,6 +98,14 @@ class SessionService:
         task = await control(None)
         context = replace(context, current_task=task)
         try:
+            if use_ready:
+                if not task or task["status"] not in {"partial", "blocked"}:
+                    raise ValueError("当前没有待核验的活动任务")
+                if not arguments or arguments.get("operation") != "checkpoint" or "read_evidence" in arguments:
+                    raise ValueError("use_ready 不能与显式 read_evidence 一起使用")
+                # SDK 读取已由宿主提交。用同一份快照解析链接并创建 CAS 补丁，不跨版本猜测。
+                ready, _ = pending_reads(task)
+                arguments = {**arguments, "read_evidence": ready}
             patch = proposal(arguments, context, catalog=self.executor.catalog) if arguments is not None else None
         except ValueError as exc:
             raise ToolPipelineError(str(exc), code="invalid_arguments") from exc
@@ -114,9 +122,10 @@ class SessionService:
         remaining = len(public["remaining_obligation_ids"])
         total = len(public["obligations"])
         summary = f"已核验 {total - remaining}/{total} 项声明条件。"
-        if remaining and patch and patch.operation in {"create", "revise", "checkpoint"}:
-            summary += ("读取条件满足后，session.task() 的 data.task.ready_read_evidence 给出可提交的 read_evidence。"
-                        "无法取得证据的项目保留待核验。")
+        if public["ready_read_evidence"]:
+            summary += f"已有 {len(public['ready_read_evidence'])} 项可用 use_ready=True 关联，无需重读。"
+        if public["pending_read_groups"]:
+            summary += "按 pending_read_groups 合并尚缺的查询，unmet 表示已有回执但条件未满足。"
         return {"ok": True, "status": public["status"], "summary": summary, "data": {"task": public}}
 
     async def task(self) -> dict:
@@ -128,9 +137,13 @@ class SessionService:
     async def revise_task(self, root_goal: str, constraints: list[str], obligations: list[dict], *, source: str) -> dict:
         return await self._task({"operation": "revise", "root_goal": root_goal, "constraints": constraints, "obligations": obligations, "source": source})
 
-    async def checkpoint_task(self, evidence_ids: list[str], blockers: list[str], *, read_evidence: dict[str, str] | None = None) -> dict:
+    async def checkpoint_task(self, evidence_ids: list[str], blockers: list[str], *,
+                              read_evidence: dict[str, str] | None = None, use_ready: bool = False) -> dict:
+        if type(use_ready) is not bool:
+            raise ToolPipelineError("use_ready 必须为布尔值", code="invalid_arguments")
         return await self._task({"operation": "checkpoint", "evidence_ids": evidence_ids, "blockers": blockers,
-                                 **({"read_evidence": read_evidence} if read_evidence is not None else {})})
+                                 **({"read_evidence": read_evidence} if read_evidence is not None else {})},
+                                use_ready=use_ready)
 
     async def cancel_task(self, source: str) -> dict:
         return await self._task({"operation": "cancel", "source": source})

@@ -131,7 +131,7 @@ class Session:
     @staticmethod
     @sdk_method('read')
     def task() -> dict:
-        """读取当前会话持久验收任务、用户约束与已登记真实证据；没有任务返回empty，不要求普通查询建任务。思路、步骤、草稿可直接写/work里的笔记。"""
+        """读取当前持久验收任务。data.task.ready_read_evidence 可直接关联。pending_read_groups 按当前阶段的同参查询分组，obligation_ids 对应原声明。unread 缺读取，unmet 已读但未满足，先排查原因。没有任务返回 empty，普通查询无需建任务。"""
         call = _SESSION_CALL.get()
         if call is None:
             raise ValueError("该方法需要宿主绑定当前会话")
@@ -145,7 +145,7 @@ class Session:
         acceptance: observed_component含component=tmdb|qbittorrent；scoped_read含method、arguments、expected（1至16项，JSON Pointer 的 path 配 equals 核验标量；count 只核验列表长度或对象键数，不能检查标量是否存在）；
         file_manifest含method=cloud.list|cloud.info、arguments、files（真实file_id/name及parent_id或path）、exact布尔值；
         effect_completed含method、arguments，须先声明再提交该写预检，只有宿主冻结计划成功终态可验收。
-        scoped_read/file_manifest 要求完整结果。建任务或修订后按声明读取，再用 checkpoint_task 关联本版本证据；session.task() 的 data.task.ready_read_evidence 可直接作为 read_evidence，之前的读取只能用于拟定条件。文件path核验需include_path。
+        scoped_read/file_manifest 要求完整结果。建任务或修订后按声明读取，再用 checkpoint_task([], blockers, use_ready=True) 关联本版本匹配的读取，无需先调 session.task()。之前的读取只能用于拟定条件。文件path核验需include_path。
         旧observed_read(criterion)只证明收到READ回执，不能证明文字目标，goal_verified始终为false。不授写权，身份/版本由宿主填充。
         """
         call = _SESSION_CALL.get()
@@ -164,12 +164,16 @@ class Session:
 
     @staticmethod
     @sdk_method('control')
-    def checkpoint_task(evidence_ids: list[str], blockers: list[str], *, read_evidence: dict[str, str] | None = None) -> dict:
-        """关联本task/epoch已登记的真实evidence_id；配置验收传evidence_ids，scoped_read/file_manifest/effect_completed用read_evidence={义务id:证据id}。宿主核对声明范围/结果条件，冻结执行仅接受真实终态；笔记、result_handle及模型JSON不能充当完成证据。旧observed_read仅回执验收，不验证criterion文字。"""
+    def checkpoint_task(evidence_ids: list[str], blockers: list[str], *,
+                        read_evidence: dict[str, str] | None = None, use_ready: bool = False) -> dict:
+        """关联本任务本版本的真实证据。use_ready=True 一次关联所有已满足的 scoped_read/file_manifest，无需先调 task() 或抄 ID。保留尚未解决的 blockers。
+        仅关联指定项或冻结执行终态时改用 read_evidence={义务id:证据id}，与 use_ready 互斥。配置验收传 evidence_ids。旧 observed_read 仅验收回执，笔记、result_handle 及模型 JSON 不能充当完成证据。
+        """
         call = _SESSION_CALL.get()
         if call is None:
             raise ValueError("该方法需要宿主绑定当前会话")
-        return call("checkpoint_task", {"evidence_ids": evidence_ids, "blockers": blockers, "read_evidence": read_evidence})
+        return call("checkpoint_task", {"evidence_ids": evidence_ids, "blockers": blockers,
+                                        "read_evidence": read_evidence, "use_ready": use_ready})
 
     @staticmethod
     @sdk_method('control')

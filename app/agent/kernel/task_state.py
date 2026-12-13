@@ -256,11 +256,48 @@ def _matches(fact: dict, acceptance: dict, task: dict | None = None) -> bool:
     if acceptance["kind"] == "observed_read":
         return fact["verifier_version"] in {"read-v1", "read-v2"} and fact["status"] == "success"
     if acceptance["kind"] in SCOPED_KINDS:
-        if acceptance["kind"] != "effect_completed" and (fact.get("snapshot") or {}).get("generation", 0) != (task or {}).get("material_generation", 0):
-            return False
+        if acceptance["kind"] != "effect_completed":
+            snapshot = fact.get("snapshot") or {}
+            if (not task or snapshot.get("superseded")
+                    or snapshot.get("generation", 0) != task.get("material_generation", 0)):
+                return False
+            # 旧回执可能仍由 observed_read 引用，不能据此绕过同一查询的新结果。
+            latest = next((item for item in reversed(task["verified_facts"])
+                           if item.get("query_key") == fact.get("query_key")), None)
+            if latest is None or latest["evidence_id"] != fact["evidence_id"]:
+                return False
         version = "effect-v1" if acceptance["kind"] == "effect_completed" else "read-v2"
         return fact["verifier_version"] == version and fingerprint(acceptance) in fact["proofs"]
     return False
+
+
+def pending_reads(task: dict) -> tuple[dict[str, str], list[dict]]:
+    """分开可关联证据与未满足条件。只投影 ID，同一查询的参数沿用原声明。"""
+    if task["status"] not in {"partial", "blocked"}:
+        return {}, []
+    latest = {f["query_key"]: f for f in task["verified_facts"] if f["verifier_version"] == "read-v2"}
+    workflow = task.get("workflow") or {}
+    stage = next((s for s in workflow.get("stages", []) if s["id"] == workflow["current_stage"]), None)
+    ready: dict[str, str] = {}
+    groups: dict[str, dict] = {}
+    for obligation in task["obligations"]:
+        acceptance = obligation["acceptance"]
+        if (obligation["state"] == "verified" or acceptance["kind"] not in {"scoped_read", "file_manifest"}
+                or acceptance.get("expected") == []):
+            continue
+        key = query_key(acceptance["method"], acceptance["arguments"])
+        fact = latest.get(key)
+        if fact and _matches(fact, acceptance, task):
+            ready[obligation["id"]] = fact["evidence_id"]
+            continue
+        if stage and obligation["id"] not in stage["obligation_ids"]:
+            continue
+        snapshot = (fact or {}).get("snapshot") or {}
+        observed = (fact is not None and not snapshot.get("superseded")
+                    and snapshot.get("generation", 0) == task.get("material_generation", 0))
+        group = groups.setdefault(key, {"state": "unmet" if observed else "unread", "obligation_ids": []})
+        group["obligation_ids"].append(obligation["id"])
+    return ready, list(groups.values())
 
 
 def observation_patch(
@@ -522,12 +559,17 @@ def reduce_task(
         ]
     task["revision"] += 1
     _array(task["blockers"], 16)
-    # 清单不是审计日志：按数量和字节统一淘汰最早的未关联回执，不能丢掉完成依据。
+    # 仍遵守条数和字节上限。先回收无关探索，再回收可直接关联的证据，同级按登记顺序。
     from .task_workflow import material_evidence
     linked = {eid for o in task["obligations"] for eid in o["evidence_ids"]} | material_evidence(task)
     while (len(task["verified_facts"]) > 32
            or len(json.dumps(task, ensure_ascii=False, separators=(",", ":")).encode()) > 16 * 1024):
-        oldest = next((f for f in task["verified_facts"] if f["evidence_id"] not in linked), None)
+        ready, _ = pending_reads(task)
+        useful = set(ready.values())
+        useful.update(f["evidence_id"] for f in task["verified_facts"]
+                      if f["verifier_version"] == "effect-v1" and f["proofs"])
+        oldest = min((f for f in task["verified_facts"] if f["evidence_id"] not in linked),
+                     key=lambda f: f["evidence_id"] in useful, default=None)
         if oldest is None:
             raise ValueError("task capacity exceeded")
         query = oldest.get("query_key")
@@ -537,6 +579,9 @@ def reduce_task(
                 # 新观测即使被淘汰，也不能恢复其之前已经失效的结果快照。
                 digest = (oldest.get("snapshot") or {}).get("digest")
                 for prior in observations[:-1]:
+                    # 即使没有快照，历史回执也不得在最新观测离开队列后重新提供范围证明。
+                    if prior["verifier_version"] == "read-v2":
+                        prior["proofs"] = []
                     if (snapshot := prior.get("snapshot")) and snapshot["digest"] != digest:
                         snapshot["superseded"] = True
         task["verified_facts"].remove(oldest)
@@ -573,18 +618,7 @@ def task_projection(task: Mapping | None, *, material_availability: dict[str, bo
     result["remaining_obligation_ids"] = [
         o["id"] for o in result["obligations"] if o["state"] != "verified"
     ]
-    # 仅提示最近一次读取能证明的条件，提交检查点时仍按当前任务版本重新校验。
-    latest_reads = {f["query_key"]: f for f in result["verified_facts"] if f.get("verifier_version") == "read-v2"}
-    ready = {}
-    for obligation in result["obligations"]:
-        acceptance = obligation["acceptance"]
-        if (obligation["state"] == "verified" or acceptance["kind"] not in {"scoped_read", "file_manifest"}
-                or acceptance.get("expected") == [] or result["status"] == "cancelled"):
-            continue
-        fact = latest_reads.get(query_key(acceptance["method"], acceptance["arguments"]))
-        if fact and _matches(fact, acceptance, result):
-            ready[obligation["id"]] = fact["evidence_id"]
-    result["ready_read_evidence"] = ready
+    result["ready_read_evidence"], result["pending_read_groups"] = pending_reads(result)
     linked = {eid for o in result["obligations"] for eid in o["evidence_ids"]}
     result["unassociated_evidence_ids"] = [
         f["evidence_id"]

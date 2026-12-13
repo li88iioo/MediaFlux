@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.agent.errors import ToolPipelineError
 from app.agent.kernel.capabilities import KernelToolSpec, ToolCatalog, ToolEffect
 from app.agent.kernel.pipeline import ToolPipeline
 from app.agent.kernel.references import InMemoryReferenceStore
@@ -96,7 +97,7 @@ async def setup_turn(*, write_status="completed"):
     return turn, service, writes
 
 
-async def observe(turn, service, *, args=None, partial=False, name=None):
+async def observe(turn, service, *, args=None, partial=False, name=None, capture_snapshot=True):
     args = ARGS if args is None else args
     files = deepcopy(FILES)
     if name:
@@ -105,7 +106,9 @@ async def observe(turn, service, *, args=None, partial=False, name=None):
               "partial": partial, "has_more": partial, "scan_complete": not partial}
     task = turn.state.metadata["task"]
     raw = read_observations(task, "cloud.list", normalized_arguments("cloud.list", args), result)
-    captured = await attach_snapshot(raw, executor=turn.session.pipeline, context=turn.tool_context, result=result)
+    # 兼容历史 read-v2 已有 proofs、未保存快照的回执。
+    captured = (await attach_snapshot(raw, executor=turn.session.pipeline, context=turn.tool_context, result=result)
+                if capture_snapshot else raw)
     patch = observation_patch(task, owner=turn.agent_input.owner, session_id=turn.agent_input.session_id,
                               tool="cloud.list", call_id="actual-read", observations=captured)
     await turn.control_task(patch)
@@ -134,6 +137,69 @@ def test_snapshot_storage_failure_preserves_read_and_next_observation(monkeypatc
             fresh = await observe(turn, service)
             saved = await service.remember_material("inventory", fresh["evidence_id"])
             assert saved["data"]["task"]["workflow"]["materials"][0]["reusable"]
+        finally:
+            await close(turn)
+    asyncio.run(run())
+
+
+def test_uncheckpointed_season_proofs_survive_exploratory_reads_within_capacity():
+    from tests.test_agent_task_scoped_acceptance import apply, command, observed
+
+    goal = "核对特别篇和四季的逐集身份"
+    checks = [{
+        "id": f"S{n:02d}", "description": "核验完整季表", "required": True,
+        "acceptance": {"kind": "scoped_read", "method": "media.episodes",
+                       "arguments": {"tmdb_id": "123", "season": n},
+                       "expected": [{"path": "/identity_complete", "equals": True}]},
+    } for n in range(5)]
+    task = apply(None, command(None, "create", user_source=goal, source=goal, root_goal=goal,
+                               constraints=[], obligations=checks))
+    for season in range(5):
+        task = observed(task, "media.episodes", {"tmdb_id": "123", "season": season}, {
+            "ok": True, "status": "success", "provider": "tmdb", "media_type": "tv", "tmdb_id": "123",
+            "source_complete": True, "identity_complete": True, "season_number": season, "total": 1,
+            "episodes": [{"episode_number": 1, "season_number": season, "id": season + 1}],
+        })
+    ready = task_projection(task)["ready_read_evidence"]
+    assert set(ready) == {check["id"] for check in checks}
+    for index in range(32):
+        task = observed(task, "cloud.info", {"file_id": str(123 + index)},
+                        {"ok": True, "status": "success", "item": {"name": str(index)}})
+        assert len(task["verified_facts"]) <= 32
+        assert len(json.dumps(task, ensure_ascii=False, separators=(",", ":")).encode()) <= 16 * 1024
+    assert task["status"] == "partial"
+    assert task_projection(task)["ready_read_evidence"] == ready
+    done = apply(task, command(task, "checkpoint", evidence_ids=[], blockers=[], read_evidence=ready))
+    assert done["status"] == "complete"
+    assert task_projection(done)["declared_checks_verified"] is True
+
+
+@pytest.mark.parametrize("capture_snapshot", [True, False])
+@pytest.mark.parametrize("extra_reads", [0, 32])
+def test_older_manifest_cannot_be_linked_after_conflict_even_if_newer_receipt_evicted(capture_snapshot, extra_reads):
+    async def run():
+        turn, service, _ = await setup_turn()
+        try:
+            old = await observe(turn, service, capture_snapshot=capture_snapshot)
+            old_id = old["evidence_id"]
+            assert ("snapshot" in old) == capture_snapshot
+            assert task_projection(turn.state.metadata["task"])["ready_read_evidence"] == {"inventory": old_id}
+            # 通用回执保留旧事实，但不能用它覆盖新目录的冲突。
+            await service.checkpoint_task([], [], read_evidence={"followup": old_id})
+            newer = await observe(turn, service, name="changed.mkv")
+            for index in range(extra_reads):
+                await observe(turn, service, args={"parent_id": f"other-{index}"})
+            task = (await service.task())["data"]["task"]
+            retained = {fact["evidence_id"] for fact in task["verified_facts"]}
+            assert old_id in retained
+            assert (newer["evidence_id"] in retained) == (extra_reads == 0)
+            assert task["ready_read_evidence"] == {}
+            with pytest.raises(ToolPipelineError, match="actual READ evidence"):
+                await service.checkpoint_task([], [], read_evidence={"inventory": old_id})
+            assert (await service.task())["data"]["task"]["remaining_obligation_ids"] == ["inventory"]
+            fresh = await observe(turn, service)
+            done = await service.checkpoint_task([], [], read_evidence={"inventory": fresh["evidence_id"]})
+            assert done["data"]["task"]["status"] == "complete"
         finally:
             await close(turn)
     asyncio.run(run())
@@ -284,10 +350,16 @@ def test_real_frozen_write_receipt_invalidates_old_material_then_fresh_read_can_
             task = (await service.task())["data"]["task"]
             assert task["workflow"]["materials"][0]["status"] == "write_invalidated"
             assert task["workflow"]["materials"][0]["reusable"] is False
+            assert not task["ready_read_evidence"]
+            assert task["pending_read_groups"] == [{"state": "unread", "obligation_ids": ["inventory"]}]
+            unchanged = await service.checkpoint_task([], [], use_ready=True)
+            assert "inventory" in unchanged["data"]["task"]["remaining_obligation_ids"]
             with pytest.raises(Exception, match="complete unexpired"):
                 await service.remember_material("revive", old["evidence_id"])
             new = await observe(turn, service, name="new.mkv")
             saved = await service.remember_material("inventory", new["evidence_id"])
+            assert saved["data"]["task"]["pending_read_groups"] == [
+                {"state": "unmet", "obligation_ids": ["inventory"]}]
             assert saved["data"]["task"]["workflow"]["materials"][0]["reusable"] is True
         finally:
             await close(turn)

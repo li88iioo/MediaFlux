@@ -112,6 +112,24 @@ print({"source_complete": season["source_complete"], "identity_complete": season
 
 核验逐集身份时检查 `identity_complete`。它表示本季非空且每集都有唯一 ID。用实际集号建立映射，核对每个文件，保留缺号。含剧场版、网络版或特典时读取 `mf.media.episodes(tmdb_id, 0)`，按真实标题、日期和来源证据核对 S00 的实际集号。未匹配项保留原名并说明未知。独立电影身份也不证明它不在特别篇列表中。空列表只说明本次该季未返回条目，来源错误不能当成空列表。
 
+已建立持久任务时，沿当前任务的 `pending_read_groups` 补查。下面只处理用户已同意核对的 `allowed_seasons` 和已核实的 `tmdb_id`。未解决的阻塞保留在 `blockers` 中。普通盘点无需建任务。
+
+```python
+task = mf.session.task()["data"]["task"]
+checks = {item["id"]: item["acceptance"] for item in task["obligations"]}
+for group in task["pending_read_groups"]:
+    check = checks[group["obligation_ids"][0]]
+    if group["state"] != "unread" or check["method"] != "media.episodes":
+        continue
+    args = check["arguments"]
+    if args["tmdb_id"] == tmdb_id and args["season"] in allowed_seasons:
+        mf.media.episodes(**args)
+saved = mf.session.checkpoint_task([], blockers, use_ready=True)["data"]["task"]
+print(saved["remaining_obligation_ids"], saved["pending_read_groups"])
+```
+
+`unmet` 表示已有读取未满足声明条件，先查原回执、数据范围及错误原因。用户要求刷新或写后回查时按要求重新读取。
+
 `source_path` 必须来自盘点结果的对应组。以下仅示范**用户明确要求把源 19 映射为 S02E06**；其它季集从用户或核实资料取得，不按文件数量推算 TMDB 季偏移。`title` 使用核实的作品标题：
 
 ```python
