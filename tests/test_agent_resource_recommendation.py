@@ -36,6 +36,20 @@ def _item(
 
 
 class ResourceRecommendationTests(unittest.TestCase):
+    def test_bare_episode_uses_search_title_without_library_mapping(self):
+        from app.indexers.models import IndexerMediaSearchRequest
+
+        items = [_item(f"kpkuang-resource-{n}", f"仙逆.{n}.2160p.HD国语中字无水印.mp4", site_id="kpkuang")
+                 for n in (169, 170)]
+        for season in (1, 2):
+            media = IndexerMediaSearchRequest.create(title="仙逆", season=season, episode=170, media_type="tv")
+            result = rank_episode_search({"items": items}, season=season, episode=170, media=media)
+            if season == 1:
+                self.assertEqual(result["recommendation"]["matched_count"], 1)
+                self.assertEqual(result["recommendation"]["selected"]["result_id"], "kpkuang-resource-170")
+            else:
+                self.assertIsNone(result["recommendation"]["selected"])
+
     def test_episode_quality_does_not_override_indexer_media_identity(self):
         from app.indexers.models import IndexerItem, IndexerMediaSearchRequest
         from app.indexers.ranking import rank_item

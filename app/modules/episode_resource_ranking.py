@@ -95,14 +95,16 @@ def _episode_match(
     *,
     season: int,
     episode: int,
+    media_title: str,
     mapping_context: dict[str, Any] | None = None,
 ) -> tuple[str, int, list[str], list[str]]:
     detail = (
         mapping_context.get("detail") if isinstance(mapping_context, dict) else None
     )
-    position = parse_indexer_release_position(
-        title, media_title=str(detail.get("name") or "") if isinstance(detail, dict) else "",
-    )
+    # 没有媒体库审计时仍保留检索片名，让“片名.集号.清晰度”与索引阶段使用同一判据。
+    if isinstance(detail, dict) and detail.get("name"):
+        media_title = str(detail["name"])
+    position = parse_indexer_release_position(title, media_title=media_title)
     source_season = position.get("season")
     source_episode = position.get("episode")
     source_end = position.get("episode_end") or source_episode
@@ -319,7 +321,8 @@ def _ranked_item(
     title = " ".join(str(public.get("title") or "").split())
     public["technical_evidence"] = release_dynamic_range_evidence(title)
     match, match_score, match_reasons, match_warnings = _episode_match(
-        title, season=season, episode=episode, mapping_context=mapping_context
+        title, season=season, episode=episode, media_title=media.title if media else "",
+        mapping_context=mapping_context,
     )
     identity_reasons = public.get("match_reasons")
     if media is not None:
