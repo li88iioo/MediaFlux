@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import html
 import json
 import re
@@ -11,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+import quickjs
 from bs4 import BeautifulSoup
 
 from app.clients.http import (
@@ -22,6 +24,7 @@ from app.clients.http import (
 from app.concurrency import CrossLoopAsyncLock
 
 from ..errors import (
+    KPKUANG_COPY_MESSAGE,
     KPKUANG_RESOURCE_CHALLENGE_MESSAGE,
     KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE,
     KPKUANG_RESOURCE_RESTRICTED_MESSAGE,
@@ -57,7 +60,7 @@ from .base import (
 
 # Base64 仅用于避免在源码中直写站点和接口地址，不提供保密性。
 _CONFIG_B64 = (
-    "eyJiYXNlX3VybCI6Imh0dHBzOi8vd3d3Lmtwa3Vhbmcub3JnLyIsImFwaV9zZWFyY2hfdXJsIjoiaHR0cHM6Ly9rcGRhdGEuZmxpeGZpZW5kLnRvcC9lc2VhcmNoL2luZGV4IiwiZGV0YWlsX3BhdGhfcHJlZml4IjoiL3ZvZGRldGFpbC8iLCJ2b2Rkb3duX3BhdGhfcHJlZml4IjoiL3ZvZGRvd24vIiwibGVnYWN5X2Rvd25sb2FkX3BhdGhfcHJlZml4IjoiL2Rvd25sb2FkLyJ9"
+    "eyJiYXNlX3VybCI6Imh0dHBzOi8vd3d3Lmtwa3Vhbmcub3JnLyIsImFwaV9zZWFyY2hfdXJsIjoiaHR0cHM6Ly9rcGRhdGEuZmxpeGZpZW5kLnRvcC9lc2VhcmNoL2luZGV4IiwiZGV0YWlsX3BhdGhfcHJlZml4IjoiL3ZvZGRldGFpbC8iLCJ2b2Rkb3duX3BhdGhfcHJlZml4IjoiL3ZvZGRvd24vIiwiY29weV9wYXRoIjoiL3RlbXBsYXRlL2twa3Vhbmdsb29wL2Fzc2V0cy9qcy9kb3dubG9hZC1saW5rcy5qcyJ9"
 )
 _CONFIG = json.loads(base64.b64decode(_CONFIG_B64, validate=True))
 _BASE_URL = _CONFIG["base_url"]
@@ -69,7 +72,7 @@ KPKUANG_HOST_CONFIG = MappingProxyType({
     "allowed_hosts": frozenset({_BASE_HOST, urlsplit(_API_URL).hostname}),
     "detail_path_prefix": _CONFIG["detail_path_prefix"],
     "voddown_path_prefix": _CONFIG["voddown_path_prefix"],
-    "legacy_download_path_prefix": _CONFIG["legacy_download_path_prefix"],
+    "copy_path": _CONFIG["copy_path"],
 })
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -77,6 +80,44 @@ _MAX_CANDIDATES = 3
 _SEARCH_INTERVAL_SECONDS = 5.5
 _STOP_CANDIDATE_ERRORS = (IndexerRateLimited, IndexerChallengeRequired, HttpSecurityError)
 _ID = re.compile(r"^\d{1,12}$")
+
+
+# 只执行已核对版本的公开复制按钮脚本。页面内容仅作参数，不提供宿主
+# 函数、网络、文件或系统剪贴板；脚本改版后需重新核验。
+_COPY_SCRIPT_SHA256 = "4397ae89e21bb2263f8f2a6f4a60b0525c20d2f0981b97edec49573435c20a9c"
+_COPY_PATH = re.compile(re.escape(_CONFIG["copy_path"]) + r"(?:\?v=[0-9]{1,20})?")
+_COPY_PAGE = """
+const window = globalThis;
+window.isSecureContext = true;
+window.Kpkuangloop = {message() {}};
+let onClick, copied;
+const document = {addEventListener(type, listener) { if (type === "click") onClick = listener; }};
+const navigator = {clipboard: {writeText(text) { copied = text; }}};
+function readCopies(input) {
+    return JSON.stringify(JSON.parse(input).map(value => {
+        copied = "";
+        const button = {dataset: {encryptedCopy: value}};
+        onClick({target: {closest: selector => selector === "[data-encrypted-copy]" ? button : null}});
+        return copied;
+    }));
+}
+"""
+
+
+def _copy_error() -> HttpInvalidResponse:
+    return HttpInvalidResponse("KPkuang copy unavailable", public_message=KPKUANG_COPY_MESSAGE)
+
+
+def _copy_values(script: str, values: list[str]) -> list[str]:
+    context = quickjs.Context()
+    context.set_memory_limit(32 * 1024 * 1024)
+    context.set_time_limit(3)
+    try:
+        context.eval(_COPY_PAGE)
+        context.eval(script)
+        return json.loads(context.get("readCopies")(json.dumps(values)))
+    except (quickjs.JSException, ValueError, TypeError, MemoryError) as exc:
+        raise _copy_error() from exc
 
 
 class KPkuangAdapter(DirectResultAdapter):
@@ -88,6 +129,7 @@ class KPkuangAdapter(DirectResultAdapter):
 
     def __init__(self, *, http):
         self.http = http
+        self._copy_script: tuple[str, str] | None = None
         self._search_lock = CrossLoopAsyncLock()
         self._search_finished: float | None = None
 
@@ -180,13 +222,19 @@ class KPkuangAdapter(DirectResultAdapter):
         checked = 0
         candidate_limit_reached = False
         for checked, candidate in enumerate(candidates[:_MAX_CANDIDATES], start=1):
-            detail_url = fixed_host_join(self.base_url, f"{_CONFIG['detail_path_prefix']}{candidate['id']}/")
+            candidate_id = candidate["id"]
+            detail_url = fixed_host_join(self.base_url, f"{_CONFIG['detail_path_prefix']}{candidate_id}.html")
+            download_url = fixed_host_join(self.base_url, f"{_CONFIG['voddown_path_prefix']}{candidate_id}.html")
             try:
-                detail = await self._get(detail_url, headers={"Referer": self.base_url})
-                self._check_status(detail, checking_resources=True)
-                self._check_page_url(detail.url, candidate["id"], _CONFIG["detail_path_prefix"])
-                detail_soup = self._parse_main_page(self._body(detail.body), "detail")
+                detail = await self._fetch_page(detail_url, self.base_url)
+                has_resources = await asyncio.to_thread(_has_download, detail, download_url)
                 successful_details += 1
+                if not has_resources:
+                    continue
+                new_items, incomplete = await self._resources(candidate_id, download_url, detail_url, seen_hashes)
+                items.extend(new_items)
+                if incomplete:
+                    errors.append(_copy_error())
             except HttpError as exc:
                 errors.append(exc)
                 if isinstance(exc, _STOP_CANDIDATE_ERRORS):
@@ -194,21 +242,7 @@ class KPkuangAdapter(DirectResultAdapter):
                     break
                 continue
 
-            download_url = self._download_url(detail_soup, candidate["id"])
-            if download_url:
-                try:
-                    download = await self._get(download_url, headers={"Referer": detail_url})
-                    self._check_status(download, checking_resources=True)
-                    self._check_download_url(download.url, candidate["id"])
-                    download_soup = self._parse_main_page(self._body(download.body), "download")
-                    items.extend(self._parse_magnets(download_soup, candidate, detail_url, seen_hashes))
-                except HttpError as exc:
-                    errors.append(exc)
-                    if isinstance(exc, _STOP_CANDIDATE_ERRORS):
-                        fatal_error = exc
-                        break
-
-            if items:
+            if new_items:
                 report_page(self.site_id, self._page(
                     request,
                     list(items),
@@ -217,7 +251,7 @@ class KPkuangAdapter(DirectResultAdapter):
                 ))
                 if request.episode is not None and any(
                     {"episode_exact", "episode_range"} & set(rank_item(item, media=media, fallback_query=request.query).match_reasons)
-                    for item in items
+                    for item in new_items
                 ):
                     break  # 先交付已取得的候选；后续别名超时也不能抹掉精确季集结果。
         else:
@@ -285,7 +319,7 @@ class KPkuangAdapter(DirectResultAdapter):
     def _parse_candidates(body: bytes) -> list[dict[str, Any]] | None:
         try:
             text = body.decode("utf-8-sig")
-            wrapper = re.fullmatch(r"\s*cb\s*\((.*)\)\s*;?\s*", text, re.S)
+            wrapper = re.fullmatch(r"\s*cb\s*\((.*)\)\s*;?\s*", text, re.DOTALL)
             payload = json.loads(wrapper.group(1)) if wrapper else None
             if isinstance(payload, dict) and payload.get("code") == 0 and payload.get("js") == "":
                 return None
@@ -295,7 +329,7 @@ class KPkuangAdapter(DirectResultAdapter):
             decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
             values = json.loads(decoded.decode("utf-8-sig"))
         except (KeyError, TypeError, ValueError) as exc:
-            if is_likely_challenge_page(body, usable_markers=("fed-main-info", "fed-part-case")):
+            if is_likely_challenge_page(body, usable_markers=("al-detail-hero", "al-download-page")):
                 raise IndexerChallengeRequired(
                     "KPkuang search response showed possible verification markers",
                     public_message=KPKUANG_SEARCH_POSSIBLE_CHALLENGE_MESSAGE,
@@ -323,88 +357,54 @@ class KPkuangAdapter(DirectResultAdapter):
             raise HttpInvalidResponse("KPkuang search results contained no valid candidates")
         return candidates
 
-    @staticmethod
-    def _parse_main_page(body: bytes, stage: str) -> BeautifulSoup:
-        soup = BeautifulSoup(body, "lxml")
-        if soup.select_one(".fed-main-info > .fed-part-case") is None:
-            if is_likely_challenge_page(body, usable_markers=("fed-main-info", "fed-part-case")):
-                raise IndexerChallengeRequired(
-                    f"KPkuang {stage} page showed possible verification markers",
-                    public_message=KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE,
-                )
-            raise HttpInvalidResponse(
-                f"KPkuang {stage} page omitted main content",
-                public_message=KPKUANG_RESOURCE_STRUCTURE_MESSAGE,
-            )
-        return soup
+    async def _fetch_page(self, url: str, referer: str) -> bytes:
+        response = await self._get(url, headers={"Referer": referer})
+        self._check_status(response, checking_resources=True)
+        if response.url != url:
+            raise HttpInvalidResponse("KPkuang response did not match its candidate")
+        return self._body(response.body)
 
-    @staticmethod
-    def _download_url(soup: BeautifulSoup, candidate_id: str) -> str | None:
-        main = soup.select_one(".fed-main-info > .fed-part-case")
-        assert main is not None
-        play_data = main.find(class_="fed-play-data", recursive=False)
-        if play_data is None:
-            return None
-        for key in ("voddown_path_prefix", "legacy_download_path_prefix"):
-            prefix = str(_CONFIG[key])
-            for anchor in play_data.select("a[href]"):
-                href = html.unescape(str(anchor.get("href") or "").strip())
-                try:
-                    url = fixed_host_join(_BASE_URL, href)
-                except HttpSecurityError:
-                    continue
-                if _belongs_to(urlsplit(url).path, prefix, candidate_id):
-                    return url
-        return None
+    async def _load_copy_script(self, path: str, referer: str) -> str:
+        if self._copy_script and self._copy_script[0] == path:
+            return self._copy_script[1]
+        if not _COPY_PATH.fullmatch(path):
+            raise _copy_error()
+        body = await self._fetch_page(fixed_host_join(self.base_url, path), referer)
+        if hashlib.sha256(body).hexdigest() != _COPY_SCRIPT_SHA256:
+            raise _copy_error()
+        script = body.decode("utf-8")
+        self._copy_script = path, script
+        return script
 
-    @staticmethod
-    def _parse_magnets(soup, candidate, detail_url, seen_hashes):
-        main = soup.select_one(".fed-main-info > .fed-part-case")
-        assert main is not None
-        play_data = main.find(class_="fed-play-data", recursive=False)
-        if play_data is None:
-            return []
+    async def _resources(
+        self, candidate_id: str, download_url: str, detail_url: str, seen_hashes: set[str],
+    ) -> tuple[list[IndexerItem], bool]:
+        body = await self._fetch_page(download_url, detail_url)
+        rows, script_path, incomplete = await asyncio.to_thread(_download_rows, body, candidate_id)
+        if not rows:
+            return [], incomplete
+        script = await self._load_copy_script(script_path, download_url)
+        links = await asyncio.to_thread(_copy_values, script, [value for _, _, value in rows])
         items = []
-        for node in play_data.select("[data-clipboard-text]"):
-            magnet = _decode_magnet(node.get("data-clipboard-text"))
-            infohash = magnet_infohash(magnet)
-            if not magnet or not infohash or infohash in seen_hashes:
-                continue
-            row = node.find_parent(["li", "tr"])
-            label = row.select_one("a[title]") if row else None
-            title = (html.unescape(str(label.get("title") or "")).strip() if label
-                     else row.get_text(" ", strip=True) if row else candidate["title"])
-            seen_hashes.add(infohash)
-            size = re.search(r"\[\s*(\d+(?:\.\d+)?\s*[KMGTPE]?i?B)\s*\]", title, re.I)
-            size_text = size.group(1).strip() if size else None
-            items.append(IndexerItem(
-                site_id=KPkuangAdapter.site_id,
-                site_name=KPkuangAdapter.site_name,
-                title=title[:512] or candidate["title"],
-                detail_url=detail_url,
-                category="磁力资源",
-                size_text=size_text,
-                size_bytes=parse_size_bytes(size_text),
-                download_state="ready",
-                download_kinds=("magnet",),
-                magnet=magnet,
-            ))
-        return items
+        for (title, group, _), link in zip(rows, links, strict=True):
+            link = link.strip() if isinstance(link, str) else ""
+            infohash = magnet_infohash(link) if link.lower().startswith("magnet:?") else None
+            if not infohash:
+                incomplete = True
+            elif infohash not in seen_hashes:
+                seen_hashes.add(infohash)
+                items.append(self._item(title, group, detail_url, link))
+        return items, incomplete
 
-    @staticmethod
-    def _check_page_url(response_url: str, candidate_id: str, prefix: str) -> None:
-        path = urlsplit(response_url).path
-        if urlsplit(response_url).hostname != _BASE_HOST or not re.fullmatch(re.escape(prefix) + re.escape(candidate_id) + r"/?", path):
-            raise HttpInvalidResponse("KPkuang detail response did not match its candidate")
-
-    @staticmethod
-    def _check_download_url(response_url: str, candidate_id: str) -> None:
-        path = urlsplit(response_url).path
-        if urlsplit(response_url).hostname != _BASE_HOST or not any(
-            _belongs_to(path, str(_CONFIG[key]), candidate_id)
-            for key in ("voddown_path_prefix", "legacy_download_path_prefix")
-        ):
-            raise HttpInvalidResponse("KPkuang download response did not match its detail")
+    def _item(self, title: str, group: str, detail_url: str, magnet: str) -> IndexerItem:
+        size = re.search(r"\[\s*(\d+(?:\.\d+)?\s*[KMGTPE]?i?B)\s*\]", title, re.IGNORECASE)
+        size_text = size.group(1).strip() if size else None
+        return IndexerItem(
+            site_id=self.site_id, site_name=self.site_name, title=title[:512],
+            detail_url=detail_url, category=f"磁力资源 · {group}" if group else "磁力资源",
+            size_text=size_text, size_bytes=parse_size_bytes(size_text),
+            download_state="ready", download_kinds=("magnet",), magnet=magnet,
+        )
 
     @staticmethod
     def _page(request, items, *, errors=(), complete=True):
@@ -414,16 +414,57 @@ class KPkuangAdapter(DirectResultAdapter):
         )
 
 
-def _belongs_to(path: str, prefix: str, candidate_id: str) -> bool:
-    start = prefix + candidate_id
-    return path.startswith(start) and len(path) > len(start) and path[len(start)] in "-/"
+def _page_content(body: bytes, selector: str):
+    soup = BeautifulSoup(body, "lxml", from_encoding="utf-8")
+    content = soup.select_one(selector)
+    if content is not None:
+        return soup, content
+    if is_likely_challenge_page(body, usable_markers=("al-detail-hero", "al-download-page", "al-site")):
+        raise IndexerChallengeRequired(
+            "KPkuang page showed possible verification markers",
+            public_message=KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE,
+        )
+    raise HttpInvalidResponse("KPkuang page omitted main content", public_message=KPKUANG_RESOURCE_STRUCTURE_MESSAGE)
 
 
-def _decode_magnet(value: object) -> str | None:
-    raw = html.unescape(str(value or "")).strip()
-    if not raw.lower().startswith("magnet:"):
-        try:
-            raw = base64.b64decode(raw + "=" * (-len(raw) % 4), altchars=b"-_", validate=True).decode().strip()
-        except ValueError:
-            return None
-    return raw if raw.lower().startswith("magnet:?") and magnet_infohash(raw) else None
+def _has_download(body: bytes, download_url: str) -> bool:
+    _, hero = _page_content(body, "main#main-content .al-detail-hero")
+    actions = hero.select_one(".al-detail-hero-actions")
+    if not hero.select_one("h1") or actions is None:
+        raise HttpInvalidResponse("KPkuang detail incomplete", public_message=KPKUANG_RESOURCE_STRUCTURE_MESSAGE)
+    return any(str(a["href"]).strip() in (download_url, urlsplit(download_url).path)
+               for a in actions.select("a[href]"))
+
+
+def _download_rows(body: bytes, candidate_id: str) -> tuple[list[tuple[str, str, str]], str, bool]:
+    soup, panel = _page_content(body, "main#main-content .al-download-page #al-download-resources")
+    script = soup.select_one('script[src*="download-links.js"]')
+    rows = []
+    incomplete = False
+    resource_path = re.compile(rf"/download/{candidate_id}-\d+-\d+-\d+\.html")
+    groups = panel.select("section.al-download-group")
+    if not groups and panel.get_text(strip=True):
+        raise HttpInvalidResponse("KPkuang resource groups missing", public_message=KPKUANG_RESOURCE_STRUCTURE_MESSAGE)
+    for group in groups:
+        heading = group.find("h2")
+        # 站点分类与发布名分开。字幕、画质筛选仍以实际标题为准。
+        label = heading.get_text("|", strip=True).split("|")[0][:40] if heading else ""
+        entries = group.find_all("article", class_="al-download-entry", recursive=False)
+        if not entries and group.select_one('a[href^="/download/"], [data-encrypted-copy]'):
+            raise HttpInvalidResponse("KPkuang entries missing", public_message=KPKUANG_RESOURCE_STRUCTURE_MESSAGE)
+        for entry in entries:
+            kind = entry.find(class_="al-download-kind")
+            if kind is None:
+                incomplete = True
+                continue
+            if kind.get_text(strip=True) != "磁力":
+                continue
+            anchor = entry.select_one(".al-download-entry-heading h3 a[href]")
+            button = entry.select_one(".al-download-actions button[data-encrypted-copy]")
+            value = str(button["data-encrypted-copy"]) if button else ""
+            title = anchor.get_text(" ", strip=True) if anchor else ""
+            if not (anchor and title and value and resource_path.fullmatch(str(anchor["href"]))):
+                incomplete = True
+                continue
+            rows.append((title, label, value))
+    return rows, str(script["src"]) if script else "", incomplete

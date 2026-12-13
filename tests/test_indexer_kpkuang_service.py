@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import patch
 
+from app.indexers.errors import KPKUANG_COPY_MESSAGE
 from app.indexers.models import IndexerMediaSearchRequest, indexer_site_status
 from app.indexers.providers.base import magnet_infohash, report_page
 from app.indexers.providers.kpkuang import KPkuangAdapter
@@ -13,6 +14,8 @@ from app.indexers.result_store import IndexerResultStore
 from app.indexers.service import IndexerService, search_site_statuses
 from tests.test_indexer_kpkuang import (
     API,
+    COPY_SCRIPT_SHA256,
+    COPY_SCRIPT_URL,
     FakeHttp,
     api,
     candidate,
@@ -27,7 +30,10 @@ from tests.test_indexer_kpkuang import (
 
 class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.now = datetime(2026, 10, 14, tzinfo=timezone.utc)
+        script_hash = patch("app.indexers.providers.kpkuang._COPY_SCRIPT_SHA256", COPY_SCRIPT_SHA256)
+        script_hash.start()
+        self.addCleanup(script_hash.stop)
+        self.now = datetime(2026, 10, 14, tzinfo=UTC)
         self.store = IndexerResultStore(clock=lambda: self.now)
         # 只移除站点请求间隔；HTTP、预检、解析、查询计划仍走真实实现。
         interval = patch("app.indexers.providers.kpkuang._SEARCH_INTERVAL_SECONDS", 0)
@@ -75,8 +81,8 @@ class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
                 routes = {API: response(API, api([candidate(i, "Example Show", 2023) for i in range(1, 5)]))}
                 for i in range(1, 4):
                     routes[detail_url(i)] = response(detail_url(i), detail_html(i))
-                    routes[down_url(i)] = response(down_url(i), download_html(
-                        [("Example Show 1080p", magnet(f"{i:040x}"))] if found else []))
+                    rows = [("Example Show 1080p", magnet(f"{i:040x}"))] if found else []
+                    routes[down_url(i)] = response(down_url(i), download_html(i, rows))
                 http = FakeHttp(routes)
                 service = self.service(http, max_results_per_site=100)
                 result = await service.search("Example Show", scope="agent")
@@ -100,6 +106,38 @@ class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertFalse(service._cache)  # 未覆盖范围不能缓存成全站无结果。
 
+    async def test_bad_magnet_keeps_verified_results_and_public_partial_status(self):
+        id = 95
+        infohash = "a" * 40
+        http = FakeHttp({
+            API: response(API, api([candidate(id, "三体", 2023)])),
+            detail_url(id): response(detail_url(id), detail_html(id)),
+            down_url(id): response(down_url(id), download_html(id, [
+                ("损坏的下载链接", "magnet:?xt=urn:btih:short"),
+                ("三体.2023.1080p", magnet(infohash)),
+            ])),
+        })
+        service = self.service(http)
+        result = await service.search("三体", scope="agent")
+
+        item, = result.items
+        self.assertEqual(magnet_infohash(item.magnet), infohash)
+        assert item.result_id is not None
+        self.assertEqual(magnet_infohash(self.store.get(item.result_id).magnet), infohash)
+        self.assertTrue(result.complete)
+        self.assertTrue(result.partial)
+        self.assertEqual(result.sites_succeeded, ("kpkuang",))
+        self.assertFalse(result.site_page_states["kpkuang"].coverage_complete)
+        self.assertEqual([(error.site_id, error.code, error.message) for error in result.errors], [
+            ("kpkuang", "invalid_response", KPKUANG_COPY_MESSAGE),
+        ])
+        self.assertEqual(indexer_site_status(result, "kpkuang", len(result.items)), "partial")
+        status, = search_site_statuses(service, result)
+        self.assertEqual((status["status"], status["code"]), ("partial", "invalid_response"))
+        self.assertIn(KPKUANG_COPY_MESSAGE, status["message"])
+        self.assertEqual(http.calls, [API, detail_url(id), down_url(id)])
+        self.assertEqual(http.script_calls, [COPY_SCRIPT_URL])
+
     async def test_short_query_tries_valid_alias_without_http_or_breaker_failure(self):
         infohash = "a" * 40
         for found in (False, True):
@@ -114,7 +152,7 @@ class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
                     API: search_response,
                     detail_url(1917): response(detail_url(1917), detail_html(1917)),
                     down_url(1917): response(
-                        down_url(1917), download_html([("一九一七 (2019) 1080p", magnet(infohash))])
+                        down_url(1917), download_html(1917, [("一九一七 (2019) 1080p", magnet(infohash))])
                     ),
                 })
                 service = self.service(http, breaker_failure_threshold=1)
@@ -205,7 +243,7 @@ class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
             ])),
             detail_url(202): response(detail_url(202), detail_html(202)),
             down_url(202): response(
-                down_url(202), download_html([("Example Show S02E12.1080p", magnet(infohash))])
+                down_url(202), download_html(202, [("Example Show S02E12.1080p", magnet(infohash))])
             ),
         })
         result = await self.service(http).search_media(
@@ -270,7 +308,7 @@ class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
             API: search_response,
             detail_url(401): response(detail_url(401), detail_html(401)),
             down_url(401): response(
-                down_url(401), download_html([("S01E01.1080p", magnet(infohash))])
+                down_url(401), download_html(401, [("S01E01.1080p", magnet(infohash))])
             ),
         })
         service = self.service(http)
@@ -324,7 +362,7 @@ class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
 
         # 未完成快照不能冒充完整缓存；下一次必须重新请求，完成后才能命中缓存。
         http.routes[down_url(401)] = response(
-            down_url(401), download_html([("Example Show S01E01.1080p", magnet(infohash))])
+            down_url(401), download_html(401, [("Example Show S01E01.1080p", magnet(infohash))])
         )
         retried = await service.search_media(request, scope="agent")
         self.assertEqual(queries, ["Example Show", "Alternate Show", "Example Show"])

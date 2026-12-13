@@ -12,6 +12,7 @@ KPKUANG_SEARCH_RESTRICTED_MESSAGE = "搜索接口访问受限，本次未完成�
 KPKUANG_RESOURCE_RESTRICTED_MESSAGE = "作品详情或资源页访问受限，本次未完成资源核验"
 KPKUANG_SEARCH_POSSIBLE_CHALLENGE_MESSAGE = "搜索接口出现疑似访问验证特征，本次未完成检索"
 KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE = "作品详情或资源页出现疑似访问验证特征，本次未完成资源核验"
+KPKUANG_COPY_MESSAGE = "资源列表中的磁力链接未能全部核验，请查看站点资源页"
 KPKUANG_RESOURCE_STRUCTURE_MESSAGE = "作品详情或资源页缺少可识别的正文结构，本次未完成资源核验"
 KPKUANG_SEARCH_INCONCLUSIVE_MESSAGE = "站点暂未返回可核验的搜索结果，请稍后重试"
 

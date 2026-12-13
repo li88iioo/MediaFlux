@@ -13,6 +13,7 @@ from app.bot.handlers import _resource_search_view
 from app.indexers import runtime
 from app.indexers.errors import (
     BTBTLA_TAB_COVERAGE_MESSAGE,
+    KPKUANG_COPY_MESSAGE,
     KPKUANG_RESOURCE_CHALLENGE_MESSAGE,
     KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE,
     KPKUANG_RESOURCE_RESTRICTED_MESSAGE,
@@ -60,6 +61,7 @@ def _search_fixture(*errors: IndexerProviderError, found: bool = False):
     ("challenge_required", KPKUANG_SEARCH_POSSIBLE_CHALLENGE_MESSAGE),
     ("challenge_required", KPKUANG_RESOURCE_POSSIBLE_CHALLENGE_MESSAGE),
     ("invalid_response", KPKUANG_RESOURCE_STRUCTURE_MESSAGE),
+    ("invalid_response", KPKUANG_COPY_MESSAGE),
     ("unavailable", KPKUANG_SEARCH_INCONCLUSIVE_MESSAGE),
 ])
 def test_kpkuang_projects_only_the_observed_stage(code, message):
