@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
 
@@ -347,7 +348,8 @@ class NotificationEmojiTests(unittest.TestCase):
 
         manager = Mock()
         manager.start.return_value = {"ok": False, "error": "目录不可用"}
-        progress = Mock()
+        source = SimpleNamespace(chat=SimpleNamespace(id=123), message_id=9)
+        progress = Mock(source_message=source, message_thread_id=None)
         handlers._task_lock.acquire()
         with patch(
             "app.modules.organize_tasks.get_organize_manager",
@@ -358,7 +360,12 @@ class NotificationEmojiTests(unittest.TestCase):
             )
 
         progress.dismiss_source_message.assert_not_called()
-        progress.finish.assert_called_once()
+        progress.finish.assert_not_called()
+        progress.bot.edit_message_text.assert_called_once_with(
+            "<b>光鸭整理未启动</b>\n目录不可用", 123, 9,
+            parse_mode="HTML", reply_markup=None,
+        )
+        manager.task_result.assert_not_called()
 
 
 

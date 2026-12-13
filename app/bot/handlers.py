@@ -35,6 +35,7 @@ from app.repositories import local_media as local_media_repo
 from app.repositories import rss as rss_repo
 from app.agent.owner_routes import normalize_delivery_route
 from app.bot.progress import TelegramProgress, send_typing
+from app.bot.telegram_compat import call_telegram_edit, telegram_error_summary
 from app.config import get, get_bool
 from app.logger import get_logger, log_throttled
 from app.modules.strm_notifications import sync_notice_lines
@@ -43,6 +44,7 @@ from app.notifier import (
     get_bot,
     render_event,
     send_event_result,
+    telegram_edit_fallback_allowed,
 )
 
 logger = get_logger(__name__)
@@ -76,6 +78,11 @@ _sync_running = False
 _organize_running = False
 _local_organize_running = False
 _ORGANIZE_LIFECYCLE_WAIT_SECONDS = 30 * 60
+_ORGANIZE_LABELS = {"guangya": "光鸭整理", "local": "本地下载整理", "all": "全部整理"}
+_ORGANIZE_CALLBACK_PREFIX = "tgc:o:"
+_ORGANIZE_LOGIN_CALLBACK_PREFIX = "tgc:l:"
+_ORGANIZE_ADMISSION_UNKNOWN = "未能确认任务已接纳，请先用 /status 核对，再重新发送 /organize。"
+_organize_login_check_lock = threading.Lock()
 
 
 def _organize_group_progress(task_state: dict) -> tuple[int, int, str, str]:
@@ -306,7 +313,7 @@ def _organize_scope_markup(
     markup = telebot.types.InlineKeyboardMarkup(row_width=2)
     markup.add(
         *[
-            telebot.types.InlineKeyboardButton(label, callback_data=f"tgc:{action_id}")
+            telebot.types.InlineKeyboardButton(label, callback_data=f"{_ORGANIZE_CALLBACK_PREFIX}{action_id}")
             for (label, _decision, _value), action_id in zip(choices, action_ids)
         ]
     )
@@ -390,35 +397,132 @@ def _write_confirmation_markup(
 
 
 def _edit_write_confirmation_message(
-    bot, message, title: str, detail: str = ""
+    bot, message, title: str, detail: str = "", *, reply_markup=None,
+    fallback_to_topic: bool = False,
 ) -> bool:
-    """原位封口旧命令确认卡，明确移除一次性按钮。"""
+    """原位替换命令确认卡及其一次性按钮。"""
     edit = getattr(bot, "edit_message_text", None)
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     message_id = getattr(message, "message_id", None)
-    if not callable(edit) or chat_id is None or message_id is None:
-        return False
     text = f"<b>{html.escape(title)}</b>"
     if detail:
         text += f"\n{html.escape(detail)}"
-    try:
-        edit(
-            text,
-            chat_id,
-            message_id,
-            parse_mode="HTML",
-            reply_markup=None,
+    if callable(edit) and chat_id is not None and message_id is not None:
+        result, _ = call_telegram_edit(
+            lambda: edit(text, chat_id, message_id, parse_mode="HTML", reply_markup=reply_markup),
+            message_id=message_id,
         )
-        return True
-    except Exception as exc:
-        logger.info("Telegram 确认卡状态更新失败 type=%s", type(exc).__name__)
+        if result.ok:
+            return True
+        logger.info("Telegram 确认卡状态更新失败 %s", telegram_error_summary(result))
         clear_markup = getattr(bot, "edit_message_reply_markup", None)
-        if callable(clear_markup):
+        if reply_markup is None and callable(clear_markup) and not result.outcome_unknown:
             try:
                 clear_markup(chat_id, message_id, reply_markup=None)
-            except Exception as clear_exc:
-                logger.info("Telegram 确认卡按钮清除失败 type=%s", type(clear_exc).__name__)
+            except Exception as exc:
+                logger.info("Telegram 确认卡按钮清除失败 type=%s", type(exc).__name__)
+        if not telegram_edit_fallback_allowed(result):
+            return False
+    if not fallback_to_topic or chat_id is None:
         return False
+    if reply_markup is not None:
+        # 检查票据绑定原消息，降级提示只携带重新发起的指引。
+        text += "\n连接恢复后，请重新发送 /organize。"
+    try:
+        send = getattr(bot, "send_message", None)
+        if callable(send):
+            thread_id = _telegram_thread_id(message)
+            topic = {"message_thread_id": thread_id} if thread_id is not None else {}
+            send(chat_id, text, parse_mode="HTML", **topic)
+        else:
+            _reply_to_source(bot, message, text, parse_mode="HTML")
+        return True
+    except Exception as exc:
+        logger.info("Telegram 整理提示未送达 type=%s", type(exc).__name__)
+        return False
+
+
+def _show_organize_login_check(bot, telebot, source, user_id: str, detail: str) -> None:
+    from app.modules.telegram_write_confirmations import get_telegram_write_confirmation_store
+
+    markup = None
+    try:
+        check_id, cancel_id = get_telegram_write_confirmation_store().create_pair(
+            chat_id=source.chat.id,
+            user_id=user_id,
+            operation="organize_login_check",
+            value={"message_id": source.message_id},
+            message_thread_id=_telegram_thread_id(source),
+            scope="organize_login_check",
+        )
+        markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            telebot.types.InlineKeyboardButton(
+                "重新检查", callback_data=f"{_ORGANIZE_LOGIN_CALLBACK_PREFIX}{check_id}",
+            ),
+            telebot.types.InlineKeyboardButton(
+                "取消", callback_data=f"{_ORGANIZE_LOGIN_CALLBACK_PREFIX}{cancel_id}",
+            ),
+        )
+    except Exception as exc:
+        logger.warning("生成 Telegram 光鸭登录检查按钮失败 type=%s", type(exc).__name__)
+        detail += "\n登录恢复后，请重新发送 /organize。"
+    _edit_write_confirmation_message(
+        bot, source, "光鸭整理未启动", detail, reply_markup=markup, fallback_to_topic=True,
+    )
+
+
+def _handle_organize_login_check(bot, telebot, call, user_id: str, decision: str) -> None:
+    if decision == "cancel":
+        _edit_write_confirmation_message(bot, call.message, "已取消光鸭登录检查", fallback_to_topic=True)
+        bot.answer_callback_query(call.id, "已取消登录检查")
+        return
+
+    if not _organize_login_check_lock.acquire(blocking=False):
+        notice = "已有连接检查正在进行，请稍后重新检查。"
+        bot.answer_callback_query(call.id, notice)
+        _show_organize_login_check(bot, telebot, call.message, user_id, notice)
+        return
+    try:
+        bot.answer_callback_query(call.id, "正在检查光鸭连接")
+        _edit_write_confirmation_message(bot, call.message, "正在检查光鸭连接…")
+        threading.Thread(
+            target=_probe_organize_login,
+            args=(bot, telebot, call.message, user_id),
+            name="tg-organize-login-check",
+            daemon=True,
+        ).start()
+    except Exception as exc:
+        _organize_login_check_lock.release()
+        logger.warning("Telegram 光鸭连接检查启动失败 type=%s", type(exc).__name__)
+        _show_organize_login_check(bot, telebot, call.message, user_id, "暂时无法启动连接检查，请稍后重试。")
+
+
+def _probe_organize_login(bot, telebot, source, user_id: str) -> None:
+    from app.clients.guangya import (
+        GuangYaClient, GuangYaLoginRequired, close_guangya_client, guangya_login_required,
+    )
+
+    client = None
+    connected = False
+    detail = GuangYaLoginRequired.public_message
+    try:
+        client = GuangYaClient()
+        connected = client.probe_connection()
+    except Exception as exc:
+        if not guangya_login_required(exc):
+            logger.warning("Telegram 光鸭连接复查失败 type=%s", type(exc).__name__)
+            detail = "暂时无法核实光鸭连接，请稍后重新检查。"
+    finally:
+        close_guangya_client(client)
+        _organize_login_check_lock.release()
+    if connected:
+        _edit_write_confirmation_message(
+            bot, source, "光鸭连接已恢复", "请重新发送 /organize 并选择「光鸭云盘」。",
+            fallback_to_topic=True,
+        )
+    else:
+        _show_organize_login_check(bot, telebot, source, user_id, detail)
 
 
 def _resource_plain_text(value, *, fallback: str = "") -> str:
@@ -1098,157 +1202,57 @@ def _start_sync_gy(bot, telebot, source_message) -> bool:
         return False
 
 
-def _start_guangya_organize(bot, telebot, source_message) -> bool:
-    """在确认回调后按当前配置启动光鸭整理。"""
-    global _organize_running
-    sources = _configured_organize_sources()
-    dst = get("GY_ORGANIZE_TARGET_DIR", "").strip()
-    if not sources or not dst or dst == "0":
-        _reply_to_source(bot,
-            source_message,
-            "未配置整理源目录或目标目录\n"
-            "请在控制台「网盘整理」页选择至少一个源目录和归档目标目录。",
-        )
-        return False
-    if _maintenance_task_busy():
-        _reply_to_source(bot,source_message, "已有整理或同步任务在执行，请稍后再试")
-        return False
-    if not _task_lock.acquire(blocking=False):
-        _reply_to_source(bot,source_message, "任务队列占用中，请稍后")
-        return False
-    _organize_running = True
-    progress = None
-    try:
-        source_names = "、".join(source["name"] for source in sources)
-        progress = TelegramProgress(
-            bot,
-            telebot,
-            source_message.chat.id,
-            "光鸭整理",
-            source_message=source_message,
-            timeout_seconds=4 * 60 * 60,
-        ).begin(
-            "<b>正在启动光鸭整理</b>\n"
-            f"来源：{html.escape(source_names)}\n"
-            "正在校验目录与整理规则…"
-        )
-        threading.Thread(
-            target=_do_organize,
-            args=(source_message.chat.id, sources, dst, progress),
-            name="tg-organize-gy",
-            daemon=True,
-        ).start()
-        return True
-    except Exception as exc:
-        logger.warning("Telegram 光鸭整理启动失败 type=%s", type(exc).__name__)
-        if progress is not None:
-            progress.finish("<b>光鸭整理启动失败</b>\n任务未启动，请稍后重试。")
-        else:
-            _reply_to_source(bot,source_message, "光鸭整理未能启动，请稍后重试")
-        _organize_running = False
-        _task_lock.release()
-        return False
-
-
-def _start_organize_local(bot, telebot, source_message) -> bool:
-    """启动一次性本地来源扫描，并等待本批任务形成合并结果。"""
-    global _local_organize_running
-    if not _configured_local_organize_sources():
-        _reply_to_source(bot,
-            source_message,
-            "没有可整理的本地来源\n请先配置本地下载路径和至少一个媒体库归档目标。",
-        )
-        return False
-    if _maintenance_task_busy():
-        _reply_to_source(bot,source_message, "已有整理或同步任务在执行，请稍后再试")
-        return False
-    if not _task_lock.acquire(blocking=False):
-        _reply_to_source(bot,source_message, "任务队列占用中，请稍后")
-        return False
-    _local_organize_running = True
-    progress = None
-    try:
-        progress = TelegramProgress(
-            bot,
-            telebot,
-            source_message.chat.id,
-            "本地下载整理",
-            source_message=source_message,
-            timeout_seconds=4 * 60 * 60,
-        ).begin(
-            "<b>正在扫描本地下载目录</b>\n"
-            "将发现已有媒体，并立即按当前整理规则检查与归档。"
-        )
-        threading.Thread(
-            target=_do_organize_local,
-            args=(source_message.chat.id, progress),
-            name="tg-organize-local",
-            daemon=True,
-        ).start()
-        return True
-    except Exception as exc:
-        logger.warning("Telegram 本地整理启动失败 type=%s", type(exc).__name__)
-        if progress is not None:
-            progress.finish("<b>本地下载整理启动失败</b>\n任务未启动，请稍后重试。")
-        else:
-            _reply_to_source(bot,source_message, "本地下载整理未能启动，请稍后重试")
-        _local_organize_running = False
-        if _task_lock.locked():
-            _task_lock.release()
-        return False
-
-
-def _start_organize_all(bot, telebot, source_message) -> bool:
-    """顺序执行光鸭整理和本地下载整理，并只发送一条合并结果。"""
+def _start_organize(bot, telebot, source_message, scope: str, user_id: str) -> bool:
+    """三种范围共用当前配置校验、互斥准入和确认卡收尾。"""
     global _organize_running, _local_organize_running
-    sources = _configured_organize_sources()
-    dst = get("GY_ORGANIZE_TARGET_DIR", "").strip()
-    if not sources or not dst or dst == "0" or not _configured_local_organize_sources():
-        _reply_to_source(bot,
-            source_message,
-            "全部整理配置不完整\n"
-            "请同时配置光鸭整理来源/目标，以及本地下载来源/媒体库目标。",
+    label = _ORGANIZE_LABELS[scope]
+    cloud = scope in {"guangya", "all"}
+    local = scope in {"local", "all"}
+
+    def reject(detail: str) -> bool:
+        _edit_write_confirmation_message(
+            bot, source_message, f"{label}未启动", detail, fallback_to_topic=True,
         )
         return False
+
+    sources = _configured_organize_sources() if cloud else []
+    dst = get("GY_ORGANIZE_TARGET_DIR", "").strip() if cloud else ""
+    if (cloud and (not sources or dst in {"", "0"})) or (local and not _configured_local_organize_sources()):
+        return reject({
+            "guangya": "未配置整理源目录或目标目录\n请在控制台「网盘整理」页选择至少一个源目录和归档目标目录。",
+            "local": "没有可整理的本地来源\n请先配置本地下载路径和至少一个媒体库归档目标。",
+            "all": "全部整理配置不完整\n请同时配置光鸭整理来源/目标，以及本地下载来源/媒体库目标。",
+        }[scope])
     if _maintenance_task_busy():
-        _reply_to_source(bot,source_message, "已有整理或同步任务在执行，请稍后再试")
-        return False
+        return reject("已有整理或同步任务在执行，请稍后再试")
     if not _task_lock.acquire(blocking=False):
-        _reply_to_source(bot,source_message, "任务队列占用中，请稍后")
-        return False
-    _organize_running = True
-    _local_organize_running = True
-    progress = None
+        return reject("任务队列占用中，请稍后")
+
+    _organize_running, _local_organize_running = cloud, local
     try:
+        chat_id = source_message.chat.id
         progress = TelegramProgress(
-            bot,
-            telebot,
-            source_message.chat.id,
-            "全部整理",
-            source_message=source_message,
-            timeout_seconds=8 * 60 * 60,
-        ).begin(
-            "<b>正在启动全部整理</b>\n"
-            "阶段 1/2：光鸭云盘；完成后将继续整理本地下载目录。"
+            bot, telebot, chat_id, label, source_message=source_message,
+            timeout_seconds=(8 if scope == "all" else 4) * 60 * 60,
+            message_thread_id=_telegram_thread_id(source_message),
         )
-        threading.Thread(
-            target=_do_organize_all,
-            args=(source_message.chat.id, sources, dst, progress),
-            name="tg-organize-all",
-            daemon=True,
-        ).start()
+        if cloud:
+            worker = threading.Thread(
+                target=_do_organize_all if local else _do_organize,
+                args=(chat_id, sources, dst, progress, user_id),
+                name="tg-organize-all" if local else "tg-organize-gy", daemon=True,
+            )
+        else:
+            worker = threading.Thread(
+                target=_do_organize_local, args=(chat_id, progress), name="tg-organize-local", daemon=True,
+            )
+        worker.start()
         return True
     except Exception as exc:
-        logger.warning("Telegram 全部整理启动失败 type=%s", type(exc).__name__)
-        if progress is not None:
-            progress.finish("<b>全部整理启动失败</b>\n任务未启动，请稍后重试。")
-        else:
-            _reply_to_source(bot,source_message, "全部整理未能启动，请稍后重试")
-        _organize_running = False
-        _local_organize_running = False
-        if _task_lock.locked():
-            _task_lock.release()
-        return False
+        logger.warning("Telegram %s启动失败 type=%s", label, type(exc).__name__)
+        _organize_running = _local_organize_running = False
+        _task_lock.release()
+        return reject("创建后台任务失败，请重新发送 /organize。")
 
 
 def _telegram_agent_available() -> bool:
@@ -2433,16 +2437,23 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
         get_telegram_write_confirmation_store,
     )
 
+    data = str(getattr(call, "data", ""))
+    login_check_button = data.startswith(_ORGANIZE_LOGIN_CALLBACK_PREFIX)
+    organize_button = data.startswith((_ORGANIZE_CALLBACK_PREFIX, _ORGANIZE_LOGIN_CALLBACK_PREFIX))
     claimed = False
     confirmation_progress = None
     try:
-        action_id = str(getattr(call, "data", ""))[4:]
+        prefix = _ORGANIZE_LOGIN_CALLBACK_PREFIX if login_check_button else (
+            _ORGANIZE_CALLBACK_PREFIX if organize_button else "tgc:"
+        )
+        action_id = data.removeprefix(prefix)
         chat_id, user_id = _telegram_identity(call)
         action = get_telegram_write_confirmation_store().claim(
             action_id,
             chat_id=chat_id,
             user_id=user_id,
             message_thread_id=_telegram_thread_id(call),
+            scope="organize_login_check" if login_check_button else "",
         )
         claimed = True
         operation = str(action["operation"])
@@ -2451,6 +2462,12 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
             from app.bot.agent_adapter import handle_agent_control_action
 
             handle_agent_control_action(bot, call, telebot, action)
+            return
+        if operation == "organize_login_check":
+            if not login_check_button or value.get("message_id") != call.message.message_id:
+                bot.answer_callback_query(call.id, "该按钮不属于当前确认卡", show_alert=True)
+                return
+            _handle_organize_login_check(bot, telebot, call, user_id, action["decision"])
             return
         if operation == "download_request":
             raw_request_id: Any = value.get("request_id")
@@ -2591,25 +2608,12 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
             return
         if operation == "organize":
             scope = str(value.get("scope") or "")
-            labels = {"guangya": "光鸭整理", "local": "本地下载整理", "all": "全部整理"}
-            starter = {
-                "guangya": _start_guangya_organize,
-                "local": _start_organize_local,
-                "all": _start_organize_all,
-            }.get(scope)
-            if starter is None:
+            if scope not in _ORGANIZE_LABELS:
                 raise TelegramWriteConfirmationError("整理范围无效")
-            _edit_write_confirmation_message(
-                bot, call.message, f"{labels[scope]}已确认", "正在创建整理任务…"
-            )
-            bot.answer_callback_query(call.id, f"已确认，开始{labels[scope]}")
-            if not starter(bot, telebot, call.message):
-                _edit_write_confirmation_message(
-                    bot,
-                    call.message,
-                    f"{labels[scope]}未启动",
-                    "请根据提示检查配置或稍后重试。",
-                )
+            label = _ORGANIZE_LABELS[scope]
+            _edit_write_confirmation_message(bot, call.message, f"{label}已确认", "正在创建整理任务…")
+            bot.answer_callback_query(call.id, f"已确认，开始{label}")
+            _start_organize(bot, telebot, call.message, scope, user_id)
             return
         if operation == "resource_download":
             result_id = str(value.get("result_id") or "")
@@ -2710,7 +2714,8 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
         raise TelegramWriteConfirmationError("不支持的确认操作")
     except (TelegramWriteConfirmationError, TypeError, ValueError) as exc:
         message = str(exc)
-        if claimed or "已过期或已处理" in message:
+        # 旧整理按钮可能迟到，当前原卡可能已有检查按钮或终态。
+        if claimed or (not organize_button and "已过期或已处理" in message):
             _edit_write_confirmation_message(
                 bot, call.message, "确认已失效", message or "请重新发起操作。"
             )
@@ -3623,6 +3628,31 @@ def _detach_organize_confirmation(
         )
 
 
+def _show_organize_admission_failure(
+    progress: TelegramProgress, title: str, detail: str, *,
+    error_code: str = "", user_id: str = "",
+) -> bool:
+    """结束仍在等待受理的原卡，调用方无需再发送一张失败卡。"""
+    from app.clients.guangya import GuangYaLoginRequired
+
+    source = progress.source_message
+    if not isinstance(getattr(source, "message_id", None), int):
+        return False
+    if error_code == GuangYaLoginRequired.code and user_id:
+        _show_organize_login_check(progress.bot, progress.telebot, source, user_id, detail)
+    else:
+        _edit_write_confirmation_message(progress.bot, source, title, detail, fallback_to_topic=True)
+    return True
+
+
+def _begin_organize_progress(progress: TelegramProgress, title: str, detail: str) -> None:
+    if not progress.mode:
+        try:
+            progress.begin(f"<b>{html.escape(title)}</b>\n{html.escape(detail)}")
+        except Exception as exc:
+            logger.warning("Telegram 整理进度启动失败 type=%s", type(exc).__name__)
+
+
 def _run_guangya_organize_stage(
     chat_id: object,
     sources: list[dict[str, str]],
@@ -3659,18 +3689,22 @@ def _run_guangya_organize_stage(
         chat_id=str(chat_id),
         delivery_route=delivery_route or None,
     )
-    if not result.get("ok"):
+    task_id = str(result.get("task_id") or "").strip()
+    admitted = bool(result.get("ok"))
+    if not admitted or not task_id:
         return {
             "status": "failed",
-            "error": str(result.get("error") or "光鸭整理未能启动"),
+            "admitted": False,
+            "error": _ORGANIZE_ADMISSION_UNKNOWN if admitted else str(result.get("error") or "光鸭整理未能启动"),
+            "error_code": str(result.get("error_code") or ""),
             "notification_sent": False,
             "stats": {},
         }
     if progress is not None:
+        _begin_organize_progress(progress, progress_title, f"范围：{len(sources)} 个来源目录")
         progress.bind_task_run("guangya_organize", result.get("run_id"))
     _detach_organize_confirmation(progress, accepted_title="整理任务已接纳")
 
-    task_id = str(result.get("task_id") or "")
     last_state = ""
     while True:
         state = manager.task_result(task_id)
@@ -3716,6 +3750,7 @@ def _run_local_organize_stage(
     progress: TelegramProgress | None,
     *,
     progress_title: str,
+    keep_confirmation: bool = False,
 ) -> dict:
     from app.modules.local_media_scheduler import get_local_media_scheduler
 
@@ -3727,7 +3762,10 @@ def _run_local_organize_stage(
     )
     if scan_result.get("task_ids") and not was_running:
         scheduler.start()
-    _detach_organize_confirmation(progress, accepted_title="本地整理任务已接纳")
+    if progress is not None:
+        _begin_organize_progress(progress, progress_title, "按当前整理规则检查本地下载目录。")
+    if not keep_confirmation:
+        _detach_organize_confirmation(progress, accepted_title="本地整理任务已接纳")
 
     task_ids = [int(item) for item in (scan_result.get("task_ids") or [])]
     last_marker = ""
@@ -4028,6 +4066,7 @@ def _do_organize(
     sources: list[dict[str, str]],
     dst: str,
     progress: TelegramProgress | None = None,
+    user_id: str = "",
 ):
     """后台执行光鸭多源整理；业务终态后不再占用互斥锁等待 TG 回执。"""
     global _organize_running
@@ -4056,6 +4095,11 @@ def _do_organize(
         # 写操作的一部分。先释放业务互斥槽，避免 Telegram 网络状态阻塞后续任务。
         release_maintenance_slot()
         if progress is not None:
+            if state.get("admitted") is False and _show_organize_admission_failure(
+                progress, "光鸭整理未启动", state["error"],
+                error_code=state["error_code"], user_id=user_id,
+            ):
+                return
             if state.get("notification_sent"):
                 _await_organize_lifecycle(chat_id, state, progress)
             else:
@@ -4076,8 +4120,10 @@ def _do_organize(
             )
     except Exception as exc:
         logger.error("Telegram 整理启动失败 type=%s", type(exc).__name__)
+        release_maintenance_slot()
         if progress is not None:
-            progress.finish("<b>光鸭整理失败</b>\n任务未能正常启动，请查看日志后重试。")
+            if not _show_organize_admission_failure(progress, "光鸭整理未启动", _ORGANIZE_ADMISSION_UNKNOWN):
+                progress.finish("<b>光鸭整理失败</b>\n请使用 /status 或查看整理日志核对任务状态。")
         else:
             send_event_result(
                 NotificationEvent(
@@ -4107,7 +4153,8 @@ def _do_organize_local(chat_id, progress: TelegramProgress | None = None) -> Non
     except Exception as exc:
         logger.error("Telegram 本地整理失败 type=%s", type(exc).__name__)
         if progress is not None:
-            progress.finish("<b>本地下载整理失败</b>\n任务执行异常，请查看日志后重试。")
+            if not _show_organize_admission_failure(progress, "本地下载整理未启动", _ORGANIZE_ADMISSION_UNKNOWN):
+                progress.finish("<b>本地下载整理失败</b>\n任务执行异常，请查看日志后重试。")
         else:
             send_event_result(
                 NotificationEvent(
@@ -4128,8 +4175,11 @@ def _do_organize_all(
     sources: list[dict[str, str]],
     dst: str,
     progress: TelegramProgress | None = None,
+    user_id: str = "",
 ) -> None:
     global _organize_running, _local_organize_running
+    cloud_confirmation_closed = False
+    local_title = "全部整理 · 阶段 2/2 · 本地下载"
     try:
         cloud_state = _run_guangya_organize_stage(
             chat_id,
@@ -4140,15 +4190,22 @@ def _do_organize_all(
             progress_title="全部整理 · 阶段 1/2 · 光鸭云盘",
         )
         if progress is not None:
-            progress.update(
-                "<b>全部整理 · 阶段 2/2 · 本地下载</b>\n"
-                "正在扫描已有媒体并创建本地归档任务…"
-            )
+            if cloud_state.get("admitted") is False:
+                cloud_confirmation_closed = _show_organize_admission_failure(
+                    progress, "光鸭整理未启动", f"{cloud_state['error']}\n本地下载阶段将继续。",
+                    error_code=cloud_state["error_code"], user_id=user_id,
+                )
+            else:
+                progress.update(f"<b>{local_title}</b>\n正在扫描已有媒体并创建本地归档任务…")
         local_summary = _run_local_organize_stage(
             progress,
-            progress_title="全部整理 · 阶段 2/2 · 本地下载",
+            progress_title=local_title,
+            keep_confirmation=cloud_confirmation_closed,
         )
-        event = _all_organize_event(cloud_state, local_summary)
+        event = (
+            _local_organize_event(local_summary) if cloud_confirmation_closed
+            else _all_organize_event(cloud_state, local_summary)
+        )
         if progress is not None:
             progress.finish(render_event(event))
         else:
@@ -4177,7 +4234,10 @@ def _do_organize_all(
     except Exception as exc:
         logger.error("Telegram 全部整理失败 type=%s", type(exc).__name__)
         if progress is not None:
-            progress.finish("<b>全部整理失败</b>\n任务执行异常，请查看日志后重试。")
+            if cloud_confirmation_closed:
+                progress.finish("<b>本地下载整理失败</b>\n任务执行异常，请查看日志后重试。")
+            elif not _show_organize_admission_failure(progress, "全部整理未启动", _ORGANIZE_ADMISSION_UNKNOWN):
+                progress.finish("<b>全部整理失败</b>\n任务执行异常，请查看日志后重试。")
         else:
             send_event_result(
                 NotificationEvent(

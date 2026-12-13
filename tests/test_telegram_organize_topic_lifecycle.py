@@ -10,10 +10,11 @@ from typing import cast
 from unittest.mock import Mock, patch
 
 import pytest
+import requests
 
 from app import database as db
 from app.repositories import organize_confirmations as organize_confirmations_repo
-from app.clients.guangya import GuangYaClient
+from app.clients.guangya import GuangYaClient, GuangYaLoginRequired
 from app.bot import handlers
 from app.modules import organize_tasks
 from app.modules import telegram_notification_center as center
@@ -22,13 +23,14 @@ from app.modules.organize_confirmations import skip_confirmation
 from app.modules.organize_results import read_organize_result
 from app.modules.scheduler import _publish_foreground_linked_notification_threads
 from app.modules.telegram_notification_policy import NotificationTopic
+from app.modules import telegram_write_confirmations as confirmations
 from app.modules.telegram_organize_lifecycle import (
     publish_organize_lifecycle,
     update_organize_lifecycle_downstream,
 )
 from app.notifier import TelegramSendResult
 from app.repositories.telegram_notifications import get_notification
-from tests.support import isolated_test_database
+from tests.support import FakeTelegramBot, fake_telebot_types, isolated_test_database
 
 
 class _ImmediateThread:
@@ -561,3 +563,266 @@ def test_invalid_route_is_rejected_before_cloud_or_task_write(offline, route):
     organizer.assert_not_called()
     with db.get_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0] == 0
+
+
+class _OrganizeCommandBot(FakeTelegramBot):
+    def __init__(self):
+        super().__init__()
+        self.edits = []
+        self.answers = []
+        self.messages = []
+        self.deleted = []
+
+    def answer_callback_query(self, *args, **kwargs):
+        self.answers.append((args, kwargs))
+
+    def edit_message_text(self, text, chat_id, message_id, **kwargs):
+        self.edits.append((chat_id, message_id, text, kwargs))
+
+    def send_message(self, chat_id, text, **kwargs):
+        self.messages.append((chat_id, text, kwargs))
+        return SimpleNamespace(message_id=43)
+
+    def delete_message(self, chat_id, message_id):
+        self.deleted.append((chat_id, message_id))
+
+
+@pytest.fixture
+def organize_command(offline, monkeypatch):
+    class CommandThread(_ImmediateThread):
+        def __init__(self, *, name, **kwargs):
+            super().__init__(**kwargs)
+            self.name = name
+
+        def start(self):
+            if not self.name.startswith("tg-progress-"):
+                super().start()
+
+    values = {"TG_CHAT_ID": "-100", "TG_AGENT_ALLOWED_USER_IDS": "9,10",
+              "GY_ORGANIZE_TARGET_DIR": "archive"}
+
+    def read_setting(key, default=""):
+        return values.get(key, default)
+
+    monkeypatch.setattr(handlers, "get", read_setting)
+    monkeypatch.setattr("app.bot.agent_adapter.config.get", read_setting)
+    monkeypatch.setattr(confirmations, "_store", confirmations.SQLiteTelegramWriteConfirmationStore())
+    monkeypatch.setattr(handlers, "_task_lock", threading.Lock())
+    monkeypatch.setattr(handlers.threading, "Thread", CommandThread)
+    monkeypatch.setattr(handlers, "_configured_organize_sources", lambda: [
+        {"id": "source", "name": "隔离来源"},
+    ])
+    monkeypatch.setattr(handlers, "_configured_local_organize_sources", lambda: [
+        SimpleNamespace(id=1),
+    ])
+    manager = Mock()
+    manager.task_status.return_value = {"status": "idle"}
+    manager.task_result.return_value = {"status": "failed", "notification_sent": False}
+    monkeypatch.setattr(organize_tasks, "get_organize_manager", lambda: manager)
+    monkeypatch.setattr(OrganizeRules, "from_config", lambda target: OrganizeRules(target_dir_id=target))
+    bot = _OrganizeCommandBot()
+    handlers._register_commands(bot, fake_telebot_types())
+    command = next(handler for filters, handler in bot.message_handlers
+                   if filters.get("commands") == ["organize"])
+    command(SimpleNamespace(text="/organize", chat=SimpleNamespace(id=-100),
+                            from_user=SimpleNamespace(id=9), message_thread_id=500, message_id=41))
+    assert bot.replies[0][2]["message_thread_id"] == 500
+    buttons = {button.text: button.callback_data for button in bot.replies[0][2]["reply_markup"].buttons}
+
+    def click(data, *, user_id=9, thread_id=500, chat_id=-100, message_id=42):
+        call = SimpleNamespace(id="callback", data=data, from_user=SimpleNamespace(id=user_id),
+                               message=SimpleNamespace(chat=SimpleNamespace(id=chat_id),
+                                                       message_id=message_id, message_thread_id=thread_id))
+        callback = next(handler for filters, handler in bot.callback_handlers if filters["func"](call))
+        callback(call)
+
+    return bot, manager, buttons, click, values
+
+
+@pytest.mark.parametrize("failure", ["configuration", "busy", "returned", "exception", "missing_task"])
+def test_command_admission_failure_edits_original_without_new_card(organize_command, failure):
+    bot, manager, buttons, click, values = organize_command
+    if failure == "configuration":
+        values["GY_ORGANIZE_TARGET_DIR"] = "0"
+    elif failure == "busy":
+        manager.task_status.return_value = {"status": "running"}
+    elif failure == "exception":
+        manager.start.side_effect = RuntimeError("private admission detail")
+    else:
+        manager.start.return_value = {"ok": failure == "missing_task", "error": "目录不可用 <错误>"}
+
+    click(buttons["光鸭云盘"])
+    assert all(edit[:2] == (-100, 42) for edit in bot.edits)
+    assert "正在创建整理任务" in bot.edits[0][2]
+    assert "未启动" in bot.edits[-1][2]
+    expected = {"configuration": "未配置整理源目录或目标目录", "busy": "已有整理或同步任务",
+                "returned": "目录不可用 &lt;错误&gt;", "exception": "/status", "missing_task": "/status"}
+    assert expected[failure] in bot.edits[-1][2]
+    assert "private admission detail" not in bot.edits[-1][2]
+    assert bot.edits[-1][3]["reply_markup"] is None
+    assert len(bot.replies) == 1 and not bot.messages and not bot.deleted
+    assert manager.start.call_count == int(failure not in {"configuration", "busy"})
+    manager.task_result.assert_not_called()
+    assert not handlers._task_lock.locked()
+
+
+def _login_buttons(bot):
+    return {button.text: button.callback_data for button in bot.edits[-1][3]["reply_markup"].buttons}
+
+
+def test_login_check_only_probes_original_user_chat_topic_and_message(organize_command):
+    bot, manager, buttons, click, _values = organize_command
+    manager.start.return_value = {"ok": False, "error": GuangYaLoginRequired.public_message,
+                                  "error_code": GuangYaLoginRequired.code}
+    original = buttons["光鸭云盘"]
+    click(original)
+    assert GuangYaLoginRequired.public_message in bot.edits[-1][2]
+    checks = _login_buttons(bot)
+    assert set(checks) == {"重新检查", "取消"}
+    assert manager.start.call_args.kwargs["delivery_route"] == {"chat_id": "-100", "message_thread_id": 500}
+
+    with patch("app.clients.guangya.GuangYaClient") as client:
+        check = client.return_value.probe_connection
+        edit_count = len(bot.edits)
+        click(original)
+        for identity in ({"user_id": 10}, {"thread_id": 600}, {"chat_id": -101}):
+            click(checks["重新检查"], **identity)
+        check.assert_not_called()
+        assert len(bot.edits) == edit_count
+
+        check.side_effect = [False, GuangYaLoginRequired("private token"), RuntimeError("private URL"), True]
+        for hint in (GuangYaLoginRequired.public_message, GuangYaLoginRequired.public_message, "暂时无法核实", "重新发送 /organize"):
+            retry = _login_buttons(bot)["重新检查"]
+            click(retry)
+            assert hint in bot.edits[-1][2]
+            assert "private" not in bot.edits[-1][2]
+        assert check.call_count == 4
+        assert client.return_value.close.call_count == 4
+        edit_count = len(bot.edits)
+        click(retry)
+        assert check.call_count == 4 and len(bot.edits) == edit_count
+
+    assert bot.edits[-1][3]["reply_markup"] is None
+    assert all(edit[:2] == (-100, 42) for edit in bot.edits)
+    assert len(bot.replies) == 1 and not bot.messages and not bot.deleted
+    manager.start.assert_called_once()
+    manager.task_result.assert_not_called()
+
+
+class _MissingConfirmationMessage(RuntimeError):
+    result_json = {"error_code": 400, "description": "Bad Request: message to edit not found"}
+
+
+@pytest.mark.parametrize("edit_error, expected_sends", [
+    (_MissingConfirmationMessage(), 1), (requests.ReadTimeout(), 0),
+])
+def test_failure_card_falls_back_in_source_topic_only_if_edit_is_rejected(organize_command, edit_error, expected_sends):
+    bot, manager, buttons, click, _values = organize_command
+    manager.start.return_value = {"ok": False, "error": "目录不可用"}
+    original_edit = bot.edit_message_text
+
+    def edit(text, *args, **kwargs):
+        if "未启动" in text:
+            raise edit_error
+        original_edit(text, *args, **kwargs)
+
+    with patch.object(bot, "edit_message_text", side_effect=edit):
+        click(buttons["光鸭云盘"])
+    assert len(bot.messages) == expected_sends
+    if expected_sends:
+        chat_id, text, kwargs = bot.messages[0]
+        assert chat_id == -100 and kwargs["message_thread_id"] == 500
+        assert "目录不可用" in text
+        assert "reply_to_message_id" not in kwargs
+
+
+def test_background_login_check_keeps_new_ordinary_confirmation(organize_command):
+    bot, manager, buttons, click, _values = organize_command
+    manager.start.return_value = {"ok": False, "error": GuangYaLoginRequired.public_message,
+                                  "error_code": GuangYaLoginRequired.code}
+    click(buttons["光鸭云盘"])
+    workers = []
+
+    class PendingProbe(_ImmediateThread):
+        def start(self):
+            workers.append(self)
+
+    with (patch.object(handlers.threading, "Thread", PendingProbe),
+          patch("app.clients.guangya.GuangYaClient") as client):
+        client.return_value.probe_connection.return_value = False
+        click(_login_buttons(bot)["重新检查"])
+        assert "正在检查光鸭连接" in bot.edits[-1][2]
+        client.assert_not_called()
+        store = confirmations.get_telegram_write_confirmation_store()
+        identity = {"chat_id": -100, "user_id": 9, "message_thread_id": 500}
+        new_action, _ = store.create_pair(operation="download_request", value={"request_id": 22}, **identity)
+        assert len(workers) == 1
+        workers[0].target(*workers[0].args)
+        client.return_value.probe_connection.assert_called_once_with()
+        assert _login_buttons(bot)["重新检查"]
+        assert store.claim(new_action, **identity)["value"] == {"request_id": 22}
+    manager.start.assert_called_once()
+
+
+@pytest.mark.parametrize("cloud_accepted", [True, False])
+def test_all_command_keeps_both_stages_with_distinct_receipts(organize_command, cloud_accepted):
+    bot, manager, buttons, click, _values = organize_command
+    if cloud_accepted:
+        manager.start.return_value = {"ok": True, "run_id": 8, "task_id": "task-8"}
+        manager.task_result.return_value = {"status": "completed", "stats": {"moved": 2}}
+    else:
+        manager.start.return_value = {"ok": False, "error": GuangYaLoginRequired.public_message,
+                                      "error_code": GuangYaLoginRequired.code}
+
+    scheduler = Mock()
+    scheduler.status.return_value = {"running": True}
+
+    def scan(**_kwargs):
+        manager.start.assert_called_once()
+        if cloud_accepted:
+            assert bot.deleted == [(-100, 42)]
+            manager.task_result.assert_called_once_with("task-8")
+        else:
+            assert "本地下载阶段将继续" in bot.edits[-1][2]
+            assert _login_buttons(bot)["重新检查"]
+        return {"scan_status": "completed", "task_ids": []}
+
+    scheduler.enqueue_manual_scan_candidates.side_effect = scan
+    with patch("app.modules.local_media_scheduler.get_local_media_scheduler", return_value=scheduler):
+        # 已经发出的无范围前缀 tgc 卡也能进入真实 dispatcher。
+        click("tgc:" + buttons["全部整理"].rsplit(":", 1)[-1])
+
+    scheduler.enqueue_manual_scan_candidates.assert_called_once_with(silent=True, capture_results=True)
+    assert len(bot.messages) == 1
+    assert bot.messages[0][2]["message_thread_id"] == 500
+    if cloud_accepted:
+        assert "阶段 1/2" in bot.messages[0][1]
+        assert any("阶段 2/2" in edit[2] for edit in bot.edits)
+        assert "全部整理完成" in bot.edits[-1][2]
+    else:
+        assert "阶段 2/2" in bot.messages[0][1]
+        assert "本地" in bot.edits[-1][2]
+        assert GuangYaLoginRequired.public_message not in bot.edits[-1][2]
+        assert not bot.deleted
+        manager.task_result.assert_not_called()
+    assert not handlers._task_lock.locked()
+
+
+@pytest.mark.parametrize("wrong_message", [False, True])
+def test_cancelling_login_check_does_not_probe_or_edit_a_different_message(organize_command, wrong_message):
+    bot, manager, buttons, click, _values = organize_command
+    manager.start.return_value = {"ok": False, "error": GuangYaLoginRequired.public_message,
+                                  "error_code": GuangYaLoginRequired.code}
+    click(buttons["光鸭云盘"])
+    checks = _login_buttons(bot)
+    with patch("app.clients.guangya.GuangYaClient") as client:
+        edit_count = len(bot.edits)
+        click(checks["取消"], message_id=46 if wrong_message else 42)
+        click(checks["重新检查"])
+        client.assert_not_called()
+    if wrong_message:
+        assert len(bot.edits) == edit_count
+    else:
+        assert "已取消光鸭登录检查" in bot.edits[-1][2]
+        assert bot.edits[-1][3]["reply_markup"] is None
+    manager.start.assert_called_once()

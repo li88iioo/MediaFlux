@@ -1378,7 +1378,7 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
             "app.bot.handlers._configured_local_organize_sources",
             return_value=[SimpleNamespace(id=7, name="qB 下载")],
         ), patch(
-            "app.bot.handlers._start_organize_local", return_value=True,
+            "app.bot.handlers._start_organize", return_value=True,
         ) as start_local:
             handlers._register_commands(bot, telebot)
             self.assertFalse(any(
@@ -1412,7 +1412,7 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
                 from_user=SimpleNamespace(id=9), message=callback_message,
             ))
 
-        start_local.assert_called_once_with(bot, telebot, callback_message)
+        start_local.assert_called_once_with(bot, telebot, callback_message, "local", "9")
         self.assertTrue(any("本地下载整理已确认" in row[2] for row in bot.edits))
 
     def test_all_organize_runs_cloud_then_local_and_finishes_once(self):
@@ -1764,6 +1764,6 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
         ), patch(
             "app.bot.handlers.get", return_value=""
         ), patch("app.bot.handlers._task_lock", fake_lock):
-            self.assertFalse(handlers._start_guangya_organize(bot, telebot, message))
+            self.assertFalse(handlers._start_organize(bot, telebot, message, "guangya", "9"))
         fake_lock.acquire.assert_not_called()
         self.assertIn("未配置整理源目录或目标目录", bot.replies[-1][1])

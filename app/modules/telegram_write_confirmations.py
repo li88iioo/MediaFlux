@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from app.agent.action_plan_id import normalize_action_plan_id
 from app.agent.confirmation import ConfirmationStore, SQLiteConfirmationStore
@@ -17,6 +17,7 @@ _TELEGRAM_WRITE_TOOL = "telegram.write_action"
 _CALLBACK_ID_RE = re.compile(
     r"(?P<ticket>[A-Za-z0-9_-]{16,56})\.(?P<index>[0-9]{1,4})\Z"
 )
+_ConfirmationScope = Literal["", "organize_login_check"]
 
 
 class TelegramWriteConfirmationError(ValueError):
@@ -24,7 +25,8 @@ class TelegramWriteConfirmationError(ValueError):
 
 
 def _telegram_owner(
-    chat_id: str | int, user_id: str | int, message_thread_id: Any = None
+    chat_id: str | int, user_id: str | int, message_thread_id: Any = None,
+    *, scope: _ConfirmationScope = "",
 ) -> str:
     # 延迟导入避免 Telegram handler/adapter 初始化时形成模块环。
     from app.bot.agent_adapter import telegram_agent_owner
@@ -33,15 +35,15 @@ def _telegram_owner(
         owner = telegram_agent_owner(chat_id, user_id)
     except ValueError as exc:
         raise TelegramWriteConfirmationError("当前 Telegram 会话身份无效") from exc
-    if message_thread_id is None:
-        return owner
-    try:
-        thread_id = int(message_thread_id)
-    except (TypeError, ValueError) as exc:
-        raise TelegramWriteConfirmationError("当前 Telegram 话题无效") from exc
-    if thread_id <= 0:
-        raise TelegramWriteConfirmationError("当前 Telegram 话题无效")
-    return f"{owner}\x1fthread:{thread_id}"
+    if message_thread_id is not None:
+        try:
+            thread_id = int(message_thread_id)
+        except (TypeError, ValueError) as exc:
+            raise TelegramWriteConfirmationError("当前 Telegram 话题无效") from exc
+        if thread_id <= 0:
+            raise TelegramWriteConfirmationError("当前 Telegram 话题无效")
+        owner = f"{owner}\x1fthread:{thread_id}"
+    return f"{owner}\x1fscope:{scope}" if scope else owner
 
 
 def _bounded_ticket_factory(factory: Callable[[], str]) -> Callable[[], str]:
@@ -131,6 +133,7 @@ class TelegramWriteConfirmationStore:
         operation: str,
         actions: list[tuple[str, dict[str, Any]]],
         message_thread_id: Any = None,
+        scope: _ConfirmationScope = "",
     ) -> tuple[str, ...]:
         operation_name, normalized = self._normalize_actions(
             operation,
@@ -138,7 +141,7 @@ class TelegramWriteConfirmationStore:
             max_actions=self.max_actions,
         )
         ticket = self._store.issue(
-            owner=_telegram_owner(str(chat_id), str(user_id), message_thread_id),
+            owner=_telegram_owner(str(chat_id), str(user_id), message_thread_id, scope=scope),
             tool_name=_TELEGRAM_WRITE_TOOL,
             arguments={"operation": operation_name, "actions": normalized},
             replace_active_ticket=True,
@@ -155,6 +158,7 @@ class TelegramWriteConfirmationStore:
         operation: str,
         value: dict[str, Any],
         message_thread_id: Any = None,
+        scope: _ConfirmationScope = "",
     ) -> tuple[str, str]:
         confirm_id, cancel_id = self.create_group(
             chat_id=chat_id,
@@ -162,6 +166,7 @@ class TelegramWriteConfirmationStore:
             operation=operation,
             actions=[("confirm", value), ("cancel", value)],
             message_thread_id=message_thread_id,
+            scope=scope,
         )
         return confirm_id, cancel_id
 
@@ -172,13 +177,14 @@ class TelegramWriteConfirmationStore:
         chat_id: str | int,
         user_id: str | int,
         message_thread_id: Any = None,
+        scope: _ConfirmationScope = "",
     ) -> dict[str, Any]:
         match = _CALLBACK_ID_RE.fullmatch((action_id or "").strip())
         if match is None:
             raise TelegramWriteConfirmationError("确认已过期或已处理，请重新发起")
         ticket_id = match.group("ticket")
         choice_index = int(match.group("index"))
-        owner = _telegram_owner(str(chat_id), str(user_id), message_thread_id)
+        owner = _telegram_owner(str(chat_id), str(user_id), message_thread_id, scope=scope)
         owner_match = self._store.ticket_owner_match(
             owner=owner,
             confirmation_id=ticket_id,
