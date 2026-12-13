@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import unittest
-import unittest.mock
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from app.clients.guangya import GuangYaFile
 from app.modules.organize import OrganizePlan, OrganizeRules, Organizer
@@ -105,34 +104,37 @@ class ExplicitTmdbTypeSafetyTests(unittest.TestCase):
         }
         return rows.get((tmdb_id, media_type), {})
 
-    def test_inherited_anime_movies_switch_from_wrong_tv_namespace(self):
+    def test_inherited_anime_movies_verify_the_expected_tmdb_namespaces(self):
+        # 只有文件自身的年份能与剧场版标记一起确定优先查电影，目录年份不能代替。
         cases = (
-            ("22843", "福音战士新剧场版：破", "2009"),
-            ("4977", "红辣椒", "2006"),
-            ("14069", "穿越时空的少女", "2006"),
-            ("128", "幽灵公主", "1997"),
+            ("22843", "福音战士新剧场版：破", "2009", True, ("movie",)),
+            ("22843", "福音战士新剧场版：破", "2009", False, ("tv", "movie")),
+            ("4977", "红辣椒", "2006", True, ("tv", "movie")),
+            ("14069", "穿越时空的少女", "2006", True, ("tv", "movie")),
+            ("128", "幽灵公主", "1997", True, ("tv", "movie")),
         )
-        for tmdb_id, title, year in cases:
-            with self.subTest(tmdb_id=tmdb_id):
+        for tmdb_id, title, year, include_year, expected_types in cases:
+            stem = f"{title}.{year}" if include_year else title
+            with self.subTest(tmdb_id=tmdb_id, stem=stem):
                 scraper = TMDBScraper()
+                self.addCleanup(scraper.close)
                 with patch.object(
                     scraper, "get_detail", side_effect=self._detail
                 ) as detail:
                     result = scraper.match(
-                        f"{title}.{year}.Remux.2160p.mkv",
+                        f"{stem}.Remux.2160p.mkv",
                         f"动漫/{title} ({year}) {{tmdb-{tmdb_id}}}",
                     )
 
+                self.assertEqual(result.status, "matched")
+                self.assertFalse(result.need_confirm)
                 self.assertEqual(
                     (result.tmdb_id, result.title, result.year, result.media_type),
                     (tmdb_id, title, year, "movie"),
                 )
                 self.assertEqual(
                     detail.call_args_list,
-                    [
-                        unittest.mock.call(tmdb_id, "tv"),
-                        unittest.mock.call(tmdb_id, "movie"),
-                    ],
+                    [call(tmdb_id, kind) for kind in expected_types],
                 )
 
     def test_missing_tv_namespace_falls_back_to_movie_for_inherited_id(self):
