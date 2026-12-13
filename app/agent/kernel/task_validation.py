@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from app.sensitive_data import contains_sensitive_credential
@@ -22,6 +23,12 @@ def _text(value: Any, maximum: int = 512, *, field: str = "") -> str:
             or any((ord(char) < 32 and char not in "\n\r\t") or ord(char) == 127 for char in value)):
         raise ValueError("unsafe task text")
     return value
+
+
+def _evidence_id(value: Any) -> None:
+    # 宿主签发的标识符只校验格式，归属和有效性由当前任务中的真实回执核对。
+    if type(value) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        raise ValueError("invalid evidence id")
 
 
 def _array(value: Any, maximum: int, minimum: int = 0) -> list:

@@ -17,7 +17,7 @@ from app.sdk import METHOD_EFFECTS
 
 from .capabilities import ToolCatalog
 from .task_evidence import READ_KINDS, SCOPED_KINDS, compact_contract, fingerprint, query_key, read_proofs, validate_contract
-from .task_validation import _array, _object, _text
+from .task_validation import _array, _evidence_id, _object, _text
 
 COMPONENTS = frozenset({"tmdb", "qbittorrent"})
 IDENTITY = ("task_id", "epoch", "revision")
@@ -130,9 +130,9 @@ def validate_proposal(value: dict) -> dict:
             raise ValueError("invalid read evidence links")
         for obligation_id, evidence_id in links.items():
             _text(obligation_id, 64)
-            _text(evidence_id, 64)
+            _evidence_id(evidence_id)
         for evidence in _array(value["evidence_ids"], 32):
-            _text(evidence, 64)
+            _evidence_id(evidence)
         for blocker in _array(value["blockers"], 16):
             _text(blocker)
     if operation in {"stage", "material"}:

@@ -288,11 +288,16 @@ def test_direct_read_degrades_only_optional_snapshot_errors(monkeypatch, revoked
     asyncio.run(run())
 
 
-def test_saved_material_survives_new_service_without_query_and_stages_follow_real_evidence():
+def test_saved_material_survives_new_service_without_query_and_stages_follow_real_evidence(monkeypatch):
     async def run():
         turn, service, _ = await setup_turn()
         try:
-            fact = await observe(turn, service)
+            # 宿主随机颁发的 24 字符 ID 也可能碰巧与敏感文本前缀相同。
+            eid = "hf_" + "a" * 21
+            with monkeypatch.context() as patch:
+                patch.setattr("app.agent.kernel.task_state.secrets", SimpleNamespace(token_urlsafe=lambda _: eid))
+                fact = await observe(turn, service)
+            assert fact["evidence_id"] == eid
             saved = await service.remember_material("inventory", fact["evidence_id"])
             material = saved["data"]["task"]["workflow"]["materials"][0]
             assert material["reusable"] is True

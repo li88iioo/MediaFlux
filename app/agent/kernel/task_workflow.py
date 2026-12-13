@@ -13,7 +13,7 @@ from typing import Any
 
 from .references import ReferenceError, ResultSnapshotReader
 from .task_evidence import canonical, complete_result, fingerprint
-from .task_validation import _array, _object, _text
+from .task_validation import _array, _evidence_id, _object, _text
 
 SNAPSHOT_STORAGE_ERRORS = (ValueError, TypeError, OSError, sqlite3.Error)
 
@@ -40,7 +40,7 @@ def validate_workflow(operation: str, value: dict) -> None:
     elif operation == "material":
         _object(value, {"operation", "key", "evidence_id", "stage_id"})
         _text(value["key"], 64)
-        _text(value["evidence_id"], 64)
+        _evidence_id(value["evidence_id"])
         if value["stage_id"]:
             _text(value["stage_id"], 64)
     else:
