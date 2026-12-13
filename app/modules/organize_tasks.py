@@ -20,7 +20,7 @@ from app import config
 from app import database as db
 from app.repositories import download_requests as download_requests_repo
 from app.agent.owner_routes import normalize_delivery_route
-from app.clients.guangya import GuangYaClient, close_guangya_client
+from app.clients.guangya import GuangYaClient, GuangYaLoginRequired, close_guangya_client
 from app.logger import get_logger
 from app.modules.directory_scrape import PreviewSnapshotGuangYaClient
 from app.modules.directory_scrape_errors import (
@@ -626,13 +626,13 @@ class OrganizeTaskManager:
                     source["id"], rules.target_dir_id
                 )
             validation_succeeded = True
-        except DirectoryScrapePublicError as exc:
+        except Exception as exc:
             self._lock.release()
             self._admission_lock.release()
-            return {"ok": False, "error": public_error_message(exc)}
-        except Exception:
-            self._lock.release()
-            self._admission_lock.release()
+            if isinstance(exc, GuangYaLoginRequired):
+                return {"ok": False, "error": exc.public_message, "error_code": exc.code}
+            if isinstance(exc, DirectoryScrapePublicError):
+                return {"ok": False, "error": public_error_message(exc)}
             logger.error("整理目录边界校验失败", exc_info=True)
             return {"ok": False, "error": "无法校验光鸭整理目录"}
         finally:

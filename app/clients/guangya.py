@@ -610,6 +610,16 @@ def _load_raw():
     return _RawClient
 
 
+class GuangYaLoginRequired(RuntimeError):
+    """没有可用登录，或续签已被明确拒绝。网络错误不属于此类。"""
+
+    code = "guangya_login_required"
+    public_message = "光鸭登录已失效，请在 Web 的光鸭云盘页面重新登录后重试"
+
+    def __init__(self, reason: str = "") -> None:
+        super().__init__(reason or self.public_message)
+
+
 class GuangYaWriteRejected(RuntimeError):
     """Provider 以 HTTP 成功响应拒绝了云端写操作。"""
 
@@ -679,12 +689,17 @@ def is_guangya_read_retryable(exc: Exception) -> bool:
     return False
 
 
+def _unauthorized_response(error: BaseException) -> bool:
+    return (isinstance(error, GuangYaReadRejected) and error.code == "401") or _http_status_code(error) == 401
+
+
 def is_guangya_unauthorized(exc: BaseException) -> bool:
-    return any(
-        (isinstance(error, GuangYaReadRejected) and error.code == "401")
-        or _http_status_code(error) == 401
-        for error in _exception_chain(exc)
-    )
+    return any(_unauthorized_response(error) for error in _exception_chain(exc))
+
+
+def guangya_login_required(exc: BaseException) -> bool:
+    """仅在常规续签链路结束后判断。续签超时的隐式异常上下文也可能含最初的 401。"""
+    return isinstance(exc, GuangYaLoginRequired) or _unauthorized_response(exc)
 
 
 def _raise_read_rejection(response: object, *, operation: str = "read") -> None:
@@ -1385,7 +1400,17 @@ class GuangYaClient:
         return {}
 
     @classmethod
-    def _apply_refresh_payload(cls, raw, result) -> dict:
+    def _apply_refresh_payload(cls, raw, result, previous_access: str) -> None:
+        # SDK 直接返回续签 JSON，业务拒绝也可能不抛 HTTP 异常。
+        if isinstance(result, dict):
+            for part in (result, result.get("data"), result.get("error")):
+                if isinstance(part, dict) and any(
+                    str(part.get(key)).lower() in {
+                        "401", "invalid_grant", "invalid_refresh_token", "refresh_token_expired",
+                    }
+                    for key in ("code", "error_code", "error")
+                ):
+                    raise GuangYaLoginRequired("光鸭拒绝续签，未返回新的 access token")
         payload = cls._refresh_payload(result)
         access = payload.get("access_token") or payload.get("accessToken")
         if not access and isinstance(payload.get("token"), str):
@@ -1412,22 +1437,10 @@ class GuangYaClient:
             raw.refresh_token_value = str(refresh)
         if parsed_expiry is not None:
             raw.token_expires_at = parsed_expiry
-        return payload
-
-    @classmethod
-    def _refresh_succeeded(cls, before, after, result) -> bool:
-        # 刷新的唯一成功凭据是 access token 真实轮换。refresh token 或
-        # expires_at 单独变化无法证明旧 access token 已恢复可用，不能持久化，
-        # 也不能向 API 虚报 valid=true。
-        if not after[0] or after[0] == before[0]:
-            return False
-        payload = cls._refresh_payload(result)
-        returned_access = payload.get("access_token") or payload.get("accessToken")
-        if not returned_access and isinstance(payload.get("token"), str):
-            returned_access = payload.get("token")
-        # SDK 可原地更新后返回 None；一旦返回了 access token，则必须与
-        # 实例最终状态一致，避免接受不一致的响应/内存组合。
-        return not returned_access or str(returned_access) == after[0]
+        # SDK 可原地更新后返回 None。只有实际轮换 access 才能持久化。
+        current = str(getattr(raw, "token", "") or "")
+        if not current.strip() or current == previous_access or (access and current != str(access)):
+            raise RuntimeError("光鸭刷新未返回新的 access token")
 
     def _load_token(self) -> None:
         # 与 refresh/login/clear 保持同一锁顺序，避免新实例清理掉另一
@@ -1634,9 +1647,7 @@ class GuangYaClient:
                         raise _ValidationRefreshBlocked("SDK 在只读校验期间请求刷新")
                     # 即使 SDK 因 token 尚未到期而准备走快速返回，也必须先复核
                     # 持久化凭据世代与磁盘文件，阻止其他进程已撤销的实例复活。
-                    if not self._credentials_current() or not self.token_file.exists():
-                        raw._mediaflux_last_refresh_ok = False
-                        raw._mediaflux_last_refresh_persisted = False
+                    if raw is not self._raw or not self._credentials_current():
                         raise RuntimeError("光鸭登录凭证已变化，请重新加载")
                     current_expiry = self._expiry_timestamp(
                         getattr(raw, "token_expires_at", None)
@@ -1649,29 +1660,22 @@ class GuangYaClient:
                         and current_expiry
                         and time() < current_expiry - 60
                     ):
-                        raw._mediaflux_last_refresh_ok = True
-                        raw._mediaflux_last_refresh_persisted = False
                         return {"access_token": getattr(raw, "token", "")}
                     before = self._credential_snapshot(raw)
-                    raw._mediaflux_last_refresh_ok = False
-                    raw._mediaflux_last_refresh_persisted = False
                     try:
+                        if not (refresh_token or before[1]):
+                            raise GuangYaLoginRequired("当前没有可用的 refresh token")
                         result = original_refresh(refresh_token)
-                        self._apply_refresh_payload(raw, result)
-                        after = self._credential_snapshot(raw)
-                        success = self._refresh_succeeded(before, after, result)
-                        if not success:
-                            self._restore_credential_snapshot(raw, before)
-                            return result
+                        self._apply_refresh_payload(raw, result, before[0])
                         # Access token 轮换不代表登录身份被替换。保持登录世代不变，
                         # 让同一客户端上的长任务可继续；其他已加载客户端仍会因
                         # token 文件指纹变化而立即失效。
                         self._write_token_locked()
-                        raw._mediaflux_last_refresh_ok = True
-                        raw._mediaflux_last_refresh_persisted = True
                         return result
-                    except Exception:
+                    except Exception as exc:
                         self._restore_credential_snapshot(raw, before)
+                        if _http_status_code(exc) == 401:
+                            raise GuangYaLoginRequired() from exc
                         raise
 
         raw.refresh_token = refresh_and_persist
@@ -1855,6 +1859,8 @@ class GuangYaClient:
                 if rate_limited:
                     congestion.rejected(generation, delay)
                 retry_limit = 2 if rate_limit_kind == "business" else 1
+                if isinstance(exc, GuangYaLoginRequired):
+                    raise
                 if is_guangya_unauthorized(exc):
                     if not refresh_unauthorized:
                         raise
@@ -1898,7 +1904,8 @@ class GuangYaClient:
         if not raw:
             return
         expires_at = self._expiry_timestamp(getattr(raw, "token_expires_at", None))
-        if expires_at and time() >= expires_at - 60:
+        renew_ahead = 60 if getattr(raw, "refresh_token_value", None) else 0
+        if expires_at and time() >= expires_at - renew_ahead:
             raw.refresh_token()
         elif str(getattr(raw, "token", "") or "") != self._last_persisted_token:
             self._save_token()
@@ -1908,7 +1915,7 @@ class GuangYaClient:
         if self._invalidate_if_stale():
             raise RuntimeError("光鸭登录凭证已撤销，请重新登录")
         if self._raw is None:
-            raise RuntimeError("光鸭未登录，请先完成短信登录")
+            raise GuangYaLoginRequired("光鸭未登录，请先完成短信登录")
         self._ensure_fresh_token()
         return self._raw
 
@@ -1991,7 +1998,7 @@ class GuangYaClient:
                 if isinstance(v, dict):
                     vtoken = v.get("verification_token") or v.get("token") or ""
                 if not vtoken:
-                    raise RuntimeError(f"verify 未返回 verification_token: {v}")
+                    raise RuntimeError("光鸭验证码未通过，请重新获取验证码")
                 tmp.login_sms_signin(
                     verification_code=code,
                     verification_token=vtoken,
@@ -2000,6 +2007,8 @@ class GuangYaClient:
                 )
             else:
                 tmp.login_sms(username, get_code=lambda: code)
+            if not str(getattr(tmp, "token", "") or "").strip():
+                raise RuntimeError("光鸭登录未成功，请检查验证码后重试")
             with self._token_lock:
                 with _acquire_process_lock(self._token_process_lock):
                     # 登录是一次凭据替换：先同步当前持久世代与指纹，再原子写入并递增。
@@ -2048,7 +2057,7 @@ class GuangYaClient:
 
             raw = self._raw
             if raw is None:
-                raise RuntimeError("光鸭未登录，请先完成短信登录")
+                raise GuangYaLoginRequired("光鸭未登录，请先完成短信登录")
 
             # 多实例共享同一 token 文件。前一个实例可能已在等待锁期间
             # 完成 token 轮换；若磁盘 access token 已不同，直接加载最新
@@ -2065,22 +2074,10 @@ class GuangYaClient:
 
             refresh_token = str(getattr(raw, "refresh_token_value", "") or "")
             if not refresh_token:
-                raise RuntimeError("当前没有可用的 refresh token")
-            before = self._credential_snapshot(raw)
-            raw._mediaflux_last_refresh_ok = False
-            raw._mediaflux_last_refresh_persisted = False
-            result = raw.refresh_token(refresh_token)
-            after = self._credential_snapshot(raw)
-            success = bool(getattr(raw, "_mediaflux_last_refresh_ok", False))
-            if not success:
-                self._apply_refresh_payload(raw, result)
-                after = self._credential_snapshot(raw)
-                success = self._refresh_succeeded(before, after, result)
-            if not success:
-                self._restore_credential_snapshot(raw, before)
-                raise RuntimeError("光鸭刷新未返回新的 access token")
-            if not getattr(raw, "_mediaflux_last_refresh_persisted", False):
-                self._save_token()
+                raise GuangYaLoginRequired("当前没有可用的 refresh token")
+            # 所有续签均由同一个钩子验证、持久化或回滚，显式传参跳过到期判断。
+            self._install_refresh_hook()
+            raw.refresh_token(refresh_token)
             return self.token_status(valid=True)
 
     def probe_connection(self) -> bool:

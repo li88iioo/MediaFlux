@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
 from app.agent.errors import AgentToolError
-from app.clients.guangya import GuangYaFile
+from app.clients.guangya import GuangYaFile, GuangYaLoginRequired
 from app.modules.organize import Organizer, OrganizeRules
 from app.modules.organize_service import (
     OrganizeServiceError,
@@ -438,6 +438,31 @@ class GuangYaOrganizeActionTests(unittest.TestCase):
             self.assertEqual(
                 call.kwargs["protected_source_ids"], {"parent-source", "child-source"}
             )
+
+    def test_login_failure_reaches_preview_and_admission_without_starting_a_worker(self):
+        sources = [{"id": "source", "name": "动漫"}]
+        rules = OrganizeRules(target_dir_id="target")
+        manager = OrganizeTaskManager()
+        client = _atomic_clean_client()
+        client.file_info = Mock(side_effect=GuangYaLoginRequired("private-provider-detail"))
+        with (
+            patch("app.modules.organize_service.configured_inputs", return_value=(sources, rules, "")),
+            patch("app.modules.organize_service.get_organize_manager", return_value=manager),
+            patch("app.modules.organize_service.GuangYaClient", return_value=client),
+            patch("app.modules.organize_tasks.count_pending_organize_operation_jobs", return_value=0),
+            patch.object(Organizer, "organize") as execute,
+        ):
+            preflight, snapshot = prepare_run()
+            rejected = run(expected_fingerprint=snapshot)
+            for response in (preflight, rejected):
+                self.assertFalse(response["ok"])
+                self.assertEqual(response["status"], "guangya_login_required")
+                self.assertIn("重新登录", response["error"])
+                self.assertNotIn("private-provider-detail", str(response))
+            client.file_info.side_effect = TimeoutError()
+            retry = manager.start(sources, rules, client=client)
+            self.assertEqual(retry, {"ok": False, "error": "无法校验光鸭整理归档目标"})
+            execute.assert_not_called()
 
     def test_protected_staging_preview_reports_blockage_and_preserves_safe_work(self):
         sources = [{"id": "source", "name": "动漫"}]

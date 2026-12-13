@@ -9,7 +9,7 @@ from typing import Any
 
 from app import config
 from app.repositories import download_requests as download_requests_repo
-from app.clients.guangya import GuangYaClient, close_guangya_client
+from app.clients.guangya import GuangYaClient, GuangYaLoginRequired, close_guangya_client
 from app.logger import get_logger
 from app.modules.organize import Organizer, OrganizeRules, organize_rules_snapshot
 from app.modules.organize_runtime import OrganizeTaskRuntime
@@ -175,6 +175,8 @@ def _preview(
         return {"ok": False, "status": "conflict", "summary": "光鸭整理任务已在运行"}
     try:
         data = preview_sources(sources, rules, max_files=max_files, client=client)
+    except GuangYaLoginRequired as exc:
+        return {"ok": False, "status": exc.code, "summary": "光鸭整理无法预览", "error": exc.public_message}
     except Exception as exc:  # noqa: BLE001 -- 预览失败不得生成写确认，错误正文不对外暴露
         logger.warning("光鸭整理预览失败 type=%s", type(exc).__name__)
         return {
@@ -280,7 +282,7 @@ def run(source_ids=None, *, expected_fingerprint=None, check_cancelled=None) -> 
         if not result.get("ok"):
             return {
                 "ok": False,
-                "status": "conflict",
+                "status": result.get("error_code") or "conflict",
                 "summary": "光鸭整理任务未启动",
                 "error": result.get("error") or "已有整理任务运行中",
             }

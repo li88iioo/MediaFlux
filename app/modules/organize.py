@@ -40,7 +40,10 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, overload
 from app import database as db
 from app.repositories import media_probe as media_probe_repo
 from app.repositories.organize_history import has_settled_release_video
-from app.clients.guangya import DirectorySnapshotChangedError, GuangYaClient, GuangYaFile, close_guangya_client
+from app.clients.guangya import (
+    DirectorySnapshotChangedError, GuangYaClient, GuangYaFile, GuangYaLoginRequired,
+    close_guangya_client, guangya_login_required,
+)
 from app.config import get, get_int
 from app.database import add_organize_log, add_organize_log_items
 from app.repositories.media_probe import get_media_probe_cache
@@ -1419,6 +1422,8 @@ class Organizer:
             try:
                 current = self.client.file_info(current_id)
             except Exception as exc:
+                if guangya_login_required(exc):
+                    raise GuangYaLoginRequired() from exc
                 raise DirectoryScrapeStateError("无法校验光鸭整理归档目标") from exc
             if current is None:
                 raise DirectoryScrapeStateError("光鸭整理归档目标不存在")

@@ -1091,6 +1091,18 @@ class GuangYaTokenClientTests(unittest.TestCase):
             self.assertTrue(client.logged_in)
             self.assertEqual(client.raw.token, "access-secret-7890")
 
+    def test_failed_sms_signin_cannot_replace_existing_login(self):
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "app.clients.guangya._load_raw", return_value=_LoginMockRawClient,
+        ), patch.object(_LoginMockRawClient, "login_sms_signin", return_value={"error": "invalid_code"}):
+            path = self._token_file(directory)
+            client = GuangYaClient(token_file=path)
+            self.addCleanup(client.close)
+            before = path.read_bytes(), client.credential_generation, client._raw
+            with self.assertRaises(RuntimeError):
+                client.login("13800138000", "123456", verification_id="vid", captcha_token="cap")
+            self.assertEqual((path.read_bytes(), client.credential_generation, client._raw), before)
+
     def test_login_replaces_existing_token_without_revocation_error(self):
         with tempfile.TemporaryDirectory() as directory:
             token_file = self._token_file(directory, expires_at=time() - 3600)
@@ -1302,6 +1314,82 @@ class GuangYaTokenApiTests(InitializedWebTestCase):
                     self.assertTrue(payload["has_refresh_token"])
                     self.assertEqual(raw.refresh_calls, [])
                     self.assertEqual(token_file.read_text(encoding="utf-8"), original)
+
+    def test_rejected_and_uncertain_renewals_preserve_credentials_and_web_session(self):
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "app.clients.guangya._load_raw", return_value=_RotatingRawClient,
+        ):
+            path = Path(directory) / "guangya_token.json"
+            original = json.dumps({"access_token": "secret-access", "refresh_token": "secret-refresh"})
+            path.write_text(original, encoding="utf-8")
+            for route in ("dirs", "search?keyword=x", "token/refresh", "token/refresh?automatic=true"):
+                for failure, rejected in (
+                    ({"code": 401}, True), ({"error": "invalid_grant"}, True),
+                    ({"code": 503}, False), (httpx.ReadTimeout("secret-timeout"), False),
+                ):
+                    with self.subTest(route=route, failure=failure):
+                        with patch.object(_RotatingRawClient, "refresh_token", side_effect=[failure]) as refresh:
+                            client = GuangYaClient(token_file=path)
+                            assert client._raw is not None
+                            client._raw.fs_files = Mock(return_value={"code": 401})
+                            client._raw.request = Mock(return_value=Mock(json=client._raw.fs_files))
+                            with patch("app.routes.guangya_api.GuangYaClient", return_value=client):
+                                response = self.client.request(
+                                    "POST" if route.startswith("token/") else "GET",
+                                    "/api/guangya/" + route, headers=self.headers,
+                                )
+                        refresh.assert_called_once()
+                        self.assertNotIn(response.status_code, (200, 401))
+                        self.assertNotIn("secret", response.text)
+                        self.assertEqual(path.read_text(encoding="utf-8"), original)
+                        self.assertEqual(response.json().get("error_code"), "guangya_login_required" if rejected else None)
+
+    def test_automatic_recovery_rechecks_current_login_before_rotating(self):
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "app.clients.guangya._load_raw", return_value=_RotatingRawClient,
+        ):
+            path = Path(directory) / "guangya_token.json"
+            path.write_text(json.dumps({
+                "access_token": "expired", "refresh_token": "refresh", "expires_at": time() - 60,
+            }), encoding="utf-8")
+            with patch("app.routes.guangya_api.GuangYaClient", side_effect=lambda: GuangYaClient(token_file=path)), patch.object(
+                _RotatingRawClient, "refresh_token", autospec=True, side_effect=_RotatingRawClient.refresh_token,
+            ) as refresh:
+                for _ in range(2):
+                    response = self.client.post("/api/guangya/token/refresh?automatic=true", headers=self.headers)
+                    self.assert_safe_response(response, valid=True)
+                refresh.assert_called_once()
+
+    def test_sms_relogin_keeps_current_account_until_signin_succeeds(self):
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "app.clients.guangya._load_raw", return_value=_LoginMockRawClient,
+        ), patch("app.modules.media_proxy.clear_signed_url_cache") as clear_cache:
+            path = Path(directory) / "guangya_token.json"
+            original = json.dumps({"access_token": "old-access", "refresh_token": "old-refresh"})
+            path.write_text(original, encoding="utf-8")
+            phone = {"phone": "13800138000"}
+            with (
+                patch("app.routes.guangya_api.GuangYaClient", side_effect=lambda: GuangYaClient(token_file=path)),
+                patch.object(GuangYaClient, "login_init", return_value={"captcha_token": "captcha"}),
+                patch.object(GuangYaClient, "send_sms", side_effect=[
+                    {"error": "provider-secret"}, {"verification_id": "verify"},
+                ]),
+            ):
+                failed = self.client.post("/api/guangya/send_sms", json=phone, headers=self.headers)
+                self.assertEqual(failed.status_code, 502)
+                self.assertNotIn("provider-secret", failed.text)
+                sent = self.client.post("/api/guangya/send_sms", json=phone, headers=self.headers)
+                self.assertTrue(sent.json()["success"])
+                with patch.object(_LoginMockRawClient, "login_sms_signin", return_value={"error": "provider-secret"}):
+                    failed = self.client.post("/api/guangya/login", json={"code": "000000"}, headers=self.headers)
+                self.assertNotEqual(failed.status_code, 200)
+                self.assertNotIn("provider-secret", failed.text)
+                self.assertEqual(path.read_text(encoding="utf-8"), original)
+                clear_cache.assert_not_called()
+                success = self.client.post("/api/guangya/login", json={"code": "123456"}, headers=self.headers)
+                self.assertTrue(success.json()["logged_in"])
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["access_token"], "new-login-access-1111")
+                clear_cache.assert_called_once_with()
 
     def test_expired_access_is_renewed_by_directory_read_after_read_only_validation(self):
         with tempfile.TemporaryDirectory() as directory:

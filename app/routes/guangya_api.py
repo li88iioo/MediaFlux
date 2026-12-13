@@ -12,7 +12,9 @@ from app.clients.guangya import (
     TOKEN_EXPIRY_MAX,
     TOKEN_EXPIRY_MIN,
     GuangYaClient,
+    GuangYaLoginRequired,
     close_guangya_client,
+    guangya_login_required,
     read_guangya_credential_generation,
 )
 from app.logger import get_logger
@@ -78,7 +80,7 @@ def _capability_status() -> dict:
 
 
 def _clear_signed_url_caches() -> None:
-    """凭证清除后立即废弃所有进程内光鸭签名直链。"""
+    """凭证清除或短信登录更换账号后废弃进程内光鸭签名直链。"""
     from app.modules.media_proxy import clear_signed_url_cache
 
     clear_signed_url_cache()
@@ -91,15 +93,30 @@ def capabilities(request: Request):
     return _capability_status()
 
 
+def _login_required(*, missing: bool = False) -> JSONResponse:
+    return JSONResponse({
+        "error": "光鸭未登录" if missing else GuangYaLoginRequired.public_message,
+        "error_code": GuangYaLoginRequired.code,
+    }, status_code=503 if missing else 409)
+
+
 @router.post("/token/refresh")
-def refresh_token(request: Request):
-    """显式刷新 Token，并仅返回脱敏后的持久化状态。"""
+def refresh_token(request: Request, automatic: bool = False):
+    """自动恢复复用常规只读续签，显式刷新仍强制轮换。"""
     require_api_login(request)
     client = GuangYaClient()
     try:
+        if automatic and client.token_status()["valid"]:
+            # 其他请求可能已经续签，避免再次轮换仍有效的令牌。
+            if not client.probe_connection():
+                return _login_required()
+            return _safe_token_status(client.token_status(valid=True))
         return _safe_token_status(client.refresh_now())
     except Exception as exc:
-        logger.error(f"光鸭 token 显式刷新失败: {type(exc).__name__}")
+        if guangya_login_required(exc):
+            logger.warning("光鸭续签被拒绝或缺少凭据，需要重新登录")
+            return _login_required()
+        logger.error("光鸭 token 刷新失败 type=%s", type(exc).__name__)
         return JSONResponse({"error": "光鸭 token 刷新失败"}, status_code=409)
     finally:
         close_guangya_client(client)
@@ -148,23 +165,23 @@ def send_sms(request: Request, data: dict | None = Body(default=None)):
         init = c.login_init(phone)
         captcha_token = init.get("captcha_token", "") if isinstance(init, dict) else ""
         if not captcha_token:
-            return JSONResponse({"error": "初始化失败", "detail": init}, status_code=500)
+            return JSONResponse({"error": "光鸭短信登录初始化失败，请稍后重试"}, status_code=502)
         send = c.send_sms(phone, captcha_token)
-        verification_id = ""
-        if isinstance(send, dict):
-            verification_id = send.get("verification_id", "")
+        verification_id = send.get("verification_id")
+        if not verification_id:
+            return JSONResponse({"error": "未能发送验证码，请检查手机号或稍后重试"}, status_code=502)
         request.session["gy_phone"] = phone
         request.session["gy_captcha_token"] = captcha_token
         request.session["gy_verification_id"] = verification_id
         return {
             "success": True,
             "verification_id": verification_id,
-            "is_user": send.get("is_user") if isinstance(send, dict) else None,
-            "expires_in": send.get("expires_in", 300) if isinstance(send, dict) else 300,
+            "is_user": send.get("is_user"),
+            "expires_in": send.get("expires_in", 300),
         }
     except Exception as e:
         logger.error("发送验证码失败 type=%s", type(e).__name__)
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": "发送验证码失败，请稍后重试"}, status_code=500)
     finally:
         close_guangya_client(c)
 
@@ -187,12 +204,14 @@ def login(request: Request, data: dict | None = Body(default=None)):
     c = GuangYaClient()
     try:
         ok = c.login(phone, code, verification_id=verification_id, captcha_token=captcha_token)
+        if ok:
+            _clear_signed_url_caches()
         for key in ("gy_phone", "gy_captcha_token", "gy_verification_id"):
             request.session.pop(key, None)
         return {"success": ok, "logged_in": ok}
     except Exception as e:
         logger.error("光鸭登录失败 type=%s", type(e).__name__)
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": "光鸭登录失败，请检查验证码或稍后重试"}, status_code=500)
     finally:
         close_guangya_client(c)
 
@@ -210,9 +229,11 @@ def search_files(
     client = GuangYaClient()
     try:
         if not client.logged_in:
-            return api_error("光鸭未登录", 503)
+            return _login_required(missing=True)
         return search_files_page(client, keyword, page=page, page_size=page_size)
     except Exception as exc:
+        if guangya_login_required(exc):
+            return _login_required()
         logger.error("光鸭搜索失败 type=%s", type(exc).__name__)
         return api_error("光鸭搜索失败", 502)
     finally:
@@ -226,11 +247,13 @@ def list_dirs(request: Request, parent_id: str = "0"):
     c = GuangYaClient()
     try:
         if not c.logged_in:
-            return JSONResponse({"error": "光鸭未登录"}, status_code=503)
+            return _login_required(missing=True)
         video_exts = browser_video_extensions()
         files = c.list_dir(parent_id)
         return [browser_item(file, video_exts) for file in files]
     except Exception as exc:
+        if guangya_login_required(exc):
+            return _login_required()
         logger.error(f"光鸭目录读取失败: {type(exc).__name__}")
         return JSONResponse({"error": "光鸭目录读取失败"}, status_code=500)
     finally:
@@ -455,6 +478,8 @@ def organize_preview(request: Request, data: dict | None = Body(default=None)):
         return {"stats": result["stats"], "plans": [
             {key: value for key, value in plan.items() if key != "source_id"}
             for plan in result["plans"]]}
+    except GuangYaLoginRequired:
+        return _login_required()
     except DirectoryScrapePublicError as exc:
         return JSONResponse(
             {"error": public_error_message(exc)},
