@@ -141,6 +141,122 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
     def _checked(page, key: str) -> bool:
         return page.locator(f'[data-key="{key}"]').first.is_checked()
 
+    def _publish_organize_summary(self, status: str, *sources: dict) -> None:
+        from app.modules.organize_scheduler import OrganizeScheduler
+        from app.modules.organize_tasks import OrganizeTaskManager, _merge_source_stats
+
+        # 模拟来源执行回执，由实际任务汇总、状态接口和模板送入 Chromium。
+        stats: dict = {}
+        for source in sources:
+            _merge_source_stats(stats, source)
+        manager = OrganizeTaskManager()
+        manager._task = {
+            "id": "fixture-organize", "status": status, "stats": stats,
+            "message": "整理任务部分完成" if status == "partial" else "整理任务已完成",
+            "current_source": "整理来源", "error": "",
+        }
+        scheduler = OrganizeScheduler(manager=manager)
+        scheduler._active_task_id = manager._task["id"]
+        self.enterContext(patch("app.modules.organize_tasks.get_organize_manager", return_value=manager))
+        self.enterContext(patch("app.modules.organize_scheduler.get_organize_scheduler", return_value=scheduler))
+
+    def _publish_partial_cleanup(self) -> None:
+        self._publish_organize_summary(
+            "partial",
+            {
+                "moved": 18, "skipped": 0, "failed": 0, "empty_dirs_cleaned": 0,
+                "empty_dir_cleanup_not_empty": 20, "empty_dir_cleanup_failed": 5,
+                "empty_dir_cleanup_reasons": ["光鸭目录分页条目数与总数不一致，读取不完整"],
+            },
+            {"moved": 6, "source_dir_cleanup_not_empty": 1},
+            {"moved": 4, "source_dir_cleanup_failed": 1},
+        )
+
+    def test_organize_partial_cleanup_shows_real_aggregate_and_fits_narrow_screens(self):
+        from playwright.sync_api import expect
+
+        self._publish_partial_cleanup()
+        page = self._open("/organize")
+        tag = page.locator("#organizeStateTag")
+        detail = page.locator("#organizeStatusDetail")
+        icon = page.locator("#organizeStatusIcon")
+        expect(tag).to_have_text("部分完成")
+        expect(icon.locator("svg.lucide-triangle-alert")).to_be_visible(timeout=1200)
+        self.assertFalse(tag.evaluate("el => el.classList.contains('is-success')"))
+        for fragment in ("已移动 28", "已清理 0 个空目录", "判为非空，保留 21 个目录", "空目录清理失败 6 个", "分页条目数"):
+            expect(detail).to_contain_text(fragment, timeout=1200)
+        expect(detail).not_to_contain_text("失败 0")
+        tile = page.locator("#organizeStatusBox")
+        run = page.locator("#runOrganizeBtn")
+        expect(run).to_be_enabled()
+        expect(page.locator("#stopOrganizeBtn")).to_be_disabled()
+        expect(page.locator("#cleanEmptyBtn")).to_be_enabled()
+        for width in (1280, 390, 320):
+            with self.subTest(width=width):
+                page.set_viewport_size({"width": width, "height": 900})
+                tile.scroll_into_view_if_needed()
+                tile_box = tile.bounding_box()
+                assert tile_box is not None
+                self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), width)
+                for item in (tag, icon, detail):
+                    box = item.bounding_box()
+                    assert box is not None
+                    self.assertGreaterEqual(box["x"], tile_box["x"])
+                    self.assertLessEqual(box["x"] + box["width"], tile_box["x"] + tile_box["width"])
+                if width < 600:
+                    detail_box = detail.bounding_box()
+                    assert detail_box is not None
+                    self.assertGreater(detail_box["width"], tile_box["width"] * 0.8)
+        text_node = detail.evaluate_handle("el => el.firstChild")
+        run_box = run.bounding_box()
+        with page.expect_response("**/api/guangya/organize/status") as refresh:
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        self.assertIsNone(refresh.value.finished())
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        self.assertTrue(detail.evaluate("(el, node) => el.firstChild === node", text_node))
+        self.assertEqual(run.bounding_box(), run_box)
+
+    def test_organize_completed_cleanup_keeps_nonempty_and_protected_roots_out_of_failures(self):
+        from playwright.sync_api import expect
+
+        self._publish_organize_summary(
+            "completed",
+            {
+                "moved": 3, "skipped": 0, "failed": 0, "empty_dirs_cleaned": 2, "source_dir_cleaned": 1,
+                "empty_dir_cleanup_not_empty": 1,
+            },
+            {
+                "moved": 1, "empty_dirs_cleaned": 1, "source_dir_cleanup_protected": 1,
+                "empty_dir_cleanup_reasons": ["配置的来源根目录按安全策略保留，仅清理其中的空子目录"],
+            },
+        )
+        page = self._open("/organize")
+        expect(page.locator("#organizeStateTag")).to_have_text("已完成")
+        expect(page.locator("#organizeStatusIcon svg.lucide-check-circle-2")).to_be_visible(timeout=1200)
+        detail = page.locator("#organizeStatusDetail")
+        for fragment in ("已清理 3 个空目录", "判为非空，保留 1 个目录", "来源根目录按安全策略保留"):
+            expect(detail).to_contain_text(fragment, timeout=1200)
+        expect(detail).not_to_contain_text("失败")
+
+    def test_organize_scheduled_partial_cleanup_shows_the_same_summary(self):
+        from playwright.sync_api import expect
+
+        self._write(GY_ORGANIZE_SCHEDULE_ENABLED="1")
+        self._publish_partial_cleanup()
+        page = self._open("/organize-rules#delivery")
+        page.set_viewport_size({"width": 320, "height": 900})
+        detail = page.locator("#organizeScheduleLast")
+        expect(detail).to_be_visible()
+        for fragment in ("最近结果：部分完成", "判为非空，保留 21 个目录", "空目录清理失败 6 个", "分页条目数"):
+            expect(detail).to_contain_text(fragment, timeout=1200)
+        expect(detail).not_to_contain_text("失败 0")
+        self.assertTrue(detail.evaluate("""el => {
+            const box = el.parentElement.getBoundingClientRect();
+            const row = el.closest('.organize-cron-flex-row').getBoundingClientRect();
+            return el.getBoundingClientRect().bottom <= box.bottom && box.width >= row.width - 1;
+        }"""))
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
+
     def test_settings_same_document_links_and_history_select_panel_without_losing_draft(self):
         from playwright.sync_api import expect
 

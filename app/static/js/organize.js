@@ -809,11 +809,32 @@
         else next.textContent=schedule.next_run?`下次运行：${schedule.next_run}`:'正在计算下次运行时间';
         const result=schedule.last_result||{};
         if(Object.keys(result).length){
-            const outcome={started:'已启动',completed:'已完成',failed:'失败',stopped:'已停止',skipped:'已跳过'}[result.outcome]||result.outcome||'未知';
-            const stats=result.stats||{};const counts=Object.keys(stats).length?` · 移动 ${stats.moved||0} / 跳过 ${stats.skipped||0} / 失败 ${stats.failed||0}`:'';
-            last.textContent=`最近结果：${outcome}${result.finished_at||result.started_at?` · ${result.finished_at||result.started_at}`:''}${counts}${result.message?` · ${result.message}`:''}`;
+            const outcome={started:'已启动',completed:'已完成',partial:'部分完成',failed:'失败',stopped:'已停止',skipped:'已跳过'}[result.outcome]||result.outcome||'未知';
+            const message=result.message===`整理任务${outcome}`?'':result.message;
+            const text=[`最近结果：${outcome}`,result.finished_at||result.started_at,
+                ...organizeStatsSummary(result.stats||{}),message].filter(Boolean).join(' · ');
+            if(last.textContent!==text)last.textContent=text;
         }
         lastScheduleLastText=last.textContent;
+    }
+    function organizeStatsSummary(stats){
+        const parts=[];
+        if(stats.moved!==undefined||stats.skipped!==undefined)parts.push(`已移动 ${stats.moved||0}`,`跳过 ${stats.skipped||0}`);
+        if(stats.failed>0)parts.push(`整理失败 ${stats.failed}`);
+
+        // 总清理数已包含 source_dir_cleaned，两类保留与失败分别合并。
+        const cleaned=stats.empty_dirs_cleaned;
+        const notEmpty=(Number(stats.empty_dir_cleanup_not_empty)||0)+(Number(stats.source_dir_cleanup_not_empty)||0);
+        const cleanupFailed=(Number(stats.empty_dir_cleanup_failed)||0)+(Number(stats.source_dir_cleanup_failed)||0);
+        if(Number.isSafeInteger(cleaned)&&cleaned>=0)parts.push(`已清理 ${cleaned} 个空目录`);
+        if(notEmpty>0)parts.push(`判为非空，保留 ${notEmpty} 个目录`);
+        if(cleanupFailed>0)parts.push(`空目录清理失败 ${cleanupFailed} 个`);
+        if(Array.isArray(stats.empty_dir_cleanup_reasons)){
+            const reasons=stats.empty_dir_cleanup_reasons.map(reason=>emptyCleanupText(reason)).filter(Boolean);
+            parts.push(...reasons.slice(0,3));
+            if(reasons.length>3)parts.push('更多清理原因见整理日志');
+        }
+        return parts;
     }
     function renderGroupProgress(data){
         // 组级进度只做局部文本更新：运行期间元素始终占位，避免出现/消失造成布局跳动。
@@ -838,13 +859,9 @@
         if(el.textContent!==text)el.textContent=text;
     }
     function clearStatusSyncError(){
-        if(isRules){
-            const last=document.getElementById('organizeScheduleLast');
-            if(last&&lastScheduleLastText)last.textContent=lastScheduleLastText;
-            return;
-        }
-        const detail=document.getElementById('organizeStatusDetail');
-        if(detail&&lastStatusDetailText)detail.textContent=lastStatusDetailText;
+        const detail=document.getElementById(isRules?'organizeScheduleLast':'organizeStatusDetail');
+        const text=isRules?lastScheduleLastText:lastStatusDetailText;
+        if(detail&&text&&detail.textContent!==text)detail.textContent=text;
     }
     function renderStatusSyncError(){
         if(isRules){
@@ -879,11 +896,11 @@
         const running=['running','stopping'].includes(data.status);organizeStatusRunning=running;
         organizeStoppableTaskId=stopTaskId;
         tag.textContent={idle:'空闲',running:'整理中',stopping:'停止中',completed:'已完成',partial:'部分完成',stopped:'已停止',failed:'失败'}[data.status]||data.status;
-        const tagTone=running?'is-active':data.status==='failed'?'is-danger':['completed','partial'].includes(data.status)?'is-success':'';
+        const tagTone=running?'is-active':({completed:'is-success',partial:'is-warning',failed:'is-danger'}[data.status]||'');
         tag.className=`organize-state-tag${tagTone?` ${tagTone}`:''}`;
 
         const iconDiv=document.getElementById('organizeStatusIcon');
-        const iconName=data.status==='running'?'loader-2':['completed','partial'].includes(data.status)?'check-circle-2':data.status==='failed'?'alert-circle':'sparkles';
+        const iconName={running:'loader-2',completed:'check-circle-2',partial:'triangle-alert',failed:'alert-circle'}[data.status]||'sparkles';
         if(iconDiv.dataset.iconName!==iconName){
             iconDiv.dataset.iconName=iconName;
             iconDiv.innerHTML=`<i data-lucide="${iconName}" ${data.status==='running'?'class="spin"':''}></i>`;
@@ -892,11 +909,12 @@
             iconDiv.querySelector('svg')?.classList.toggle('spin',data.status==='running');
         }
 
-        const stats=data.stats||{};
         document.getElementById('organizeStatusTitle').textContent=data.message||'暂无任务';
         const detail=document.getElementById('organizeStatusDetail');
-        detail.textContent=data.error||`${data.current_source||''}${Object.keys(stats).length?` · 已移动 ${stats.moved||0} · 跳过 ${stats.skipped||0} · 失败 ${stats.failed||0}`:' · 建议先预览识别结果再执行'}`;
-        lastStatusDetailText=detail.textContent;
+        const parts=[data.error,data.current_source,...organizeStatsSummary(data.stats||{})].filter(Boolean);
+        const text=parts.join(' · ')||'建议先预览识别结果再执行';
+        if(detail.textContent!==text)detail.textContent=text;
+        lastStatusDetailText=text;
 
         document.getElementById('runOrganizeBtn').disabled=organizeActionBusy||running;
         document.getElementById('stopOrganizeBtn').disabled=organizeActionBusy||!organizeStoppableTaskId;
