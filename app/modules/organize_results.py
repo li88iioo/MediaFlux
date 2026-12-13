@@ -24,6 +24,8 @@ _COUNTER_FIELDS = (
     "skipped", "need_confirm", "failed", "conflict",
     "subtitle_moved", "subtitle_skipped",
     "empty_dirs_cleaned", "promo_files_recycled", "replacement_cleanup_failed", "audit_failures",
+    "empty_dir_cleanup_not_empty", "source_dir_cleanup_not_empty",
+    "empty_dir_cleanup_failed", "source_dir_cleanup_failed",
     "duplicate_recycled", "duplicate_cleanup_failed",
 )
 
@@ -33,6 +35,18 @@ def _int(value: Any) -> int:
         return int(value or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def directory_cleanup_counts(stats: Mapping[str, Any]) -> tuple[int, int, int]:
+    """已清理总数已包含手动来源根。非空保留和失败分别记录在子目录与来源根。"""
+    def count(key: str) -> int:
+        return max(0, _int(stats.get(key)))
+
+    return (
+        count("empty_dirs_cleaned"),
+        count("empty_dir_cleanup_not_empty") + count("source_dir_cleanup_not_empty"),
+        count("empty_dir_cleanup_failed") + count("source_dir_cleanup_failed"),
+    )
 
 
 def organize_strm_error(stats: Mapping[str, Any]) -> str:
@@ -213,7 +227,8 @@ def project_organize_status(
     resumed_count = len({value for value in resumed_ids if type(value) is int and value > 0}) if isinstance(resumed_ids, list) else 0
     protected_count = len(_dict_list(result.get("protected_staging_dirs"))) if isinstance(result, dict) else 0
     warning_count = len(_text_list(result.get("warnings"))) if isinstance(result, dict) else 0
-    if (handoff_error or protected_count or warning_count) and task_status == "completed":
+    _, _, cleanup_failures = directory_cleanup_counts(stats)
+    if (handoff_error or protected_count or warning_count or cleanup_failures) and task_status == "completed":
         task_status = "partial"
     schedule_raw = (
         overview.get("schedule") if isinstance(overview.get("schedule"), dict) else {}
@@ -283,6 +298,9 @@ def project_organize_status(
 
     # 只公开有明确统计依据的故障阶段，不转发 Provider 原始异常或私有路径。
     problems = []
+    if cleanup_failures:
+        problems.append(f"{cleanup_failures} 个目录清理未完成")
+        suggestions.append("核对来源目录和回收站后，可对原来源执行“清理空目录”，无需重新移动已入库的视频。")
     if warning_count:
         summary += f"；后处理有 {warning_count} 项警告"
         problems.append("文件变更已结算，后处理仍需核对；不能据此认定 STRM 和媒体库已完成")

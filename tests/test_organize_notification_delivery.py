@@ -910,6 +910,35 @@ class OrganizeConfirmationMediaRollupTests(IsolatedDatabaseTestCase):
     def _rollup(self, task: str) -> bool:
         return organize_confirmations._maybe_update_parent_organize_rollup(task, chat_id=self.chat)
 
+    def test_confirmation_rollup_keeps_original_cleanup_failure(self) -> None:
+        task = "rollup-cleanup-failure"
+        stats = {
+            "total": 1, "need_confirm": 1,
+            "notification_actionable_confirmation_files": 1,
+            "notification_actionable_confirmation_groups": 1,
+            "empty_dir_cleanup_failed": 1,
+            "empty_dir_cleanup_reasons": ["目录分页读取失败"],
+        }
+        self.assertTrue(publish_organize_lifecycle(
+            task, stats, source_name="隔离来源", chat_id=self.chat, strm_status="完成",
+        ))
+        initial = self._thread(task)
+        token = self._candidate(task, stats, "confirmed", 1)
+        self._finish(token, {"moved": 1, "media_items": [self._episode(1, 1)]})
+        self.assertTrue(self._rollup(task))
+
+        final = self._thread(task)
+        self.assertEqual(final.message_id, initial.message_id)
+        self.assertEqual(final.revision, initial.revision + 1)
+        self.assertEqual(final.event.state, "partial")
+        self.assertEqual(final.event.title, "⚠️ 光鸭整理部分完成")
+        fields = dict(final.event.fields)
+        self.assertEqual(fields["整理"], "视频 1 · 入库 1")
+        self.assertIn("清理失败 1 个", str(fields["空目录清理"]))
+        self.assertEqual(fields["目录清理说明"], "目录分页读取失败")
+        self.assertEqual(final.event.lifecycle["parent"]["state"], "partial")
+        self.edit.assert_called_once()
+
     def test_merged_details_recover_after_parent_settles_using_exact_task_id(self) -> None:
         task = "rollup-persisted"
         auto_inventory = [*range(1, 30), 34, 35]

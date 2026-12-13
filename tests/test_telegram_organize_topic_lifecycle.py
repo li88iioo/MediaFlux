@@ -141,6 +141,108 @@ def test_new_run_replaces_old_receipt_but_preserves_parent_attention(fenced_pare
     assert event["state"] == "partial"
 
 
+@pytest.mark.parametrize("cleanup_failed", [True, False], ids=["pagination-failed", "safe-retention"])
+def test_task_cleanup_summary_survives_strm_edit_of_original_card(offline, cleanup_failed):
+    manager = organize_tasks.OrganizeTaskManager()
+    rules = OrganizeRules(
+        target_dir_id="archive", clean_empty=False, link_strm=True,
+        notify_enabled=True, library_notify=True, media_info_enabled=False,
+    )
+    retention_reason = "配置的来源根目录按安全策略保留，仅清理其中的空子目录"
+    failure_reason = "目录分页读取失败（6 个）"
+    credential = "AbCd1234testCredential9876"
+    source_stats = {
+        "first": {
+            "empty_dirs_cleaned": 2,
+            "empty_dir_cleanup_not_empty": 17,
+            "empty_dir_cleanup_failed": 4 if cleanup_failed else 0,
+            "empty_dir_cleanup_reasons": [f"{failure_reason} access_token={credential}"] if cleanup_failed else [],
+        },
+        "second": {
+            "empty_dirs_cleaned": 1,
+            "source_dir_cleaned": 1,
+            "source_dir_cleanup_not_empty": 4,
+            "source_dir_cleanup_failed": 2 if cleanup_failed else 0,
+            "source_dir_cleanup_protected": 1,
+            "empty_dir_cleanup_reasons": [retention_reason],
+        },
+    }
+
+    def organize(_self, source_id, *_args, **_kwargs):
+        return [], {
+            **source_stats[source_id], "total": 2, "moved": 2, "failed": 0,
+            "strm_changes": [{"rel_dir": source_id, "source_id": "archive"}],
+        }
+
+    scheduler = Mock()
+    scheduler.trigger.return_value = {"ok": True, "queued": True}
+    with (
+        patch.object(organize_tasks, "Organizer", _OfflineOrganizer),
+        patch.object(_OfflineOrganizer, "organize", organize),
+        patch.object(organize_tasks, "resolve_organize_workers", return_value=1),
+        patch.object(organize_tasks.threading, "Thread", _ImmediateThread),
+        patch.object(manager, "_wake_download_tracker"),
+        patch("app.modules.download_tracker.resume_relocated_staging", return_value=[]),
+        patch("app.modules.organize.get", side_effect=lambda key, default="": {
+            "GY_STRM_BASE_URL": "http://isolated.invalid", "STRM_ROOT": "/isolated-strm",
+        }.get(key, default)),
+        patch("app.modules.scheduler.get_scheduler", return_value=scheduler),
+        patch("app.modules.telegram_notification_policy.notifications_enabled", return_value=True),
+        patch("app.modules.telegram_notification_policy.notification_level", return_value="standard"),
+        patch.object(center, "_dispatch_stop", threading.Event()),
+        patch.object(center, "wake_telegram_notification_dispatcher"),
+        patch.object(center, "send_event_result", return_value=TelegramSendResult(True, message_id=101)) as sender,
+        patch.object(center, "edit_event_result", return_value=TelegramSendResult(True, message_id=101)) as editor,
+    ):
+        admitted = manager.start(
+            [{"id": source_id, "name": source_id} for source_id in source_stats],
+            rules, trigger_type="manual", chat_id="100",
+            delivery_route={"chat_id": "100", "message_thread_id": 500},
+        )
+        assert admitted["ok"]
+        task_id = admitted["task_id"]
+        persisted = db.get_task_run(admitted["run_id"])
+        assert persisted is not None
+        result = json.loads(persisted["result"])
+        expected_state = "partial" if cleanup_failed else "completed"
+        assert result["status"] == expected_state
+        assert result["stats"]["moved"] == 4
+        assert result["stats"]["failed"] == 0
+        assert result["stats"]["empty_dirs_cleaned"] == 3
+        assert result["stats"]["source_dir_cleaned"] == 1
+
+        initial = _outbox(task_id, "100")
+        event = json.loads(initial["event_json"])
+        fields = dict(event["fields"])
+        assert fields["整理"] == "视频 4 · 入库 4"
+        cleanup = "已清理 3 个 · 判为非空并保留 21 个"
+        if cleanup_failed:
+            cleanup += " · 清理失败 6 个"
+        assert fields.get("空目录清理") == cleanup
+        assert retention_reason in fields["目录清理说明"]
+        assert (failure_reason in fields["目录清理说明"]) is cleanup_failed
+        assert credential not in initial["event_json"]
+        assert event["title"] == ("⚠️ 光鸭整理部分完成" if cleanup_failed else "✅ 光鸭整理完成")
+        assert event["state"] == "queued"
+        assert event["lifecycle"]["parent"]["state"] == expected_state
+        assert initial["importance"] == ("error" if cleanup_failed else "result")
+
+        assert _publish_foreground_linked_notification_threads(
+            scheduler.trigger.call_args.kwargs, strm_status="同步完成", media_refresh="刷新完成",
+        )
+        updated = _outbox(task_id, "100")
+        final = json.loads(updated["event_json"])
+        assert updated["id"] == initial["id"]
+        assert updated["revision"] == initial["revision"] + 1
+        assert updated["message_id"] == initial["message_id"] == 101
+        assert final["state"] == expected_state
+        assert final["title"] == event["title"]
+        assert dict(final["fields"]) == {**fields, "STRM": "同步完成", "媒体库": "刷新完成"}
+        sender.assert_called_once()
+        editor.assert_called_once()
+        assert editor.call_args.kwargs["message_id"] == 101
+
+
 def test_revision_conflict_rechecks_latest_run_before_retry(fenced_parent):
     lifecycle = fenced_parent
     assert update_organize_lifecycle_downstream(

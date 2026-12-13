@@ -54,6 +54,7 @@ _ALLOWED_RESULT_STATS = {
     "subtitle_moved", "subtitle_skipped", "replacement_cleanup_failed",
     "duplicate_recycled", "duplicate_cleanup_failed",
     "empty_dir_cleanup_failed", "source_dir_cleanup_failed", "audit_failures",
+    "empty_dirs_cleaned", "empty_dir_cleanup_not_empty", "source_dir_cleanup_not_empty",
     "strm_triggered", "strm_trigger_failed", "strm_scope_unknown", "strm_trigger_skipped",
     "quarantined", "empty_deleted", "verification_failed",
     "precondition_failed", "trashed", "created", "copied",

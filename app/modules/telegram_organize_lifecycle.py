@@ -27,7 +27,8 @@ from app.modules.telegram_notification_policy import (
     NotificationTopic,
 )
 from app.notifier import NotificationEvent, safe_int
-from app.modules.organize_results import organize_strm_error
+from app.modules.organize_results import directory_cleanup_counts, organize_strm_error
+from app.sensitive_data import redact_sensitive_text
 
 _PENDING_STRM_STATES = frozenset({
     "已排队",
@@ -173,6 +174,28 @@ def _summary_label(counts: Mapping[str, int], *, expired: int = 0) -> str:
     return " · ".join(summary)
 
 
+def _empty_dir_cleanup_fields(
+    stats: Mapping[str, Any],
+) -> tuple[list[tuple[object, object]], int]:
+    cleaned, retained, failures = directory_cleanup_counts(stats)
+    raw_reasons = stats.get("empty_dir_cleanup_reasons")
+    reasons = "；".join(
+        reason for value in raw_reasons[:10]
+        if isinstance(value, str) and (reason := redact_sensitive_text(value).strip()[:160])
+    ) if isinstance(raw_reasons, (list, tuple)) else ""
+    if not (cleaned or retained or failures or reasons):
+        return [], failures
+    summary = [f"已清理 {cleaned} 个"]
+    if retained:
+        summary.append(f"判为非空并保留 {retained} 个")
+    if failures:
+        summary.append(f"清理失败 {failures} 个")
+    fields: list[tuple[object, object]] = [("空目录清理", " · ".join(summary))]
+    if reasons:
+        fields.append(("目录清理说明", reasons))
+    return fields, failures
+
+
 def build_organize_confirmation_rollup(
     stats: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -303,20 +326,20 @@ def build_organize_lifecycle_event(
     media_refresh: str = "等待 STRM 完成",
 ) -> NotificationEvent:
     counts = _counts(stats)
+    cleanup_fields, cleanup_failures = _empty_dir_cleanup_fields(stats)
     stopped = bool(stats.get("stopped"))
     scan_incomplete = _scan_incomplete(stats)
     non_confirmation_attention = bool(
         stopped or scan_incomplete or counts["skipped"] or counts["failed"] or organize_strm_error(stats)
     )
-    attention = bool(
-        non_confirmation_attention or counts["confirm"]
-    )
+    inventory_final = not (non_confirmation_attention or counts["confirm"])
+    attention = not inventory_final or bool(cleanup_failures)
     title = (
         "⏹️ 光鸭整理已停止"
         if stopped
         else (
             "⏳ 光鸭整理等待人工确认"
-            if counts["confirm"] and not non_confirmation_attention
+            if counts["confirm"] and not (non_confirmation_attention or cleanup_failures)
             else ("⚠️ 光鸭整理部分完成" if attention else "✅ 光鸭整理完成")
         )
     )
@@ -380,11 +403,14 @@ def build_organize_lifecycle_event(
             "目录扫描未完整结束，本次结果不是最终缺集结论；"
             "请查看 Web 整理日志。"
         )
-    elif attention:
+    elif non_confirmation_attention:
         footer = "本次存在跳过或失败项目，请查看 Web 整理日志。"
+    elif cleanup_failures:
+        footer = "目录清理失败的项目可在 Web 整理日志中查看。"
     fields: list[tuple[object, object]] = [
         ("来源", source_name),
         ("整理", _summary_label(counts)),
+        *cleanup_fields,
     ]
     if confirmation_label:
         fields.append(("人工确认", confirmation_label))
@@ -402,6 +428,12 @@ def build_organize_lifecycle_event(
         lifecycle_state = "partial"
     else:
         lifecycle_state = "completed"
+    if counts["confirm"]:
+        importance = NotificationImportance.ACTION
+    elif stopped or scan_incomplete or counts["failed"] or cleanup_failures:
+        importance = NotificationImportance.ERROR
+    else:
+        importance = NotificationImportance.RESULT
     event = NotificationEvent(
         title,
         fields=tuple(fields),
@@ -412,14 +444,15 @@ def build_organize_lifecycle_event(
             "title": title, "footer": footer,
             "state": lifecycle_state if lifecycle_state in {"stopped", "failed"} else
                      "partial" if attention else "completed",
-            "importance": _importance(stats).value,
+            "importance": importance.value,
+            "cleanup_failed": bool(cleanup_failures),
         }},
     )
     return attach_bounded_media_details(
         event,
         build_media_detail_blocks(
             tuple(stats.get("media_items") or ()),
-            inventory_final=not (attention or stopped),
+            inventory_final=inventory_final,
         ),
     )
 
@@ -513,9 +546,11 @@ def update_organize_lifecycle_confirmations(
     stopped = bool(baseline.get("stopped"))
     scan_incomplete = bool(baseline.get("scan_incomplete"))
     downstream_failed = _event_downstream_failed(previous)
+    parent = previous.lifecycle.get("parent") or {}
     parent_attention = bool(
         stopped
         or scan_incomplete
+        or parent.get("cleanup_failed")
         or counts["confirm"]
         or counts["skipped"]
         or counts["failed"]
@@ -576,6 +611,7 @@ def update_organize_lifecycle_confirmations(
             "partial": downstream_failed,
             "error": str(previous.footer) if downstream_failed else "",
         }), "parent": {
+            **parent,
             "title": ("⏹️ 光鸭整理已停止" if stopped else
                       "⚠️ 光鸭整理部分完成" if parent_attention else "✅ 光鸭整理完成"),
             "footer": footer,
@@ -606,21 +642,6 @@ def update_organize_lifecycle_confirmations(
     )
 
 
-def _importance(stats: Mapping[str, Any]) -> NotificationImportance:
-    counts = _counts(stats)
-    if counts["confirm"]:
-        return NotificationImportance.ACTION
-    if (
-        bool(stats.get("stopped"))
-        or counts["failed"]
-        or stats.get("scan_errors")
-        or stats.get("scan_limited")
-        or stats.get("scan_complete") is False
-    ):
-        return NotificationImportance.ERROR
-    return NotificationImportance.RESULT
-
-
 def publish_organize_lifecycle(
     task_id: str,
     stats: Mapping[str, Any],
@@ -631,16 +652,14 @@ def publish_organize_lifecycle(
     strm_status: str = "已排队",
     media_refresh: str = "等待 STRM 完成",
 ) -> NotificationPublishResult:
+    event = build_organize_lifecycle_event(
+        stats, source_name=source_name, strm_status=strm_status, media_refresh=media_refresh,
+    )
     return publish_notification_thread(
         f"organize:{task_id!s}",
-        build_organize_lifecycle_event(
-            stats,
-            source_name=source_name,
-            strm_status=strm_status,
-            media_refresh=media_refresh,
-        ),
+        event,
         topic=NotificationTopic.ORGANIZE,
-        importance=_importance(stats),
+        importance=event.lifecycle["parent"]["importance"],
         chat_id=chat_id,
         topic_enabled=topic_enabled,
         delivery_route=stats.get("delivery_route"),

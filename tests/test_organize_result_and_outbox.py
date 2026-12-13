@@ -22,6 +22,24 @@ from app.modules.strm_notifications import build_strm_detail_messages
 class OrganizeResultSchemaTests(unittest.TestCase):
     """Task 6.1：版本化结构化结果。"""
 
+    def test_cleanup_receipt_keeps_file_success_and_guides_directory_only_retry(self):
+        from app.modules.organize_results import project_organize_status
+
+        raw = {"moved": 49, "empty_dirs_cleaned": 22, "source_dir_cleaned": 1,
+               "empty_dir_cleanup_not_empty": 21, "empty_dir_cleanup_failed": 5,
+               "source_dir_cleanup_failed": 1, "empty_dir_cleanup_reasons": ["private path"]}
+        stored = read_organize_result(build_organize_result(raw, status="partial"))
+        for record in ({"stats": raw}, {"result": stored}):
+            receipt = project_organize_status({"status": "completed", **record}, overview={})
+            task = receipt["data"]["task"]
+            self.assertEqual(task["status"], "partial")
+            self.assertEqual(task["stats"]["moved"], 49)
+            self.assertEqual(task["stats"]["empty_dirs_cleaned"], 22)
+            self.assertEqual(task["stats"]["empty_dir_cleanup_not_empty"], 21)
+            self.assertIn("6 个目录", receipt["error"])
+            self.assertIn("清理空目录", str(receipt["suggestions"]))
+            self.assertNotIn("private path", str(receipt))
+
     def test_rejected_handoff_is_attention_without_reclassifying_moved_files(self):
         from app.modules.telegram_organize_lifecycle import build_organize_lifecycle_event
         from app.repositories.organize_operation_jobs import sanitize_organize_operation_result
