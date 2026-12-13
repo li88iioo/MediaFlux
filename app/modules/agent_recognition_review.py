@@ -33,7 +33,8 @@ from app.agent.kernel import (
     ToolEffect,
     ToolPipeline,
 )
-from app.agent.kernel.projection import DefaultProjector
+from app.agent.kernel.model import ModelRequest
+from app.agent.kernel.projection import DefaultProjector, ToolOutcome
 from app.agent.kernel.provider_model import (
     ModelProviderError,
     OpenAICompatibleModelAdapter,
@@ -41,6 +42,7 @@ from app.agent.kernel.provider_model import (
     network_idle_timeout_seconds,
 )
 from app.agent.kernel.session import SessionLimits
+from app.agent.model_context_budget import decode_tool_content
 from app.discovery.models import (
     ProviderRateLimited,
     ProviderTimeout,
@@ -116,10 +118,10 @@ _SYSTEM_PROMPT = """
 必须遵守：
 1. 先调用 recognition.inspect_case，建议传 prepare_tv=true 合并单一剧集候选的取证。file_episodes 按 file_index 对应原文件，季集号为宿主核验的有效位置，仅列本批命中的集。结果截断或 inspect_candidate_required=true 时必须再调用 recognition.inspect_candidate；不得凭文件名印象直接决定。
 2. 对可能选择的候选调用 recognition.inspect_candidate；若 inspect_case 已提供 prepared_candidates 中该候选的完整宿主核验结果，可直接使用，缺证时再读取详情。TMDB候选核对真实详情；MetaTube必须读取所有冻结冲突候选的真实详情，比较provider:external_id、精确番号、年份/日期、演员、厂牌等；clean_title仅核对服务器清洗证据，不代表外部元数据匹配。
-3. inspect_candidate 会准备来源身份、宿主重算的有效季集，并为通过身份与位置初核的候选补取逐季证据。已有身份或位置冲突的候选无需补查季清单。其余候选缺少某季时再调用 recognition.inspect_season。逐集ID、标题、日期用于核对内容，不得把“集号存在”等同于未知发行顺序已证实。
+3. inspect_candidate 会准备来源身份、宿主重算的有效季集，并为通过身份与位置初核的候选补取逐季证据。详情较大时以 file_episodes 列出本批逐集证据。已有身份或位置冲突的候选无需补查季清单。其余候选缺少某季时再调用 recognition.inspect_season。逐集ID、标题、日期用于核对内容，不得把“集号存在”等同于未知发行顺序已证实。
 4. 只能从冻结候选中选择；仅可采用宿主提供的有效位置证明，不得自行修改季集、猜测缺失集号或绕过规则。source_position 是原编号，effective_position 是现有解析/人工经验/官方篇章证明的目标，manual_position=false 不代表人工已确认。
 5. TMDB必须有标题/别名、年份、类型及季集的一致证据；MetaTube必须核对源文件和详情的同一精确番号、冻结身份及年份，且有源文件年份/日期/演员等证据唯一排除冲突候选。同番号不同年份不能直接视为等价，不能默认选择候选0；证据不足、详情缺失或冲突未消解必须abstain。clean_title必须有已授权的光鸭成人来源、同一明确番号、无歧义分段以及保留身份的清洗变换才approve。不得把score=1当成外部查证，不能补造演员/剧情/年份；否则abstain。
-6. 最后必须且只能调用一次 recognition.propose_review_decision。该工具只记录建议，不执行写操作。
+6. 收到所需取证结果后，必须且只能调用一次 recognition.propose_review_decision。不要将批准与依赖的取证一起提交。该工具只记录建议，不执行写操作。
 7. 不输出思维过程；工具接受决定后只用一句短句结束。
 """.strip()
 
@@ -499,13 +501,15 @@ def _identity_reuse_key(payload: dict[str, Any], settings: ProviderSettings) -> 
 
 
 class _ReviewModel:
-    """只记录 Provider 的类型化故障，不从模型文本推导重试授权。"""
+    """保留实际模型请求与 Provider 的类型化故障。"""
 
     def __init__(self, delegate: Any):
         self.delegate = delegate
+        self.request: ModelRequest | None = None
         self.retryable = False
 
-    async def stream(self, request, *, cancellation):
+    async def stream(self, request: ModelRequest, *, cancellation):
+        self.request = request
         try:
             async for event in self.delegate.stream(request, cancellation=cancellation):
                 yield event
@@ -520,6 +524,22 @@ class _ReviewModel:
                     )
                 )
             raise
+
+
+def _visible_review_reads(request: ModelRequest | None) -> dict[str, list[dict[str, Any]]]:
+    reads: dict[str, list[dict[str, Any]]] = {
+        "recognition.inspect_case": [],
+        "recognition.inspect_candidate": [],
+        "recognition.inspect_season": [],
+    }
+    for message in request.messages if request is not None else ():
+        if message.role != "tool" or message.tool_name not in reads:
+            continue
+        result = decode_tool_content(message.content)
+        data = result.get("data")
+        if result.get("ok") is True and not result.get("truncated") and isinstance(data, dict):
+            reads[message.tool_name].append(data)
+    return reads
 
 
 def _read_budget_decision(exhausted: str) -> RecognitionReviewDecision:
@@ -591,7 +611,7 @@ async def _review_window_async(
         _candidate_provider(item) == "tmdb" for item in candidates
     ) else None
     proposed: dict[str, Any] = {}
-    case_inspected = False
+    decision_request: ModelRequest | None = None
     inspected_candidates: dict[int, bool] = {}
     inspected_details: dict[int, dict[str, Any]] = {}
     inspected_seasons: dict[tuple[int, int], set[int]] = {}
@@ -642,15 +662,12 @@ async def _review_window_async(
     frozen_files = case_files()
 
     projector = DefaultProjector(max_model_chars=12_000)
-    presented_candidates: set[int] = set()
 
     def inspect_case(arguments: dict[str, Any], _context) -> dict[str, Any]:
-        nonlocal case_inspected
         if proposed:
             raise ToolPipelineError(
                 "复核决定提交后不能继续读取证据", code="decision_already_proposed"
             )
-        case_inspected = True
         if _context is not None and (budget := current_tmdb_read_budget()) is not None:
             budget.cancellation = _context.cancellation
         required = evidence_requirements(payload.get("evidence_requirements"))
@@ -712,16 +729,25 @@ async def _review_window_async(
                     # 预取结果仍可在本轮复用，但不能以模型没看到的缓存代替核验。
                     prepared.clear()
                     result["data"]["inspect_candidate_required"] = True
-                    continue
-            if _context is not None and not failure:
-                presented_candidates.add(index)
         return result
 
-    def read_candidate(arguments: dict[str, Any], context) -> dict[str, Any]:
+    def read_candidate(arguments: dict[str, Any], context) -> ToolOutcome:
         result = inspect_candidate(arguments, context)
-        if result["ok"]:
-            presented_candidates.add(arguments["candidate_index"])
-        return result
+        outcome = projector.project(result)
+        if not outcome.full_model_content or not result["ok"] or result["data"].get("media_type") != "tv":
+            return outcome
+        data = result["data"]
+        rows = _file_episodes(frozen_files, data["source_evidence"], data["seasons"])
+        if not rows:
+            return outcome
+        # 显式读取超限时优先保留本批每个文件的目标和逐集身份。
+        for row in rows:
+            if len(row["name"]) > 80:
+                row["name"] = row["name"][:79] + "…"
+        compact = {key: data[key] for key in (
+            "candidate_index", "id", "media_type", "title", "original_title", "date", "aliases", "aliases_truncated",
+        )}
+        return projector.project({**result, "data": {**compact, "file_episodes": rows}})
 
     def inspect_candidate(arguments: dict[str, Any], _context) -> dict[str, Any]:
         nonlocal metatube_client
@@ -743,6 +769,7 @@ async def _review_window_async(
                         "summary": "未授权光鸭 NSFW 清洗入库，保留人工确认"}
             evidence = inspect_nsfw_clean_candidate(payload, candidate)
             inspected_candidates[index] = bool(evidence["ok"])
+            evidence["data"]["candidate_index"] = index
             return evidence
         if provider == "metatube":
             source_provider, separator, item_id = str(
@@ -906,6 +933,7 @@ async def _review_window_async(
         }
 
     def propose_decision(arguments: dict[str, Any], _context) -> dict[str, Any]:
+        nonlocal decision_request
         if proposed:
             raise ToolPipelineError("复核决定已提交", code="decision_already_proposed")
         decision = str(arguments.get("decision") or "").strip().lower()
@@ -917,6 +945,8 @@ async def _review_window_async(
             raise ValueError("复核决定无效")
         if decision == "approve":
             _validate_index(candidate_index, candidates)
+            # 同批取证即使已经执行，也没有出现在生成这条建议的模型请求中。
+            decision_request = model_adapter.request
         else:
             candidate_index = -1
         proposed.update({
@@ -1037,8 +1067,6 @@ async def _review_window_async(
                 )
         with identity_lock:
             identity_cache.pop(reuse_key, None)
-        # 未通过复用时，模型仍必须读取本案例；已经准备的证据留在本轮缓存中。
-        case_inspected = False
 
     case_schema = {"type": "object", "properties": {"prepare_tv": {"type": "boolean"}},
                    "additionalProperties": False}
@@ -1217,32 +1245,52 @@ async def _review_window_async(
 
     index = int(proposed["candidate_index"])
     candidate = candidates[index]
+    provider = _candidate_provider(candidate)
     confidence = float(proposed["confidence"])
+    visible = _visible_review_reads(decision_request)
+    case_reads = visible["recognition.inspect_case"]
+    candidate_reads = {item["candidate_index"]: item for item in visible["recognition.inspect_candidate"]}
     guard_failure = ""
     resolution = observed_resolution
-    if not case_inspected:
+    if not case_reads:
         guard_failure = "case_not_inspected"
     elif confidence < _MIN_APPROVAL_CONFIDENCE:
         guard_failure = "confidence_below_gate"
-    elif _candidate_provider(candidate) == "clean_title":
+    elif provider == "clean_title":
         if not nsfw_clean_review_enabled():
             guard_failure = "nsfw_clean_not_authorized"
-        elif not inspected_candidates.get(index, False):
+        elif index not in candidate_reads or not inspected_candidates.get(index, False):
             guard_failure = "candidate_not_revalidated"
         else:
             evidence = inspect_nsfw_clean_candidate(payload, candidate)
             if not evidence["ok"]:
                 guard_failure = evidence["reason_code"]
-    elif _candidate_provider(candidate) == "metatube":
+    elif provider == "metatube":
         guard_failure = _metatube_approval_failure(
             candidates, index, inspected_details, metatube_source
         )
-    elif _candidate_provider(candidate) != "tmdb":
+        if not guard_failure and len(candidate_reads) != len(candidates):
+            guard_failure = "metatube_details_unavailable"
+    elif provider != "tmdb":
         guard_failure = "provider_not_revalidated"
     else:
         guard_failure, resolution = validate_tmdb_selection(index)
-        if index not in presented_candidates and not guard_failure:
-            guard_failure = "candidate_not_revalidated"
+        prepared = any(
+            item["candidate_index"] == index and item["verified"] is True
+            for case in case_reads if not case.get("inspect_candidate_required")
+            for item in case["prepared_candidates"]
+        )
+        if not guard_failure and not prepared:
+            read = candidate_reads.get(index)
+            if read is None:
+                guard_failure = "candidate_not_revalidated"
+            elif candidate.get("media_type") == "tv" and len(read.get("file_episodes", ())) != len(frozen_files):
+                visible_seasons = {item["season"] for item in read["seasons"] if item["identity_complete"]}
+                visible_seasons.update(item["season"] for item in visible["recognition.inspect_season"]
+                                       if item["candidate_index"] == index and item["identity_complete"])
+                if any(item["effective_position"]["season"] not in visible_seasons
+                       for item in source_evidence[index]["files"]):
+                    guard_failure = "candidate_not_revalidated"
     if guard_failure:
         retry_after = 0
         if guard_failure == "candidate_not_revalidated":
@@ -1275,7 +1323,7 @@ async def _review_window_async(
             }
     return RecognitionReviewDecision(
         status="approved",
-        entry_mode="clean_title" if _candidate_provider(candidate) == "clean_title" else "",
+        entry_mode="clean_title" if provider == "clean_title" else "",
         candidate_index=index,
         confidence=confidence,
         reason_code=str(proposed["reason_code"]),

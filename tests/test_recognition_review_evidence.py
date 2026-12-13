@@ -166,6 +166,63 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
         self.assertEqual([row["id"] for row in rows], [10001, 10002, 20001, 20002, 30001, 30002])
         self.assertEqual((rows[0]["name"], rows[0]["air_date"]), ("真实题名 1", "2026-01-03"))
 
+    def test_evidence_in_the_decision_batch_cannot_authorize_approval(self):
+        for mode in ("prepare_tv", "explicit", "required"):
+            with self.subTest(mode=mode):
+                scraper, client = self._scraper()
+                payload = _review_payload()
+                if mode == "required":
+                    payload["evidence_requirements"] = ["episode_position"]
+                explicit = mode == "explicit"
+                model = _combined_model(explicit=explicit, prepare=mode == "prepare_tv")
+                start = int(explicit)
+                evidence, decision = model.rounds[start:start + 2]
+                model.rounds[start:start + 2] = [evidence[:-1] + decision]
+
+                result = self._run(payload, scraper, model)
+
+                self.assertEqual(result.status, "abstained")
+                self.assertEqual(result.reason_code, "candidate_not_revalidated" if explicit else "case_not_inspected")
+                client.tv_season_detail.assert_called_once_with("100", 1)
+
+    def test_approval_can_use_prepared_evidence_already_in_the_request(self):
+        scraper, client = self._scraper()
+        model = _combined_model(explicit=True)
+        candidate, decision = model.rounds[1:3]
+        model.rounds[1:3] = [candidate[:-1] + decision]
+
+        result = self._run(_review_payload(), scraper, model)
+
+        self.assertTrue(result.approved, result.reason_code)
+        client.tv_season_detail.assert_called_once_with("100", 1)
+
+    def test_truncated_candidate_result_cannot_authorize_approval(self):
+        payload = _review_payload()
+        payload["files"] = [
+            {**payload["files"][0], "file_id": str(n), "name": f"测试动画.S01E{n:02d}.mkv", "episode": n}
+            for n in range(1, 14)
+        ]
+        scraper, client = self._scraper()
+        client.detail.return_value["seasons"][0]["episode_count"] = 13
+        client.detail_with_alternative_titles.return_value["seasons"][0]["episode_count"] = 13
+        season = _season(numbers=range(1, 14))
+        for episode in season["episodes"]:
+            episode["name"] = "长" * 265
+        client.tv_season_detail.side_effect = None
+        client.tv_season_detail.return_value = season
+        model = _combined_model(explicit=True, prepare=False)
+        projector = review.DefaultProjector(max_model_chars=2_000)
+
+        with patch.object(review, "DefaultProjector", return_value=projector):
+            result = self._run(payload, scraper, model)
+
+        self.assertEqual(_case_data(model)["file_count"], 13)
+        candidate = model.requests[2].messages[-1]
+        self.assertEqual(candidate.tool_name, "recognition.inspect_candidate")
+        self.assertTrue(json.loads(candidate.content)["truncated"])
+        self.assertEqual((result.status, result.reason_code), ("abstained", "candidate_not_revalidated"))
+        self.assertEqual(result.resolution["position"], "verified")
+
     def test_optional_preparation_does_not_expand_other_queries_or_trust_the_model(self):
         for case in ("disabled", "multiple", "movie", "invalid_id", "missing_episode"):
             with self.subTest(case=case):
