@@ -29,6 +29,30 @@
 
 另有[多候选复审回归](../tests/test_recognition_review_evidence.py)在内存中统计 TMDB HTTP 请求。3 个候选、3 季共 6 个文件时，全量读取与跳过冲突候选分别请求 15 和 9 次，逐文件结论一致。5 季共 10 个文件时，优化后 11 次请求即可核对最后一个候选。这里统计的是底层元数据请求，不计入上表 SDK 次数。
 
+## 第二轮实测 · 续查与复审成本
+
+以 `21d941b` 为起点，保留原有脚本和标注。原基准的 `sdk_repeated` 明确要求执行重复的刷新请求，不能通过拦截请求提高数字。原基准在本轮前后的严格比较报告逐字节一致。有效 SDK 读取仍为 7/10，独立验收任务仍为 2/5，两组脚本动作仍为 4。下面单独对照不同调用方式，未测量真实用户追问次数、线上耗时或模型采用率。
+
+| 离线场景 | 对照 | 使用新路径 | 验收 |
+|---|---|---|---|
+| 正片已读但未关联，正片与特别篇各有集数、身份两项条件 | 按四项逐项续查，业务 SDK 4 次 | 按当前阶段分组，只补 S00，业务 SDK 1 次 | 四项条件均已核验，另按独立标注核对完整 50 集，未操作文件 |
+| 5 份可关联季表之后又有 32 次探索 | 旧版剩 0 份 | 保留全部 5 份，直接提交原 ID | 仍限制 32 条回执及 16 KiB 数据 |
+| 单候选，3 季共 6 个文件 | 4 次模型请求、3 次工具调用 | 3 次模型请求、2 次工具调用 | 两边各 5 次模拟 HTTP 请求，逐文件结论与身份一致 |
+| 发行顺序研究，完整尾包和缺集题名两例 | 每例 6 次模型请求、5 次工具调用 | 每例 4 次模型请求、3 次工具调用 | 两边每例各 5 次模拟 HTTP 请求，路径和完整提案相同 |
+| 唯一剧集组，另加 2 次模拟搜索和 1 次模拟网页读取 | 第 8 轮达到上限，未形成有效提案 | 第 7 轮结束并通过注入的验证器 | 不增加轮数、工具步骤或输出额度 |
+
+续查例在同一组离线数据上比较两套固定脚本，计数只含恢复后的业务读取。算上中断前的首次读取，两种方式分别执行 5 次和 2 次，各有 2 个不同的有效季表。另有读取及提交任务状态的会话调用，分别为 3 次和 2 次。可关联的 `ready_read_evidence` 无需复读，`pending_read_groups` 只合并相同方法和规范化参数，未满足项仍保留。调用 `session.checkpoint_task([], blockers, use_ready=True)` 时，宿主基于同一任务版本核对每条证据。写后失效、更新回执取代旧回执以及显式刷新仍生效。
+
+复审例使用脚本模型、生产 AgentSession 和本地 HTTP 替身。普通复审可选 `recognition.inspect_case(prepare_tv=true)`，唯一候选时只附带本批命中的单集。季集研究可选 `inspect_candidate(include_groups=true)`，多个组时仍需明确读取。合并超限时拆开取证，未向模型展示的组不能用于提案。内部补查仍按原有步骤计费，不能将模型交互次数降低解读为元数据读取次数减少。
+
+单独复现新增对照与边界测试可运行以下命令。
+
+~~~bash
+python -m pytest -q tests/test_agent_pending_reads.py tests/test_agent_task_materials.py \
+  tests/test_recognition_review_evidence.py tests/test_agent_episode_research.py \
+  tests/test_agent_task_scoped_acceptance.py tests/test_agent_episode_identity.py
+~~~
+
 ## 运行与比较
 
 在 Linux 源码仓库根目录使用安装了 `requirements-release-runtime.lock` 和 `pytest==9.2.0` 的 Python 环境。若已有 CI 的测试环境可直接运行。基准导入 `tests` 中的临时运行目录、SQLite 和内存服务夹具，需要完整源码树。

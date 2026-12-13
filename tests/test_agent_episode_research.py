@@ -95,6 +95,10 @@ def evidence_calls():
             call("read_group", {"candidate_index": 2, "group_id": "group-1"})]
 
 
+def combined_calls(index=2):
+    return [call("inspect_case"), call("inspect_candidate", {"candidate_index": index, "include_groups": True})]
+
+
 def proposal_call(**overrides):
     args = {"candidate_index": 2, "group_id": "group-1", "reason": "episode order matches"}
     args.update(overrides)
@@ -201,6 +205,73 @@ class EpisodeResearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         result = await self.run_case(ScriptedModel(rounds(*evidence_calls()[:3], proposal_call())))
         self.assertEqual(result["status"], "failed")
         self.assertFalse(any(c[0] == "validate" for c in self.reader.calls))
+
+    async def test_combined_inspection_does_not_select_or_prove_a_group_from_a_list(self):
+        for groups in ([], [{"id": "group-1"}, {"id": "group-2"}]):
+            with self.subTest(groups=groups):
+                reader = FakeReader()
+                reader.list_groups = unittest.mock.Mock(return_value={"candidate_index": 2, "groups": groups})
+                model = ScriptedModel(rounds(*combined_calls(), proposal_call()))
+                result = await self.run_case(model, reader=reader)
+                self.assertEqual(result["reason_code"], "group_not_read")
+                self.assertFalse(reader.read)
+                self.assertFalse(any(c[0] == "validate" for c in reader.calls))
+
+    async def test_combined_inspection_keeps_explicit_group_read_for_multiple_orders(self):
+        original = self.reader.list_groups
+        def list_two(index):
+            data = original(index)
+            data["groups"].append({"id": "group-2", "name": "Streaming"})
+            return data
+        self.reader.list_groups = list_two
+        model = ScriptedModel(rounds(*combined_calls(), evidence_calls()[-1], proposal_call()) + [
+            [ModelEvent(ModelEventType.FINISH, finish_reason="stop")]])
+        result = await self.run_case(model)
+        self.assertEqual(result["proposal"], self.reader.proposal)
+        self.assertEqual([c[0] for c in self.reader.calls], ["inspect_candidate", "list_groups", "read_group", "validate"])
+
+    async def test_combined_inspection_counts_each_nested_step_before_io(self):
+        with patch.object(runner, "_MAX_TOOLS", 3):
+            result = await self.run_case(ScriptedModel(rounds(*combined_calls())))
+        self.assertEqual(result["reason_code"], "tool_budget_exceeded")
+        self.assertEqual([c[0] for c in self.reader.calls], ["inspect_candidate", "list_groups"])
+
+    async def test_combined_inspection_rejects_malformed_and_oversized_projections(self):
+        for response, reason in (
+            ({"candidate_index": 2, "group_id": "other"}, "group_identity_mismatch"),
+            ({"candidate_index": 2, "group_id": "group-1", "owner": "private-value"}, "unsafe_evidence"),
+            ({"candidate_index": 2, "group_id": "group-1", "name": "x" * 315}, "evidence_limit_exceeded"),
+        ):
+            with self.subTest(reason=reason), patch.object(runner, "_MAX_PROJECTION_BYTES", 315):
+                reader = FakeReader()
+                reader.read_group = unittest.mock.Mock(return_value=response)
+                model = ScriptedModel(rounds(*combined_calls(), proposal_call()))
+                result = await self.run_case(model, reader=reader)
+                self.assertEqual(result["reason_code"], reason)
+                reader.read_group.assert_called_once_with(2, "group-1")
+                self.assertIsNone(result["proposal"])
+                self.assertNotIn("private-value", " ".join(m.content for r in model.requests for m in r.messages))
+
+    async def test_combined_overflow_requires_a_visible_group_before_proposal(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit), patch.object(runner, "_MAX_PROJECTION_BYTES", 315):
+                reader = FakeReader()
+                original = reader.read_group
+
+                def read(index, group_id):
+                    return {**original(index, group_id), "name": "x" * 120}
+
+                reader.read_group = read
+                reads = evidence_calls()[-1:] if explicit else []
+                model = ScriptedModel(rounds(*combined_calls(), *reads, proposal_call()) + [
+                    [ModelEvent(ModelEventType.FINISH, finish_reason="stop")]])
+                result = await self.run_case(model, reader=reader)
+                self.assertIsNone(json.loads(model.requests[2].messages[-1].content)["data"]["prepared_group"])
+                if explicit:
+                    self.assertEqual(result["proposal"], reader.proposal)
+                else:
+                    self.assertEqual(result["reason_code"], "group_not_read")
+                    self.assertIsNone(result["proposal"])
 
     async def test_duplicate_proposal_in_one_batch_invalidates_whole_session(self):
         other = proposal_call()
@@ -330,7 +401,8 @@ class EpisodeResearchRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_model_arguments_strict_types_and_keys(self):
         for args in ({"candidate_index": True}, {"candidate_index": 2.0}, {"candidate_index": "2"},
                      {"candidate_index": 0}, {"candidate_index": -1}, {"candidate_index": 3},
-                     {"candidate_index": 2, "file_id": "private"}):
+                     {"candidate_index": 2, "file_id": "private"}, {"candidate_index": 2, "include_groups": 1},
+                     {"candidate_index": 2, "include_groups": "true"}):
             with self.subTest(args=args):
                 reader = FakeReader()
                 result = await self.run_case(ScriptedModel(rounds(
@@ -772,6 +844,61 @@ class EpisodeResearchRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("The Hidden Door", messages)
         self.assertIn("episode_evidence", messages)
         self.assertTrue(reader._closed)
+
+    async def test_combined_real_reader_saves_two_model_rounds_without_changing_tmdb_reads_or_proof(self):
+        from app.clients.tmdb import TMDBClient
+        from app.modules import episode_research as core
+        from tests.support import FakeJsonResponse
+        from tests.test_episode_research_partial import named_fixture
+        from tests.test_episode_research_validation import GROUP_ID, EvidenceClient, case_payload
+
+        async def measure(value, fixture, calls):
+            model = ScriptedModel(rounds(*calls, proposal_call(candidate_index=0, group_id=GROUP_ID)) + [
+                [ModelEvent(ModelEventType.FINISH, finish_reason="stop")]])
+            base_url = "https://tmdb.invalid/3"
+            http = unittest.mock.Mock()
+            http.get.side_effect = lambda url, **kw: FakeJsonResponse(fixture.get(url.removeprefix(base_url)))
+            client = TMDBClient(api_key="offline", base_url=base_url, proxy_url="", session=http)
+            self.addCleanup(client.close)
+            reader = core.EpisodeEvidenceReader(core.normalize_case(value), client=client)
+            with patch.object(runner, "_load_contract", return_value=core):
+                result = await self.run_case(model, payload=value, reader=reader)
+            self.assertEqual(result["status"], "verified", result)
+            self.assertTrue(reader._closed)
+            self.assertEqual(http.get.call_count, len(fixture.requests))
+            return model, result, fixture.requests
+
+        explicit = [call("inspect_case"), call("inspect_candidate", {"candidate_index": 0}),
+                    call("list_groups", {"candidate_index": 0}),
+                    call("read_group", {"candidate_index": 0, "group_id": GROUP_ID})]
+        for value, client in ((case_payload(), EvidenceClient()), named_fixture((11, 13))):
+            with self.subTest(files=len(value["files"])):
+                baseline, control, before = await measure(value, copy.deepcopy(client), explicit)
+                model, result, after = await measure(value, client, combined_calls(0))
+                self.assertEqual((len(baseline.requests), control["tool_calls"], len(before)), (6, 5, 5))
+                self.assertEqual((len(model.requests), result["tool_calls"], len(after)), (4, 3, 5))
+                self.assertEqual(before, after)
+                self.assertEqual(control["proposal"], result["proposal"])
+                evidence = " ".join(m.content for m in model.requests[2].messages if m.role == "tool")
+                for marker in ("prepared_group", GROUP_ID, "1011"):
+                    self.assertIn(marker, evidence)
+                self.assertNotIn("private-", evidence)
+
+    async def test_combined_inspection_leaves_room_to_finish_after_three_external_checks(self):
+        url = self.mock_search()
+        self.mock_read(url)
+        checks = [call("web_search", {"query": "Test aired order"}, "aired"),
+                  call("web_search", {"query": "Test DVD order"}, "dvd"), call("web_read", {"url": url})]
+        baseline = success_model(prefix=checks)
+        control = await self.run_case(baseline, reader=FakeReader())
+        self.assertEqual((len(baseline.requests), control["reason_code"]), (8, "model_round_budget_exceeded"))
+        self.assertIsNone(control["proposal"])
+        model = ScriptedModel(rounds(*combined_calls(), *checks, proposal_call()) + [
+            [ModelEvent(ModelEventType.FINISH, finish_reason="stop")]])
+        result = await self.run_case(model)
+        self.assertEqual((len(model.requests), result["status"]), (7, "verified"))
+        self.assertEqual((self.search.call_count, self.web_read.call_count), (4, 2))
+        self.assertEqual([c[0] for c in self.reader.calls], ["inspect_candidate", "list_groups", "read_group", "validate"])
 
     async def test_real_reader_retry_after_survives_internal_tool_failure(self):
         from app.discovery.models import ProviderRateLimited

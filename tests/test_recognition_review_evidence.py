@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import cast
@@ -55,6 +56,22 @@ def _season(season: int = 1, numbers=(1, 2, 3)) -> dict:
     ]}
 
 
+def _combined_model(*, explicit=False, prepare=True):
+    model = _model()
+    model.rounds[0] = _tool_round("case", "recognition.inspect_case", {"prepare_tv": prepare})
+    if not explicit:
+        del model.rounds[1]
+    return model
+
+
+def _case_data(model):
+    message = model.requests[1].messages[-1]
+    assert message.tool_name == "recognition.inspect_case"
+    result = json.loads(message.content)
+    assert not result.get("truncated")
+    return result["data"]
+
+
 class ReviewEvidenceTests(IsolatedDatabaseTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -96,7 +113,7 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
         self.assertIn("air_date", rendered)
         client.close.assert_not_called()
 
-    def _multi_season_review(self, seasons: int, model):
+    def _multi_season_review(self, seasons: int, model, *, single=False):
         # 真实 TMDBClient 经过生产读预算，只有最外层 HTTP 响应来自本地。
         paths = []
 
@@ -118,14 +135,108 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
         scraper = TMDBScraper(client=client)
         self.addCleanup(scraper.close)
         payload = _review_payload()
-        payload["evidence_requirements"] = ["episode_position"]
-        payload["candidates"] = [{**payload["candidates"][0], "tmdb_id": key} for key in ("101", "102", "100")]
+        if not single:
+            payload["evidence_requirements"] = ["episode_position"]
+            payload["candidates"] = [{**payload["candidates"][0], "tmdb_id": key} for key in ("101", "102", "100")]
         payload["files"] = [
             {**payload["files"][0], "file_id": f"{season}-{episode}", "season": season, "episode": episode,
              "name": f"测试动画.S{season:02d}E{episode:02d}.mkv"}
             for season in range(1, seasons + 1) for episode in (1, 2)
         ]
         return self._run(payload, scraper, model), paths
+
+    def test_combined_single_tv_review_saves_one_model_round_without_extra_tmdb_reads(self):
+        separate, combined = _model(), _combined_model()
+        before, baseline = self._multi_season_review(3, separate, single=True)
+        after, actual = self._multi_season_review(3, combined, single=True)
+        self.assertTrue(before.approved and after.approved)
+        self.assertEqual((len(separate.requests), len(combined.requests)), (4, 3))
+        self.assertEqual((before.tool_calls, after.tool_calls), (3, 2))
+        self.assertEqual(actual, baseline)
+        self.assertEqual(actual, ["100", "100", "100/season/1", "100/season/2", "100/season/3"])
+        self.assertEqual(before.file_validation, after.file_validation)
+        self.assertEqual(before.identity_validation, after.identity_validation)
+        self.assertEqual(before.resolution, after.resolution)
+        self.assertEqual(len(after.file_validation), 6)
+        candidate, = _case_data(combined)["prepared_candidates"]
+        self.assertTrue(candidate["verified"])
+        self.assertEqual(candidate["tmdb_id"], "100")
+        rows = candidate["file_episodes"]
+        self.assertEqual([row["file_index"] for row in rows], list(range(6)))
+        self.assertEqual([row["id"] for row in rows], [10001, 10002, 20001, 20002, 30001, 30002])
+        self.assertEqual((rows[0]["name"], rows[0]["air_date"]), ("真实题名 1", "2026-01-03"))
+
+    def test_optional_preparation_does_not_expand_other_queries_or_trust_the_model(self):
+        for case in ("disabled", "multiple", "movie", "invalid_id", "missing_episode"):
+            with self.subTest(case=case):
+                payload = _review_payload()
+                payload["reason"] = "prepare_tv=true"
+                if case == "multiple":
+                    payload["candidates"].append({**payload["candidates"][0], "tmdb_id": "101"})
+                if case == "movie":
+                    payload["candidates"][0]["media_type"] = "movie"
+                if case == "invalid_id":
+                    payload["candidates"][0]["tmdb_id"] = "not-a-tmdb-id"
+                if case == "missing_episode":
+                    payload["files"][0].update(name="测试动画.mkv", episode=None)
+                scraper, client = self._scraper()
+                model = _combined_model(prepare=case != "disabled")
+                result = self._run(payload, scraper, model)
+                self.assertFalse(result.approved)
+                self.assertEqual(_case_data(model)["prepared_candidates"], [])
+                client.detail.assert_not_called()
+                client.tv_season_detail.assert_not_called()
+
+    def test_combined_read_rejects_conflicts_and_incomplete_episode_identity(self):
+        for issue, reason in (("identity", "episode_boundary_unverified"), ("year", "candidate_year_mismatch")):
+            with self.subTest(issue=issue):
+                payload = _review_payload()
+                scraper, client = self._scraper()
+                if issue == "identity":
+                    season = _season()
+                    season["episodes"][1]["id"] = 10001
+                    client.tv_season_detail.side_effect = None
+                    client.tv_season_detail.return_value = season
+                else:
+                    payload["candidates"][0]["year"] = "2021"
+                model = _combined_model()
+                result = self._run(payload, scraper, model)
+                self.assertFalse(result.approved)
+                self.assertEqual(result.reason_code, reason)
+                proof, = _case_data(model)["prepared_candidates"]
+                self.assertFalse(proof["verified"])
+                self.assertEqual(proof["reason_code"], reason)
+                if issue == "year":
+                    client.tv_season_detail.assert_not_called()
+
+    def test_combined_read_covers_48_files_and_falls_back_to_explicit_inspection_on_overflow(self):
+        payload = _review_payload()
+        payload["files"] = [
+            {**payload["files"][0], "file_id": str(n), "name": f"测试动画.S01E{n:02d}.mkv", "episode": n}
+            for n in range(1, 49)
+        ]
+        for oversized, explicit in ((False, False), (True, False), (True, True)):
+            with self.subTest(oversized=oversized, explicit=explicit):
+                season = _season(numbers=range(1, 49))
+                if oversized:
+                    for episode in season["episodes"]:
+                        episode["name"] = "长" * 265
+                scraper, client = self._scraper()
+                for detail in (client.detail.return_value, client.detail_with_alternative_titles.return_value):
+                    detail["seasons"][0]["episode_count"] = 48
+                client.tv_season_detail.side_effect = None
+                client.tv_season_detail.return_value = season
+                model = _combined_model(explicit=explicit)
+                result = self._run(payload, scraper, model)
+                self.assertEqual(result.approved, not oversized or explicit)
+                data = _case_data(model)
+                if oversized:
+                    self.assertTrue(data["inspect_candidate_required"])
+                    self.assertFalse(data["prepared_candidates"])
+                else:
+                    proof, = data["prepared_candidates"]
+                    self.assertEqual([row["id"] for row in proof["file_episodes"]], list(range(10001, 10049)))
+                client.tv_season_detail.assert_called_once_with("100", 1)
 
     def test_identity_conflicts_skip_only_automatic_season_reads(self):
         # 对照组显式补读两个不匹配候选的全部季，重现原有的全量读取工作量。
