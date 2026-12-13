@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, overload
 from app import database as db
 from app.repositories import media_probe as media_probe_repo
 from app.repositories.organize_history import has_settled_release_video
-from app.clients.guangya import GuangYaClient, GuangYaFile, close_guangya_client
+from app.clients.guangya import DirectorySnapshotChangedError, GuangYaClient, GuangYaFile, close_guangya_client
 from app.config import get, get_int
 from app.database import add_organize_log, add_organize_log_items
 from app.repositories.media_probe import get_media_probe_cache
@@ -354,6 +354,19 @@ class _PlanPosition:
     parsed: dict[str, Any]
     detail: dict[str, Any]
     validation: dict[str, Any] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectoryCandidate:
+    """本轮目录位置和已回收成员。复查只允许判空，不重放文件回收。"""
+
+    parent_id: str
+    name: str
+    removed: frozenset[str]
+    protected: set[str]
+    source_id: str
+    release: bool
+    trigger: str
 
 
 class Organizer:
@@ -2633,11 +2646,32 @@ class Organizer:
                 )
         return list(directories.values())
 
+    @staticmethod
+    def _record_cleanup(stats: dict, report: dict) -> None:
+        for key, target in (
+            ("cleaned", "empty_dirs_cleaned"),
+            ("promo_files_recycled", "promo_files_recycled"),
+            ("candidates", "empty_dir_cleanup_candidates"),
+            ("protected", "empty_dir_cleanup_protected"),
+            ("not_empty", "empty_dir_cleanup_not_empty"),
+            ("unavailable", "empty_dir_cleanup_unavailable"),
+            ("delete_failures", "empty_dir_cleanup_failed"),
+            ("unsupported", "empty_dir_cleanup_unsupported"),
+        ):
+            value = int(report.get(key) or 0)
+            if value or key == "cleaned":
+                stats[target] = int(stats.get(target) or 0) + value
+        if report.get("stopped"):
+            stats["stopped"] = 1
+        for reason in report.get("reasons") or []:
+            Organizer._append_reason(stats, "empty_dir_cleanup_reasons", reason, limit=6)
+
     def _run_execution_stage(
         self, scan_result: OrganizeScanResult, planning_result: OrganizePlanningResult,
         context: OrganizeContext, rules: OrganizeRules, stats: dict,
         *, on_progress: Callable[[int, int], None] | None = None,
         on_stage: Callable[[str], None] | None = None,
+        rechecks: dict[str, _DirectoryCandidate] | None = None,
     ) -> None:
         """串行执行已经完成冲突预演的计划；该边界禁止并发写入。"""
         if context.dry_run:
@@ -2734,6 +2768,11 @@ class Organizer:
                 ) or self._clean_empty_dirs_report(
                     cleanup_dirs,
                     protected_source_ids=cleanup_protected,
+                    rechecks=rechecks,
+                    departed_ids={
+                        change["file_id"] for change in stats.get("strm_changes", [])
+                        if change.get("action") == "upsert" and change.get("file_id")
+                    } | {p.file_id for p in plans if p.action == "recycled" and p.file_id},
                     cancel_check=context.cancelled,
                     source_dir_id=source_dir_id,
                     release_source_id=(
@@ -2747,30 +2786,7 @@ class Organizer:
                     "cleaned": 0, "delete_failures": 1,
                     "reasons": [f"回收后源目录收尾失败，已保留：{redact_sensitive_text(safe_organize_failure(exc))[:300]}"],
                 }
-            stats["empty_dirs_cleaned"] = int(cleanup_report.get("cleaned", 0) or 0)
-            for report_key, stats_key in (
-                ("promo_files_recycled", "promo_files_recycled"),
-                ("candidates", "empty_dir_cleanup_candidates"),
-                ("protected", "empty_dir_cleanup_protected"),
-                ("not_empty", "empty_dir_cleanup_not_empty"),
-                ("unavailable", "empty_dir_cleanup_unavailable"),
-                ("stopped", "stopped"),
-            ):
-                value = int(cleanup_report.get(report_key, 0) or 0)
-                if value:
-                    stats[stats_key] = value
-            if cleanup_report.get("delete_failures"):
-                stats["empty_dir_cleanup_failed"] = int(
-                    cleanup_report.get("delete_failures", 0) or 0
-                )
-            if cleanup_report.get("unsupported"):
-                stats["empty_dir_cleanup_unsupported"] = int(
-                    cleanup_report.get("unsupported", 0) or 0
-                )
-            for reason in cleanup_report.get("reasons", []) or []:
-                self._append_reason(
-                    stats, "empty_dir_cleanup_reasons", reason, limit=6
-                )
+            self._record_cleanup(stats, cleanup_report)
         elif cleanup_requested and not cleanup_safe:
             stats["empty_dir_cleanup_skipped"] = 1
             if context.cancelled():
@@ -3129,6 +3145,56 @@ class Organizer:
                 row.update(status=GROUP_STATUS_STOPPED, stage=GROUP_STAGE_DONE)
         return message
 
+    def _finish_groups(
+        self, context: OrganizeContext, rules: OrganizeRules, stats: dict,
+        results: list[OrganizeGroupResult], rows: dict[str, dict], progress: GroupProgress,
+        rechecks: dict[str, dict[str, _DirectoryCandidate]], total_started: float,
+    ) -> None:
+        """串并行共用来源收尾。只在最终定论后合并复查计数，再发布组结果。"""
+        if any(rechecks.values()):
+            progress.current_stage = GROUP_STAGE_CLEANUP
+            progress.current_group = ""
+            self._publish_group_progress(context, stats, progress)
+            started = time.monotonic()
+            pending = {r.task.key: rechecks[r.task.key] for r in results if rechecks.get(r.task.key)}
+            if stats.get("scan_errors") or stats.get("stopped") or not stats.get("scan_complete", True):
+                reports = {k: {"delete_failures": len(v), "reasons": ["本次扫描中断，保留待复核目录"]}
+                           for k, v in pending.items()}
+            else:
+                reports = self._recheck_empty_directories(pending, context.cancelled, context.execution_lock)
+            for index, result in enumerate(results):
+                key = result.task.key
+                if key not in reports:
+                    continue
+                self._record_cleanup(result.stats, reports[key])
+                self._record_cleanup(stats, reports[key])
+                updated = build_group_result(result.task, result.stats, error=result.error,
+                                             elapsed_seconds=result.elapsed_seconds)
+                results[index] = updated
+                rows[key].update(updated.progress_row())
+            stats["cleanup_elapsed_seconds"] = round(
+                float(stats.get("cleanup_elapsed_seconds") or 0) + time.monotonic() - started, 3
+            )
+
+        stats["group_results"] = [item.to_dict() for item in results]
+        stats["source_groups"] = list(rows.values())
+        stats["source_groups_completed"] = sum(
+            is_terminal_group_status(str(row.get("status") or "")) for row in rows.values()
+        )
+        stats["current_source_group"] = ""
+        progress.completed = stats["source_groups_completed"]
+        progress.current_group = ""
+        progress.current_stage = GROUP_STAGE_DONE
+        self._publish_group_progress(context, stats, progress)
+        if context.post_actions and not context.cancelled():
+            self.trigger_post_actions(stats, rules, source_name=context.source_name, strm_debounce_seconds=0)
+        stats["total_elapsed_seconds"] = round(time.monotonic() - total_started, 3)
+        logger.info(
+            "媒体组流水线完成 source=%s groups=%s/%s moved=%s failed=%s total=%.3fs",
+            context.source_dir_id, progress.completed, len(rows), stats.get("moved", 0),
+            stats.get("failed", 0), stats["total_elapsed_seconds"],
+        )
+
     def _organize_groups_parallel(
         self,
         context: OrganizeContext,
@@ -3153,6 +3219,7 @@ class Organizer:
             for task in tasks
         }
         plans: list[OrganizePlan] = []
+        rechecks: dict[str, dict[str, _DirectoryCandidate]] = {}
         results: list[OrganizeGroupResult] = []
         planner_local = threading.local()
         planner_guard = threading.Lock()
@@ -3369,6 +3436,7 @@ class Organizer:
                                 write_context,
                                 rules,
                                 group_stats,
+                                rechecks=rechecks.setdefault(task.key, {}),
                                 on_progress=_file_progress,
                                 on_stage=_stage,
                             )
@@ -3445,32 +3513,7 @@ class Organizer:
         )
         if probe_cap_event.is_set():
             stats["media_probe_wall_clock_capped"] = 1
-        stats["group_results"] = [item.to_dict() for item in results]
-        stats["source_groups"] = list(rows.values())
-        stats["source_groups_completed"] = sum(
-            1
-            for item in rows.values()
-            if is_terminal_group_status(str(item.get("status") or ""))
-        )
-        stats["current_source_group"] = ""
-        progress.completed = stats["source_groups_completed"]
-        progress.current_group = ""
-        progress.current_stage = GROUP_STAGE_DONE
-        self._publish_group_progress(context, stats, progress)
-
-        if context.post_actions and not context.cancelled():
-            self.trigger_post_actions(stats, rules, source_name=context.source_name, strm_debounce_seconds=0)
-        stats["total_elapsed_seconds"] = round(time.monotonic() - total_started, 3)
-        logger.info(
-            "媒体组并行流水线完成 source=%s workers=%s groups=%s/%s moved=%s failed=%s total=%.3fs",
-            context.source_dir_id,
-            workers,
-            int(stats.get("source_groups_completed", 0) or 0),
-            len(tasks),
-            int(stats.get("moved", 0) or 0),
-            int(stats.get("failed", 0) or 0),
-            float(stats.get("total_elapsed_seconds", 0.0) or 0.0),
-        )
+        self._finish_groups(context, rules, stats, results, rows, progress, rechecks, total_started)
         return plans, stats
 
     def _organize_groups(
@@ -3574,6 +3617,7 @@ class Organizer:
         probe_elapsed_total = 0.0
         probe_cap_reported = False
         plans: list[OrganizePlan] = []
+        rechecks: dict[str, dict[str, _DirectoryCandidate]] = {}
         results: list[OrganizeGroupResult] = []
         for task in tasks:
             row = rows[task.key]
@@ -3636,6 +3680,7 @@ class Organizer:
                 )
                 self._run_execution_stage(
                     scan_result, planning_result, run_context, rules, group_stats,
+                    rechecks=rechecks.setdefault(task.key, {}),
                     on_progress=_file_progress, on_stage=_stage,
                 )
                 plans.extend(planning_result.plans)
@@ -3687,30 +3732,7 @@ class Organizer:
             if scan_interrupted:
                 break
 
-        stats["group_results"] = [item.to_dict() for item in results]
-        stats["source_groups"] = list(rows.values())
-        stats["source_groups_completed"] = sum(
-            1 for item in rows.values()
-            if is_terminal_group_status(str(item.get("status") or ""))
-        )
-        stats["current_source_group"] = ""
-        progress.completed = stats["source_groups_completed"]
-        progress.current_group = ""
-        progress.current_stage = GROUP_STAGE_DONE
-        self._publish_group_progress(context, stats, progress)
-
-        if context.post_actions and not context.cancelled():
-            self.trigger_post_actions(stats, rules, source_name=context.source_name, strm_debounce_seconds=0)
-        stats["total_elapsed_seconds"] = round(time.monotonic() - total_started, 3)
-        logger.info(
-            "媒体组流水线完成 source=%s groups=%s/%s moved=%s failed=%s total=%.3fs",
-            context.source_dir_id,
-            int(stats.get("source_groups_completed", 0) or 0),
-            len(tasks),
-            int(stats.get("moved", 0) or 0),
-            int(stats.get("failed", 0) or 0),
-            float(stats.get("total_elapsed_seconds", 0.0) or 0.0),
-        )
+        self._finish_groups(context, rules, stats, results, rows, progress, rechecks, total_started)
         return plans, stats
 
     @staticmethod
@@ -7689,6 +7711,130 @@ class Organizer:
             setattr(exc, "provider_write_not_started", True)
             raise
 
+    def _settle_empty_directory(
+        self, dir_id: str, candidate: _DirectoryCandidate, cancel_check: Callable[[], bool] | None,
+        *, current: GuangYaFile | None = None, compensating: bool = False,
+    ) -> Literal["retry", "cleaned", "not_empty", "unavailable"]:
+        """回收推广文件后和批末都从首页重新判空；只对未发起写入的旧读返回 retry。"""
+        if current is None:
+            try:
+                files = self.client.list_dir(dir_id)
+            except DirectorySnapshotChangedError:
+                return "retry"
+            if files:
+                if all(f.file_id in candidate.removed and f.parent_id == dir_id for f in files):
+                    return "retry"
+                return "not_empty"
+            current = self.client.file_info(dir_id)
+            if (not current or not current.is_dir or current.file_id != dir_id
+                    or (current.parent_id, current.name) != (candidate.parent_id, candidate.name)):
+                return "unavailable"
+
+        expected_etag = str(getattr(current, "etag", "") or "")
+        try:
+            expected_updated_at = max(
+                0, int(getattr(current, "updated_at", 0) or 0)
+            )
+        except (TypeError, ValueError):
+            expected_updated_at = 0
+        if not expected_etag and expected_updated_at <= 0:
+            raise RuntimeError("目录版本信息缺失，已保留")
+
+        def delete_operation():
+            if cancel_check is not None and cancel_check():
+                raise OrganizeOperationCancelled("任务已停止，已保留剩余空目录")
+            if candidate.source_id:
+                self._verify_cleanup_scope(
+                    dir_id, candidate.source_id, candidate.protected, release_cleanup=candidate.release,
+                )
+            # 审计落盘期间也可能收到停止；真正发请求前仍须检查。
+            if cancel_check is not None and cancel_check():
+                raise OrganizeOperationCancelled("任务已停止，已保留剩余空目录")
+            return self.client.delete_empty_directory(
+                dir_id,
+                expected_etag=expected_etag,
+                expected_updated_at=expected_updated_at,
+            )
+
+        try:
+            execute_recycle_bin_delete(
+                self.client, trigger=candidate.trigger,
+                reason=(
+                    "整理失败补偿：清理本次创建且仍为空的目标目录"
+                    if compensating else "整理完成后清理本次扫描确认的空目录"
+                ),
+                candidate=DeleteCandidate(file_id=dir_id, name=candidate.name, parent_id=candidate.parent_id),
+                delete_operation=delete_operation,
+            )
+        except DirectorySnapshotChangedError as exc:
+            if not getattr(exc, "provider_write_not_started", False) or compensating or not candidate.source_id:
+                raise
+            return "retry"
+        return "cleaned"
+
+    def _recheck_empty_directories(
+        self, batches: dict[str, dict[str, _DirectoryCandidate]],
+        cancel_check: Callable[[], bool] | None, execution_lock: object | None,
+    ) -> dict[str, dict]:
+        """只重读不稳定的快照。整批共用退避，等待时不占用来源之间的写锁。"""
+        reports: dict[str, dict] = {key: Counter() for key in batches}
+        remaining = [(key, fid, item) for key, group in batches.items() for fid, item in group.items()]
+        retained: set[str] = set()
+        for delay in (0.35, 1.0):
+            if not remaining or (cancel_check and cancel_check()):
+                break
+            time.sleep(delay)
+            retry = []
+            for key, fid, item in remaining:
+                report = reports[key]
+                if item.removed & retained:
+                    # 已确定子目录仍有内容或无法回收，父目录随之保留。
+                    report["not_empty"] += 1
+                    retained.add(fid)
+                    continue
+                if cancel_check and cancel_check():
+                    retry.append((key, fid, item))
+                    continue
+                try:
+                    with _optional_execution_lock(execution_lock):
+                        if cancel_check and cancel_check():
+                            raise OrganizeOperationCancelled("任务已停止")
+                        outcome = self._settle_empty_directory(fid, item, cancel_check)
+                    if outcome == "retry":
+                        retry.append((key, fid, item))
+                    else:
+                        report[outcome] += 1
+                        if outcome != "cleaned":
+                            retained.add(fid)
+                except OrganizeOperationCancelled:
+                    report["stopped"] = 1
+                except Exception as exc:
+                    retained.add(fid)
+                    report["delete_failures"] += 1
+                    logger.warning("复核空目录失败 type=%s", type(exc).__name__)
+                    self._append_reason(report, "reasons", "空目录复核或回收失败，请核对云盘和回收站")
+            remaining = retry
+        if remaining and not (cancel_check and cancel_check()):
+            logger.warning("光鸭目录复核后仍有 %s 个目录未确认清空，已保留", len(remaining))
+        for key, fid, item in remaining:
+            report = reports[key]
+            if cancel_check and cancel_check():
+                report["stopped"] = 1
+            elif item.removed & retained:
+                report["not_empty"] += 1
+            else:
+                report["delete_failures"] += 1
+                self._append_reason(report, "reasons", "光鸭目录分页或回收结果仍未同步，已保留目录")
+            retained.add(fid)
+        for report in reports.values():
+            if report.get("not_empty"):
+                self._append_reason(report, "reasons", "复核发现目录仍有其他内容，已保留")
+            if report.get("unavailable"):
+                self._append_reason(report, "reasons", "复核时目录位置或状态已变化，已保留")
+            if report.get("stopped"):
+                self._append_reason(report, "reasons", "任务已停止，已保留剩余空目录")
+        return reports
+
     def _clean_empty_dirs_report(
         self,
         scanned_dirs: list[tuple],
@@ -7699,16 +7845,12 @@ class Organizer:
         trigger: str = "empty_dir_cleanup",
         source_dir_id: str = "",
         release_source_id: str = "",
+        rechecks: dict[str, _DirectoryCandidate] | None = None,
+        departed_ids: set[str] | None = None,
     ) -> dict:
         """安全清理空目录，并返回不泄露目录标识的结构化保留原因。"""
-        cleaned = 0
-        promo_files_recycled: int = 0
-        delete_failures = 0
-        protected_count: int = 0
-        not_empty: int = 0
+        counts = Counter(cleaned=0, delete_failures=0, protected=0, not_empty=0, unavailable=0, unsupported=0)
         missing_release_receipt: int = 0
-        unavailable: int = 0
-        stopped = False
         protected = {item for item in (protected_source_ids or set()) if item}
         cleanup_source_id = source_dir_id or release_source_id
         delete_empty = getattr(self.client, "delete_empty_directory", None)
@@ -7732,23 +7874,12 @@ class Organizer:
             except (TypeError, ValueError):
                 depth = 0
             unique_dirs[dir_id] = max(depth, unique_dirs.get(dir_id, 0))
-        candidates = len(unique_dirs)
+        counts["candidates"] = len(unique_dirs)
         if not capability_available:
+            counts["unsupported"] = len(unique_dirs)
             if unique_dirs:
-                logger.warning(
-                    "空目录清理已跳过：Provider 不支持带复核的回收站删除（候选 %s 个）",
-                    len(unique_dirs),
-                )
-            return {
-                "cleaned": 0,
-                "delete_failures": 0,
-                "unsupported": candidates,
-                "candidates": candidates,
-                "protected": 0,
-                "not_empty": 0,
-                "unavailable": 0,
-                "reasons": ["云盘接口不支持安全空目录清理"] if candidates else [],
-            }
+                logger.warning("光鸭接口不支持安全空目录清理，已保留 %s 个目录", len(unique_dirs))
+            return {**counts, "reasons": ["云盘接口不支持安全空目录清理"] if unique_dirs else []}
 
         # 通用目录清理不接管下载暂存树；完整请求身份与结算由专用收尾内核负责。
         from app.modules.download_staging_cleanup import source_inside_protected_staging
@@ -7756,39 +7887,57 @@ class Organizer:
 
         staging_ids = download_requests_repo.list_protected_guangya_staging_ids() if unique_dirs else set()
         parent_infos: dict[str, GuangYaFile] = {}
-        failure_reasons: dict[str, int] = {}
+        failures: Counter[str] = Counter()
+        pending: dict[str, _DirectoryCandidate] = {} if rechecks is None else rechecks
+        departed = set(departed_ids or ())
 
         for dir_id in sorted(unique_dirs, key=unique_dirs.__getitem__, reverse=True):
             if dir_id in protected:
-                protected_count += 1
+                counts["protected"] += 1
                 continue
             if cancel_check is not None and cancel_check():
-                stopped = True
+                counts["stopped"] = 1
                 break
             try:
-                files = self.client.list_dir(dir_id)
-                if files and not (
+                try:
+                    files = self.client.list_dir(dir_id)
+                except DirectorySnapshotChangedError:
+                    if not cleanup_source_id or expected_locations is not None:
+                        raise
+                    files = None
+                # 只重查本轮已处理的旧成员，绝不据此忽略文件或再次回收。
+                waiting = files is None or bool(files and cleanup_source_id and all(
+                    f.parent_id == dir_id and (f.file_id in pending or f.file_id in departed) for f in files
+                ))
+                if files and not waiting and not (
                     release_source_id and release_source_id != "0" and self._before_plan_write is None
                     and all(is_release_promo_file(f) and f.file_id and f.parent_id == dir_id
                             and (f.etag or f.updated_at) for f in files)
                 ):
-                    not_empty += 1
+                    counts["not_empty"] += 1
                     continue
-                if files and not has_settled_release_video(dir_id, release_source_id):
+                if files and not waiting and not has_settled_release_video(dir_id, release_source_id):
                     missing_release_receipt += 1
                     continue
                 # 移动/改名会更新目录版本；删除前必须刷新快照，不能继续使用
                 # 扫描阶段的旧 etag/updated_at，否则空目录会被安全校验保留。
                 current = self.client.file_info(dir_id)
                 if current is None or not current.is_dir or current.file_id != dir_id:
-                    unavailable += 1
+                    counts["unavailable"] += 1
                     continue
                 if expected_locations is not None and expected_locations[dir_id] != (current.parent_id, current.name):
-                    unavailable += 1
+                    counts["unavailable"] += 1
                     continue
                 parent_infos[dir_id] = current
                 if source_inside_protected_staging(self.client, dir_id, staging_ids, info_cache=parent_infos):
-                    protected_count += 1
+                    counts["protected"] += 1
+                    continue
+                candidate = _DirectoryCandidate(
+                    current.parent_id, current.name, frozenset(f.file_id for f in (files or ())),
+                    protected, cleanup_source_id, bool(files and not waiting), trigger,
+                )
+                if waiting:
+                    pending[dir_id] = candidate
                     continue
                 if files:
                     for promo in files:
@@ -7809,102 +7958,44 @@ class Organizer:
                             candidate=DeleteCandidate(promo.file_id, promo.name, dir_id, promo.size, promo.etag),
                             delete_operation=recycle_promo,
                         )
-                        promo_files_recycled += 1
-                    if self.client.list_dir(dir_id):
-                        not_empty += 1
-                        continue
-                    current = self.client.file_info(dir_id)
-                    if current is None or not current.is_dir or current.file_id != dir_id:
-                        unavailable += 1
-                        continue
-                expected_etag = str(getattr(current, "etag", "") or "")
-                try:
-                    expected_updated_at = max(
-                        0, int(getattr(current, "updated_at", 0) or 0)
-                    )
-                except (TypeError, ValueError):
-                    expected_updated_at = 0
-                if not expected_etag and expected_updated_at <= 0:
-                    raise RuntimeError("目录版本信息缺失，已保留")
-
-                def delete_operation():
-                    if cancel_check is not None and cancel_check():
-                        raise OrganizeOperationCancelled("任务已停止，已保留剩余空目录")
-                    if cleanup_source_id:
-                        self._verify_cleanup_scope(
-                            dir_id, cleanup_source_id, protected, release_cleanup=bool(files),
-                        )
-                    # 审计落盘期间也可能收到停止；真正发请求前仍须检查。
-                    if cancel_check is not None and cancel_check():
-                        raise OrganizeOperationCancelled("任务已停止，已保留剩余空目录")
-                    return delete_empty(
-                        dir_id,
-                        expected_etag=expected_etag,
-                        expected_updated_at=expected_updated_at,
-                    )
-
-                execute_recycle_bin_delete(
-                    self.client,
-                    trigger=trigger,
-                    reason=(
-                        "整理失败补偿：清理本次创建且仍为空的目标目录"
-                        if expected_locations is not None else "整理完成后清理本次扫描确认的空目录"
-                    ),
-                    candidate=DeleteCandidate(
-                        file_id=dir_id,
-                        name=str(current.name),
-                        parent_id=str(current.parent_id),
-                    ),
-                    delete_operation=delete_operation,
+                        counts["promo_files_recycled"] += 1
+                outcome = self._settle_empty_directory(
+                    dir_id, candidate, cancel_check, current=None if files else current,
+                    compensating=expected_locations is not None,
                 )
-                cleaned += 1
-                logger.debug("清理空目录: %s", dir_id)
+                if outcome == "retry":
+                    pending[dir_id] = candidate
+                    continue
+                counts[outcome] += 1
+                if outcome == "cleaned":
+                    departed.add(dir_id)
             except OrganizeOperationCancelled:
-                stopped = True
+                counts["stopped"] = 1
                 break
             except Exception as exc:
-                delete_failures += 1
-                reason = " ".join(str(exc or type(exc).__name__).split())[:160]
-                failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
-        if failure_reasons:
-            summary = "；".join(
-                f"{reason}（{count} 个）" for reason, count in failure_reasons.items()
-            )
-            logger.warning(
-                "空目录清理部分失败：共 %s 个；%s",
-                delete_failures,
-                summary,
-            )
-        reasons: list[str] = []
-        if protected_count:
-            reasons.append(f"{protected_count} 个来源、归档或下载目录按安全策略保留")
-        if not_empty:
-            reasons.append(
-                f"{not_empty} 个目录仍含待确认、跳过、伴随或其他文件"
-            )
+                counts["delete_failures"] += 1
+                reason = " ".join(redact_sensitive_text(str(exc) or type(exc).__name__).split())[:160]
+                failures[reason] += 1
+
+        reasons = []
+        if counts["protected"]:
+            reasons.append(f"{counts['protected']} 个来源、归档或下载目录按安全策略保留")
+        if counts["not_empty"]:
+            reasons.append(f"{counts['not_empty']} 个目录仍含待确认、跳过、伴随或其他文件")
         if missing_release_receipt:
+            counts["not_empty"] += missing_release_receipt
             reasons.append(f"{missing_release_receipt} 个目录仅含推广文件，缺少正片入库或同版本回收记录，已保留")
-        if unavailable:
-            reasons.append(f"{unavailable} 个目录状态已变化，已安全保留")
-        if stopped:
+        if counts["unavailable"]:
+            reasons.append(f"{counts['unavailable']} 个目录状态已变化，已安全保留")
+        if counts["stopped"]:
             reasons.append("任务已停止，已保留剩余空目录")
-        reasons.extend(
-            f"{reason}（{count} 个）" for reason, count in failure_reasons.items()
-        )
-        report = {
-            "cleaned": cleaned,
-            "delete_failures": delete_failures,
-            "unsupported": 0,
-            "candidates": candidates,
-            "protected": protected_count,
-            "not_empty": not_empty + missing_release_receipt,
-            "unavailable": unavailable,
-            "reasons": reasons,
-        }
-        if stopped:
-            report["stopped"] = 1
-        if promo_files_recycled:
-            report["promo_files_recycled"] = promo_files_recycled
+        if failures:
+            messages = [f"{reason}（{count} 个）" for reason, count in failures.items()]
+            logger.warning("空目录清理部分失败：共 %s 个；%s", counts["delete_failures"], "；".join(messages))
+            reasons.extend(messages)
+        report = {**counts, "reasons": reasons}
+        if pending and rechecks is None and not counts["stopped"]:
+            merge_group_stats(report, self._recheck_empty_directories({"": pending}, cancel_check, None)[""])
         return report
 
     def _cleanup_created_dirs(

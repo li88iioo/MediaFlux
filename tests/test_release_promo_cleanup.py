@@ -305,3 +305,147 @@ def test_partial_recycle_resumes_from_live_members_without_replaying_success(dri
     assert report["promo_files_recycled"] == 2
     assert sorted(drive.recycled) == sorted(members | {"partial"})
     assert set(drive.live) == {"source", "archive", "other", "episode-1"}
+
+
+@pytest.mark.parametrize("writer", [False, True], ids=["serial", "shared-writer"])
+def test_batch_rechecks_stale_promos_after_later_groups_without_replaying_writes(drive, organizer, monkeypatch, writer):
+    from threading import Lock
+    from tests.test_guangya_read_contracts import ReadClient
+
+    gate = Lock() if writer else None
+    for n, key in enumerate(("a", "b", "c"), 1):
+        drive.release(key)
+        record_episode(drive, key, n)
+    original = drive.list_dir
+    before = original("a")
+    pending = set()
+    reread = set()
+
+    def listing(key):
+        if key in ("a", "b") and key in drive.live and not original(key):
+            if key not in pending:
+                pending.add(key)
+                if key == "a":
+                    return before
+                return ReadClient({"msg": "success", "data": {"total": 1}}).list_dir(key)
+            assert "c" in drive.recycled  # 先完成后续组，再复核本批疑似旧读
+            assert gate is None or gate.locked()
+            reread.add(key)
+        return original(key)
+
+    monkeypatch.setattr(drive, "list_dir", listing)
+    rules = OrganizeRules(target_dir_id="archive", clean_empty=True, notify_enabled=False, link_strm=False)
+    _, stats = organizer.organize("source", rules, dry_run=False, post_actions=False, execution_lock=gate)
+    assert reread == {"a", "b"}
+    assert stats["empty_dirs_cleaned"] == stats["empty_dir_cleanup_candidates"] == 3
+    assert stats["promo_files_recycled"] == 9
+    assert not stats.get("empty_dir_cleanup_failed") and not stats.get("empty_dir_cleanup_not_empty")
+    assert not stats.get("empty_dir_cleanup_reasons")
+    assert len(drive.recycled) == len(set(drive.recycled)) == 12
+    assert all(g["status"] == "completed" and g["cleanup"]["empty_dirs_cleaned"] == 1
+               for g in stats["group_results"])
+    assert all(g["status"] == "completed" for g in stats["source_groups"])
+
+
+@pytest.mark.parametrize("next_state", ["empty", "new", "renamed", "moved", "stale", "cancel"])
+def test_recheck_only_accepts_same_empty_directory(drive, organizer, monkeypatch, next_state):
+    drive.release("group")
+    record_episode(drive, "group", 1)
+    original = drive.list_dir
+    snapshot = original("group")
+    probes = 0
+
+    def listing(key):
+        nonlocal probes
+        if key == "group" and not original(key):
+            probes += 1
+            if probes == 1:
+                if next_state == "new":
+                    drive.add("new", key, "new.txt", 3)
+                elif next_state == "renamed":
+                    drive.live[key].name = "new"
+                elif next_state == "moved":
+                    drive.live[key].parent_id = "other"
+                return snapshot[-1:]
+            if next_state == "stale":
+                return snapshot
+        return original(key)
+
+    monkeypatch.setattr(drive, "list_dir", listing)
+    result = clean(organizer, ["group"], cancel_check=lambda: next_state == "cancel" and probes > 0)
+    assert result["promo_files_recycled"] == 3
+    assert result["cleaned"] == int(next_state == "empty")
+    assert ("group" in drive.live) == (next_state != "empty")
+    assert result["delete_failures"] == int(next_state == "stale")
+    assert result["not_empty"] == int(next_state == "new")
+    assert result["unavailable"] == int(next_state in ("renamed", "moved"))
+    assert bool(result.get("stopped")) == (next_state == "cancel")
+    if next_state == "new":
+        assert "new" in drive.live
+    assert probes <= 4
+    assert len(drive.recycled) == len(set(drive.recycled)) == 3 + result["cleaned"]
+
+
+@pytest.mark.parametrize("fail_during_read", [True, False], ids=["guarded-read", "write-uncertain"])
+def test_only_prewrite_pagination_failure_can_reopen_directory_cleanup(
+    drive, organizer, monkeypatch, tmp_path, fail_during_read,
+):
+    from unittest.mock import Mock
+    from app.clients.guangya import DirectorySnapshotChangedError
+
+    drive.add("dir", "source", "dir", is_dir=True)
+    client = GuangYaClient(token_file=tmp_path / "unused.json")
+    provider = Mock(spec=["fs_delete", "fs_files"])
+    provider.fs_delete.return_value = {"code": 0}
+    empty = {"msg": "success", "data": {}}
+    if fail_during_read:
+        provider.fs_files.side_effect = [empty, {"msg": "success", "data": {"total": 1}}, empty, empty]
+    else:
+        provider.fs_files.return_value = empty
+        provider.fs_delete.side_effect = DirectorySnapshotChangedError("写入后结果未知")
+    monkeypatch.setattr(client, "_raw", provider)
+    monkeypatch.setattr(client, "_ensure_fresh_token", lambda: None)
+    monkeypatch.setattr(client, "_invalidate_if_stale", lambda: False)
+    monkeypatch.setattr(client, "file_info", drive.file_info)
+    monkeypatch.setattr(drive, "delete_empty_directory", client.delete_empty_directory)
+
+    report = clean(organizer, ["dir"])
+    assert report["cleaned"] == int(fail_during_read)
+    assert report["delete_failures"] == int(not fail_during_read)
+    provider.fs_delete.assert_called_once_with(["dir"])
+    assert {row["status"] for row in db.list_organize_delete_audits()} == (
+        {"blocked", "success"} if fail_during_read else {"failed"}
+    )
+
+
+def test_unsettled_pages_report_one_partial_group_and_manual_empty_cleanup_can_finish(drive, organizer, monkeypatch):
+    from tests.test_guangya_read_contracts import ReadClient
+
+    drive.release("stale")
+    record_episode(drive, "stale", 1)
+    original = drive.list_dir
+    attempts = 0
+
+    def listing(key):
+        nonlocal attempts
+        if key == "stale" and not original(key):
+            attempts += 1
+            return ReadClient({"msg": "success", "data": {"total": 1}}).list_dir(key)
+        return original(key)
+
+    rules = OrganizeRules(target_dir_id="archive", clean_empty=True, link_strm=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(drive, "list_dir", listing)
+        _, stats = organizer.organize("source", rules, dry_run=False, post_actions=False)
+    assert 1 < attempts <= 3
+    assert stats["empty_dir_cleanup_failed"] == stats["empty_dir_cleanup_candidates"] == 1
+    assert stats["failed"] == stats["empty_dirs_cleaned"] == 0
+    assert stats["promo_files_recycled"] == len(drive.recycled) == 3
+    group, = stats["group_results"]
+    assert group["status"] == stats["source_groups"][0]["status"] == "partial"
+    assert group["cleanup"]["empty_dir_cleanup_failed"] == 1
+    assert "分页" in "".join(group["cleanup"]["reasons"])
+    assert organizer.clean_empty_dirs("source") == 1
+    assert organizer.clean_empty_dirs("source") == 0
+    assert len(drive.recycled) == len(set(drive.recycled)) == 4
+    assert set(drive.live) == {"source", "archive", "other", "episode-1"}

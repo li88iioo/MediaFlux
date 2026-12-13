@@ -2230,9 +2230,9 @@ class GuangYaClient:
                     raise RuntimeError("光鸭全账号目录分页标记与total不一致")
             else:
                 if yielded == before and (items or has_more):
-                    raise RuntimeError("光鸭目录分页未推进，已停止读取以避免返回不完整目录")
+                    raise DirectorySnapshotChangedError("光鸭目录分页未推进，已停止读取以避免返回不完整目录")
                 if not has_more and directory_total is not None and yielded != directory_total:
-                    raise RuntimeError("光鸭目录分页条目数与总数不一致，读取不完整")
+                    raise DirectorySnapshotChangedError("光鸭目录分页条目数与总数不一致，读取不完整")
 
             if strict:
                 yield iter(files), directory_total
@@ -2613,15 +2613,22 @@ class GuangYaClient:
             if not callable(conditional_delete) and not callable(fallback_delete):
                 raise RuntimeError("当前光鸭 Provider 不支持空目录删除，已保留")
 
-            current = self.file_info(normalized_id)
-            self._assert_empty_directory_snapshot(
-                current,
-                expected_etag=expected_etag,
-                expected_updated_at=expected_updated_at,
-            )
-            if self.list_dir(normalized_id):
-                raise RuntimeError("目录已包含内容，已保留")
+            def verify_empty() -> None:
+                self._assert_empty_directory_snapshot(
+                    self.file_info(normalized_id),
+                    expected_etag=expected_etag,
+                    expected_updated_at=expected_updated_at,
+                )
+                try:
+                    children = self.list_dir(normalized_id)
+                except DirectorySnapshotChangedError as exc:
+                    # 仅标记写前读取，回收请求本身的异常绝不能自动重放。
+                    setattr(exc, "provider_write_not_started", True)
+                    raise
+                if children:
+                    raise RuntimeError("目录已包含内容，已保留")
 
+            verify_empty()
             if callable(conditional_delete):
                 result = conditional_delete(
                     normalized_id,
@@ -2631,14 +2638,7 @@ class GuangYaClient:
                 failure_prefix = "光鸭原子空目录删除失败"
             else:
                 # 旧版 SDK 无条件删除前再次复核版本与内容，尽量缩短竞态窗口。
-                latest = self.file_info(normalized_id)
-                self._assert_empty_directory_snapshot(
-                    latest,
-                    expected_etag=expected_etag,
-                    expected_updated_at=expected_updated_at,
-                )
-                if self.list_dir(normalized_id):
-                    raise RuntimeError("目录已包含内容，已保留")
+                verify_empty()
                 assert callable(fallback_delete)
                 result = fallback_delete([normalized_id])
                 failure_prefix = "光鸭空目录回收站删除失败"

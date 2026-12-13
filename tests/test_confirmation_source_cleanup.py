@@ -140,6 +140,22 @@ class ConfirmationSourceCleanupTests(IsolatedDatabaseTestCase):
         self.assertEqual(stats['empty_dirs_cleaned'], 2)
         self.assertNotIn('source', self.cloud.deleted)
 
+    def test_settled_video_still_visible_once_defers_its_entire_empty_parent_chain(self):
+        self.cloud.add_file('video', 'leaf')
+        listing = self.cloud.list_dir
+
+        def stale_once(key):
+            children = listing(key)
+            if key == 'leaf':
+                self.cloud.children[key].clear()
+            return children
+
+        with patch.object(self.cloud, 'list_dir', side_effect=stale_once):
+            stats = self.execute_recycled_stage()
+        self.assertEqual(self.cloud.deleted, ['leaf', 'stage'])
+        self.assertEqual(stats['empty_dirs_cleaned'], 2)
+        self.assertFalse(stats.get('empty_dir_cleanup_not_empty'))
+
     def test_organizer_recycled_cleanup_preserves_nonempty_and_out_of_scope_tree(self):
         self.rules.clean_empty = False
         self.cloud.add_file('unselected.srt', 'leaf')
