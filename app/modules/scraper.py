@@ -55,6 +55,7 @@ from app.modules import media_identity
 from app.modules.ai_recognition_governance import provider_fingerprint
 from app.modules.episode_mapping import (
     EpisodeMappingPlan,
+    _single_regular_season_timeline,
     infer_episode_mapping,
     infer_merged_season_cour_mapping,
     season_episode_counts,
@@ -5684,7 +5685,7 @@ class TMDBScraper:
 
         passed: list[tuple[str, EpisodeMappingPlan]] = []
         excluded: list[dict[str, Any]] = []
-        undated_ids: set[int] = set()
+        short_season_ids: set[int] = set()
         hard_fail_reasons = {"season_not_found", "episode_out_of_range"}
         hard_year_fail_reasons = {
             "year_mismatch",
@@ -5787,34 +5788,6 @@ class TMDBScraper:
                 ):
                     target_season, declared_count = next(iter(counts.items()))
                     season_detail = self.get_tv_season_detail(candidate_id, target_season)
-                    episodes = (
-                        season_detail.get("episodes")
-                        if isinstance(season_detail, dict)
-                        else None
-                    )
-                    if not isinstance(episodes, list) or len(episodes) != declared_count:
-                        continue
-                    # 无年份的显式 SxxExx 可以按唯一的标准季表消歧。若单季版完全没有
-                    # 播出日期，不能推算合并季。仅当两个版本的季表和单集身份均完整时
-                    # 才允许采用另一版的原始位置。部分日期、服务错误或集表缺口仍待确认。
-                    if (not source_year and len(exact_candidates) == 2
-                            and validation.get("reason") == "season_not_found"
-                            and all(isinstance(item, dict) and item.get("air_date") in (None, "") for item in episodes)
-                            and re.search(rf"(?i)(?<![a-z0-9])S0*{mapping_source_season}E0*{context.episode}(?!\d)",
-                                          context.filename)):
-                        identifiers = _verified_season_ids(detail, candidate_id, target_season, season_detail)
-                        if identifiers:
-                            undated_ids = identifiers
-                            excluded.append({"tmdb_id": candidate_id, "reason": "season_not_found",
-                                             "season": mapping_source_season, "episode": context.episode})
-                        continue
-                    if any(
-                        not isinstance(item, dict)
-                        or not str(item.get("air_date") or "").strip()
-                        or item.get("episode_number") is None
-                        for item in episodes
-                    ):
-                        continue
                     cour_mapping = infer_merged_season_cour_mapping(
                         source_season=mapping_source_season,
                         source_episode=context.episode,
@@ -5834,6 +5807,26 @@ class TMDBScraper:
                     elif use_target_season_year:
                         # 长编可容纳该集，但目前没有足够证据确定它属于哪一段。
                         continue
+                    elif _single_regular_season_timeline(verified_detail, season_detail) is None:
+                        # 时间线不全时，只有源集号超出完整单季清单才能排除候选。
+                        # 按分段局部编号换算只会增加集号，按绝对编号则保持原值。
+                        if (
+                            source_year or len(exact_candidates) != 2
+                            or context.episode <= declared_count
+                            or validation.get("reason") != "season_not_found"
+                            or not re.search(
+                                rf"(?i)(?<![a-z0-9])S0*{mapping_source_season}E0*{context.episode}(?!\d)",
+                                context.filename,
+                            )
+                        ):
+                            continue
+                        bounds = _validate_tmdb_position(verified_detail, "tv", target_season, context.episode)
+                        if bounds.get("reason") != "episode_out_of_range":
+                            continue
+                        short_season_ids = _verified_season_ids(detail, candidate_id, target_season, season_detail) or set()
+                        if not short_season_ids:
+                            continue
+                        validation = bounds
 
             if validation.get("passed"):
                 year_detail = verified_detail
@@ -5916,7 +5909,7 @@ class TMDBScraper:
             return None
 
         selected_id, selected_mapping = passed[0]
-        if undated_ids:
+        if short_season_ids:
             if selected_mapping.changed or context.season is None:
                 return None
             selected_ids = _verified_season_ids(
@@ -5924,7 +5917,7 @@ class TMDBScraper:
                 self.get_tv_season_detail(selected_id, context.season),
             )
             if (not selected_ids or not 1 <= context.episode <= len(selected_ids)
-                    or undated_ids.intersection(selected_ids)):
+                    or short_season_ids.intersection(selected_ids)):
                 return None
         diagnostic: dict[str, Any] = {
             "selected_tmdb_id": selected_id,
@@ -5933,7 +5926,7 @@ class TMDBScraper:
             "candidate_count": len(exact_candidates),
             "excluded": excluded,
         }
-        if undated_ids:
+        if short_season_ids:
             diagnostic["proof"] = "unique_standard_season_inventory"
         return selected_id, selected_mapping, diagnostic
 

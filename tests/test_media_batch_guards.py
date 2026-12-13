@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import date, timedelta
 from typing import cast
 from unittest.mock import patch
 
@@ -115,35 +116,66 @@ def test_research_rejects_an_episode_belonging_to_another_show():
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_explicit_position_requires_one_complete_direct_inventory(reverse):
-    catalog = [show(201, 2012, [8]), show(202, 2024, [8, 4])]
+    catalog = [show(201, 2012, [2]), show(202, 2024, [8, 4])]
     with frozen_scraper(catalog[::-1] if reverse else catalog) as parser:
         result = parser.deterministic_recognize("镜湖纪事.S02E03.mkv")
         assert result.status == "matched" and not result.need_confirm and result.tmdb_id == "202"
-        assert result.metadata["alias_position_resolution"]["proof"] == "unique_standard_season_inventory"
+        resolution = result.metadata["alias_position_resolution"]
+        assert resolution["proof"] == "unique_standard_season_inventory"
+        assert resolution["excluded"][0]["reason"] == "episode_out_of_range"
         # 选定身份不能沿用到两版真实存在的 S01，也不能依靠父目录把裸集号直接放行。
-        assert parser.deterministic_recognize("镜湖纪事.S01E03.mkv").need_confirm
+        assert parser.deterministic_recognize("镜湖纪事.S01E02.mkv").need_confirm
         assert parser.deterministic_recognize("镜湖纪事 - 03.mkv", "/剧集/镜湖纪事/Season 02").need_confirm
         assert parser.deterministic_recognize("镜湖纪事.S02E05.mkv").need_confirm
 
 
+@pytest.mark.parametrize(("airing", "count"), [
+    ("undated", 8), ("undated", 24), ("partial", 24), ("invalid", 24), ("split", 24), ("continuous", 24),
+])
+def test_same_title_position_disambiguation_requires_evidence_against_a_possible_split(airing, count):
+    catalog = [show(201, 2012, [count]), show(202, 2024, [12, 12])]
+    original = frozen_season(catalog, "201", 1)
+    for index, episode in enumerate(original["episodes"]):
+        if airing == "undated" or (airing == "partial" and index > 0):
+            continue
+        hiatus = 140 if airing == "split" and index >= 12 else 0
+        episode["air_date"] = (date(2012, 1, 1) + timedelta(days=index * 7 + hiatus)).isoformat()
+    if airing == "invalid":
+        original["episodes"][12]["air_date"] = "TBA"
+
+    def season_detail(items, tmdb_id, season):
+        return original if (tmdb_id, season) == ("201", 1) else frozen_season(items, tmdb_id, season)
+
+    with frozen_scraper(catalog) as parser, patch("tools.agent_batch_recognition.frozen_season", season_detail):
+        result = parser.deterministic_recognize("镜湖纪事.S02E03.mkv")
+
+    if airing == "continuous":
+        assert (result.status, result.tmdb_id, result.need_confirm) == ("matched", "202", False)
+    else:
+        assert (result.status, result.need_confirm) == ("low_confidence", True)
+        assert {candidate.tmdb_id for candidate in result.candidates} == {"201", "202"}
+        assert "ambiguous_exact_title" in result.rejected_constraints
+        assert "alias_position_resolution" not in result.metadata
+
+
 @pytest.mark.parametrize("issue", [
     "truncated", "duplicate_number", "other_show", "duplicate_id", "no_id", "season_hole",
-    "missing_detail", "date_partial", "overlap", "both_seasons", "conflicting_count",
+    "missing_detail", "airing_pointer", "overlap", "both_seasons", "conflicting_count",
 ])
 def test_missing_or_conflicting_season_proof_never_breaks_title_tie(issue):
-    catalog = [show(201, 2012, [8]), show(202, 2024, [8, 4])]
+    catalog = [show(201, 2012, [2]), show(202, 2024, [8, 4])]
     if issue == "both_seasons":
         catalog[0] = show(201, 2012, [8, 8])
     if issue == "conflicting_count":
         catalog[0]["number_of_seasons"] = 2
+    if issue == "airing_pointer":
+        catalog[0]["next_episode_to_air"] = {"season_number": 1, "episode_number": 3}
     original = frozen_season(catalog, "201", 1)
     new = frozen_season(catalog, "202", 2)
     if issue == "truncated":
         original["episodes"].pop()
     elif issue == "no_id":
         original["episodes"][1].pop("id")
-    elif issue == "date_partial":
-        original["episodes"][0]["air_date"] = "2012-01-01"
     elif issue == "overlap":
         new["episodes"][2]["id"] = original["episodes"][1]["id"]
     elif issue == "other_show":
