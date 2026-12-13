@@ -60,6 +60,39 @@ def test_bare_range_keeps_both_bounds_and_cannot_be_confirmed_as_a_single_episod
         assert not decision.approved and decision.reason_code == "discovery_multi_episode_file"
 
 
+def test_bare_bracket_range_does_not_override_movie_directory():
+    movie = {"id": 501, "title": "北岸之光", "media_type": "movie", "release_date": "2024-04-15"}
+    filename = "北岸之光 (2024) [4-15].mkv"
+    parent = "/电影/北岸之光 (2024)"
+    with frozen_scraper([movie]) as parser:
+        result = parser.deterministic_recognize(filename, parent)
+        assert (result.media_type, result.tmdb_id, result.need_confirm) == ("movie", "501", False)
+        assert result.status == "matched"
+        parsed = parser.parse_media(filename, parent)
+        assert parsed.media_type == "movie"
+        assert (parsed.source_season, parsed.source_episode) == (None, None)
+        assert parser.parse_media("北岸之光 (2024) S01E04 [4-15].mkv", parent).media_type == "tv"
+        assert parser.parse_media("北岸之光 (2024) [13-15].mkv", parent).media_type == "tv"
+        assert parser.parse_media(filename, "/剧集/北岸之光 (2024)").media_type == "tv"
+        position = inspect_filenames([filename], parent)["rows"][0]["release_position"]
+        assert position["episode"] is None and position["episode_end"] is None
+        payload = {"directory": parent, "files": [{"name": filename}]}
+        candidate = {"title": movie["title"], "media_type": "movie", "tmdb_id": "501"}
+        assert not source_candidate_evidence(parser, payload, candidate, movie)["position_reasons"]
+        assert _discover_tmdb_candidate(payload, parser).reason_code != "discovery_multi_episode_file"
+
+        client = _TreeClient()
+        client.info["source"] = GuangYaFile("source", "电影", True, parent_id="0")
+        client.info["show"] = GuangYaFile("show", "北岸之光 (2024)", True, parent_id="source")
+        client.tree["source"] = [client.info["show"]]
+        client.tree["show"] = [GuangYaFile("movie", filename, False, 555444333, "movie", "show")]
+        rules = OrganizeRules(target_dir_id="archive", small_file_mb=0, region_split=False,
+                              year_split=False, clean_empty=False, link_strm=False, notify_enabled=False)
+        plans, stats = Organizer(client=cast(GuangYaClient, client), scraper=parser).organize("source", rules, dry_run=True)
+        assert stats["need_confirm"] == 0
+        assert plans[0].action == "move" and "tmdb-501" in plans[0].target_path
+
+
 def test_range_is_local_to_media_file_and_never_supplies_a_child_position():
     parent = "/剧集/镜湖纪事[13-15]"
     regular = inspect_filenames(["镜湖纪事.S01E14.mkv", "镜湖纪事 [15].mp4"], parent)["rows"]

@@ -2432,7 +2432,6 @@ def _parse_release_surface(
         "explicit_episode": explicit_episode,
         "guessed_episode": guessed_episode,
         "guessed_season": guessed_season,
-        "untrusted_guessed_episode": untrusted_guessed_episode,
         "bracket_range": bracket_range,
         "explicit_season": explicit_season,
         "implicit_season": implicit_season,
@@ -2523,14 +2522,19 @@ def _parse_release_core(
     ):
         folder_type = "movie"
         folder_title = ""
+    # 电影目录下的“年份 [月-日]”可表示上映日期。保留显式季集及不可能为日期的范围。
+    movie_date = False
+    year = surface["filename_year"] or folder_year
+    if folder_type == "movie" and year and surface["bracket_range"]:
+        try:
+            date(int(year), *surface["bracket_range"])
+            movie_date = True
+        except ValueError:
+            pass
     media_type = "tv" if (
         season is not None
         or episode is not None
-        or surface["bracket_range"] is not None
-        or (
-            str(guessed.get("type") or "").lower() == "episode"
-            and not surface["untrusted_guessed_episode"]
-        )
+        or (surface["media_type"] == "tv" and not movie_date)
     ) else (folder_type or "movie")
     # 有作品名的 SxxExx 发布只从集号之前提取剧名别名，避免分集标题回流进搜索。
     identity_stem = surface["stem"]
@@ -2599,7 +2603,7 @@ def _parse_release_core(
             release_fields = {
                 "title": str(release_surface["release_title"] or ""),
                 "year": str(release_surface["guessed_year"] or ""),
-                "type": str(release_surface["media_type"] or "movie"),
+                "type": media_type if movie_date else str(release_surface["media_type"] or "movie"),
                 "tmdb_id": "",
             }
         if format_fields:
@@ -6276,7 +6280,7 @@ class TMDBScraper:
         decision_constraints = list(
             best.score_breakdown.rejected_constraints if best.score_breakdown else []
         )
-        if (context.episode is None and strip_media_file_suffix(filename) != filename
+        if (context.media_type == "tv" and context.episode is None and strip_media_file_suffix(filename) != filename
                 and _bracket_episode_span(filename)):
             decision_constraints.append("source_multi_episode_file")
             rejected_constraints.append("source_multi_episode_file")

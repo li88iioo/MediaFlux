@@ -165,7 +165,7 @@ def source_candidate_evidence(
         if marker_ids and marker_ids != {tmdb_id}:
             identity_reasons.append("source_tmdb_marker_conflict")
 
-        if parse_release_position(name, file_context=True).get("episode_end") is not None:
+        if parse_release_position(name, file_context=context.media_type == "tv").get("episode_end") is not None:
             position_reasons.append("source_multi_episode_file")
         if media_type == "tv":
             if implicit_season_conflicts_with_candidate_title(name, parent, matched, detail):

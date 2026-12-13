@@ -6313,7 +6313,7 @@ class Organizer:
         manual_position_confirmed = bool(
             getattr(self.scraper, "manual_position_confirmed", False)
         )
-        release_position = parse_release_position(file.name, file_context=True)
+        release_position = parse_release_position(file.name, file_context=match.media_type == "tv")
         range_start = safe_int(release_position.get("episode"), None, minimum=1)
         episode_end = safe_int(release_position.get("episode_end"), None, minimum=1)
         if (

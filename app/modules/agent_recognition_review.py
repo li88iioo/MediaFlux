@@ -1455,8 +1455,6 @@ def _discover_tmdb_candidate(
             or any(contains_sensitive_credential(value) for value in (directory, *names))):
         return _discovery_abstention("unsafe_input")
 
-    if any(parse_release_position(name, file_context=True).get("episode_end") is not None for name in names):
-        return _discovery_abstention("discovery_multi_episode_file")
     explicit_ids: set[str] = set()
     for value in (directory, *names):
         marker_id, conflict = _resolve_explicit_tmdb_marker(value, nearest_first=True)
@@ -1475,6 +1473,8 @@ def _discover_tmdb_candidate(
     media_type = contexts[0].media_type
     if any(context.media_type != media_type for context in contexts):
         return _discovery_abstention("discovery_media_type_conflict")
+    if any(parse_release_position(name, file_context=media_type == "tv").get("episode_end") is not None for name in names):
+        return _discovery_abstention("discovery_multi_episode_file")
     years = {year for context in contexts for year in (context.filename_year, context.folder_year) if year}
     if len(years) > 1:
         return _discovery_abstention("discovery_year_conflict")
