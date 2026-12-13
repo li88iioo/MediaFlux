@@ -244,7 +244,7 @@ class _ResearchRun:
         self.case_seen = False
         self.inspected = set()
         self.listed = {}
-        self.read_groups = set()
+        self.read_groups: dict[tuple[int, str], bytes] = {}
         self.proposed = None
         self.failure = ""
         self.retry_after_seconds = 0
@@ -327,21 +327,12 @@ class _ResearchRun:
             # 复用显式工具的来源核对、投影和已读记录。多个组时不代替模型选择顺序。
             self.reserve_step()
             listing = await self.dispatch("list_groups", {"candidate_index": index}, cancellation)
-            prepared = None
+            combined = {**data, "groups": listing["groups"], "prepared_group": None}
             if len(self.listed[index]) == 1:
                 self.reserve_step()
-                prepared = await self.dispatch("read_group", {
-                    "candidate_index": index, "group_id": next(iter(self.listed[index])),
-                }, cancellation)
-            combined = {**data, "groups": listing["groups"], "prepared_group": prepared}
-            try:
-                return _safe_data(combined)
-            except ToolPipelineError as exc:
-                if prepared is None or exc.code != "evidence_limit_exceeded":
-                    raise
-                # 各段独立检查均通过、仅合并超限。未展示的组不得用来提案，单独读取仍扣步骤。
-                self.read_groups.discard((index, prepared["group_id"]))
-                return _safe_data({**combined, "prepared_group": None})
+                cancellation.raise_if_cancelled()
+                return await self._read_group(index, next(iter(self.listed[index])), combined=combined)
+            return _safe_data(combined)
         if name in {"list_groups", "read_group", "propose"} and index not in self.inspected:
             raise _error("candidate_not_inspected")
         if name == "list_groups":
@@ -358,15 +349,7 @@ class _ResearchRun:
             self.listed[index] = groups
             return data
         if name == "read_group":
-            group_id = arguments["group_id"]
-            if group_id not in self.listed.get(index, set()):
-                raise _error("group_not_listed")
-            data = _safe_data(await self.worker.call(self.reader.read_group, index, group_id))
-            if (not isinstance(data, dict) or data.get("candidate_index") != index
-                    or data.get("group_id") != group_id):
-                raise _error("group_identity_mismatch")
-            self.read_groups.add((index, group_id))
-            return data
+            return await self._read_group(index, arguments["group_id"])
         if name == "propose":
             group_id = arguments["group_id"]
             if (index, group_id) not in self.read_groups:
@@ -375,6 +358,30 @@ class _ResearchRun:
             # 不将validated proposal的case_key、完整映射或证据指纹送回模型。
             return {"status": "proposed", "candidate_index": index, "group_id": group_id}
         return await self.web(name, arguments)
+
+    async def _read_group(self, index, group_id, *, combined=None):
+        if group_id not in self.listed.get(index, set()):
+            raise _error("group_not_listed")
+        data = _safe_data(await self.worker.call(self.reader.read_group, index, group_id))
+        if (not isinstance(data, dict) or data.get("candidate_index") != index
+                or data.get("group_id") != group_id):
+            raise _error("group_identity_mismatch")
+        key = (index, group_id)
+        fingerprint = hashlib.sha256(json.dumps(
+            data, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        ).encode()).digest()
+        if combined is not None:
+            try:
+                data = _safe_data({**combined, "prepared_group": data})
+            except ToolPipelineError as exc:
+                if exc.code != "evidence_limit_exceeded":
+                    raise
+                # 合并回退时，仅保留与本次详情一致的已展示证据。
+                if self.read_groups.get(key) != fingerprint:
+                    self.read_groups.pop(key, None)
+                return _safe_data(combined)
+        self.read_groups[key] = fingerprint
+        return data
 
     async def web(self, name, arguments):
         url = ""

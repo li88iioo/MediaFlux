@@ -273,6 +273,47 @@ class EpisodeResearchRunnerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["reason_code"], "group_not_read")
                     self.assertIsNone(result["proposal"])
 
+    async def test_combined_overflow_preserves_only_current_visible_group(self):
+        for changed, reread in ((False, False), (True, False), (True, True)):
+            with (
+                self.subTest(changed=changed, reread=reread),
+                patch.object(runner, "_MAX_PROJECTION_BYTES", 315),
+                patch.object(runner, "_MAX_TOOLS", 8 + int(reread)),
+            ):
+                reader = FakeReader()
+                original = reader.read_group
+                first_title, updated_title = "A" * 120, "B" * 120
+
+                def read(index, group_id):
+                    data: dict[str, Any] = original(index, group_id)
+                    repeated = reader.calls.count(("read_group", index, group_id)) > 1
+                    data["groups"][0]["episodes"][0]["name"] = updated_title if changed and repeated else first_title
+                    return data
+
+                reader.read_group = read
+                combined = call("inspect_candidate", {"candidate_index": 2, "include_groups": True}, "combined")
+                refresh = [call("read_group", {"candidate_index": 2, "group_id": "group-1"}, "refresh")] if reread else []
+                model = ScriptedModel(rounds(*evidence_calls(), combined, *refresh, proposal_call()) + [
+                    [ModelEvent(ModelEventType.FINISH, finish_reason="stop")]])
+                result = await self.run_case(model, reader=reader)
+                original_view = json.loads(model.requests[4].messages[-1].content)["data"]
+                self.assertEqual(original_view["groups"][0]["episodes"][0]["name"], first_title)
+                self.assertIsNone(json.loads(model.requests[5].messages[-1].content)["data"]["prepared_group"])
+                if reread:
+                    refreshed_view = json.loads(model.requests[6].messages[-1].content)["data"]
+                    self.assertEqual(refreshed_view["groups"][0]["episodes"][0]["name"], updated_title)
+                expected_calls = ["inspect_candidate", "list_groups", "read_group"] * 2
+                if reread:
+                    expected_calls.append("read_group")
+                if changed and not reread:
+                    self.assertEqual(result["reason_code"], "group_not_read")
+                    self.assertIsNone(result["proposal"])
+                else:
+                    self.assertEqual(result["reason_code"], "episode_group_proven")
+                    self.assertEqual(result["proposal"], reader.proposal)
+                    expected_calls.append("validate")
+                self.assertEqual([entry[0] for entry in reader.calls], expected_calls)
+
     async def test_duplicate_proposal_in_one_batch_invalidates_whole_session(self):
         other = proposal_call()
         assert other.tool_call is not None
