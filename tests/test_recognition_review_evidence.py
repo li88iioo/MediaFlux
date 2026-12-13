@@ -26,7 +26,7 @@ from app.modules.recognition_review_evidence import (
     source_candidate_evidence,
 )
 from app.modules.scraper import TMDBScraper
-from tests.support import IsolatedDatabaseTestCase
+from tests.support import FakeJsonResponse, IsolatedDatabaseTestCase
 from tests.test_agent_recognition_review import (
     _review_payload,
     _ScriptedModel,
@@ -34,12 +34,12 @@ from tests.test_agent_recognition_review import (
 )
 
 
-def _model(*, decision: str = "approve", reason_code: str = "evidence_consistent") -> _ScriptedModel:
+def _model(*, decision: str = "approve", reason_code: str = "evidence_consistent", index: int = 0) -> _ScriptedModel:
     return _ScriptedModel([
         _tool_round("case", "recognition.inspect_case", {}),
-        _tool_round("candidate", "recognition.inspect_candidate", {"candidate_index": 0}),
+        _tool_round("candidate", "recognition.inspect_candidate", {"candidate_index": index}),
         _tool_round("decision", "recognition.propose_review_decision", {
-            "decision": decision, "candidate_index": 0, "confidence": 0.98,
+            "decision": decision, "candidate_index": index, "confidence": 0.98,
             "reason_code": reason_code, "summary": "证据已核对",
         }),
         [ModelEvent(ModelEventType.TEXT_DELTA, text="复核完成。"),
@@ -95,6 +95,65 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
         self.assertIn("10001", rendered)
         self.assertIn("air_date", rendered)
         client.close.assert_not_called()
+
+    def _multi_season_review(self, seasons: int, model):
+        # 真实 TMDBClient 经过生产读预算，只有最外层 HTTP 响应来自本地。
+        paths = []
+
+        def respond(url, **kwargs):
+            path = url.split("/3/tv/")[1]
+            paths.append(path)
+            if "/season/" in path:
+                return FakeJsonResponse(_season(int(path.rsplit("/", 1)[1])))
+            return FakeJsonResponse({
+                "id": int(path), "name": "同名旧作" if path == "101" else "测试动画",
+                "first_air_date": "2010-01-03" if path == "102" else "2026-01-03",
+                "seasons": [{"season_number": n, "episode_count": 3} for n in range(1, seasons + 1)],
+            })
+
+        http = Mock()
+        http.get.side_effect = respond
+        client = TMDBClient(api_key="offline", base_url="https://tmdb.invalid/3", proxy_url="", session=http)
+        self.addCleanup(client.close)
+        scraper = TMDBScraper(client=client)
+        self.addCleanup(scraper.close)
+        payload = _review_payload()
+        payload["evidence_requirements"] = ["episode_position"]
+        payload["candidates"] = [{**payload["candidates"][0], "tmdb_id": key} for key in ("101", "102", "100")]
+        payload["files"] = [
+            {**payload["files"][0], "file_id": f"{season}-{episode}", "season": season, "episode": episode,
+             "name": f"测试动画.S{season:02d}E{episode:02d}.mkv"}
+            for season in range(1, seasons + 1) for episode in (1, 2)
+        ]
+        return self._run(payload, scraper, model), paths
+
+    def test_identity_conflicts_skip_only_automatic_season_reads(self):
+        # 对照组显式补读两个不匹配候选的全部季，重现原有的全量读取工作量。
+        exhaustive = _model(index=2)
+        exhaustive.rounds[1:2] = [
+            [_tool_round(f"season-{index}-{n}", "recognition.inspect_season",
+                         {"candidate_index": index, "season": n})[0] for n in (1, 2, 3)]
+            + [ModelEvent(ModelEventType.FINISH, finish_reason="tool_calls")]
+            for index in (0, 1)
+        ]
+        control, full = self._multi_season_review(3, exhaustive)
+        optimized, needed = self._multi_season_review(3, _model(index=2))
+        self.assertTrue(control.approved and optimized.approved)
+        self.assertEqual(control.file_validation, optimized.file_validation)
+        self.assertEqual(len(optimized.file_validation), 6)
+        self.assertEqual((len(full), len(needed)), (15, 9))
+        self.assertEqual(needed, ["101", "101", "102", "102", "100", "100",
+                                  "100/season/1", "100/season/2", "100/season/3"])
+
+    def test_five_seasons_keep_the_last_candidate_inside_the_http_budget(self):
+        decision, reads = self._multi_season_review(5, _model(index=2))
+        self.assertTrue(decision.approved, decision.reason_code)
+        self.assertEqual((decision.candidate_index, len(decision.file_validation), len(reads)), (2, 10, 11))
+        for index, reason in enumerate(("candidate_title_mismatch", "candidate_year_mismatch")):
+            with self.subTest(index=index):
+                rejected, _ = self._multi_season_review(5, _model(index=index))
+                self.assertFalse(rejected.approved)
+                self.assertEqual(rejected.reason_code, reason)
 
     def test_season_projection_preserves_sparse_numbers_and_missing_dates(self):
         projected = project_tmdb_season(_season(numbers=(1, 3)), season=1)
@@ -196,13 +255,14 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
             ("测试动画.S01E02.mkv", "source_position_conflict"),
         ):
             with self.subTest(name=name):
-                scraper, _ = self._scraper()
+                scraper, client = self._scraper()
                 payload = _review_payload()
                 payload["files"][0]["name"] = name
                 result = self._run(payload, scraper)
                 self.assertFalse(result.approved)
                 self.assertEqual(result.reason_code, expected)
                 self.assertFalse(result.retryable)
+                client.tv_season_detail.assert_not_called()
 
     def test_same_batch_reuses_identity_only_after_rechecking_each_episode(self):
         scraper, client = self._scraper()

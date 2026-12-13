@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Mapping
 from datetime import date, datetime
 from typing import Any
 
@@ -19,6 +20,46 @@ def normalize_tmdb_id(value: object) -> str:
     if normalized == "0":
         raise ValueError("TMDB ID 不能为 0")
     return normalized
+
+
+def validate_tmdb_season_rows(payload: Mapping[str, Any], identity: str, season: int) -> tuple[list[dict], bool]:
+    """逐项验证实际季集号和已知单集 ID。允许跳号、乱序和未提供 ID 的条目。"""
+    rows = payload.get("episodes")
+    if (type(payload.get("season_number")) is not int or payload["season_number"] != season
+            or not isinstance(rows, list)):
+        raise ValueError("TMDB 季详情缺少完整 episodes 列表或季号不符")
+    numbers: set[int] = set()
+    identifiers: set[int] = set()
+    for item in rows:
+        if (not isinstance(item, dict) or type(item.get("episode_number")) is not int
+                or item["episode_number"] < 1 or type(item.get("season_number")) is not int
+                or item["season_number"] != season or item["episode_number"] in numbers):
+            raise ValueError("TMDB 季详情含无效、重复集号或错误季号，未返回不完整列表")
+        numbers.add(item["episode_number"])
+        if item.get("show_id") is not None and str(item["show_id"]) != identity:
+            raise ValueError("TMDB 单集所属剧集与请求不符")
+        episode_id = item.get("id")
+        if episode_id is None:
+            continue
+        if type(episode_id) is not int or episode_id <= 0 or episode_id in identifiers:
+            raise ValueError("TMDB 季详情含无效或重复的单集 ID")
+        identifiers.add(episode_id)
+    return rows, bool(rows) and len(identifiers) == len(rows)
+
+
+def valid_season_evidence(arguments: dict, result: Mapping[str, Any]) -> bool:
+    """按本次查询复核宿主季表。普通字段验收允许未知 ID，完整身份由单独的声明条件核验。"""
+    season = arguments.get("season")
+    if (type(season) is not int or not 0 <= season <= 100 or result.get("provider") != "tmdb"
+            or result.get("media_type") != "tv" or result.get("source_complete") is not True):
+        return False
+    try:
+        identity = normalize_tmdb_id(arguments.get("tmdb_id"))
+        rows, complete = validate_tmdb_season_rows(result, identity, season)
+    except ValueError:
+        return False
+    return (result.get("tmdb_id") == identity and type(result.get("total")) is int
+            and result["total"] == len(rows) and result.get("identity_complete", complete) is complete)
 
 
 def build_media_key(

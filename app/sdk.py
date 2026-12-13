@@ -1323,11 +1323,12 @@ class Media:
     def episodes(tmdb_id: str, season: int) -> dict:
         """读取已核实 TMDB 剧集的一季逐集资料，season 为0–100整数，0是特别篇。
         与 library.episodes 的本地库存、cloud.episodes 的源文件盘点不同；不查询媒体库。
-        返回 provider/media_type/tmdb_id/season_number/name、完整 episodes、total、source_complete。
-        episodes 每项含 id/season_number/episode_number/name/air_date/overview；未知日期为空串。
+        返回 provider/media_type/tmdb_id/season_number/name、完整 episodes、total、source_complete、identity_complete。
+        episodes 每项含 id/season_number/episode_number/name/air_date/overview，未知日期为空串，缺少单集 ID 时 id 为 None。
         采用 TMDB 默认季序，保留未播和未知日期条目，不按文件数量或列表位置生成集号。
-        source_complete=True 只表示本次来源列表完整返回，不证明源文件映射或全系列完整；
-        空列表是本次该季没有条目，来源失败、缺列表、错季或损坏编号会报错，不冒充空表。
+        source_complete=True 只表示本次来源列表完整返回，不证明源文件映射或全系列完整。
+        identity_complete=True 表示该列表非空且每集都有唯一的正整数 ID。验收整季身份时应在 scoped_read 中检查此字段。
+        空列表是本次该季没有条目，来源失败、缺列表、错季、损坏编号或冲突的单集 ID 会报错，不冒充空表。
         剧场版有独立电影身份，不代表它不在某剧S00；须实际读取并比对标题/日期，未核实就保留未知。
 
         >>> season = media.episodes("12345", 0)

@@ -56,7 +56,7 @@ def _desired_name(title: str, season: int, episode: int, entry: dict[str, Any]) 
 def _episode_details(entry: dict[str, Any], target_root: str) -> tuple[str, str, int | None, int | None]:
     """inspect 与 plan 共用同一分类，源位置只能来自共享 parser。"""
     name = str(entry.get("name") or "")
-    parsed = parse_release_position(name, tv_episode_mapping_context=True)
+    parsed = parse_release_position(name, tv_episode_mapping_context=True, file_context=True)
     season, episode = parsed.get("season"), parsed.get("episode")
     parent = _normalize_path(entry.get("parent_path"), field="parent_path")
     # 只检查作品根以内的相对路径，避免上层目录名污染作品分类。

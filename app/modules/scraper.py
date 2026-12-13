@@ -122,6 +122,8 @@ from app.modules.recognition_policy import (
 from app.modules.special_media import (
     fractional_episode_position,
     is_special_directory_name,
+    is_special_media_name,
+    is_special_path,
     strip_special_media_markers,
 )
 from app.repositories.recognition import (
@@ -1406,15 +1408,30 @@ def _strip_known_episode_suffix(
 
 
 
+def _bracket_episode_span(value: str) -> tuple[int, int] | None:
+    """文件中的纯数字范围不能由 GuessIt 折叠为第一集。忽略年份、分辨率和体积。"""
+    for segment in _BRACKETED_SEGMENT.finditer(value):
+        if segment[0][0] not in "[［【":
+            continue
+        match = re.fullmatch(r"\s*(\d{1,4})\s*[-~～–—－]\s*(\d{1,4})\s*", segment[1])
+        if match:
+            start, end = map(int, match.groups())
+            if start < end and _valid_unlabeled_episode(start) and _valid_unlabeled_episode(end):
+                return start, end
+    return None
+
+
 def parse_release_position(
     value: str, *, tv_episode_mapping_context: bool = False,
-    infer_unnumbered_special: bool = True,
+    infer_unnumbered_special: bool = True, file_context: bool = False,
 ) -> dict[str, int | None]:
     """从发布标题中提取可安全展示/排序的季集位置，不发起任何网络请求。
 
     ``tv_episode_mapping_context`` 只由显式 TV 批量映射链启用，用于接受
     ``Title 014`` 这种普通空格末尾集号，并保留显式源 E00，不能在用户
     指定映射前先改写成 S00E01；默认关闭，不改变自动识别契约。
+    文件审查开启 file_context，无独立单集标记时保留方括号范围的两个端点。
+    目录和资源标题仍可描述整包，不能将其范围套用到每个子文件。
     资源站核对设置 ``infer_unnumbered_special=False``：无编号特别篇保留未知，
     不能把整理时的默认槽位当作发布标题已证明的集号。
     """
@@ -1471,6 +1488,10 @@ def parse_release_position(
         ):
             episode = start
             episode_end = end
+    if file_context and episode is None and fractional is None:
+        span = _bracket_episode_span(stem)
+        if span is not None:
+            episode, episode_end = span
     return {"season": season, "episode": episode, "episode_end": episode_end}
 
 
@@ -1605,6 +1626,13 @@ def _is_bracket_noise(content: str) -> bool:
     )
 
 
+_TITLE_PREFIX_WORDS = {
+    "a", "an", "the", "movie", "film", "part", "cour", "chapter",
+    "vol", "volume", "disc", "disk", "final",
+}
+_COMPOUND_CREDIT = re.compile(r"[A-Za-z][A-Za-z0-9]+(?:[·・._-][A-Za-z][A-Za-z0-9]+){1,2}")
+
+
 def _probable_unknown_release_prefix(content: str, remainder: str) -> bool:
     """识别结构明确、但尚未进入知识库的首段发布组。
 
@@ -1616,13 +1644,23 @@ def _probable_unknown_release_prefix(content: str, remainder: str) -> bool:
     suffix = re.sub(r"\s+", " ", (remainder or "")).strip()
     if not prefix or not suffix or len(prefix) > 40:
         return False
-    if re.search(r"[^A-Za-z0-9 '&+._-]", prefix):
-        return False
     prefix_tokens = re.findall(r"[A-Za-z0-9]+", prefix)
     suffix_tokens = re.findall(r"[A-Za-z0-9\u3040-\u30ff\u3400-\u9fff]+", suffix)
     if not 1 <= len(prefix_tokens) <= 4 or len(suffix_tokens) < 3:
         return False
     if not any(re.search(r"[A-Za-z]", token) for token in prefix_tokens):
+        return False
+    # 带连接点的组合署名也可能是作品名。只在含缩写、后接分辨率与编码时
+    # 提供去署名候选；普通多词标题和卷号不拆。
+    compound_credit = (
+        _COMPOUND_CREDIT.fullmatch(prefix)
+        and any(re.search(r"[A-Z].*[A-Z]", token) for token in prefix_tokens)
+        and not any(token.casefold() in _TITLE_PREFIX_WORDS or re.fullmatch(r"(?i)[ivxlcdm]+", token)
+                    for token in prefix_tokens)
+        and _CODEC_TOKEN.search(suffix)
+        and re.search(r"(?i)\b(?:\d{3,4}[pi]|[48]k)\b", suffix)
+    )
+    if not compound_credit and re.search(r"[^A-Za-z0-9 '&+._-]", prefix):
         return False
     group_marker = re.search(
         r"(?i)(?:^|[\s._&+-])(?:studio|team|group|fansub|sub|subs|raw|raws|"
@@ -1646,11 +1684,8 @@ def _probable_unknown_release_prefix(content: str, remainder: str) -> bool:
     )
     structured_release = (
         bracket_noise_count >= 1
-        and len(prefix_tokens) == 1
-        and compact.casefold() not in {
-            "a", "an", "the", "movie", "film", "part", "cour", "chapter",
-            "vol", "volume", "disc", "disk", "final",
-        }
+        and (len(prefix_tokens) == 1 or compound_credit)
+        and compact.casefold() not in _TITLE_PREFIX_WORDS
         and 4 <= len(compact) <= 24
     )
     if not group_marker and not compact_group_marker and not acronym_group and not structured_release:
@@ -1815,13 +1850,15 @@ def _non_destructive_release_title_candidates(
             not _is_release_prefix(content, remainder)
             and _probable_unknown_release_prefix(content, remainder)
         ):
-            projected, _ = _clean_release_stem(source[first.end():title_end])
+            # SxxExx 后是分集名。技术证据可来自整串，作品名仍必须截止到集号之前。
+            end = title_end if title_end is not None else position_start
+            projected, _ = _clean_release_stem(source[first.end():end])
             projected = re.sub(
                 r"\s+", " ", _strip_season_tokens(projected)
             ).strip(" ._-")
             if projected and not _low_information_query(projected):
                 # 已通过保守结构判定的未知发布组，其去前缀标题应成为主锚点；
-                # 原始含发布组候选仍保留在后续 variants 中用于搜索召回。
+                # 原始含发布组候选仍保留在后续 variants 中用于诊断。
                 candidates.insert(0, projected)
                 components["candidate_release_groups"].append(content)
 
@@ -2090,6 +2127,27 @@ def _prefer_guessit_numeric_title(
     return any(token != release_year for token in numeric_tokens)
 
 
+_THEATRICAL_MARKER = re.compile(r"剧场版|劇場版|电影版|電影版")
+_PACKAGE_MOVIE = re.compile(rf"(?i)movies?|films?|{_THEATRICAL_MARKER.pattern}")
+_PACKAGE_EXTRA = re.compile(r"(?i)ova|oav|oad|sp|specials?|ncop|nced|特别篇|特別篇|番外篇?|特典")
+
+
+def _mixed_release_folder(value: str) -> bool:
+    """同包包含剧集和电影时不以包名绑定作品。TV 加 OVA 仍可为裸集号提供片名。"""
+    if ("+" not in value and "＋" not in value) or not _RELEASE_TECHNICAL_EVIDENCE.search(value):
+        return False
+    for match in _BRACKETED_SEGMENT.finditer(value):
+        main, *extras = re.split(r"\s*[+＋]\s*", match.group(1).strip())
+        if (
+            extras and _BRACKET_EPISODE_RANGE.fullmatch(main)
+            and re.search(r"(?i)tv|全集|合集|complete|end|fin", main)
+            and any(_PACKAGE_MOVIE.fullmatch(tag) for tag in extras)
+            and all(_PACKAGE_MOVIE.fullmatch(tag) or _PACKAGE_EXTRA.fullmatch(tag) for tag in extras)
+        ):
+            return True
+    return False
+
+
 def _folder_context(
     parent_path: str, *, episode_context: bool = False,
 ) -> tuple[str, str, str, int | None]:
@@ -2125,6 +2183,9 @@ def _folder_context(
         ):
             continue
         identity_part = _strip_trailing_checksum(parse_part)
+        if _mixed_release_folder(identity_part):
+            year_match = _YEAR_TOKEN.search(identity_part)
+            return "", year_match.group(1) if year_match else "", media_type, season
         info = _guessit_info(identity_part)
         explicit_episode = _extract_episode(parse_part)
         guessed_episode = (
@@ -2201,7 +2262,7 @@ def _folder_context(
 
 
 def _parse_release_surface(
-    stem: str, *, context_mode: bool,
+    stem: str, *, context_mode: bool, file_context: bool = False,
 ) -> dict[str, Any]:
     """解析一个文件名 surface；领域差异只通过输入策略表达。"""
     source = normalize_release_brackets(stem or "")
@@ -2235,7 +2296,8 @@ def _parse_release_surface(
     untrusted_guessed_episode = _guessit_episode_is_untrusted(
         source, explicit_episode, guessed_episode, guessed_season,
     )
-    if untrusted_guessed_episode or _has_unaccepted_release_x_position(source):
+    bracket_range = _bracket_episode_span(source) if file_context and explicit_episode is None else None
+    if bracket_range or untrusted_guessed_episode or _has_unaccepted_release_x_position(source):
         guessed_episode = None
         guessed_season = None
     episode = explicit_episode if explicit_episode is not None else guessed_episode
@@ -2355,6 +2417,7 @@ def _parse_release_surface(
     media_type = "tv" if (
         season is not None
         or episode is not None
+        or bracket_range is not None
         or (guessed_type == "episode" and not untrusted_guessed_episode)
     ) else "movie"
     return {
@@ -2369,6 +2432,7 @@ def _parse_release_surface(
         "guessed_episode": guessed_episode,
         "guessed_season": guessed_season,
         "untrusted_guessed_episode": untrusted_guessed_episode,
+        "bracket_range": bracket_range,
         "explicit_season": explicit_season,
         "implicit_season": implicit_season,
         "implicit_season_span": implicit_season_span,
@@ -2397,7 +2461,8 @@ def _parse_release_core(
     parse_name = _strip_explicit_tmdb_markers(identity_name)
     parse_parent_path = _strip_explicit_tmdb_markers_from_path(raw_parent_path)
     filename_stem = strip_media_file_suffix(parse_name)
-    surface = _parse_release_surface(filename_stem, context_mode=True)
+    file_context = not is_directory and filename_stem != parse_name
+    surface = _parse_release_surface(filename_stem, context_mode=True, file_context=file_context)
     from app.modules.recognition.formats import apply_to_surface
 
     apply_to_surface(surface, raw_name, (parent_path or ""), rules=_format_rules)
@@ -2422,6 +2487,17 @@ def _parse_release_core(
     if release_title_candidates:
         filename_title = release_title_candidates[0]
         filename_is_generic = False
+    # 只有组合署名与集号时，不能把署名当作剧名。保留位置和可用的独立目录证据。
+    credit = str(guessed.get("release_group") or "")
+    if (
+        episode is not None and not format_fields and not surface["guessed_title"]
+        and _COMPOUND_CREDIT.fullmatch(credit) and _comparison_key(credit) == _comparison_key(filename_title)
+        and (prefix := _RELEASE_PREFIX.match(filename_stem))
+        and _probable_unknown_release_prefix(credit, filename_stem[prefix.end():])
+    ):
+        cleaned["candidate_release_groups"] = [credit]
+        filename_title, filename_is_generic = "", True
+        release_title_candidates = []
     primary_edition = _PRIMARY_TRAILING_RELEASE_EDITION_NOISE.search(filename_title)
     if primary_edition and not format_fields:
         shortened_title = _PRIMARY_TRAILING_RELEASE_EDITION_NOISE.sub(
@@ -2434,9 +2510,22 @@ def _parse_release_core(
             filename_title = shortened_title
             filename_is_generic = False
     normalized_title = folder_title if filename_is_generic and folder_title else filename_title
+    # “动漫”等泛分类目录兼有电影。只让文件中带年份的明确剧场版片名覆盖
+    # 目录类型；季集、特别篇和指定的发布格式仍有优先权。
+    if (
+        folder_type == "tv" and season is None and episode is None
+        and surface["media_type"] == "movie" and surface["filename_year"]
+        and (_THEATRICAL_MARKER.search(filename_title)
+             or any(_THEATRICAL_MARKER.fullmatch(tag) for tag in cleaned.get("media_kinds", [])))
+        and not _low_information_query(_THEATRICAL_MARKER.sub("", filename_title))
+        and not is_special_media_name(parse_name) and not is_special_path(parse_parent_path)
+    ):
+        folder_type = "movie"
+        folder_title = ""
     media_type = "tv" if (
         season is not None
         or episode is not None
+        or surface["bracket_range"] is not None
         or (
             str(guessed.get("type") or "").lower() == "episode"
             and not surface["untrusted_guessed_episode"]
@@ -2455,13 +2544,16 @@ def _parse_release_core(
     original_title = re.sub(
         r"\s+", " ", _strip_season_tokens(original_title)
     ).strip(" ._-")
+    original_variants = []
+    if original_title and original_title != filename_title:
+        # 保留含署名的完整来源变体。中英文拆词只应用于已去署名的标题，
+        # 否则“[组合署名] 中文片名”会让拉丁署名单独成为可精确命中的作品名。
+        original_variants = (
+            [original_title] if cleaned.get("candidate_release_groups") else _split_title_variants(original_title)
+        )
     variants = _unique_text(
         release_title_candidates
-        + (
-            _split_title_variants(original_title)
-            if original_title and original_title != filename_title
-            else []
-        )
+        + original_variants
         + _split_title_variants(normalized_title)
         + _split_title_variants(folder_title)
     )
@@ -2501,7 +2593,7 @@ def _parse_release_core(
             }
         else:
             release_surface = _parse_release_surface(
-                release_stem, context_mode=False,
+                release_stem, context_mode=False, file_context=file_context,
             )
             release_fields = {
                 "title": str(release_surface["release_title"] or ""),
@@ -2673,13 +2765,18 @@ def generate_query_variants(context: RecognitionContext) -> list[str]:
     但不能在文件名已有完整标题时重新进入搜索并以精确命中覆盖文件证据。
     """
     weak_folder_keys = _weak_folder_title_keys(context)
+    # 保留原始变体供诊断，但含候选署名的标题不能靠署名自身的相似度通过严格评分。
+    credit_prefixes = tuple(
+        _comparison_key(group) + " " for group in context.cleaned_components.get("candidate_release_groups", [])
+    )
     folder_queries = [
         query for query in _split_title_variants(context.folder_title)
         if _comparison_key(query) not in weak_folder_keys
     ]
     extra_variants = [
         query for query in context.title_variants
-        if _comparison_key(query) not in weak_folder_keys
+        if (key := _comparison_key(query)) not in weak_folder_keys
+        and not (key + " ").startswith(credit_prefixes)
     ]
     return _unique_text(
         _split_title_variants(context.normalized_title)
@@ -3116,6 +3213,37 @@ def _ambiguous_exact_alias_queries(
             if query_key in alias_keys:
                 matched_ids[query_key].add(candidate_id)
     return [eligible[key] for key, ids in matched_ids.items() if len(ids) >= 2]
+
+
+def _verified_season_ids(
+    detail: dict, tmdb_id: str, season: int, season_detail: dict,
+) -> set[int] | None:
+    """同名版本消歧专用。季目录必须完整，逐集清单与该季声明的数量和位置一致。"""
+    count = detail.get("number_of_seasons")
+    seasons = detail.get("seasons")
+    if (str(detail.get("id")) != tmdb_id or detail.get("media_type", "tv") != "tv"
+            or type(count) is not int or not 1 <= count <= 99 or not isinstance(seasons, list)):
+        return None
+    declared = {}
+    for row in seasons:
+        if not isinstance(row, dict):
+            return None
+        number = row.get("season_number")
+        size = row.get("episode_count")
+        if (type(number) is not int or not 0 <= number <= count or number in declared
+                or type(size) is not int or size < (1 if number else 0)):
+            return None
+        declared[number] = size
+    if set(declared) - {0} != set(range(1, count + 1)) or season not in declared:
+        return None
+    try:
+        rows, complete = media_identity.validate_tmdb_season_rows(season_detail, tmdb_id, season)
+    except ValueError:
+        return None
+    if (not complete or len(rows) != declared[season]
+            or any(row["episode_number"] > len(rows) for row in rows)):
+        return None
+    return {row["id"] for row in rows}
 
 
 def _ambiguous_exact_identity_queries(
@@ -5556,6 +5684,7 @@ class TMDBScraper:
 
         passed: list[tuple[str, EpisodeMappingPlan]] = []
         excluded: list[dict[str, Any]] = []
+        undated_ids: set[int] = set()
         hard_fail_reasons = {"season_not_found", "episode_out_of_range"}
         hard_year_fail_reasons = {
             "year_mismatch",
@@ -5665,6 +5794,20 @@ class TMDBScraper:
                     )
                     if not isinstance(episodes, list) or len(episodes) != declared_count:
                         continue
+                    # 无年份的显式 SxxExx 可以按唯一的标准季表消歧。若单季版完全没有
+                    # 播出日期，不能推算合并季。仅当两个版本的季表和单集身份均完整时
+                    # 才允许采用另一版的原始位置。部分日期、服务错误或集表缺口仍待确认。
+                    if (not source_year and len(exact_candidates) == 2
+                            and validation.get("reason") == "season_not_found"
+                            and all(isinstance(item, dict) and item.get("air_date") in (None, "") for item in episodes)
+                            and re.search(rf"(?i)(?<![a-z0-9])S0*{mapping_source_season}E0*{context.episode}(?!\d)",
+                                          context.filename)):
+                        identifiers = _verified_season_ids(detail, candidate_id, target_season, season_detail)
+                        if identifiers:
+                            undated_ids = identifiers
+                            excluded.append({"tmdb_id": candidate_id, "reason": "season_not_found",
+                                             "season": mapping_source_season, "episode": context.episode})
+                        continue
                     if any(
                         not isinstance(item, dict)
                         or not str(item.get("air_date") or "").strip()
@@ -5773,6 +5916,16 @@ class TMDBScraper:
             return None
 
         selected_id, selected_mapping = passed[0]
+        if undated_ids:
+            if selected_mapping.changed or context.season is None:
+                return None
+            selected_ids = _verified_season_ids(
+                self.get_detail(selected_id, "tv"), selected_id, context.season,
+                self.get_tv_season_detail(selected_id, context.season),
+            )
+            if (not selected_ids or not 1 <= context.episode <= len(selected_ids)
+                    or undated_ids.intersection(selected_ids)):
+                return None
         diagnostic: dict[str, Any] = {
             "selected_tmdb_id": selected_id,
             "source_season": context.season,
@@ -5780,6 +5933,8 @@ class TMDBScraper:
             "candidate_count": len(exact_candidates),
             "excluded": excluded,
         }
+        if undated_ids:
+            diagnostic["proof"] = "unique_standard_season_inventory"
         return selected_id, selected_mapping, diagnostic
 
     def confirmed_numbering_mapping(
@@ -6080,7 +6235,7 @@ class TMDBScraper:
                 ]
                 scored.sort(key=rank_key)
             read_budget = current_tmdb_read_budget()
-            incomplete_season_search = use_target_season_year and (
+            incomplete_season_search = (
                 bool(read_budget and read_budget.exhausted)
                 or any(item["status"] in {"config_error", "request_error"} for item in search_attempts)
             )
@@ -6128,6 +6283,10 @@ class TMDBScraper:
         decision_constraints = list(
             best.score_breakdown.rejected_constraints if best.score_breakdown else []
         )
+        if (context.episode is None and strip_media_file_suffix(filename) != filename
+                and _bracket_episode_span(filename)):
+            decision_constraints.append("source_multi_episode_file")
+            rejected_constraints.append("source_multi_episode_file")
         if learned_coverage_incomplete:
             decision_constraints.append("manual_alias_coverage_incomplete")
             rejected_constraints.append("manual_alias_coverage_incomplete")
@@ -6400,6 +6559,8 @@ class TMDBScraper:
             result.need_confirm = True
             if decision.get("reason") == "low_information_title":
                 result.error = "标题信息量不足，候选结果需要人工确认"
+            elif decision.get("reason") == "source_multi_episode_file":
+                result.error = "文件名包含多集范围，不能按单集自动整理，需要人工确认"
             elif decision.get("reason") == "low_information_variant_match":
                 result.error = "候选仅命中低信息目录或标题变体，无法证明与文件主标题一致，需要人工确认"
             elif decision.get("reason") == "animation_evidence_mismatch":
@@ -7930,6 +8091,7 @@ class TMDBScraper:
         if (
             any(item.startswith("tmdb_position_") for item in rejected)
             or rejected.intersection({
+                "source_multi_episode_file",
                 "ambiguous_exact_title", "ambiguous_romaji_alias",
                 "manual_alias_coverage_incomplete", "romaji_alias_coverage_incomplete",
                 "romaji_candidate_overflow",

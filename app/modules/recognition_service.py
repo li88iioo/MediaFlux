@@ -97,7 +97,7 @@ def inspect_filenames(filenames: list[str], parent_path: str = "") -> dict[str, 
     rows = []
     for index, filename in enumerate(args["filenames"], 1):
         context = extract_recognition_context(filename, args["parent_path"])
-        position = parse_release_position(filename)
+        position = parse_release_position(filename, file_context=True)
         # 不把目录或已存格式的上下文推断冒充文件名自身的显式位置。
         rows.append({
             "index": index,

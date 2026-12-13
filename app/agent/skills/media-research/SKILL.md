@@ -14,7 +14,7 @@
 | 收藏在库与缺集 | 明确问是否在库用 `watchlist.updates(mode="inventory")`；问已播但缺哪集用 `mode="missing"`，指定库时传 `library_name`。 |
 | 查缺集并找资源 | 确认作品身份后一次调用 `resources.search_missing`。每个目标传 query、tmdb_id、season 和用户指定的 library_name；as_of、sites、resolution、dynamic_range 传给本次调用。其 audit 已核对库存与播出日期。 |
 | 指定资源 | `resources.search`；用户点名站点时传 `sites`（如蜜柑为 `["mikan"]`），省略会访问默认站点。身份歧义用 `media.search/detail`，本地库存用 `library.episodes`，已播对照用 `library.audit`。 |
-| TMDB 季集与特别篇 | 身份已核实后用 `media.episodes(tmdb_id, season)` 读该季完整逐集表，`season=0` 查特别篇；`media.detail` 只有季概览，`library.episodes` 查本地已入库库存。保留实际集号、未播和未知日期，`source_complete` 仅描述本次来源列表。 |
+| TMDB 季集与特别篇 | 身份已核实后用 `media.episodes(tmdb_id, season)` 读该季完整逐集表，`season=0` 查特别篇。`media.detail` 只有季概览，`library.episodes` 查本地已入库库存。保留实际集号、未播和未知日期，`source_complete` 仅描述本次来源列表。逐集身份任务在 `scoped_read` 中检查 `/identity_complete` 为真，并按实际集号逐项比对，勿以总数和首尾代替。 |
 | 推荐排库 | `media.sources/filters` → `media.catalog`，保留产地/年份，传 limit、exclude_library=True，按 scope 续页；已批量核库。外部片单用 `library.presence`，仅 missing 是核实未入库。 |
 | 周表 | 单平台用 `media.calendar(source="tencent")`（也支持 iqiyi、youku）；全部平台省略 source。按日期和平台代码整理七天，covered_dates 空、产地未取均为未知，partial 不是分页。 |
 

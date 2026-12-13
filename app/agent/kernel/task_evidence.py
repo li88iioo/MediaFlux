@@ -167,6 +167,12 @@ def matches_read(acceptance: dict, method: str, arguments: dict, result: Mapping
         checks = acceptance["expected"]
         if not checks:
             return False
+        if method == "media.episodes":
+            # 首末集号和总数无法排除中间条目冲突。先校验同一查询的完整季表，再核验声明字段。
+            from app.modules.media_identity import valid_season_evidence
+
+            if not valid_season_evidence(arguments, result):
+                return False
         try:
             for check in checks:
                 actual = _pointer(result, check["path"])

@@ -28,7 +28,7 @@ def evidence_requirements(value: object) -> list[str]:
     return [kind for kind in _MISSING_EVIDENCE_TYPES if kind in value]
 
 
-def project_tmdb_season(detail: dict[str, Any], *, season: int) -> dict[str, Any]:
+def project_tmdb_season(detail: dict[str, Any], *, season: int, tmdb_id: str = "") -> dict[str, Any]:
     """呈现有限的逐集资料，并显式保留缺失、脏数据和截断，不能伪装完整。"""
     raw = detail.get("episodes")
     valid = isinstance(raw, list) and bool(raw) and type(season) is int and 0 <= season <= 99
@@ -41,6 +41,9 @@ def project_tmdb_season(detail: dict[str, Any], *, season: int) -> dict[str, Any
     truncated = isinstance(raw, list) and len(raw) > 500
     for item in raw[:500] if isinstance(raw, list) else []:
         if not isinstance(item, dict):
+            valid = False
+            continue
+        if tmdb_id and item.get("show_id") is not None and str(item["show_id"]) != tmdb_id:
             valid = False
             continue
         number = item.get("episode_number")
@@ -162,9 +165,9 @@ def source_candidate_evidence(
         if marker_ids and marker_ids != {tmdb_id}:
             identity_reasons.append("source_tmdb_marker_conflict")
 
+        if parse_release_position(name, file_context=True).get("episode_end") is not None:
+            position_reasons.append("source_multi_episode_file")
         if media_type == "tv":
-            if parse_release_position(name).get("episode_end") is not None:
-                position_reasons.append("source_multi_episode_file")
             if implicit_season_conflicts_with_candidate_title(name, parent, matched, detail):
                 position_reasons.append("source_position_conflict")
             overrides = any(rule.get("action") in {"season_override", "season_offset", "episode_offset"}
@@ -293,14 +296,17 @@ def revalidate_standard_chunk(scraper: TMDBScraper, payload: dict, candidate_ind
         season = row["effective_position"]["season"]
         if season not in seasons:
             refresh_season = season not in fresh_seasons if fresh_seasons is not None else refresh
-            seasons[season] = project_tmdb_season(scraper.get_tv_season_detail(tmdb_id, season, force_refresh=refresh_season), season=season)
+            seasons[season] = project_tmdb_season(
+                scraper.get_tv_season_detail(tmdb_id, season, force_refresh=refresh_season),
+                season=season, tmdb_id=tmdb_id,
+            )
             if fresh_seasons is not None:
                 fresh_seasons.add(season)
     mappings = []
     for index, row in enumerate(evidence["files"]):
         source, target = row["source_position"], row["effective_position"]
         season = seasons[target["season"]]
-        if not season["complete"] or target["episode"] not in season["episode_numbers"]:
+        if not season["identity_complete"] or target["episode"] not in season["episode_numbers"]:
             raise ValueError("episode_boundary_unverified")
         mappings.append({"file_index": index, "source_season": source["season"], "source_episode": source["episode"],
                          "target_season": target["season"], "target_episode": target["episode"]})

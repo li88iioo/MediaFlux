@@ -116,7 +116,7 @@ _SYSTEM_PROMPT = """
 必须遵守：
 1. 先调用 recognition.inspect_case；不得凭文件名印象直接决定。
 2. 对可能选择的候选调用 recognition.inspect_candidate；若 inspect_case 已提供 prepared_candidates 中该候选的完整宿主核验结果，可直接使用，缺证时再读取详情。TMDB候选核对真实详情；MetaTube必须读取所有冻结冲突候选的真实详情，比较provider:external_id、精确番号、年份/日期、演员、厂牌等；clean_title仅核对服务器清洗证据，不代表外部元数据匹配。
-3. inspect_candidate 会准备来源身份、宿主重算的有效季集以及相关逐季证据。证据完整时直接核对；缺少某季时再调用 recognition.inspect_season。逐集ID、标题、日期用于核对内容，不得把“集号存在”等同于未知发行顺序已证实。
+3. inspect_candidate 会准备来源身份、宿主重算的有效季集，并为通过身份与位置初核的候选补取逐季证据。已有身份或位置冲突的候选无需补查季清单。其余候选缺少某季时再调用 recognition.inspect_season。逐集ID、标题、日期用于核对内容，不得把“集号存在”等同于未知发行顺序已证实。
 4. 只能从冻结候选中选择；仅可采用宿主提供的有效位置证明，不得自行修改季集、猜测缺失集号或绕过规则。source_position 是原编号，effective_position 是现有解析/人工经验/官方篇章证明的目标，manual_position=false 不代表人工已确认。
 5. TMDB必须有标题/别名、年份、类型及季集的一致证据；MetaTube必须核对源文件和详情的同一精确番号、冻结身份及年份，且有源文件年份/日期/演员等证据唯一排除冲突候选。同番号不同年份不能直接视为等价，不能默认选择候选0；证据不足、详情缺失或冲突未消解必须abstain。clean_title必须有已授权的光鸭成人来源、同一明确番号、无歧义分段以及保留身份的清洗变换才approve。不得把score=1当成外部查证，不能补造演员/剧情/年份；否则abstain。
 6. 最后必须且只能调用一次 recognition.propose_review_decision。该工具只记录建议，不执行写操作。
@@ -359,8 +359,8 @@ def _detail_projection(detail: dict[str, Any], *, media_type: str) -> dict[str, 
     return project_tmdb_detail(detail, media_type=media_type)
 
 
-def _season_projection(detail: dict[str, Any], *, season: int) -> dict[str, Any]:
-    return project_tmdb_season(detail, season=season)
+def _season_projection(detail: dict[str, Any], *, season: int, tmdb_id: str = "") -> dict[str, Any]:
+    return project_tmdb_season(detail, season=season, tmdb_id=tmdb_id)
 
 
 def _normalized_title(value: object) -> str:
@@ -793,7 +793,9 @@ async def _review_window_async(
                 return {"ok": False, "status": "unsafe_evidence", "summary": "来源证据包含敏感信息，保留人工确认"}
             source_evidence[index] = evidence
             detail_digests[index] = _evidence_digest(detail)
-            if media_type == "tv":
+            # 季清单只能补足逐集边界，无法修复片名、年份、来源身份或冻结位置冲突。
+            # 复用最终审核规则，保留显式 inspect_season 和执行前独立重验。
+            if media_type == "tv" and validate_tmdb_selection(index)[0] == "episode_boundary_unverified":
                 seasons = {item["effective_position"]["season"] for item in evidence["files"]}
                 for season in sorted(value for value in seasons if type(value) is int):
                     inspect_season({"candidate_index": index, "season": season}, _context)
@@ -843,7 +845,7 @@ async def _review_window_async(
                 delay = scraper.metadata_retry_after_seconds(tmdb_id, "tv", season)
                 if delay:
                     season_retry_delays[key] = max(60, delay, season_retry_delays.get(key, 0))
-            projected = _season_projection(detail, season=season)
+            projected = _season_projection(detail, season=season, tmdb_id=tmdb_id)
             if contains_sensitive_credential(projected):
                 projected = _season_projection({}, season=season)
             season_details[key] = projected
@@ -1031,7 +1033,7 @@ async def _review_window_async(
         KernelToolSpec(
             name="recognition.inspect_candidate",
             domain="recognition",
-            description="核验冻结候选：TMDB一次读取详情、别名、来源身份证据和宿主推断位置，并准备相关季的逐集资料；电影含片长/演职员。MetaTube须逐个读取所有冻结冲突候选；clean_title仅核对服务器清洗证据。",
+            description="核验冻结候选：TMDB一次读取详情、别名、来源身份证据和宿主推断位置，为通过初核的剧集准备相关季的逐集资料；电影含片长/演职员。MetaTube须逐个读取所有冻结冲突候选；clean_title仅核对服务器清洗证据。",
             input_schema=index_schema,
             effect=ToolEffect.READ,
             examples=("核对候选 0", "读取候选详情"),
@@ -1314,7 +1316,7 @@ def _verify_discovered_candidates(
                     "discovery_season_unavailable", f"无法核验 TMDB 的 S{season:02d} 逐集详情，请稍后重试。",
                     retry_after_seconds=scraper.metadata_retry_after_seconds(tmdb_id, "tv", season) if not season_detail else 0,
                 )
-            projected = _season_projection(season_detail, season=season)
+            projected = _season_projection(season_detail, season=season, tmdb_id=tmdb_id)
             if not projected["complete"]:
                 return _discovery_abstention(
                     "discovery_season_unavailable", f"TMDB 的 S{season:02d} 逐集详情不完整，保留人工确认。",
@@ -1354,7 +1356,7 @@ def _discover_tmdb_candidate(
             or any(contains_sensitive_credential(value) for value in (directory, *names))):
         return _discovery_abstention("unsafe_input")
 
-    if any(parse_release_position(name).get("episode_end") is not None for name in names):
+    if any(parse_release_position(name, file_context=True).get("episode_end") is not None for name in names):
         return _discovery_abstention("discovery_multi_episode_file")
     explicit_ids: set[str] = set()
     for value in (directory, *names):

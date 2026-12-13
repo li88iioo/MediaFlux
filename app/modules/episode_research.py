@@ -169,7 +169,7 @@ def normalize_case(payload: dict[str, Any], *, coverage_payload: dict | None = N
         name = raw_name.replace("\\", "/").rsplit("/", 1)[-1]
         if not name:
             raise EpisodeResearchError("source_name_missing")
-        parsed = parse_release_position(name)
+        parsed = parse_release_position(name, file_context=True)
         if parsed.get("episode_end") is not None:
             raise EpisodeResearchError("multi_episode_file", "多集合并文件不能自动逐集重命名")
         season = parsed.get("season") if parsed.get("season") is not None else item.get("season")
@@ -500,6 +500,8 @@ class EpisodeEvidenceReader:
                 raise EpisodeResearchError("target_episode_invalid")
             number = _integer(row.get("episode_number"), minimum=1)
             identity = int(_identity(row.get("id")))
+            if row.get("show_id") is not None and str(row["show_id"]) != str(item["tmdb_id"]):
+                raise EpisodeResearchError("target_episode_identity_changed")
             if _integer(row.get("season_number", season), maximum=99) != season or number in episodes or identity in seen_ids:
                 raise EpisodeResearchError("target_episode_ambiguous")
             episodes[number] = {"episode_id": identity, "name": _text(row.get("name") or "", limit=300),

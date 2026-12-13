@@ -106,11 +106,11 @@ print(inventory["groups"])
 season = mf.media.episodes(tmdb_id, target_season)
 with open("/work/tmdb-season.json", "w") as stream:
     json.dump(season, stream, ensure_ascii=False)
-print({"source_complete": season["source_complete"], "total": season["total"],
-       "episodes": [(e["episode_number"], e["name"], e["air_date"]) for e in season["episodes"]]})
+print({"source_complete": season["source_complete"], "identity_complete": season["identity_complete"],
+       "total": season["total"], "episodes": [(e["episode_number"], e["id"]) for e in season["episodes"]]})
 ```
 
-含剧场版、网络版或特典时读取 `mf.media.episodes(tmdb_id, 0)`，按真实标题、日期和来源证据核对 S00 的实际集号；未匹配项保留原名并说明未知。`media.detail` 里的 S00 总数不证明某个文件的位置，独立电影身份也不证明它不在特别篇列表中。空列表只说明本次该季未返回条目；来源错误不能当成空列表。
+核验逐集身份时检查 `identity_complete`。它表示本季非空且每集都有唯一 ID。用实际集号建立映射，核对每个文件，保留缺号。含剧场版、网络版或特典时读取 `mf.media.episodes(tmdb_id, 0)`，按真实标题、日期和来源证据核对 S00 的实际集号。未匹配项保留原名并说明未知。独立电影身份也不证明它不在特别篇列表中。空列表只说明本次该季未返回条目，来源错误不能当成空列表。
 
 `source_path` 必须来自盘点结果的对应组。以下仅示范**用户明确要求把源 19 映射为 S02E06**；其它季集从用户或核实资料取得，不按文件数量推算 TMDB 季偏移。`title` 使用核实的作品标题：
 

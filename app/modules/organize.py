@@ -2453,7 +2453,7 @@ class Organizer:
             if donor is None or donor_detail is None:
                 continue
             if (donor.file_id == plan.file_id
-                    or parse_release_position(item.file.name).get("episode_end") is not None
+                    or parse_release_position(item.file.name, file_context=True).get("episode_end") is not None
                     or self._has_user_tv_identity_rule(item.file.name, parent)):
                 continue
             if donor.target_path not in retained_by_path:
@@ -6313,7 +6313,7 @@ class Organizer:
         manual_position_confirmed = bool(
             getattr(self.scraper, "manual_position_confirmed", False)
         )
-        release_position = parse_release_position(file.name)
+        release_position = parse_release_position(file.name, file_context=True)
         range_start = safe_int(release_position.get("episode"), None, minimum=1)
         episode_end = safe_int(release_position.get("episode_end"), None, minimum=1)
         if (
