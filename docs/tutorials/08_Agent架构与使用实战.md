@@ -164,6 +164,8 @@ MODEL → TOOL → MODEL → TOOL → … → FINAL
 
 `tools/eval_agent.py` 的真实任务评估另按运行编号、任务和版本绑定宿主证据，报告 `sdk_reads` 调用密度与证据覆盖。缺少宿主轨迹时显示未知；离线测试、混合执行和真实模型执行仍分别标记。增加回归用例不会自动把真实任务矩阵中的未执行项目改成已覆盖。
 
+在测试环境运行 `python tools/eval_agent.py --batch-review` 可复现[复杂影视批量审查基准](../agent-batch-review-benchmark.md)。它用合成目录分别测量逐文件与整批识别、季集映射、有效 SDK 读取、脚本用户动作和确认后的恢复回查。加 `--json` 可保存逐项证据，后续用 `--batch-baseline` 对比。
+
 ## 4. 确认、取消和后台任务
 
 ### 4.1 普通聊天中的写操作

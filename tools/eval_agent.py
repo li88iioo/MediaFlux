@@ -21,6 +21,11 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+# 批量基准的应用导入必须发生在隔离测试进程中，早于任何部署配置读取。
+if __name__ == "__main__" and "--batch-review" in sys.argv[1:]:
+    from tools.agent_batch_eval import batch_main
+    raise SystemExit(batch_main(sys.argv[1:]))
+
 from app.agent.kernel.bootstrap import build_tool_catalog
 from app.agent.kernel.adapters import consume_events
 from app.agent.kernel.capabilities import KernelToolSpec, ToolCatalog, ToolEffect
@@ -2106,7 +2111,13 @@ def _text_report(result: dict[str, Any]) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    args_list = sys.argv[1:] if argv is None else argv
+    if "--batch-review" in args_list:
+        from tools.agent_batch_eval import batch_main
+        return batch_main(args_list)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "使用 --batch-review [--json] [--batch-strict] [--batch-baseline FILE] 独立运行离线影视批量审查基准。"
+    ))
     parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
     parser.add_argument(
         "--lifecycle-fixture", type=Path, default=DEFAULT_LIFECYCLE_FIXTURE

@@ -1,0 +1,333 @@
+{
+  "provenance": "合成的 TMDB 格式小型目录，ID、季数、日期与逐集清单仅用于离线控制实验，不代表真实站点。Kiva 和国漫发布名取材自仓库回归样例，其余为构造场景。",
+  "annotation": "人工标注按 case_id 独立关联，四元组依次为合成 ID、类型、目标季、目标集。null 表示证据不足或冲突，应交人工。Kiva 在本目录中按独立单季剧集建模。",
+  "catalog": [
+    {
+      "id": 990001, "media_type": "tv", "name": "假面骑士Kiva", "original_name": "Kamen Rider Kiva",
+      "alternative_titles": {"results": [{"title": "仮面ライダーキバ", "iso_3166_1": "JP"}]},
+      "first_air_date": "2008-01-27", "number_of_seasons": 1,
+      "seasons": [{"season_number": 0, "episode_count": 2}, {"season_number": 1, "episode_count": 48}]
+    },
+    {
+      "id": 990002, "media_type": "movie", "title": "假面骑士Kiva 剧场版 魔界城之王",
+      "original_title": "Kamen Rider Kiva King of the Castle in the Demon World", "release_date": "2008-08-09"
+    },
+    {
+      "id": 990003, "media_type": "tv", "name": "一斩苍穹", "original_name": "GuAn",
+      "first_air_date": "2026-03-01", "number_of_seasons": 1, "genre_ids": [16],
+      "seasons": [{"season_number": 1, "episode_count": 24}]
+    },
+    {
+      "id": 990004, "media_type": "tv", "name": "灯舟纪", "original_name": "Lantern Voyage",
+      "first_air_date": "2023-01-02", "number_of_seasons": 2,
+      "seasons": [{"season_number": 1, "episode_count": 12, "air_date": "2023-01-02"},
+                  {"season_number": 2, "episode_count": 4, "air_date": "2024-07-04"}]
+    },
+    {
+      "id": 990005, "media_type": "movie", "title": "月台以北", "original_title": "North of the Platform",
+      "release_date": "1997-10-02"
+    },
+    {
+      "id": 990006, "media_type": "movie", "title": "月台以北", "original_title": "North of the Platform",
+      "release_date": "2024-06-10"
+    },
+    {
+      "id": 990007, "media_type": "tv", "name": "雪港来信", "original_name": "Snow Harbor Letters",
+      "first_air_date": "2025-12-01", "number_of_seasons": 1,
+      "seasons": [{"season_number": 1, "episode_count": 3, "episode_numbers": [1, 3]}]
+    },
+    {
+      "id": 990008, "media_type": "tv", "name": "潮汐档案", "original_name": "The Tidal Archive",
+      "first_air_date": "2019-02-01", "number_of_seasons": 1,
+      "seasons": [{"season_number": 1, "episode_count": 6}]
+    },
+    {
+      "id": 990009, "media_type": "tv", "name": "潮汐档案", "original_name": "The Tidal Archive",
+      "first_air_date": "2025-07-01", "number_of_seasons": 2,
+      "seasons": [{"season_number": 1, "episode_count": 6}, {"season_number": 2, "episode_count": 6}]
+    }
+  ],
+  "batches": [
+    {
+      "batch_id": "kiva-box", "tags": ["kiva", "mixed-box"],
+      "parent_path": "/动漫/[Neo·BiO][假面骑士Kiva][01-48TV全集+特别篇+剧场版][1080P][BDRip][HEVC-10bit][中日双语][FLAC][MKV][Rev]",
+      "files": [
+        {"case_id": "box-01", "filename": "[Neo·BiO] 假面骑士Kiva - 01 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-02", "filename": "[Neo·BiO] 假面骑士Kiva - 02 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-03", "filename": "[Neo·BiO] 假面骑士Kiva - 03 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-04", "filename": "[Neo·BiO] 假面骑士Kiva - 04 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-05", "filename": "[Neo·BiO] 假面骑士Kiva - 05 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-06", "filename": "[Neo·BiO] 假面骑士Kiva - 06 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-07", "filename": "[Neo·BiO] 假面骑士Kiva - 07 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-08", "filename": "[Neo·BiO] 假面骑士Kiva - 08 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-09", "filename": "[Neo·BiO] 假面骑士Kiva - 09 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-10", "filename": "[Neo·BiO] 假面骑士Kiva - 10 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-11", "filename": "[Neo·BiO] 假面骑士Kiva - 11 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-12", "filename": "[Neo·BiO] 假面骑士Kiva - 12 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-13", "filename": "[Neo·BiO] Kamen Rider Kiva - 13 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-14", "filename": "[Neo·BiO] Kamen Rider Kiva - 14 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-15", "filename": "[Neo·BiO] Kamen Rider Kiva - 15 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-16", "filename": "[Neo·BiO] Kamen Rider Kiva - 16 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-17", "filename": "[Neo·BiO] Kamen Rider Kiva - 17 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-18", "filename": "[Neo·BiO] Kamen Rider Kiva - 18 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-19", "filename": "[Neo·BiO] Kamen Rider Kiva - 19 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-20", "filename": "[Neo·BiO] Kamen Rider Kiva - 20 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-21", "filename": "[Neo·BiO] Kamen Rider Kiva - 21 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-22", "filename": "[Neo·BiO] Kamen Rider Kiva - 22 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-23", "filename": "[Neo·BiO] Kamen Rider Kiva - 23 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-24", "filename": "[Neo·BiO] Kamen Rider Kiva - 24 [BDRip 1080p HEVC FLAC].mkv", "tags": ["bare-episode"]},
+        {"case_id": "box-25", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E25 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-26", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E26 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-27", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E27 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-28", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E28 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-29", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E29 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-30", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E30 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-31", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E31 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-32", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E32 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-33", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E33 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-34", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E34 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-35", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E35 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-36", "filename": "[Neo·BiO] 仮面ライダーキバ - S01E36 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-37", "filename": "[Neo·BiO] 假面骑士Kiva - S01E37 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-38", "filename": "[Neo·BiO] 假面骑士Kiva - S01E38 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-39", "filename": "[Neo·BiO] 假面骑士Kiva - S01E39 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-40", "filename": "[Neo·BiO] 假面骑士Kiva - S01E40 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-41", "filename": "[Neo·BiO] 假面骑士Kiva - S01E41 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-42", "filename": "[Neo·BiO] 假面骑士Kiva - S01E42 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-43", "filename": "[Neo·BiO] 假面骑士Kiva - S01E43 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-44", "filename": "[Neo·BiO] 假面骑士Kiva - S01E44 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-45", "filename": "[Neo·BiO] 假面骑士Kiva - S01E45 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-46", "filename": "[Neo·BiO] 假面骑士Kiva - S01E46 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-47", "filename": "[Neo·BiO] 假面骑士Kiva - S01E47 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-48", "filename": "[Neo·BiO] 假面骑士Kiva - S01E48 [BDRip 1080p HEVC FLAC].mkv", "tags": ["season-episode"]},
+        {"case_id": "box-49", "filename": "[Neo·BiO] 假面骑士Kiva - S00E01 [BDRip 1080p HEVC FLAC].mkv", "tags": ["special"]},
+        {"case_id": "box-50", "filename": "[Neo·BiO] Kamen Rider Kiva - SP02 [BDRip 1080p HEVC FLAC].mkv", "tags": ["special"]},
+        {"case_id": "box-51", "filename": "[Neo·BiO] 假面骑士Kiva 剧场版 魔界城之王 (2008) [BDRip 1080p HEVC FLAC].mkv", "tags": ["movie"]}
+      ]
+    },
+    {
+      "batch_id": "kiva-no-prefix", "tags": ["kiva", "control-no-prefix"],
+      "parent_path": "/动漫/[Neo·BiO][假面骑士Kiva][01-48TV全集+特别篇+剧场版][1080P][BDRip][HEVC-10bit][中日双语][FLAC][MKV][Rev]",
+      "files": [
+        {"case_id": "short-01", "filename": "假面骑士Kiva - 01 [BDRip 1080p HEVC FLAC].mkv"},
+        {"case_id": "short-13", "filename": "Kamen Rider Kiva - 13 [BDRip 1080p HEVC FLAC].mkv"},
+        {"case_id": "short-25", "filename": "仮面ライダーキバ - S01E25 [BDRip 1080p HEVC FLAC].mkv"},
+        {"case_id": "short-37", "filename": "假面骑士Kiva - S01E37 [BDRip 1080p HEVC FLAC].mkv"},
+        {"case_id": "short-49", "filename": "假面骑士Kiva - S00E01 [BDRip 1080p HEVC FLAC].mkv", "tags": ["special"]},
+        {"case_id": "short-50", "filename": "Kamen Rider Kiva - SP02 [BDRip 1080p HEVC FLAC].mkv", "tags": ["special"]},
+        {"case_id": "short-51", "filename": "假面骑士Kiva 剧场版 魔界城之王 (2008) [BDRip 1080p HEVC FLAC].mkv", "tags": ["movie"]}
+      ]
+    },
+    {
+      "batch_id": "kiva-no-folder", "tags": ["kiva", "control-no-folder"],
+      "parent_path": "/动漫",
+      "files": [
+        {"case_id": "clean-01", "filename": "假面骑士Kiva - 01 [BDRip 1080p HEVC FLAC].mkv"},
+        {"case_id": "clean-13", "filename": "Kamen Rider Kiva - 13 [BDRip 1080p HEVC FLAC].mkv"},
+        {"case_id": "clean-25", "filename": "仮面ライダーキバ - S01E25 [BDRip 1080p HEVC FLAC].mkv"},
+        {"case_id": "clean-37", "filename": "假面骑士Kiva - S01E37 [BDRip 1080p HEVC FLAC].mkv"},
+        {"case_id": "clean-49", "filename": "假面骑士Kiva - S00E01 [BDRip 1080p HEVC FLAC].mkv", "tags": ["special"]},
+        {"case_id": "clean-50", "filename": "Kamen Rider Kiva - SP02 [BDRip 1080p HEVC FLAC].mkv", "tags": ["special"]},
+        {"case_id": "clean-51", "filename": "假面骑士Kiva 剧场版 魔界城之王 (2008) [BDRip 1080p HEVC FLAC].mkv", "tags": ["movie"]}
+      ]
+    },
+    {
+      "batch_id": "guan", "tags": ["donghua", "bilingual"],
+      "parent_path": "[GM-Team][国漫][一斩苍穹][GuAn][2026][19-20][GB][4K HEVC 10Bit]",
+      "files": [
+        {"case_id": "guan-1", "filename": "[GM-Team][国漫][一斩苍穹][GuAn][2026][19][GB][4K HEVC 10Bit].mp4"},
+        {"case_id": "guan-2", "filename": "[GM-Team][国漫][一斩苍穹][GuAn][2026][20[GB][4K HEVC 10Bit].mp4", "tags": ["malformed-bracket"]}
+      ]
+    },
+    {
+      "batch_id": "guan-noise", "tags": ["donghua", "noise"], "parent_path": "/国漫/一斩苍穹",
+      "files": [
+        {"case_id": "size", "filename": "[GM-Team][国漫][一斩苍穹][GuAn][2026][20GB][GB][4K HEVC 10Bit].mp4"},
+        {"case_id": "range", "filename": "[GM-Team][国漫][一斩苍穹][GuAn][2026][19-20][GB][4K HEVC 10Bit].mp4"},
+        {"case_id": "bonus", "filename": "[GM-Team][国漫][一斩苍穹 特典][GuAn][2026][20[GB][4K HEVC 10Bit].mp4"}
+      ]
+    },
+    {
+      "batch_id": "season", "tags": ["season-episode"], "parent_path": "/剧集/灯舟纪/Season 02",
+      "files": [
+        {"case_id": "season-1", "filename": "灯舟纪.S02E01.1080p.WEB-DL.mkv"},
+        {"case_id": "season-2", "filename": "Lantern.Voyage.2024.S02E02.1080p.mkv", "tags": ["season-year"]},
+        {"case_id": "season-3", "filename": "S02E03.mkv", "tags": ["parent-context"]},
+        {"case_id": "season-4", "filename": "灯舟纪.第二季.第04集.2160p.mkv", "tags": ["chinese-numbering"]}
+      ]
+    },
+    {
+      "batch_id": "rollover", "tags": ["absolute"], "parent_path": "/动画/Lantern Voyage S01E11-E14",
+      "files": [
+        {"case_id": "absolute-1", "filename": "Lantern.Voyage.S01E11.1080p.mkv"},
+        {"case_id": "absolute-2", "filename": "Lantern.Voyage.S01E12.1080p.mkv"},
+        {"case_id": "absolute-3", "filename": "Lantern.Voyage.S01E13.1080p.mkv"},
+        {"case_id": "absolute-4", "filename": "Lantern.Voyage.S01E14.1080p.mkv"}
+      ]
+    },
+    {
+      "batch_id": "continuous", "tags": ["season-continuous"], "parent_path": "/动画/灯舟纪 S02E13-E16",
+      "files": [
+        {"case_id": "continuous-1", "filename": "灯舟纪.S02E13.1080p.mkv"},
+        {"case_id": "continuous-2", "filename": "灯舟纪.S02E14.1080p.mkv"},
+        {"case_id": "continuous-3", "filename": "灯舟纪.S02E15.1080p.mkv"},
+        {"case_id": "continuous-4", "filename": "灯舟纪.S02E16.1080p.mkv"}
+      ]
+    },
+    {
+      "batch_id": "unproven", "tags": ["unproven-numbering"], "parent_path": "/剧集/灯舟纪",
+      "files": [
+        {"case_id": "isolated", "filename": "Lantern.Voyage.S01E13.1080p.mkv", "tags": ["absolute"]},
+        {"case_id": "missing-season", "filename": "灯舟纪.S03E01.mkv"},
+        {"case_id": "multi", "filename": "灯舟纪.S01E03-E04.mkv", "tags": ["multi-episode"]},
+        {"case_id": "bare", "filename": "灯舟纪 - 04 [1080p].mkv", "tags": ["ambiguous"]}
+      ]
+    },
+    {
+      "batch_id": "collision", "tags": ["duplicate-target"], "parent_path": "/剧集/灯舟纪/多版本",
+      "files": [
+        {"case_id": "duplicate-1", "filename": "灯舟纪.S01E06.720p.mkv"},
+        {"case_id": "duplicate-2", "filename": "Lantern.Voyage.S01E06.2160p.mkv"}
+      ]
+    },
+    {
+      "batch_id": "cinema", "tags": ["movie", "remake"], "parent_path": "/电影",
+      "files": [
+        {"case_id": "cinema-1", "filename": "月台以北.1997.1080p.BluRay.mkv"},
+        {"case_id": "cinema-2", "filename": "North.of.the.Platform.2024.2160p.WEB-DL.mkv"},
+        {"case_id": "cinema-3", "filename": "月台以北.1080p.mkv", "tags": ["ambiguous"]},
+        {"case_id": "cinema-4", "filename": "月台以北.2014.1080p.mkv", "tags": ["year-conflict"]}
+      ]
+    },
+    {
+      "batch_id": "tv-remake", "tags": ["remake"], "parent_path": "/剧集",
+      "files": [
+        {"case_id": "tidal-1", "filename": "潮汐档案.2019.S01E01.1080p.mkv"},
+        {"case_id": "tidal-2", "filename": "潮汐档案.2025.S01E01.1080p.mkv"},
+        {"case_id": "tidal-3", "filename": "潮汐档案.S01E01.1080p.mkv", "tags": ["ambiguous"]},
+        {"case_id": "tidal-4", "filename": "潮汐档案.S02E01.1080p.mkv", "tags": ["position-disambiguation"]}
+      ]
+    },
+    {
+      "batch_id": "marker", "tags": ["id-conflict"], "parent_path": "/剧集/{tmdb-990003}",
+      "files": [
+        {"case_id": "conflict", "filename": "灯舟纪.S01E01.1080p.mkv"}
+      ]
+    },
+    {
+      "batch_id": "sparse", "tags": ["missing-episode"], "parent_path": "/剧集/雪港来信",
+      "files": [
+        {"case_id": "hole", "filename": "雪港来信.S01E02.mkv"}
+      ]
+    },
+    {
+      "batch_id": "uncatalogued", "tags": ["missing-title"], "parent_path": "/待复核",
+      "files": [
+        {"case_id": "unknown", "filename": "海底钟楼.S01E01.1080p.mkv"},
+        {"case_id": "unknown-film", "filename": "低空邮局.2001.720p.mkv"}
+      ]
+    }
+  ],
+  "gold": {
+    "box-01": ["990001", "tv", 1, 1],
+    "box-02": ["990001", "tv", 1, 2],
+    "box-03": ["990001", "tv", 1, 3],
+    "box-04": ["990001", "tv", 1, 4],
+    "box-05": ["990001", "tv", 1, 5],
+    "box-06": ["990001", "tv", 1, 6],
+    "box-07": ["990001", "tv", 1, 7],
+    "box-08": ["990001", "tv", 1, 8],
+    "box-09": ["990001", "tv", 1, 9],
+    "box-10": ["990001", "tv", 1, 10],
+    "box-11": ["990001", "tv", 1, 11],
+    "box-12": ["990001", "tv", 1, 12],
+    "box-13": ["990001", "tv", 1, 13],
+    "box-14": ["990001", "tv", 1, 14],
+    "box-15": ["990001", "tv", 1, 15],
+    "box-16": ["990001", "tv", 1, 16],
+    "box-17": ["990001", "tv", 1, 17],
+    "box-18": ["990001", "tv", 1, 18],
+    "box-19": ["990001", "tv", 1, 19],
+    "box-20": ["990001", "tv", 1, 20],
+    "box-21": ["990001", "tv", 1, 21],
+    "box-22": ["990001", "tv", 1, 22],
+    "box-23": ["990001", "tv", 1, 23],
+    "box-24": ["990001", "tv", 1, 24],
+    "box-25": ["990001", "tv", 1, 25],
+    "box-26": ["990001", "tv", 1, 26],
+    "box-27": ["990001", "tv", 1, 27],
+    "box-28": ["990001", "tv", 1, 28],
+    "box-29": ["990001", "tv", 1, 29],
+    "box-30": ["990001", "tv", 1, 30],
+    "box-31": ["990001", "tv", 1, 31],
+    "box-32": ["990001", "tv", 1, 32],
+    "box-33": ["990001", "tv", 1, 33],
+    "box-34": ["990001", "tv", 1, 34],
+    "box-35": ["990001", "tv", 1, 35],
+    "box-36": ["990001", "tv", 1, 36],
+    "box-37": ["990001", "tv", 1, 37],
+    "box-38": ["990001", "tv", 1, 38],
+    "box-39": ["990001", "tv", 1, 39],
+    "box-40": ["990001", "tv", 1, 40],
+    "box-41": ["990001", "tv", 1, 41],
+    "box-42": ["990001", "tv", 1, 42],
+    "box-43": ["990001", "tv", 1, 43],
+    "box-44": ["990001", "tv", 1, 44],
+    "box-45": ["990001", "tv", 1, 45],
+    "box-46": ["990001", "tv", 1, 46],
+    "box-47": ["990001", "tv", 1, 47],
+    "box-48": ["990001", "tv", 1, 48],
+    "box-49": ["990001", "tv", 0, 1],
+    "box-50": ["990001", "tv", 0, 2],
+    "box-51": ["990002", "movie", null, null],
+    "short-01": ["990001", "tv", 1, 1],
+    "short-13": ["990001", "tv", 1, 13],
+    "short-25": ["990001", "tv", 1, 25],
+    "short-37": ["990001", "tv", 1, 37],
+    "short-49": ["990001", "tv", 0, 1],
+    "short-50": ["990001", "tv", 0, 2],
+    "short-51": ["990002", "movie", null, null],
+    "clean-01": ["990001", "tv", 1, 1],
+    "clean-13": ["990001", "tv", 1, 13],
+    "clean-25": ["990001", "tv", 1, 25],
+    "clean-37": ["990001", "tv", 1, 37],
+    "clean-49": ["990001", "tv", 0, 1],
+    "clean-50": ["990001", "tv", 0, 2],
+    "clean-51": ["990002", "movie", null, null],
+    "guan-1": ["990003", "tv", 1, 19],
+    "guan-2": ["990003", "tv", 1, 20],
+    "size": null,
+    "range": null,
+    "bonus": null,
+    "season-1": ["990004", "tv", 2, 1],
+    "season-2": ["990004", "tv", 2, 2],
+    "season-3": ["990004", "tv", 2, 3],
+    "season-4": ["990004", "tv", 2, 4],
+    "absolute-1": ["990004", "tv", 1, 11],
+    "absolute-2": ["990004", "tv", 1, 12],
+    "absolute-3": ["990004", "tv", 2, 1],
+    "absolute-4": ["990004", "tv", 2, 2],
+    "continuous-1": ["990004", "tv", 2, 1],
+    "continuous-2": ["990004", "tv", 2, 2],
+    "continuous-3": ["990004", "tv", 2, 3],
+    "continuous-4": ["990004", "tv", 2, 4],
+    "isolated": null,
+    "missing-season": null,
+    "multi": null,
+    "bare": null,
+    "duplicate-1": null,
+    "duplicate-2": null,
+    "cinema-1": ["990005", "movie", null, null],
+    "cinema-2": ["990006", "movie", null, null],
+    "cinema-3": null,
+    "cinema-4": null,
+    "tidal-1": ["990008", "tv", 1, 1],
+    "tidal-2": ["990009", "tv", 1, 1],
+    "tidal-3": null,
+    "tidal-4": ["990009", "tv", 2, 1],
+    "conflict": null,
+    "hole": null,
+    "unknown": null,
+    "unknown-film": null
+  }
+}
