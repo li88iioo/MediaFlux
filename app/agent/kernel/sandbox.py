@@ -405,6 +405,8 @@ class _SDKRequests:
         self.refused_reads: dict[str, str] = {}
         self.settled_confirmations: list[str] = []
         self.effect_lock = asyncio.Lock()
+        self.advancing = False
+        self.running_requests = 0
         self.material_write_generation = 0
         self.uid = None
         for name, mode in (("mf-requests", 0o700), ("mf-responses", 0o755)):
@@ -473,11 +475,14 @@ class _SDKRequests:
     async def flush_task_observations(self):
         patch = self.task_observations()
         if patch is not None:
-            if self.context.task_control is None:
-                raise ToolPipelineError("当前执行未绑定持久任务运行时", code="task_runtime_unavailable")
-            task = await self.context.task_control(patch)
-            self.context = replace(self.context, current_task=task)
-            self.session_service.context = self.context
+            await self.apply_task_patch(patch)
+
+    async def apply_task_patch(self, patch):
+        if self.context.task_control is None:
+            raise ToolPipelineError("当前执行未绑定持久任务运行时", code="task_runtime_unavailable")
+        task = await self.context.task_control(patch)
+        self.context = replace(self.context, current_task=task)
+        self.session_service.context = self.context
 
     async def refresh_task_context(self):
         if self.context.task_control is not None:
@@ -504,7 +509,8 @@ class _SDKRequests:
                 if exc.rate_limit.get("reason") != "quota":
                     raise
                 self.context.cancellation.raise_if_cancelled()
-                parallel = any(other != name and not task.done() for other, task in self.pending.items())
+                parallel = any(other != name and task is not asyncio.current_task() and not task.done()
+                               for other, task in self.pending.items())
                 can_resume = (self.context.current_task is not None and self.context.continuation_binding is not None
                               and (not self.context.read_only or self.context.lease.continuation_id))
                 # 持久任务的首次并发拒绝可交给脚本，让它收取其它在途回执。
@@ -535,6 +541,20 @@ class _SDKRequests:
         return True
 
     async def dispatch(self, name):
+        self.running_requests += 1
+        try:
+            await self._dispatch(name)
+        finally:
+            self.running_requests -= 1
+
+    async def dispatch_task_read(self, method, arguments):
+        if not self.advancing or sdk.METHOD_EFFECTS.get(method) != "read" or method.startswith("session."):
+            raise ToolPipelineError("自动补查只能执行已选业务读取", code="read_scope_required")
+        name = uuid.uuid4().hex + ".json"
+        self.accepted.add(name)
+        return await self._dispatch(name, task_read={"method": method, "arguments": arguments})
+
+    async def _dispatch(self, name, *, task_read=None):
         if self.stopping:
             return
         method = ""
@@ -566,8 +586,10 @@ class _SDKRequests:
                 checkpoint = snapshot
 
         try:
-            request = self.read(name)
+            request = self.read(name) if task_read is None else task_read
             method = request["method"]
+            if self.advancing and task_read is None:
+                raise ToolPipelineError("正在推进只读任务，请等待当前批次结束", code="task_busy")
             function = METHODS.get(method)
             if function is None:
                 raise ValueError(f"未知 SDK 方法：{method}；可运行 mf --help 查看接口")
@@ -605,7 +627,28 @@ class _SDKRequests:
                 await self.context.report_progress({"activity": activity})
             if self.stopping:
                 return
-            if effect == "write":
+            if method == "session.advance_reads":
+                from .task_reads import advance_reads
+
+                if self.running_requests != 1 or any(other != name and not job.done()
+                                                     for other, job in self.pending.items()):
+                    raise ToolPipelineError("自动补查不能与其他工作区请求并行", code="task_busy")
+                self.advancing = True
+                try:
+                    result = await advance_reads(self, **normalized)
+                    if result is None:
+                        return
+                except ToolPipelineError as exc:
+                    if exc.code not in {"invalid_arguments", "task_unavailable", "task_conflict"}:
+                        budget_error = exc
+                    raise
+                except Exception as exc:
+                    # 业务错误由子读取编码。传到这里的基础设施错误须交还宿主。
+                    budget_error = exc
+                    raise
+                finally:
+                    self.advancing = False
+            elif effect == "write":
                 async with self.effect_lock:
                     if self.stopping:
                         return
@@ -754,6 +797,7 @@ class _SDKRequests:
         self.write(name, encoded)
         if observation or sdk.METHOD_EFFECTS.get(method) == "write":
             self.completed_responses.append((name, call))
+        return call
 
     async def poll(self):
         next_check = time.monotonic() + _STORAGE_CHECK_SECONDS
@@ -768,7 +812,7 @@ class _SDKRequests:
                     task.result()  # 响应写入等基础设施错误交给父端立即停止执行。
             with os.scandir(self.requests_fd) as entries:
                 for entry in entries:
-                    if len(self.pending) >= 4 or self.stopping:
+                    if len(self.pending) >= 4 or self.stopping or self.advancing:
                         break
                     name = entry.name
                     if not tool_calls.SDK_REQUEST_NAME.fullmatch(name) or name in self.accepted:

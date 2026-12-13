@@ -167,7 +167,9 @@ async def build_request(
             request_system_prompt += (
                 "\nremaining_obligation_ids 含未关联的已读项。ready_read_evidence 无需重读。"
                 "按当前阶段 pending_read_groups 的 obligation_ids 核对原声明和用户范围，unread 每组只查一次，unmet 先查未满足原因。"
-                "可在同一脚本末尾用 session.checkpoint_task([], blockers, use_ready=True) 关联匹配的读取，保留未解决的阻塞。"
+                "用户已明确的 TMDB 详情、季表及云盘文件清单可用 mf.session.advance_reads(允许的义务ID列表) 一次补查并验收多个阶段。"
+                "不能把需用户选择的项加入列表。看 data.stop_reason 和 task，遇冲突先核对，勿重复整批。"
+                "其他读取可用 session.checkpoint_task([], blockers, use_ready=True) 关联，保留未解决的阻塞。"
             )
         request_system_prompt += ("\n按remaining_obligation_ids继续未完成项。workflow.materials中reusable=true的材料可用session.result读取原快照，"
               "相同范围已有有效材料时先复用。expired/superseded/unavailable不能作当前事实；cursor是处理进度而非完成证据。"

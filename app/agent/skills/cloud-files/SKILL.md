@@ -37,6 +37,8 @@ sed -n '/^## 06 /,/^## 07 /p' /skills/cloud-files/references/examples.md
 5. 文件变更、整理、STRM、媒体库可见是独立阶段。先查原链路已经联动的阶段，按需补后续动作；交付只说明实际核实的结果。
 6. 按 TMDB 命名时，`media.detail` 的季总数不等于逐集映射；用 `media.episodes(tmdb_id, season)` 读取目标季，特别篇用 `season=0`。独立电影身份不能证明它不在 S00，缺对应证据就保留未知。`cloud.preview_episodes` 的帮助含完整 groups 字段，参数错误按返回的未知/必填键修正，不排列组合猜键。一次改名不调用发布格式教学，也无需为只要 SxxEyy 的任务额外整理全部单集标题。
 7. 同一批次按作品和目标季合并查询。核验逐集身份时要求 `source_complete` 和 `identity_complete` 均为真，逐个比对实际季集号、单集 ID 和源文件。文件名中的多集范围不能取首集。缺少证据时汇总受影响的文件和原因，一次追问共同歧义。续审先核对已保存的范围和结果，只补缺项。写前仍需重新核验快照。
+8. 已建持久任务且用户明确范围时，用 `session.advance_reads(检查项ID列表)` 连续核对目录清单、TMDB 详情和季表。按 `stop_reason` 处理未满足项，不能跳过选择或确认。可按 `result_handles` 去重回读快照。
+9. 光鸭批量待确认先用 `activity.organize_choice_groups(ids)` 找共同问题。每组问一次，选定后按 TMDB ID 映射各成员下标并带上原 `selection_snapshot` 生成确认卡。未分组的单独核对。详见示例的“大批待确认组”。
 
 ## 用回执里的对应编号
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 
 from app import database as db
 from app.agent import feature_gate
@@ -12,7 +12,11 @@ from app.logger import get_logger
 from app.repositories import organize_confirmations as organize_confirmations_repo
 from app.modules import organize_confirmations as confirmations
 from app.modules.organize import Organizer, OrganizeRules, organize_rules_snapshot_changes
-from app.modules.scraper import MatchResult
+from app.modules.organize_identity import (
+    _confirmation_tmdb_scope, _normalize_media_identity, _usable_filename_identity_hint,
+)
+from app.modules.scraper import MatchResult, extract_recognition_context, parse_release_position
+from app.modules.special_media import is_special_media_name, is_special_path
 from app.sensitive_data import redact_sensitive_text
 
 MAX_SELECTION = 1000
@@ -252,6 +256,170 @@ def save_selection(token: str, candidate_index: int, *, chat_id: str | None = No
     return {"success": True}
 
 
+def _shared_identity(row, payload: dict) -> tuple | None:
+    """只有同批次、同来源、同一作品身份问题可共选。不能从人工或 Agent 已选项推断授权。"""
+    review = confirmations.decode_json_object(row["review_result_json"])
+    resolution = review.get("resolution") or {}
+    required = payload.get("evidence_requirements") or []
+    if (row["review_status"] not in ("", "failed", "abstained") or row["selected_index"] is not None
+            or review.get("source") == "human" or review.get("entry_mode") or review.get("episode_research_receipt")
+            or not isinstance(resolution, dict) or resolution.get("identity") == "conflict" or resolution.get("missing_evidence")
+            or resolution.get("position") not in (None, "verified")
+            or not isinstance(required, list) or any(code not in ("work_identity", "release_year") for code in required)
+            or payload.get("multipart_strategy") or organize_confirmations_repo.RETRY_SELECTED_INDEX_KEY in payload
+            or organize_confirmations_repo.MANUAL_SEASON_CORRECTION_KEY in payload
+            or not confirmations._ordinary_tmdb_batch(payload)):
+        return None
+    directory = row["directory_path"]
+    if (not directory or directory != payload.get("directory") or not payload.get("source_parent_id")
+            or not row["organize_task_id"] or payload.get("organize_task_id", row["organize_task_id"]) != row["organize_task_id"]
+            or not row["source_name"] or row["source_name"] != payload.get("source_name")
+            or not payload.get("identity") or not payload.get("reason")):
+        return None
+    candidates = payload["candidates"]
+    choices = {}
+    for candidate in candidates:
+        tmdb_id = str(candidate.get("tmdb_id") or "")
+        if (candidate.get("media_type") != "tv" or not re.fullmatch(r"[1-9][0-9]{0,9}", tmdb_id)
+                or confirmations._candidate_external_id(candidate) != tmdb_id or tmdb_id in choices
+                or not candidate.get("title")):
+            return None
+        choices[tmdb_id] = (candidate["title"], str(candidate.get("year") or ""))
+    # 相同的 TMDB ID 也必须有一致的候选标题、年份；各组排序和分数可以不同。
+    return (
+        row["chat_id"], row["organize_task_id"], row["source_name"], payload["source_dir_id"],
+        payload["_confirmation_batch"], directory.rstrip("/").rpartition("/")[0],
+        _normalize_media_identity(payload["identity"]), payload["reason"], review.get("reason_code"),
+        tuple(sorted(choices.items())), json.dumps([payload["rules"], required, resolution], sort_keys=True),
+    )
+
+
+def _shared_positions(payload: dict) -> tuple | None:
+    """跨同级目录共享作品选择前，用各自原文件核对身份、年份和普通单集位置。"""
+    files = payload.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+    members = organize_confirmations_repo.confirmation_member_ids(payload)
+    if len(members) != len(files) + len(payload.get("companions") or []):
+        return None
+    directory = payload["directory"]
+    identity = _normalize_media_identity(payload["identity"])
+    folder = extract_recognition_context("", directory)
+    if (not identity or is_special_path(directory)
+            or folder.folder_title and _normalize_media_identity(folder.folder_title) != identity):
+        return None
+    years, positions = set(), set()
+    for item in files:
+        name = item["name"]
+        season, episode = item.get("season"), item.get("episode")
+        if (not isinstance(name, str) or item.get("parent_id") != payload["source_parent_id"]
+                or type(season) is not int or season < 1 or type(episode) is not int or episode < 1
+                or folder.season not in (None, season)
+                or (season, episode) in positions or is_special_media_name(name)
+                or any(_confirmation_tmdb_scope(name, directory))
+                or parse_release_position(name, file_context=True).get("episode_end") is not None
+                or _normalize_media_identity(_usable_filename_identity_hint(name)) != identity):
+            return None
+        context = extract_recognition_context(name, directory)
+        if (context.season, context.episode) != (season, episode):
+            return None
+        years.update(year for year in (context.filename_year, context.folder_year) if year)
+        positions.add((season, episode))
+    if len(years) > 1:
+        return None
+    return next(iter(years), ""), members, positions
+
+
+def _shared_groups(tokens: list[str], *, chat_id: str | None, batch_id: str = "") -> Iterator[tuple[dict, list]]:
+    rows = organize_confirmations_repo.query_organize_confirmations(
+        status="pending", tokens=tokens, chat_id=chat_id, batch_id=batch_id, page_size=MAX_SELECTION,
+    )["rows"]
+    buckets: dict[tuple, list] = {}
+    for row in rows:
+        try:
+            payload = confirmations.decode_row(row)
+            key = _shared_identity(row, payload)
+            if key is not None:
+                buckets.setdefault(key, []).append((row, payload))
+        except (KeyError, TypeError, ValueError):
+            continue  # 不完整的历史卡保留单组审阅。
+    for bucket in buckets.values():
+        if len(bucket) < 2:
+            continue
+        by_year: dict[str, list] = {}
+        for row, payload in bucket:
+            try:
+                evidence = _shared_positions(payload)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if evidence is not None:
+                year, members, positions = evidence
+                by_year.setdefault(year, []).append((row, payload, members, positions))
+        for year, items in by_year.items():
+            if len(items) < 2:
+                continue
+            first, payload, _, _ = items[0]
+            candidates = sorted(({
+                "tmdb_id": str(c["tmdb_id"]), "title": c["title"], "year": str(c.get("year") or ""), "media_type": "tv",
+            } for c in payload["candidates"] if not year or str(c.get("year")) == year), key=lambda c: c["tmdb_id"])
+            if not candidates:
+                continue
+            members = []
+            seen_files, seen_positions = set(), set()
+            for row, data, files, positions in items:
+                if files & seen_files or positions & seen_positions:
+                    break  # 同一文件或季集重复时，整个问题退回逐组审阅。
+                seen_files.update(files)
+                seen_positions.update(positions)
+                indices = {str(c["tmdb_id"]): i for i, c in enumerate(data["candidates"])}
+                members.append({
+                    "confirmation_id": row["token"], "directory": row["directory_path"], "file_count": len(positions),
+                    "candidate_indices": [indices[c["tmdb_id"]] for c in candidates],
+                    "selection_snapshot": organize_confirmations_repo.organize_confirmation_selection_snapshot(row),
+                })
+            else:
+                yield {
+                    "identity": payload["identity"], "reason": payload["reason"], "source": first["source_name"],
+                    "task_id": first["organize_task_id"], "batch_id": payload["_confirmation_batch"],
+                    "candidates": candidates, "members": members, "file_count": len(seen_positions),
+                }, items
+
+
+def shared_choice_groups(
+    confirmation_ids: list[str], *, chat_id: str | None = None, batch_id: str = "",
+) -> list[dict]:
+    """只读列出可共同选择作品的待确认组，未列出的组仍需逐项处理。"""
+    return [group for group, _ in _shared_groups(_tokens(confirmation_ids), chat_id=chat_id, batch_id=batch_id)]
+
+
+def shared_selection(
+    confirmation_ids: list[str], confirmation_id: str, tmdb_id: str, *, digest: str | None = None, chat_id: str | None = None,
+) -> dict:
+    """不传摘要只预览；保存时重算成员和索引，并在写事务内逐组校验快照。"""
+    tokens = _tokens(confirmation_ids)
+    if confirmation_id not in tokens:
+        raise ValueError("请先勾选当前媒体组")
+    for group, items in _shared_groups(tokens, chat_id=chat_id):
+        if not any(row["token"] == confirmation_id for row, *_ in items):
+            continue
+        for index, candidate in enumerate(group["candidates"]):
+            if candidate["tmdb_id"] != tmdb_id:
+                continue
+            entries: list[tuple[str, int, str | None]] = []
+            for member, (row, data, _, _) in zip(group["members"], items, strict=True):
+                choice = member["candidate_indices"][index]
+                confirmations.validate_confirmation_group(data, data["candidates"][choice])
+                entries.append((row["token"], choice, member["selection_snapshot"]))
+            scope = json.dumps([sorted(tokens), confirmation_id, tmdb_id, entries], ensure_ascii=False)
+            actual = hashlib.sha256(scope.encode()).hexdigest()
+            if digest is not None:
+                if not digest or digest != actual:
+                    raise ValueError("共同选择范围或候选已变化，请重新预览")
+                organize_confirmations_repo.save_organize_confirmation_selections(entries, chat_id=chat_id)
+            return {**group, "candidate": candidate, "digest": actual, "saved": digest is not None}
+    raise ValueError("当前勾选范围内没有可共同选择此候选的同批次剧集，请逐组审阅")
+
+
 def _choices(entries: list[dict], chat_id: str | None) -> list[tuple]:
     if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
         raise ValueError("批量候选参数无效")
@@ -262,6 +430,12 @@ def _choices(entries: list[dict], chat_id: str | None) -> list[tuple]:
     selected_members: set[str] = set()
     for entry in entries:
         row = _row(entry["confirmation_id"], chat_id)
+        # 跨轮追问时按原分组快照核对；预览成功后由现有的冻结摘要接管。
+        if "selection_snapshot" in entry and (
+            row["status"] != "pending"
+            or entry["selection_snapshot"] != organize_confirmations_repo.organize_confirmation_selection_snapshot(row)
+        ):
+            raise ValueError("共同选择时的候选或记录已变化，请重新核对")
         payload = confirmations.decode_row(row)
         if confirmations.confirmation_kind(payload) != "guangya":
             raise ValueError("当前批量审阅仅支持光鸭整理，本地任务请使用原确认入口")

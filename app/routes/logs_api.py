@@ -76,6 +76,17 @@ def select_organize_confirmation(request: Request, data: dict = Body(...)):
         return api_error(str(exc), 400)
 
 
+@router.post("/organize/confirmations/selection/shared")
+def share_organize_confirmation_selection(request: Request, data: dict = Body(...)):
+    require_api_login(request)
+    from app.modules.organize_confirmation_batches import shared_selection
+    try:
+        return shared_selection(data.get("confirmation_ids", []), data.get("confirmation_id", ""),
+                                data.get("tmdb_id", ""), digest=data.get("digest"))
+    except ValueError as exc:
+        return api_error(str(exc), 400)
+
+
 @router.post("/organize/confirmations/skip")
 def skip_organize_confirmations(request: Request, data: dict = Body(...)):
     require_api_login(request)

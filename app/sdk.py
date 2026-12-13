@@ -145,7 +145,7 @@ class Session:
         acceptance: observed_component含component=tmdb|qbittorrent；scoped_read含method、arguments、expected（1至16项，JSON Pointer 的 path 配 equals 核验标量；count 只核验列表长度或对象键数，不能检查标量是否存在）；
         file_manifest含method=cloud.list|cloud.info、arguments、files（真实file_id/name及parent_id或path）、exact布尔值；
         effect_completed含method、arguments，须先声明再提交该写预检，只有宿主冻结计划成功终态可验收。
-        scoped_read/file_manifest 要求完整结果。建任务或修订后按声明读取，再用 checkpoint_task([], blockers, use_ready=True) 关联本版本匹配的读取，无需先调 session.task()。之前的读取只能用于拟定条件。文件path核验需include_path。
+        scoped_read/file_manifest 要求完整结果。明确的 TMDB 详情、季集和文件清单可在同一脚本调用 session.advance_reads(允许的义务ID列表) 补查并验收。其他读取可用 checkpoint_task([], blockers, use_ready=True) 关联。建任务或修订之前的读取只能用于拟定条件。文件path核验需include_path。
         旧observed_read(criterion)只证明收到READ回执，不能证明文字目标，goal_verified始终为false。不授写权，身份/版本由宿主填充。
         """
         call = _SESSION_CALL.get()
@@ -174,6 +174,20 @@ class Session:
             raise ValueError("该方法需要宿主绑定当前会话")
         return call("checkpoint_task", {"evidence_ids": evidence_ids, "blockers": blockers,
                                         "read_evidence": read_evidence, "use_ready": use_ready})
+
+    @staticmethod
+    @sdk_method('control')
+    def advance_reads(obligation_ids: list[str], *, max_reads: int = 8) -> dict:
+        """在当前持久任务中自动补查并关联明确选中的只读项。传 1–16 个已获用户同意的义务 ID，max_reads 为 1–16。
+        支持 media.episodes、TMDB media.detail 的 scoped_read 和 cloud.info、非递归无筛选 cloud.list 的 file_manifest。
+        同一阶段同参只查一次，已读待验收项直接关联。当前阶段完成后仅继续选中范围，遇未满足、阻塞、待确认或上限即停。
+        data.result_handles 按本次关联的义务 ID 返回可引用的快照句柄，去重后用 session.result(handle) 读取原数据，仍受有效期限制。
+        不能并发执行。不触发写入、重试冲突项或追加预算。检查 data.stop_reason、linked_ids、completed_stages 及 task。
+        """
+        call = _SESSION_CALL.get()
+        if call is None:
+            raise ValueError("该方法需要宿主绑定当前会话")
+        return call("advance_reads", {"obligation_ids": obligation_ids, "max_reads": max_reads})
 
     @staticmethod
     @sdk_method('control')
@@ -2282,6 +2296,27 @@ class Activity:
                                   status=status, confirmation_ids=confirmation_ids, page=page, page_size=page_size, **scope)
 
     @staticmethod
+    @sdk_method('read')
+    def organize_choice_groups(confirmation_ids: list[str]) -> dict:
+        """在指定待确认组内识别可共同追问的歧义，范围来自 organize_confirmations 的 confirmation_ids。
+        groups 每项只问一次。用户选定作品后，在原 groups 的 candidates 中按 tmdb_id 找位置 i。
+        给 confirm_organize 传每个成员的 confirmation_id、candidate_index=member["candidate_indices"][i] 和原 selection_snapshot。
+        未分组项仍需分别核对。该查询不保存选择、不提交整理，写入用 confirm_organize 生成待用户确认的预览。
+        """
+        from app.modules.activity_confirmation_skip import bound_organize_batch, scoped_confirmation_ids
+        from app.modules.organize_confirmation_batches import shared_choice_groups
+
+        binding = bound_organize_batch(_CALL_USER_REPLY_CONTEXT.get() or {}, _CALL_DELIVERY_ROUTE.get() or {})
+        if not isinstance(confirmation_ids, list) or not confirmation_ids:
+            raise ValueError("请指定待确认组编号")
+        scoped_confirmation_ids(confirmation_ids, binding)
+        groups = shared_choice_groups(confirmation_ids, batch_id=binding["batch_id"] if binding else "",
+                                      chat_id=binding["chat_id"] if binding else None)
+        grouped = {m["confirmation_id"] for group in groups for m in group["members"]}
+        return {"groups": groups, "grouped_count": len(grouped),
+                "ungrouped_ids": [token for token in dict.fromkeys(confirmation_ids) if token not in grouped]}
+
+    @staticmethod
     @sdk_method('control')
     def review_organize_confirmations(confirmation_ids: list[str]) -> dict:
         """将选定光鸭确认 confirmation_id 持久排队，使用已配置的只读模型生成候选建议；返回 requested/unchanged 等受理统计。
@@ -2298,6 +2333,7 @@ class Activity:
     def confirm_organize(entries: list[dict]) -> dict:
         """为光鸭整理的每条 confirmation_id 选择各自候选，生成一次完整确认预览；candidate_index 来自该条 candidates[].index。
 
+        共同选择时每条同时传 organize_choice_groups 返回的原 selection_snapshot，成员或候选已变化会拒绝预览。
         例：activity.confirm_organize([{"confirmation_id": token_a, "candidate_index": 0}, {"confirmation_id": token_b, "candidate_index": 2}])。
         用户确认后复验冻结候选、文件和规则，再逐项进入原整理队列；AI 来源保留为 agent。
         回执 data.items/accepted/failed 是逐项受理结果，accepted 尚未完成；用 organize_confirmations(confirmation_ids=..., status="all") 跟踪。

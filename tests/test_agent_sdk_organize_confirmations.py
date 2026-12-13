@@ -349,6 +349,31 @@ def confirmation_backend(runtime, monkeypatch):
     return SimpleNamespace(wake=wake, dispatch=dispatch)
 
 
+def test_shared_selection_snapshot_checked_before_freezing_and_never_grants_approval(confirmation_backend):
+    from app.modules.organize_confirmation_batches import save_selection
+
+    tokens = ["native-0000", "native-0002"]
+    entries = []
+    for token in tokens:
+        row = organize_confirmations_repo.get_organize_confirmation(token)
+        assert row is not None
+        entries.append({"confirmation_id": token, "candidate_index": 1,
+                        "selection_snapshot": organize_confirmations_repo.organize_confirmation_selection_snapshot(row)})
+
+    async def check():
+        store = SQLiteKernelStore()
+        context = await context_for(store)
+        effects = executor(store)
+        save_selection(tokens[0], 0)
+        with pytest.raises(ToolPipelineError, match="记录已变化"):
+            await effects.prepare(METHOD, {"entries": entries}, context=context)
+        plan = (await effects.prepare(METHOD, {"entries": entries[1:]}, context=context)).effect_plan
+        assert plan is not None
+        assert plan.arguments["entries"] == [{"confirmation_id": tokens[1], "candidate_index": 1}]
+        assert sdk.activity.organize_confirmations(confirmation_ids=tokens)["counts"] == {"pending": 2}
+    asyncio.run(check())
+
+
 def test_real_batch_service_queues_one_hundred_distinct_choices_as_explicit_agent_and_reads_progress(confirmation_backend):
 
     page = sdk.activity.organize_confirmations(batch_id="sdk-batch")

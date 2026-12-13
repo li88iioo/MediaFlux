@@ -768,7 +768,8 @@ def activity_confirm_organize_tool() -> KernelToolSpec:
             "properties": {"entries": {"type": "array", "minItems": 1, "maxItems": 1000,
                 "items": {"type": "object", "required": ["confirmation_id", "candidate_index"], "additionalProperties": False,
                     "properties": {"confirmation_id": {"type": "string", "minLength": 1},
-                        "candidate_index": {"type": "integer", "minimum": 0}}}}}},
+                        "candidate_index": {"type": "integer", "minimum": 0},
+                        "selection_snapshot": {"type": "string", "minLength": 64, "maxLength": 64}}}}}},
         prepare=prepare, execute_confirmed=execute)
 
 

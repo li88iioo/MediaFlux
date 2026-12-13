@@ -96,6 +96,24 @@ CONFIRMATION_API = r"""
             const skipped=items.filter(item=>item.skipped).length;
             return reply({items,skipped,failed:items.length-skipped});
         }
+        if(suffix==='/selection/shared'){
+            const items=config.items.filter(item=>body.confirmation_ids.includes(item.confirmation_id)&&
+                item.candidates.some(c=>c.tmdb_id===body.tmdb_id));
+            const anchor=items.find(item=>item.confirmation_id===body.confirmation_id);
+            const digest='frozen-shared-selection';
+            if(body.digest===digest){
+                if(config.sharedConflict)return reply({error:'共同选择范围或候选已变化，请重新预览'},400);
+                for(const item of items){
+                    const candidate_index=item.candidates.find(c=>c.tmdb_id===body.tmdb_id).index;
+                    item.suggestion={source:'human',candidate_index};
+                    item.review_status='approved';
+                }
+            }
+            return reply({digest,saved:body.digest===digest,batch_id:anchor.batch_id,task_id:anchor.task_id,
+                source:anchor.source,reason:anchor.reason,candidate:anchor.candidates.find(c=>c.tmdb_id===body.tmdb_id),
+                file_count:items.length,members:items.map(item=>({confirmation_id:item.confirmation_id,
+                    directory:item.directory,file_count:item.files.length}))});
+        }
         if(suffix==='/selection'){
             if(config.selectionError)return reply({error:'人工选择保存失败'},422);
             const item=config.items.find(item=>item.confirmation_id===body.confirmation_id);
@@ -184,6 +202,62 @@ class LogsConfirmationReviewBrowserTests(support.LogsBrowserCase):
     def refresh(self):
         self.page.locator('#confirmationReviewRefresh').click()
         self.idle()
+
+    def test_shared_draft_previews_exact_members_and_leaves_execution_to_existing_preview(self):
+        items = groups(26)
+        for n, item in enumerate(items[:-1]):
+            item.update(identity="测试动画", suggestion=None, review_status="")
+            if n:
+                item["candidates"] = [{**c, "index": i} for i, c in enumerate(reversed(items[0]["candidates"]))]
+        self.open(items)
+        button = self.page.locator('[data-review-action="shared"]')
+        self.assertTrue(button.is_hidden())
+        self.select_all()
+        self.assertTrue(button.is_disabled())
+        self.page.locator('#confirmationReviewDetail input[value="0"]').check()
+        button.click()
+        self.page.locator('#appConfirmModal').wait_for()
+        message = self.page.locator('#appConfirmMessage').inner_text()
+        self.assertIn("25 组、共 25 个文件", message)
+        self.assertIn("/incoming/group-25", message)
+        self.assertNotIn("/incoming/group-26", message)
+        self.assertTrue(self.page.locator('#appConfirmMessage').evaluate("e=>e.scrollHeight>e.clientHeight"))
+        self.page.locator('#appConfirmCancel').click()
+        self.idle()
+        self.assertEqual(len(self.calls('/selection/shared')), 1)
+        self.assertNotIn('digest', self.calls('/selection/shared')[0]['body'])
+        button.click()
+        self.page.locator('#appConfirmSubmit').click()
+        self.idle()
+        self.assertIn('已保存 25 组共同选择', self.page.locator('#confirmationReviewState').inner_text())
+        self.assertTrue(button.is_hidden())
+        self.assertEqual(self.calls('/selection/shared')[-1]['body']['digest'], 'frozen-shared-selection')
+        self.assertFalse(self.calls('/preview') or self.calls('/submit'))
+        self.page.locator('#confirmationReviewPrepare').click()
+        self.idle()
+        expected = [{'confirmation_id': item["confirmation_id"], 'candidate_index': int(n > 0)}
+                    for n, item in enumerate(items[:-1])]
+        self.assertEqual(self.calls('/preview')[0]['body']['entries'], expected)
+        self.assertFalse(self.calls('/submit'))
+
+    def test_shared_draft_protects_unsaved_other_choice_and_reports_stale_preview(self):
+        items = groups(3)
+        for item in items:
+            item.update(candidates=items[0]['candidates'], suggestion=None, review_status="")
+        self.open(items)
+        self.select_all()
+        self.page.locator('#confirmationReviewDetail input[value="1"]').check()
+        self.page.locator('#confirmationReviewList button[data-token="group-002"]').click()
+        self.page.locator('#confirmationReviewDetail input[value="0"]').check()
+        self.page.evaluate('window.__confirmationConfig.sharedConflict=true')
+        self.page.locator('[data-review-action="shared"]').click()
+        self.page.locator('#appConfirmSubmit').click()
+        self.idle()
+        self.assertEqual(self.calls('/selection/shared')[0]['body']['confirmation_ids'], ['group-002', 'group-003'])
+        self.assertIn('请重新预览', self.page.locator('#confirmationReviewState').inner_text())
+        self.assertFalse(self.calls('/selection') or self.calls('/preview') or self.calls('/submit'))
+        self.page.locator('#confirmationReviewList button[data-token="group-001"]').click()
+        self.assertTrue(self.page.locator('#confirmationReviewDetail input[value="1"]').is_checked())
 
     def test_one_zero_candidate_group_uses_all_logs_and_syncs_completed_group_on_return(self):
         first, other = groups(2)

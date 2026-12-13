@@ -563,32 +563,49 @@ def request_organize_confirmation_reviews(tokens: list[str], *, chat_id: str | N
 
 def save_organize_confirmation_selection(token: str, candidate_index: int, *, chat_id: str | None = None) -> None:
     """保存人工审阅草稿，不认领、不执行；迟到的模型结果不得覆盖人工选择。"""
+    save_organize_confirmation_selections([(token, candidate_index, None)], chat_id=chat_id)
+
+
+def organize_confirmation_selection_snapshot(row: sqlite3.Row) -> str:
+    """除冻结批次、候选和成员外，也绑定并发修改的选择及复核回执。"""
+    scope = [organize_confirmation_skip_snapshot(row), row["selected_index"],
+             row["review_status"], row["review_result_json"]]
+    return hashlib.sha256(json.dumps(scope, ensure_ascii=False).encode()).hexdigest()
+
+
+def save_organize_confirmation_selections(
+    entries: list[tuple[str, int, str | None]], *, chat_id: str | None = None,
+) -> None:
+    """同一次选择的全部草稿原子保存。任何过期、改选或候选变化均回滚整组。"""
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT * FROM organize_confirmations WHERE token=?", (token,)).fetchone()
-        if row is None or (chat_id is not None and row["chat_id"] != chat_id):
-            raise ValueError("确认操作不存在或已失效")
-        if row["status"] != "pending" or row["expires_at"] <= db.now():
-            raise ValueError("该确认已处理或过期，请刷新列表")
-        payload = json.loads(row["payload_json"])
-        if type(candidate_index) is not int or not 0 <= candidate_index < len(payload.get("candidates") or []):
-            raise ValueError("候选参数无效")
-        retry_index, _ = confirmation_retry(row, payload, conn=conn)
-        if retry_index is not None and retry_index != candidate_index:
-            raise ValueError("该重试确认已绑定其他候选")
-        payload["review_only"] = True
-        try:
-            previous_review = json.loads(row["review_result_json"] or "{}")
-        except ValueError:
-            previous_review = {}
-        evidence = previous_review.get("evidence", []) if isinstance(previous_review, dict) else []
-        conn.execute(
-            "UPDATE organize_confirmations SET payload_json=?,review_status='approved',"
-            "review_result_json=?,review_completed_at=?,updated_at=? WHERE token=?",
-            (json.dumps(payload, ensure_ascii=False), json.dumps({"candidate_index": candidate_index,
-             "source": "human", "summary": "人工选择，尚未执行", "reason_code": "human_selected", "evidence": evidence}, ensure_ascii=False),
-             db.now(), db.now(), token),
-        )
+        for token, candidate_index, snapshot in entries:
+            row = conn.execute("SELECT * FROM organize_confirmations WHERE token=?", (token,)).fetchone()
+            if row is None or (chat_id is not None and row["chat_id"] != chat_id):
+                raise ValueError("确认操作不存在或已失效")
+            if row["status"] != "pending" or row["expires_at"] <= db.now():
+                raise ValueError("该确认已处理或过期，请刷新列表")
+            if snapshot is not None and organize_confirmation_selection_snapshot(row) != snapshot:
+                raise ValueError("确认组或已有选择已变化，请重新预览")
+            payload = json.loads(row["payload_json"])
+            if type(candidate_index) is not int or not 0 <= candidate_index < len(payload.get("candidates") or []):
+                raise ValueError("候选参数无效")
+            retry_index, _ = confirmation_retry(row, payload, conn=conn)
+            if retry_index is not None and retry_index != candidate_index:
+                raise ValueError("该重试确认已绑定其他候选")
+            payload["review_only"] = True
+            try:
+                previous_review = json.loads(row["review_result_json"] or "{}")
+            except ValueError:
+                previous_review = {}
+            evidence = previous_review.get("evidence", []) if isinstance(previous_review, dict) else []
+            conn.execute(
+                "UPDATE organize_confirmations SET payload_json=?,review_status='approved',"
+                "review_result_json=?,review_completed_at=?,updated_at=? WHERE token=?",
+                (json.dumps(payload, ensure_ascii=False), json.dumps({"candidate_index": candidate_index,
+                 "source": "human", "summary": "人工选择，尚未执行", "reason_code": "human_selected", "evidence": evidence}, ensure_ascii=False),
+                 db.now(), db.now(), token),
+            )
 
 
 def activate_organize_confirmation_reviews(tokens: list[str]) -> int:

@@ -78,6 +78,8 @@
 .confirmation-review-savebar { position: sticky; bottom: 0; z-index: 1; display: flex; gap: 8px; margin-top: 16px; padding: 12px 0 16px; background: var(--bg-card); border-top: 1px solid var(--border-soft); }
 .confirmation-review-savebar .jump-btn { flex: 1; }
 .confirmation-review-savebar [data-review-action="save"]:not(:disabled) { color: var(--accent); border-color: var(--accent-border); }
+.confirmation-review-dialog [data-review-action="shared"] { width: 100%; margin-top: 12px; }
+body:has(#confirmationReviewModal:not([hidden])) #appConfirmMessage { max-height: 46dvh; overflow-y: auto; }
 .confirmation-review-preview { margin: 8px 0 24px; padding-top: 20px; border-top: 1px solid var(--border); }
 .confirmation-review-preview p { color: var(--text-secondary); font-size: 12px; line-height: 1.7; }
 .confirmation-review-preview article { display: grid; gap: 4px; margin-top: 12px; padding: 12px 16px; border: 1px solid var(--border); border-radius: var(--radius); font-size: 12px; overflow-wrap: anywhere; }

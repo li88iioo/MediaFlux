@@ -53,6 +53,31 @@ python -m pytest -q tests/test_agent_pending_reads.py tests/test_agent_task_mate
   tests/test_agent_task_scoped_acceptance.py tests/test_agent_episode_identity.py
 ~~~
 
+## 第三轮实测 · 跨阶段只读执行与共同选择
+
+在上一轮按查询合并的基础上，增加两项独立对照。运行方式见下表后的命令。测试使用内存模型和 HTTP 替身、临时 SQLite 及合成目录。没有访问真实云盘。原批量基准的场景和分母保持不变。
+
+| 固定输入 | 逐阶段或逐组操作 | 使用新入口 | 独立核对 |
+|---|---|---|---|
+| 正片 48 集和特别篇 2 集，两个阶段各核验数量和单集身份 | 脚本模型请求 3 次，工作区调用 2 次 | 脚本模型请求 2 次，工作区调用 1 次 | 两边均有 2 次有效 SDK 读取、2 次模拟 HTTP 请求，0 次重复读取、追加回复或审批。50 集的季号、集号、单集 ID 相同 |
+| 25 个跨页待确认组，单集不同，候选顺序交替 | 若逐组选择同一作品需指定 25 次 | 1 次作品选择覆盖所选 25 组 | 逐组核对目标 TMDB ID，未勾选的第 26 组不参加。保存后全部仍待确认 |
+| 23 个混合待确认组，含不同来源、批次、目录、季号、候选和已有人工决定 | 每组单独核对 | 只有 2 组可共选，其余 21 组保持独立 | 原人工选择保留。另测重复集、候选变化和并发改选，拒绝过期预览，整组保存失败会回滚 |
+
+第一行使用真实 `AgentSession`、工作区 SDK 分发和 TMDB 客户端，以固定调用序列替代原生代码沙箱。对照策略在每个阶段结束后把任务交还模型。新策略在同一次工作区调用中运行 `mf.session.advance_reads(ids)`。这只衡量指定交接方式的开销，无法推断线上模型选用工具的概率或端到端耗时。两边均有 4/4 项声明条件满足，任意字段验收仍保留 `goal_verified=False`。后两行统计需指定的作品选择数，未测量用户实际点击、回复次数或真实耗时。最终整理确认独立保留。
+
+### 执行边界
+
+- 选项来自持久任务已有声明。本次只关联显式选中的检查项，当前阶段仍有未核验项时不会提前查询下一阶段。共用同一完整回执的检查项可复用快照。`result_handles` 只包含本次关联且仍在有效期内的引用，回读仍受会话、时效及脱敏约束。
+- 查询上限、累计预算和配额分别生效。三季测试在第二季准入时拒绝一次，尝试顺序为 1、2、2、3，业务读取顺序为 1、2、3。恢复测试只重派被拒的第二季，再由下一次控制调用处理剩余项。已开始的业务查询失败不会当作未执行自动重派。
+- `scope_end` 表示选中范围到此为止，`read_limit` 表示本次新读取次数已用完。`unmet` 和 `read_failed` 需要核对原因。`blocked` 与 `confirmation_pending` 保留原问题或确认。不能用重复调用清除阻塞或扩大用户授权。
+- Web 共选只保存草稿。Agent 查询 `activity.organize_choice_groups` 时只返回待确认问题，用户选定后按 TMDB ID 匹配每组索引，并随 `confirm_organize` 提交原 `selection_snapshot` 生成预览。影片、特别篇、多集、季集冲突及待核实映射保留单独处理。用户确认时仍复核原有冻结范围。
+
+~~~bash
+python -m pytest -q tests/test_agent_advance_reads*.py \
+  tests/test_organize_confirmation_batches.py tests/test_agent_sdk_*organize_confirmations.py
+python -m pytest -q tests/test_logs_confirmation_review_ui.py -k shared_draft
+~~~
+
 ## 运行与比较
 
 在 Linux 源码仓库根目录使用安装了 `requirements-release-runtime.lock` 和 `pytest==9.2.0` 的 Python 环境。若已有 CI 的测试环境可直接运行。基准导入 `tests` 中的临时运行目录、SQLite 和内存服务夹具，需要完整源码树。

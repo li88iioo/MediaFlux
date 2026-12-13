@@ -30,6 +30,7 @@
 | `session.task()` | 只读当前验收任务及真实证据；没有任务返回 `empty`。 |
 | `session.start_task(root_goal, constraints, obligations, *, source)` | `source` 必须是已接纳用户完整原文；义务包含 `id/description/required=true/acceptance`。严格验收需依据真实 SDK 方法、对象范围和预期结果声明类型化条件，不授业务写权。 |
 | `session.revise_task(root_goal, constraints, obligations, *, source)` | 按当前用户原文修订；保留任务 ID、推进 epoch、使旧证据失效，累计预算不重置。 |
+| `session.advance_reads(obligation_ids, *, max_reads=8)` | 控制当前任务补查用户已明确的只读项。支持 TMDB 详情及季表、单文件和无筛选的非递归目录清单。单次选 1–16 项，新查询上限为 1–16，仍计入原预算。自动复用已读证据，按阶段核验。返回 `data.stop_reason`、`completed_stages`、`linked_ids`、`result_handles` 及 `task`。只关联声明的条件。 |
 | `session.checkpoint_task(evidence_ids, blockers, *, read_evidence=None, use_ready=False)` | 只关联本任务、本 epoch 已登记的宿主证据。`use_ready=True` 一次关联所有已满足的范围读取及文件清单。要指定个别项目或冻结执行回执时改用 `read_evidence` 传义务 ID 到证据 ID 的映射。两种方式互斥。未解决的问题须继续传入 `blockers`。 |
 | `session.cancel_task(source)` | 取消持久验收跟踪；不取消确认卡、不停止后台业务、不撤销已执行操作。 |
 | `session.task_stage(stage_id, *, stages=None, cursor=None)` | 保存原任务的当前阶段及有界游标。首次阶段定义引用已有检查项，最多 8 阶段；游标最多 1 KiB，只是处理进度，不是完成证据。更换阶段集合需修订任务范围。 |
@@ -102,6 +103,7 @@
 | `activity.follows()` | SDK只读 | 查看我持久保存的任务跟踪规则及启用状态和到期时间。 |
 | `activity.unfollow(rule_id)` | SDK确认写 | 停用我的活动跟踪通知，不停止或删除下载/整理任务。 |
 | `activity.organize_confirmations(...)` | READ | 按批次、任务或真实 `confirmation_ids` 查询光鸭待确认组、各组候选和建议；`status="all"` 可续查已受理项的执行结果。 |
+| `activity.organize_choice_groups(confirmation_ids)` | READ | 仅在指定待确认组中合并同批、同来源、同候选且季集无冲突的普通剧集。按 `groups` 逐个问作品，`ungrouped_ids` 仍需核对。在 `candidates` 按所选 TMDB ID 找位置 `i`，给 `confirm_organize` 传每个成员的 `confirmation_id`、`candidate_index=member["candidate_indices"][i]` 及原 `selection_snapshot`。 |
 | `activity.review_organize_confirmations(confirmation_ids)` | 控制 | 将选定组排队做只读复核，需启用复核并配置模型；仅保存建议，不确认候选或修改文件。 |
 | `activity.confirm_organize(entries)` | WRITE | 按每组真实 `confirmation_id` 和该组 `candidate_index` 准备确认卡；确认后复验并逐项入队，受理不等于归档完成。 |
 | `activity.skip_organize_confirmations(confirmation_ids=None, *, batch_id="")` | WRITE | 按指定组或整批准备跳过确认卡。回复 Telegram 批次卡「全部跳过」可一次处理该批跨页的待确认组。确认时仅处理预览中仍符合条件的组，保留云盘文件。 |

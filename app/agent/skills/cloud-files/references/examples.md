@@ -112,21 +112,29 @@ print({"source_complete": season["source_complete"], "identity_complete": season
 
 核验逐集身份时检查 `identity_complete`。它表示本季非空且每集都有唯一 ID。用实际集号建立映射，核对每个文件，保留缺号。含剧场版、网络版或特典时读取 `mf.media.episodes(tmdb_id, 0)`，按真实标题、日期和来源证据核对 S00 的实际集号。未匹配项保留原名并说明未知。独立电影身份也不证明它不在特别篇列表中。空列表只说明本次该季未返回条目，来源错误不能当成空列表。
 
-已建立持久任务时，沿当前任务的 `pending_read_groups` 补查。下面只处理用户已同意核对的 `allowed_seasons` 和已核实的 `tmdb_id`。未解决的阻塞保留在 `blockers` 中。普通盘点无需建任务。
+已有持久任务且用户明确了作品和季号，可把已同意的只读检查一次交给宿主。这里的 `tmdb_id`、`allowed_seasons` 和 `allowed_check_ids` 来自已经核对的用户范围，排除等待用户选择的项目。已知本轮刚声明的检查项时可省去 `task()`。普通盘点无需建任务。
 
 ```python
 task = mf.session.task()["data"]["task"]
-checks = {item["id"]: item["acceptance"] for item in task["obligations"]}
-for group in task["pending_read_groups"]:
-    check = checks[group["obligation_ids"][0]]
-    if group["state"] != "unread" or check["method"] != "media.episodes":
+ids = []
+for item in task["obligations"]:
+    check = item["acceptance"]
+    if (item["id"] not in allowed_check_ids or item["state"] != "pending"
+            or check["kind"] != "scoped_read" or check["method"] != "media.episodes"):
         continue
     args = check["arguments"]
     if args["tmdb_id"] == tmdb_id and args["season"] in allowed_seasons:
-        mf.media.episodes(**args)
-saved = mf.session.checkpoint_task([], blockers, use_ready=True)["data"]["task"]
-print(saved["remaining_obligation_ids"], saved["pending_read_groups"])
+        ids.append(item["id"])
+if ids:
+    step = mf.session.advance_reads(ids)["data"]
+    task = step["task"]
+    print(step["stop_reason"], step["completed_stages"], step["linked_ids"])
+    # 仅在后续映射需要逐集数据时回读，每个本次关联的快照只取一次。
+    seasons = [mf.session.result(h)["data"] for h in dict.fromkeys(step["result_handles"].values())]
+print(task["remaining_obligation_ids"], task["pending_read_groups"])
 ```
+
+每次最多选 16 项，默认最多发起 8 次新查询。遇到 `scope_end` 先核对下一步的用户范围，`read_limit` 只补仍缺的已授权项。遇到 `blocked` 或 `confirmation_pending` 保留原问题或确认卡。其他方法按 `pending_read_groups` 补齐 `unread`，再用 `mf.session.checkpoint_task([], blockers, use_ready=True)` 关联证据并保留未解决的问题。
 
 `unmet` 表示已有读取未满足声明条件，先查原回执、数据范围及错误原因。用户要求刷新或写后回查时按要求重新读取。
 
@@ -226,7 +234,7 @@ mf.cloud.scrape(file_id, media_type=candidate["media_type"],
 
 需要纠正剧集时附加核实的 `season` / `episode`。刮削回执的 `data.operation_ref` 用 `cloud.operation` 跟踪；最终再核验第 11 节的入库阶段。AI 推断不自动保存为人工学习规则。
 
-### 大批待确认组逐项选择
+### 大批待确认组共同选择与逐项选择
 
 当前批量确认仅支持光鸭整理。已有批次可按 `batch_id` 查询，也可按 `task_id/source/reason/q` 筛选；SDK 的 `page_size` 可取 1–1000：
 
@@ -238,7 +246,18 @@ print({"total": page["total"], "pages": page["pages"], "counts": page["counts"],
        "selection_truncated": page["selection_truncated"], "items": page["items"]})
 ```
 
-`items` 只是本页；按 `page=2,3,...` 读取其余页面。`confirmation_ids` 包含当前筛选全部匹配项，最多 1000；`selection_truncated=True` 时缩小筛选范围，不能声称已选全部。需要只读模型建议且 `review_enabled=True` 时：
+`items` 只是本页；按 `page=2,3,...` 读取其余页面。`confirmation_ids` 包含当前筛选全部匹配项，最多 1000；`selection_truncated=True` 时缩小筛选范围，不能声称已选全部。用户已指定范围内的多组剧集有同一作品歧义时，先读 `mf.activity.organize_choice_groups(ids)`。`ids` 只能来自用户指定范围，不能擅自加入其他页或其他批次。保留返回的原 `groups` 和 `ungrouped_ids`。对每个共同问题列出涉及目录、文件数、候选年份和 TMDB ID，一次问清。未入组的记录单独核实。
+
+用户明确选择后，从原问题取出对应的 `group` 和用户选定的 `tmdb_id`。每组按自己的下标选取，保留原快照。候选或记录变化时重新核对，不能用新快照直接覆盖旧答案。
+
+```python
+pos = next(i for i, candidate in enumerate(group["candidates"]) if candidate["tmdb_id"] == tmdb_id)
+entries = [{"confirmation_id": m["confirmation_id"], "candidate_index": m["candidate_indices"][pos],
+            "selection_snapshot": m["selection_snapshot"]} for m in group["members"]]
+mf.activity.confirm_organize(entries)
+```
+
+需要只读模型建议且 `review_enabled=True` 时可单独排队。
 
 ```python
 print(mf.activity.review_organize_confirmations(page["confirmation_ids"]))

@@ -1442,6 +1442,12 @@ else { loadOverview(); loadOrganize(); }
             const item=state.cache.get(state.active);
             input.disabled=state.busy||(input.dataset.reviewAction!=='next'&&item?.status!=='pending');
             if(input.dataset.reviewAction==='save')input.disabled||=!state.drafts.has(state.active);
+            if(input.dataset.reviewAction==='shared'){
+                input.hidden=count<2||!state.selected.has(state.active)||item?.status!=='pending'||!item.batch_id||
+                    !['','failed','abstained'].includes(item.review_status)||serverIndex(item)!==null||
+                    !item.candidates?.length||!item.candidates.every(c=>c.media_type==='tv'&&c.tmdb_id);
+                input.disabled||=locked||!state.drafts.has(state.active);
+            }
         });
         const ready=entriesForSelection().length;
         el('Ready').innerHTML=`<strong>已选 ${count} 组 · 可确认 ${ready} 组</strong><span>未保存的选择、无建议及非待确认项不会提交。</span>`;
@@ -1516,6 +1522,7 @@ else { loadOverview(); loadOrganize(); }
             ${resolutionSummary?`<div class="confirmation-review-suggestion"><strong>核验进度</strong>${_esc(resolutionSummary)}</div>`:''}
             ${item.downstream&&Object.keys(item.downstream).length?`<div class="confirmation-review-downstream"><strong>STRM / 媒体库后续</strong>${Object.entries(item.downstream).filter(([,value])=>value!==''&&value!==null).map(([key,value])=>`<p>${_esc(({strm:'STRM',media_refresh:'媒体库刷新',media_library:'媒体库',library:'媒体库',partial:'部分完成',status:'状态',error:'错误',message:'说明'})[key]||key)}：${_esc(typeof value==='boolean'?(value?'是':'否'):evidenceValue(value))}</p>`).join('')}</div>`:''}
             <fieldset class="confirmation-review-candidates"><legend>候选作品 · 不会默认选择第一项</legend>${candidates.map(candidate=>`<label class="confirmation-review-candidate${draft===candidate.index?' is-selected':''}"><input type="radio" name="confirmation-review-candidate" value="${_attr(candidate.index)}" aria-label="选择候选 ${_attr(candidate.title)} (${_attr(candidate.year||'年份未知')})"${draft===candidate.index?' checked':''}><span class="confirmation-review-candidate-body"><strong>${_esc(candidate.title||'未命名候选')} ${_esc(candidate.year||'')}</strong><small>${_esc(candidate.provider||'')} · ${_esc(candidate.external_id||candidate.tmdb_id||'')} · ${_esc(candidate.media_type||'')}</small><span class="confirmation-review-evidence">${Object.entries(candidate.evidence||{}).filter(([,value])=>value!=null&&evidenceValue(value)).map(([key,value])=>`<small>${_esc(evidenceLabels[key]||key)}：${_esc(evidenceValue(value))}</small>`).join('')}</span></span></label>`).join('')||`<p class="confirmation-review-note">${emptyCandidates}</p>`}</fieldset>
+            <button type="button" class="jump-btn" data-review-action="shared" hidden>在勾选项中预览同剧共同选择</button>
             <div class="confirmation-review-savebar"><button type="button" class="jump-btn" data-review-action="save">保存并下一条</button><button type="button" class="jump-btn" data-review-action="next">下一条 / 暂留待确认</button><button type="button" class="jump-btn" data-review-action="skip" title="结束此组待确认，文件保持原位">跳过此组</button></div>`;
     }
     function render(){
@@ -1608,6 +1615,37 @@ else { loadOverview(); loadOrganize(); }
         catch(error){say(`${message} 状态回读失败：${error.message}，请刷新核对。`,true);}
         if(skipped.size)await Promise.all([loadOverview(),loadOrganize(organizePage)]);
     }
+    async function saveShared(token,index,trigger){
+        const serial=state.serial,anchor=state.cache.get(token);
+        const candidate=anchor.candidates.find(c=>c.index===index);
+        // 其他尚未保存的草稿不参加共同选择。服务器按实际文件、批次和候选重新分组。
+        const scope=new Set([...state.selected].filter(id=>id===token||!state.drafts.has(id)));
+        if(scope.size<2)throw new Error('其他勾选组已有未保存的选择，请先逐组核对。');
+        const body={confirmation_ids:[...scope],confirmation_id:token,tmdb_id:String(candidate.tmdb_id)};
+        const group=await request('/selection/shared',body);
+        if(serial!==state.serial||!visible())return;
+        const members=group.members||[],tokens=cleanTokens(members.map(m=>m.confirmation_id));
+        if(!group.digest||group.saved||!tokens.includes(token)||tokens.length<2||tokens.length!==members.length||
+            !tokens.every(id=>scope.has(id))||group.batch_id!==anchor.batch_id||group.task_id!==anchor.task_id||
+            group.source!==anchor.source||group.candidate?.tmdb_id!==body.tmdb_id||group.candidate.title!==candidate.title||
+            String(group.candidate.year||'')!==String(candidate.year||'')){
+            throw new Error('共同选择范围或候选已变化，请刷新后重新核对。');
+        }
+        const details=members.map((m,i)=>`${i+1}. ${m.directory} · ${m.file_count} 个文件`).join('\n');
+        const message=`为下列 ${tokens.length} 组、共 ${group.file_count} 个文件选择《${candidate.title}》${candidate.year||''}（TMDB ${body.tmdb_id}）。\n`+
+            `来源：${group.source} · 任务 ${group.task_id}\n待确认原因：${group.reason}\n`+
+            `仅保存草稿，其他 ${state.selected.size-tokens.length} 组不变。整理前仍须预览并确认。\n\n${details}`;
+        const confirmed=await appConfirm({title:'共同选择剧集作品',message,confirmText:'保存共同选择',trigger});
+        if(!confirmed||serial!==state.serial||!visible())return;
+        const result=await request('/selection/shared',{...body,digest:group.digest});
+        if(!result.saved||result.digest!==group.digest)throw new Error('未能核实共同选择的保存结果，请刷新核对。');
+        const items=await snapshot(tokens);merge(items);
+        const verified=new Set(items.filter(item=>item.suggestion?.source==='human'&&
+            item.candidates.some(c=>c.index===serverIndex(item)&&String(c.tmdb_id)===body.tmdb_id)).map(item=>item.confirmation_id));
+        if(!tokens.every(id=>verified.has(id)))throw new Error('部分草稿未能从服务器读回，请刷新核对。');
+        state.drafts.delete(token);
+        say(`已保存 ${tokens.length} 组共同选择，尚未执行整理。其他勾选项保持原样。`);
+    }
     async function next(){
         const scope=el('Scope');
         const order=scope.value==='selected'?state.tokens:
@@ -1687,10 +1725,13 @@ else { loadOverview(); loadOrganize(); }
         event.target.closest('fieldset').querySelectorAll('label').forEach(label=>label.classList.toggle('is-selected',label.querySelector('input').checked));
         // 记录当前 DOM 的新签名，后台刷新无需重建用户正在操作的候选。
         el('Detail').dataset.signature=JSON.stringify([item,state.drafts.get(state.active),state.reviewEnabled]);
-        controls();say('候选尚未保存，请点击“保存并下一条”；预览不会使用未保存的选择。');
+        controls();
+        const shared=el('Detail').querySelector('[data-review-action="shared"]');
+        say(shared&&!shared.hidden?'可单独保存，或预览勾选项中能共同选择这部剧的目录。':
+            '候选尚未保存，请点击“保存并下一条”；预览不会使用未保存的选择。');
     });
     el('Detail').addEventListener('click',event=>{
-        const action=event.target.closest('button')?.dataset.reviewAction;if(!action)return;
+        const button=event.target.closest('button'),action=button?.dataset.reviewAction;if(!action)return;
         // 跳过的组离开待确认队列：结束后静默回读列表，保留跳过结果提示。
         act(async()=>{
             if(action==='next'){await next();return;}
@@ -1698,6 +1739,7 @@ else { loadOverview(); loadOrganize(); }
             const token=state.active,index=state.drafts.get(token);
             if(!Number.isInteger(index))return;
             invalidatePreview();
+            if(action==='shared'){await saveShared(token,index,button);return;}
             await request('/selection',{confirmation_id:token,candidate_index:index});
             const items=await snapshot([token]);merge(items);
             const saved=items.find(item=>item.confirmation_id===token);

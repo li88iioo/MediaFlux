@@ -65,6 +65,172 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         )
         return payload
 
+    def episode_group(self, token, number, *, reverse=False, batch="box", chat="chat", **changes):
+        payload = self.create(token, batch=batch, chat=chat)
+        parent = f"parent{token}"
+        payload.update(
+            identity="测试动画", reason="作品年份不明确", directory=f"/动漫/测试动画/BOX {number:02}",
+            source_parent_id=parent, files=[dict(file_id=token, name=f"测试动画.S01E{number:02}.mkv",
+                                               parent_id=parent, season=1, episode=number, size=100000000)],
+            candidates=[dict(title="测试动画", tmdb_id=str(100+i), media_type="tv", provider="tmdb", year=str(2020+i))
+                        for i in ([1, 0] if reverse else [0, 1])],
+        )
+        payload.update(changes)
+        with db.get_conn() as conn:
+            conn.execute("UPDATE organize_confirmations SET directory_path=?,payload_json=?,fingerprint=? WHERE token=?",
+                         (payload["directory"], json.dumps(payload), confirmations._fingerprint(payload), token))
+        return payload
+
+    def test_shared_choice_maps_tmdb_id_across_pages_and_still_requires_explicit_submission(self):
+        tokens = [str(i) for i in range(1, 26)]
+        for i, token in enumerate(tokens, 1):
+            self.episode_group(token, i, reverse=i % 2 == 0)
+        self.episode_group("unselected", 26)
+        groups = batches.shared_choice_groups(tokens, chat_id="chat", batch_id="box")
+        self.assertEqual(len(groups), 1)
+        group = groups[0]
+        self.assertEqual((len(group["members"]), group["file_count"]), (25, 25))
+        self.assertEqual([c["tmdb_id"] for c in group["candidates"]], ["100", "101"])
+        for member in group["members"]:
+            self.assertEqual(member["candidate_indices"], [0, 1] if int(member["confirmation_id"]) % 2 else [1, 0])
+        self.assertFalse(batches.shared_choice_groups(tokens, batch_id="other"))
+        self.assertFalse(batches.shared_choice_groups(tokens, chat_id="other"))
+        proposal = batches.shared_selection(tokens, "1", "101")
+        self.assertFalse(proposal["saved"])
+        self.assertFalse(self.row("1")["review_status"])
+        saved = batches.shared_selection(tokens, "1", "101", digest=proposal["digest"])
+        self.assertTrue(saved["saved"])
+        self.assertFalse(self.row("unselected")["review_status"])
+        self.assertFalse(batches.shared_choice_groups(tokens))
+        entries = []
+        for token in tokens:
+            row = self.row(token)
+            review = json.loads(row["review_result_json"])
+            self.assertEqual((row["status"], row["selected_index"], review["source"]), ("pending", None, "human"))
+            self.assertEqual(review["candidate_index"], int(token) % 2)
+            entries.append(dict(confirmation_id=token, candidate_index=review["candidate_index"]))
+        preview = batches.preview_choices(entries)
+        self.assertEqual({item["candidate"]["tmdb_id"] for item in preview["items"]}, {"101"})
+        self.assertTrue(all(self.row(token)["status"] == "pending" for token in tokens))
+
+    def test_shared_choice_isolates_conflicting_scope_evidence_and_prior_decisions(self):
+        self.episode_group("a", 1)
+        self.episode_group("b", 2)
+        self.episode_group("c", 3, batch="other")
+        self.episode_group("d", 4, chat="other")
+        self.episode_group("e", 5, reason="候选相似")
+        self.episode_group("f", 6, identity="其他作品")
+        self.episode_group("g", 7, directory="/动漫/其他作品/BOX 07")
+        self.episode_group("h", 8, source_dir_id="other")
+        self.episode_group("i", 9, evidence_requirements=["episode_position"])
+        self.episode_group("j", 10, _retry_selected_index=0)
+        self.episode_group("k", 11)
+        batches.save_selection("k", 1)
+        self.episode_group("l", 12, candidates=[dict(title="测试动画", tmdb_id="100", media_type="tv", year="2020")])
+        self.episode_group("m", 13)
+        self.episode_group("n", 14)
+        with db.get_conn() as conn:
+            conn.execute("UPDATE organize_confirmations SET organize_task_id='task2' WHERE token='m'")
+            conn.execute("UPDATE organize_confirmations SET review_status='abstained',review_result_json=? WHERE token='n'",
+                         (json.dumps(dict(entry_mode="episode_research", episode_research_receipt={"status": "unclear"})),))
+        for i, name in enumerate(("其他作品.S01E15", "测试动画.S01E16-E17", "测试动画.S00E17",
+                                  "测试动画.2021.S01E18", "测试动画.{tmdb-900}.S01E19", "测试动画.S01E21"), 15):
+            token = chr(96+i)
+            self.episode_group(token, i, files=[dict(file_id=token, name=name+".mkv", parent_id=f"parent{token}",
+                                                    season=1, episode=i)])
+        self.episode_group("wrong-title", 21, directory="/动漫/测试动画/其他作品")
+        self.episode_group("special", 22, directory="/动漫/测试动画/SP")
+        self.episode_group("wrong-season", 23, directory="/动漫/测试动画/Season 02")
+        tokens = batches.list_confirmations()["confirmation_ids"]
+        group, = batches.shared_choice_groups(tokens)
+        self.assertEqual({m["confirmation_id"] for m in group["members"]}, {"a", "b"})
+        proposal = batches.shared_selection(tokens, "a", "100")
+        batches.shared_selection(tokens, "a", "100", digest=proposal["digest"])
+        self.assertEqual(json.loads(self.row("k")["review_result_json"])["candidate_index"], 1)
+        self.assertEqual({token for token in tokens if self.row(token)["review_status"] == "approved"}, {"a", "b", "k"})
+
+    def test_sdk_shared_choice_and_web_preserve_member_indices_without_auto_submitting(self):
+        from app import sdk
+        from app.routes import logs_api
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        self.episode_group("a", 1)
+        self.episode_group("b", 2, reverse=True)
+        self.episode_group("other", 3, batch="other")
+        tokens = ["a", "b", "other"]
+        app = FastAPI()
+        app.include_router(logs_api.router)
+        endpoint = "/api/logs/organize/confirmations/selection/shared"
+        with patch("socket.socket.connect", side_effect=AssertionError("共同选择不得访问外部服务")), \
+                patch.object(logs_api, "require_api_login"), TestClient(app) as client:
+            result = sdk.activity.organize_choice_groups(tokens)
+            self.assertEqual((result["grouped_count"], result["ungrouped_ids"]), (2, ["other"]))
+            group, = result["groups"]
+            choice = next(i for i, c in enumerate(group["candidates"]) if c["tmdb_id"] == "101")
+            indices = {m["confirmation_id"]: m["candidate_indices"][choice] for m in group["members"]}
+            self.assertEqual(indices, {"a": 1, "b": 0})
+            entries = [{"confirmation_id": m["confirmation_id"], "candidate_index": m["candidate_indices"][choice],
+                        "selection_snapshot": m["selection_snapshot"]} for m in group["members"]]
+            frozen = batches.preview_choices(entries)
+            self.assertEqual({item["candidate"]["tmdb_id"] for item in frozen["items"]}, {"101"})
+            body = dict(confirmation_ids=tokens, confirmation_id="a", tmdb_id="101")
+            preview = client.post(endpoint, json=body).json()
+            self.assertFalse(preview["saved"])
+            self.assertEqual(preview["members"], group["members"])
+            self.assertEqual(client.post(endpoint, json={**body, "digest": "invalid"}).status_code, 400)
+            self.assertFalse(any(self.row(token)["review_status"] for token in tokens))
+            self.assertTrue(client.post(endpoint, json={**body, "digest": preview["digest"]}).json()["saved"])
+            with self.assertRaisesRegex(ValueError, "记录已变化"):
+                batches.preview_choices(entries)
+            page = sdk.activity.organize_confirmations(confirmation_ids=tokens)
+        self.assertEqual({item["confirmation_id"]: item["suggestion"]["candidate_index"]
+                          for item in page["items"] if item["suggestion"]}, indices)
+        self.assertEqual({item["status"] for item in page["items"]}, {"pending"})
+
+    def test_shared_choice_rejects_duplicate_positions(self):
+        for token, episode in (("a", 1), ("b", 2), ("c", 1)):
+            self.episode_group(token, episode)
+        self.assertFalse(batches.shared_choice_groups(["a", "b", "c"]))
+
+    def test_shared_choice_rejects_repeated_file_and_changed_batch(self):
+        self.episode_group("a", 1)
+        self.episode_group("b", 2)
+        proposal = batches.shared_selection(["a", "b"], "a", "101")
+        with db.get_conn() as conn:
+            conn.execute("UPDATE organize_confirmations SET payload_json=json_set(payload_json,'$._confirmation_batch','updated')")
+        with self.assertRaises(ValueError):
+            batches.shared_selection(["a", "b"], "a", "101", digest=proposal["digest"])
+        with db.get_conn() as conn:
+            conn.execute("UPDATE organize_confirmations SET payload_json=json_set(payload_json,'$.files[0].file_id','a') WHERE token='b'")
+        self.assertFalse(batches.shared_choice_groups(["a", "b"]))
+
+    def test_shared_choice_rejects_stale_candidate_scope_and_concurrent_edit_atomically(self):
+        tokens = ["a", "b", "c"]
+        for i, token in enumerate(tokens, 1):
+            self.episode_group(token, i)
+        proposal = batches.shared_selection(tokens, "a", "100")
+        for scope, choice in ((tokens[:2], "100"), (tokens, "101"), (tokens, "999")):
+            with self.assertRaises(ValueError):
+                batches.shared_selection(scope, "a", choice, digest=proposal["digest"])
+        with db.get_conn() as conn:
+            conn.execute("UPDATE organize_confirmations SET payload_json=json_set(payload_json,'$.candidates[0].title','新标题') WHERE token='b'")
+        with self.assertRaises(ValueError):
+            batches.shared_selection(tokens, "a", "100", digest=proposal["digest"])
+        proposal = batches.shared_selection(tokens, "a", "100")
+        real_save = organize_confirmations_repo.save_organize_confirmation_selections
+
+        def compete(entries, **kwargs):
+            # 预览复查后，第二个成员被并发改选，第一个成员的写入也须回滚。
+            real_save([(entries[-1][0], 1, None)])
+            return real_save(entries, **kwargs)
+
+        with patch.object(organize_confirmations_repo, "save_organize_confirmation_selections", side_effect=compete):
+            with self.assertRaises(ValueError):
+                batches.shared_selection(tokens, "a", "100", digest=proposal["digest"])
+        self.assertFalse(self.row("c")["review_status"])
+        self.assertEqual(json.loads(self.row("a")["review_result_json"])["candidate_index"], 1)
+
     def test_cross_page_selection_is_frozen_and_two_works_use_distinct_choices(self):
         for index in range(25):
             self.create(str(index))

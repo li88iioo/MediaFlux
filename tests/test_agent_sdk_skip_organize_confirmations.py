@@ -276,3 +276,29 @@ def test_verified_detail_scopes_write_and_live_view_changes_block_it(database, m
         bound_organize_batch({"organize_batch": binding}, route, for_write=True)
     with pytest.raises(ValueError, match="写入范围"):
         bound_organize_batch({"organize_batch": {**binding, "detail_token": None}}, route, for_write=True)
+
+
+def test_shared_choice_read_obeys_replied_batch_and_detail_scope(monkeypatch):
+    route = {"chat_id": "-100", "message_thread_id": 42}
+    binding = {"chat_id": "-100", "message_id": 220, "thread_id": 42, "batch_id": BATCH, "detail_token": ""}
+    view = {"batch_id": BATCH, "detail_token": ""}
+    monkeypatch.setattr("app.repositories.telegram_notifications.get_delivered_confirmation_batch_view",
+                        Mock(return_value=view))
+    grouped = Mock(return_value=[])
+    monkeypatch.setattr("app.modules.organize_confirmation_batches.shared_choice_groups", grouped)
+    assert sdk.METHOD_EFFECTS["activity.organize_choice_groups"] == "read"
+    with sdk.call_owner(OWNER, delivery_route=route, user_reply_context={"organize_batch": binding}):
+        result = sdk.activity.organize_choice_groups(["one", "two"])
+        assert result == {"groups": [], "grouped_count": 0, "ungrouped_ids": ["one", "two"]}
+        grouped.assert_called_once_with(["one", "two"], batch_id=BATCH, chat_id="-100")
+        view["batch_id"] = "changed"
+        with pytest.raises(ValueError, match="已变更"):
+            sdk.activity.organize_choice_groups(["one", "two"])
+    binding["detail_token"] = "one"
+    view.update(batch_id=BATCH, detail_token="one")
+    with sdk.call_owner(OWNER, delivery_route=route, user_reply_context={"organize_batch": binding}):
+        with pytest.raises(ValueError, match="单个"):
+            sdk.activity.organize_choice_groups(["one", "two"])
+        with pytest.raises(ValueError):
+            sdk.activity.organize_choice_groups([])
+    assert grouped.call_count == 1
