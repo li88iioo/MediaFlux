@@ -26,7 +26,7 @@ def _arguments(season):
 
 
 @asynccontextmanager
-async def _task(monkeypatch, *, backend_quota=False):
+async def _task(monkeypatch, *, backend_quota=False, ids=IDS, description="核对整季单集身份", summary=""):
     reads = []
 
     def episodes(tmdb_id, season, *, cancelled):
@@ -35,6 +35,7 @@ async def _task(monkeypatch, *, backend_quota=False):
         if backend_quota and season == 2:
             raise ToolRateLimitError(RateLimitDecision(False, 1, 1, 0, 10, 110, "quota"))
         return {"provider": "tmdb", "media_type": "tv", "tmdb_id": tmdb_id,
+                **({"summary": summary} if summary else {}),
                 "season_number": season, "source_complete": True, "identity_complete": True,
                 "total": 1, "episodes": [{"season_number": season, "episode_number": 1, "id": 100 + season}]}
 
@@ -42,10 +43,10 @@ async def _task(monkeypatch, *, backend_quota=False):
     monkeypatch.setattr("app.discovery.service.get_discovery_service", lambda: discovery)
     turn, service, writes = await setup_turn()
     try:
-        checks = [{"id": oid, "description": "核对整季单集身份", "required": True,
+        checks = [{"id": oid, "description": description, "required": True,
                    "acceptance": {"kind": "scoped_read", "method": METHOD, "arguments": _arguments(season),
                                   "expected": [{"path": "/identity_complete", "equals": True}]}}
-                  for season, oid in enumerate(IDS, 1)]
+                  for season, oid in enumerate(ids, 1)]
         await service.revise_task(GOAL, ["只读"], checks, source=GOAL)
         yield turn, reads
         assert not writes

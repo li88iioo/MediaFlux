@@ -60,6 +60,35 @@ def test_ready_receipt_costs_no_read_and_limit_preserves_checked_items(tmp_path,
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("large", [False, True])
+def test_full_selection_never_repeats_a_read_that_did_not_fit(tmp_path, monkeypatch, large):
+    async def run():
+        ids = [f"S{n:02}" for n in range(1, 17)]
+        async with _task(monkeypatch, ids=ids, description="核对" * (100 if large else 4),
+                         summary="完整季表" * (58 if large else 1)) as (turn, reads):
+            async with _bridge(tmp_path / "first", turn.session.pipeline, context=turn.tool_context) as (rpc, _):
+                first = await _call(rpc, 1, ids, limit=16)
+                assert first["stop_reason"] == ("capacity" if large else "complete")
+                assert first["read_count"] == len(reads)
+                if large:
+                    assert 0 < len(reads) < 16
+                else:
+                    assert len(reads) == 16
+                assert reads == list(range(1, len(reads) + 1))
+                assert first["linked_ids"] == ids[:len(reads)]
+                assert set(first["result_handles"]) == set(first["linked_ids"])
+                task = turn.state.metadata["task"]
+                assert len(json.dumps(task, ensure_ascii=False, separators=(",", ":")).encode()) <= 32 * 1024
+                assert first["task"]["remaining_obligation_ids"] == ids[len(reads):]
+            # 重新进入工作区，不能依靠上一个脚本的 seen 集合来防重。
+            before = list(reads)
+            async with _bridge(tmp_path / "again", turn.session.pipeline, context=turn.tool_context) as (rpc, _):
+                again = await _call(rpc, 1, ids)
+                assert again["stop_reason"] == first["stop_reason"]
+                assert again["read_count"] == 0 and reads == before
+    asyncio.run(run())
+
+
 def test_selection_is_validated_as_one_unit_before_any_lookup(tmp_path, monkeypatch):
     async def run():
         async with _task(monkeypatch) as (turn, reads):

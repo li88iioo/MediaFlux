@@ -21,6 +21,8 @@ from .task_validation import _array, _object, _text
 
 COMPONENTS = frozenset({"tmdb", "qbittorrent"})
 IDENTITY = ("task_id", "epoch", "revision")
+_TASK_BYTES = 16 * 1024
+_TASK_WITH_READS_BYTES = 32 * 1024
 # 历史TaskPatch的字段合同继续由同一领域校验维护。
 _OPERATION_FIELDS = {
     "create": ("source", "root_goal", "constraints", "obligations"),
@@ -386,6 +388,63 @@ def valid_fact(fact: dict, task: dict, *, owner: str, session_id: str) -> bool:
                                   selector: fact[selector]})
 
 
+def _task_size(task: dict) -> int:
+    return len(json.dumps(task, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def can_store_task_read(task: dict) -> bool:
+    # 业务请求前为一条完整回执、最多 16 项证明及检查点关联预留空间。
+    return _task_size(task) <= _TASK_WITH_READS_BYTES - 4096
+
+
+def _trim_task(task: dict) -> None:
+    """先回收探索回执。额外空间只留给声明过的读取，未满足条件的观测同样不能反复查询。"""
+    from .task_workflow import material_evidence
+
+    facts = task["verified_facts"]
+    size = _task_size(task)
+    if size <= _TASK_BYTES and len(facts) <= 32:
+        return
+
+    linked = {eid for o in task["obligations"] for eid in o["evidence_ids"]} | material_evidence(task)
+    declared = {o["id"]: query_key(o["acceptance"]["method"], o["acceptance"]["arguments"])
+                for o in task["obligations"] if o["acceptance"]["kind"] in {"scoped_read", "file_manifest"}}
+    reads = {f["evidence_id"] for f in facts if f["verifier_version"] == "read-v2"
+             and f["query_key"] in declared.values() and not (f.get("snapshot") or {}).get("superseded")
+             and (f.get("snapshot") or {}).get("generation", 0) == task.get("material_generation", 0)}
+    ready, _ = pending_reads(task)
+    useful = set(ready.values()) | {f["evidence_id"] for f in facts if f["verifier_version"] == "effect-v1" and f["proofs"]}
+    protected = linked | useful | reads
+    while len(facts) > 32 or size > _TASK_BYTES:
+        if (len(facts) <= 32 and size <= _TASK_WITH_READS_BYTES and reads
+                and all(f["evidence_id"] in protected for f in facts)):
+            base = {
+                **task,
+                "verified_facts": [f for f in facts if f["evidence_id"] not in reads],
+                "obligations": [{**o, "evidence_ids": []} if o["id"] in declared else o for o in task["obligations"]],
+            }
+            if _task_size(base) <= _TASK_BYTES:
+                break
+        oldest = min((f for f in facts if f["evidence_id"] not in linked),
+                     key=lambda f: f["evidence_id"] in useful, default=None)
+        if oldest is None:
+            raise ValueError("task capacity exceeded")
+        query = oldest.get("query_key")
+        if query:
+            observations = [fact for fact in facts if fact.get("query_key") == query]
+            if observations[-1] is oldest:
+                # 新观测即使被淘汰，也不能恢复其之前已经失效的结果快照。
+                digest = (oldest.get("snapshot") or {}).get("digest")
+                for prior in observations[:-1]:
+                    # 即使没有快照，历史回执也不得在最新观测离开队列后重新提供范围证明。
+                    if prior["verifier_version"] == "read-v2":
+                        prior["proofs"] = []
+                    if (snapshot := prior.get("snapshot")) and snapshot["digest"] != digest:
+                        snapshot["superseded"] = True
+        facts.remove(oldest)
+        size = _task_size(task)
+
+
 def reduce_task(
     current: dict | None, patch: TaskPatch, *, owner: str, session_id: str
 ) -> dict:
@@ -559,32 +618,7 @@ def reduce_task(
         ]
     task["revision"] += 1
     _array(task["blockers"], 16)
-    # 仍遵守条数和字节上限。先回收无关探索，再回收可直接关联的证据，同级按登记顺序。
-    from .task_workflow import material_evidence
-    linked = {eid for o in task["obligations"] for eid in o["evidence_ids"]} | material_evidence(task)
-    while (len(task["verified_facts"]) > 32
-           or len(json.dumps(task, ensure_ascii=False, separators=(",", ":")).encode()) > 16 * 1024):
-        ready, _ = pending_reads(task)
-        useful = set(ready.values())
-        useful.update(f["evidence_id"] for f in task["verified_facts"]
-                      if f["verifier_version"] == "effect-v1" and f["proofs"])
-        oldest = min((f for f in task["verified_facts"] if f["evidence_id"] not in linked),
-                     key=lambda f: f["evidence_id"] in useful, default=None)
-        if oldest is None:
-            raise ValueError("task capacity exceeded")
-        query = oldest.get("query_key")
-        if query:
-            observations = [fact for fact in task["verified_facts"] if fact.get("query_key") == query]
-            if observations[-1] is oldest:
-                # 新观测即使被淘汰，也不能恢复其之前已经失效的结果快照。
-                digest = (oldest.get("snapshot") or {}).get("digest")
-                for prior in observations[:-1]:
-                    # 即使没有快照，历史回执也不得在最新观测离开队列后重新提供范围证明。
-                    if prior["verifier_version"] == "read-v2":
-                        prior["proofs"] = []
-                    if (snapshot := prior.get("snapshot")) and snapshot["digest"] != digest:
-                        snapshot["superseded"] = True
-        task["verified_facts"].remove(oldest)
+    _trim_task(task)
     return task
 
 

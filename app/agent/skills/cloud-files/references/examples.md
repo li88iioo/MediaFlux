@@ -134,7 +134,7 @@ if ids:
 print(task["remaining_obligation_ids"], task["pending_read_groups"])
 ```
 
-每次最多选 16 项，默认最多发起 8 次新查询。遇到 `scope_end` 先核对下一步的用户范围，`read_limit` 只补仍缺的已授权项。遇到 `blocked` 或 `confirmation_pending` 保留原问题或确认卡。其他方法按 `pending_read_groups` 补齐 `unread`，再用 `mf.session.checkpoint_task([], blockers, use_ready=True)` 关联证据并保留未解决的问题。
+每次最多选 16 项，默认最多发起 8 次新查询。遇到 `scope_end` 先核对下一步的用户范围，`read_limit` 只补仍缺的已授权项。遇到 `capacity` 先保留已核验结果，再拆分剩余项，勿原样重查。遇到 `blocked` 或 `confirmation_pending` 保留原问题或确认卡。其他方法按 `pending_read_groups` 补齐 `unread`，再用 `mf.session.checkpoint_task([], blockers, use_ready=True)` 关联证据并保留未解决的问题。
 
 `unmet` 表示已有读取未满足声明条件，先查原回执、数据范围及错误原因。用户要求刷新或写后回查时按要求重新读取。
 

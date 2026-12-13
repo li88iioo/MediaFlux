@@ -9,7 +9,7 @@ from app.modules.media_identity import normalize_tmdb_id
 from app.sdk import METHOD_EFFECTS
 
 from .task_evidence import query_key
-from .task_state import identity, pending_reads, proposal, task_projection
+from .task_state import can_store_task_read, identity, pending_reads, proposal, task_projection
 from .task_workflow import material_availability
 
 if TYPE_CHECKING:
@@ -93,8 +93,11 @@ async def advance_reads(rpc: _SDKRequests, obligation_ids: list[str], *, max_rea
         now = time.time()
         handles = {oid: snapshots[eid]["handle"] for oid, eid in linked.items()
                    if eid in snapshots and snapshots[eid]["expires_at"] > now}
+        summary = f"已执行 {len(seen)} 次只读查询，关联 {len(linked)} 项证据。"
+        if reason == "capacity":
+            summary += "任务证据空间不足。请保留已核验结果，将剩余项拆分处理。"
         return {"ok": True, "status": "success" if reason == "complete" else "partial",
-                "summary": f"已执行 {len(seen)} 次只读查询，关联 {len(linked)} 项证据。",
+                "summary": summary,
                 "data": {"task": task_projection(task, material_availability=availability),
                          "stop_reason": reason, "read_count": len(seen), "linked_ids": list(linked),
                          "result_handles": handles, "completed_stages": stages, "read_error": read_error}}
@@ -135,6 +138,8 @@ async def advance_reads(rpc: _SDKRequests, obligation_ids: list[str], *, max_rea
             return await finish(task, "unmet")
         if len(seen) >= max_reads:
             return await finish(task, "read_limit")
+        if not can_store_task_read(task):
+            return await finish(task, "capacity")
         acceptance = selected[targets[0][1]]
         method, arguments = acceptance["method"], acceptance["arguments"]
         key = query_key(method, arguments)

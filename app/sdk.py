@@ -183,6 +183,7 @@ class Session:
         同一阶段同参只查一次，已读待验收项直接关联。当前阶段完成后仅继续选中范围，遇未满足、阻塞、待确认或上限即停。
         data.result_handles 按本次关联的义务 ID 返回可引用的快照句柄，去重后用 session.result(handle) 读取原数据，仍受有效期限制。
         不能并发执行。不触发写入、重试冲突项或追加预算。检查 data.stop_reason、linked_ids、completed_stages 及 task。
+        capacity 表示证据空间不足，保留已核验结果，拆分剩余项，勿原样重复查询。
         """
         call = _SESSION_CALL.get()
         if call is None:
