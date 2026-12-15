@@ -57,6 +57,22 @@ def organize_strm_error(stats: Mapping[str, Any]) -> str:
     return "STRM 联动未受理" if _int(stats.get("strm_trigger_failed")) > 0 else ""
 
 
+def organize_handoff_downstream(stats: Mapping[str, Any], *, required: bool = True) -> dict[str, Any]:
+    """自动整理、候选确认和 Web 纠正共用的 STRM 交接结果。跳过不产生后续任务。"""
+    handoff = stats.get("strm")
+    if not isinstance(handoff, dict) or not handoff:
+        if not required:
+            return {"strm": "未启用或无变更", "media_refresh": "未触发", "partial": False, "error": ""}
+        return {"strm": "回执缺失", "media_refresh": "状态未知", "partial": True, "error": ""}
+    error = redact_sensitive_text(handoff.get("error") or organize_strm_error(stats))
+    if error or handoff.get("skipped"):
+        return {
+            "strm": "启动失败" if error else handoff.get("reason") or "已跳过",
+            "media_refresh": "未触发", "partial": bool(error), "error": error,
+        }
+    return {"strm": "已排队", "media_refresh": "等待 STRM 完成", "partial": False, "error": ""}
+
+
 def _dict_list(value: object) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []

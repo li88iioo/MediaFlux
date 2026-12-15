@@ -45,7 +45,7 @@ from app.modules.organize import (
     organize_rules_snapshot_changes,
     restore_organize_rules_snapshot,
 )
-from app.modules.organize_results import organize_strm_error
+from app.modules.organize_results import organize_handoff_downstream
 from app.modules.recognition_review_evidence import evidence_requirements
 from app.modules.scraper import MatchResult, TMDBScraper, extract_recognition_context
 from app.modules.telegram_notification_center import (
@@ -2427,19 +2427,6 @@ def _confirmation_source_display(payload: dict) -> str:
     return source or ("/" if directory == "/" else "路径未记录")
 
 
-def _confirmation_handoff_downstream(stats: dict) -> dict:
-    handoff = stats.get("strm")
-    if not isinstance(handoff, dict) or not handoff:
-        return {"strm": "回执缺失", "media_refresh": "状态未知", "partial": True, "error": ""}
-    error = redact_sensitive_text(handoff.get("error") or organize_strm_error(stats))
-    if error or handoff.get("skipped"):
-        return {
-            "strm": "启动失败" if error else handoff.get("reason") or "已跳过",
-            "media_refresh": "未触发", "partial": bool(error), "error": error,
-        }
-    return {"strm": "已排队", "media_refresh": "等待 STRM 完成", "partial": False, "error": ""}
-
-
 def _confirmation_result_event(
     payload: dict, candidate: dict, stats: dict, *, actor: str = "human"
 ) -> NotificationEvent:
@@ -2450,7 +2437,7 @@ def _confirmation_result_event(
     failed = safe_int(stats.get("failed"), 0, minimum=0)
     unresolved = safe_int(stats.get("need_confirm"), 0, minimum=0)
     warnings = len(list(stats.get("warnings") or []))
-    downstream = _confirmation_handoff_downstream(stats) if stats.get("strm") else {}
+    downstream = organize_handoff_downstream(stats) if stats.get("strm") else {}
     partial = bool(
         failed
         or unresolved
@@ -3117,7 +3104,7 @@ def _handoff_cloud_archive(
     handoff = stats.get("strm")
     organize_confirmations_repo.set_confirmation_strm_handoff(
         token, handoff if isinstance(handoff, dict) else {},
-        _confirmation_handoff_downstream(stats), warnings=stats.get("warnings"),
+        organize_handoff_downstream(stats), warnings=stats.get("warnings"),
     )
     if terminal_published and rules.notify_enabled:
         try:

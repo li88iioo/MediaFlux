@@ -58,7 +58,7 @@ from app.modules.organize_postprocess import (
     companion_target_name,
     normalize_media_number,
 )
-from app.modules.organize_results import organize_strm_error
+from app.modules.organize_results import organize_handoff_downstream, organize_strm_error
 from app.modules.recognition.cleaner import _comparison_key
 from app.modules.scraper import (
     Candidate,
@@ -1636,9 +1636,7 @@ class OrganizeCorrectionService:
             if error := organize_strm_error(stats):
                 warnings.append(f"云端操作已完成，STRM/Jellyfin 后处理未受理：{error}")
         if correction:
-            from app.modules.organize_confirmations import _confirmation_handoff_downstream
-
-            downstream = _confirmation_handoff_downstream(stats)
+            downstream = organize_handoff_downstream(stats)
             try:
                 if linked:
                     # 零延迟调度可能已回执；仓储拒绝让排队回执覆盖真实运行。

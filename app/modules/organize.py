@@ -137,7 +137,7 @@ from app.modules.organize_postprocess import (
 from app.modules.organize_results import (  # noqa: F401
     _format_phase_timing,
     _format_scan_summary,
-    organize_strm_error,
+    organize_handoff_downstream,
 )
 from app.modules.organize_rules import (  # noqa: F401
     _ORGANIZE_RULE_SERVER_ONLY_FIELDS,
@@ -3803,15 +3803,15 @@ class Organizer:
             from app.modules.scheduler import _publish_linked_notification_threads
 
             context = normalize_notification_context(stats.get("notification_context"))
-            error = redact_sensitive_text(handoff.get("error") or organize_strm_error(stats))
+            downstream = organize_handoff_downstream(stats)
             _publish_linked_notification_threads(
                 {
                     "notify_override": rules.notify_enabled and context.get("notify_enabled", True),
                     "notification_threads": notification_threads or context.get("notification_threads", []),
                     "download_request_ids": download_request_ids or context.get("download_request_ids", []),
                 },
-                strm_status="启动失败" if error else handoff.get("reason") or "已跳过",
-                media_refresh="未触发", partial=bool(error), error=error,
+                strm_status=downstream["strm"], media_refresh=downstream["media_refresh"],
+                partial=downstream["partial"], error=downstream["error"],
             )
         if not rules.notify_enabled or not rules.library_notify:
             Organizer._schedule_agent_recognition_reviews(
@@ -4153,18 +4153,6 @@ class Organizer:
         return result
 
     @staticmethod
-    def _notification_downstream_labels(stats: dict) -> tuple[str, str]:
-        """把整理后处理结果统一映射为 STRM 与媒体库通知状态。"""
-        strm = stats.get("strm") if isinstance(stats.get("strm"), dict) else {}
-        if strm.get("ok"):
-            return "已排队", "等待 STRM 完成"
-        if strm.get("skipped"):
-            return "已跳过", "未触发"
-        if strm:
-            return "启动失败", "未触发"
-        return "未启用或无变更", "未触发"
-
-    @staticmethod
     def _schedule_agent_recognition_reviews(
         stats: dict,
         rules: OrganizeRules,
@@ -4267,9 +4255,7 @@ class Organizer:
             if not task_id:
                 logger.error("整理任务汇总缺少 task_id，已拒绝创建不可追踪通知线程")
                 return False
-            strm_status, refresh_status = Organizer._notification_downstream_labels(
-                stats
-            )
+            downstream = organize_handoff_downstream(stats, required=False)
             groups, notification_stats = Organizer._notification_projection(stats)
             summary_sent = bool(publish_organize_lifecycle(
                 task_id,
@@ -4277,8 +4263,8 @@ class Organizer:
                 source_name=source_name,
                 chat_id=chat_id,
                 topic_enabled=rules.notify_enabled and rules.library_notify,
-                strm_status=strm_status,
-                media_refresh=refresh_status,
+                strm_status=downstream["strm"],
+                media_refresh=downstream["media_refresh"],
             ))
             confirmations_sent = Organizer._deliver_task_confirmation_groups(
                 groups,
@@ -4545,15 +4531,13 @@ class Organizer:
             if not task_id:
                 task_id = f"adhoc-{time.time_ns()}"
                 stats["task_id"] = task_id
-            strm_status, media_refresh = Organizer._notification_downstream_labels(
-                stats
-            )
+            downstream = organize_handoff_downstream(stats, required=False)
             updated = update_organize_lifecycle_downstream(
                 task_id,
                 chat_id=chat_id,
-                strm_status=strm_status,
-                media_refresh=media_refresh,
-                error=organize_strm_error(stats),
+                strm_status=downstream["strm"],
+                media_refresh=downstream["media_refresh"],
+                error=downstream["error"],
                 topic_enabled=rules.notify_enabled and rules.library_notify,
             )
             if updated.status != "missing_thread":
@@ -4562,7 +4546,7 @@ class Organizer:
             publish_organize_lifecycle(
                 task_id, notification_stats, source_name=source_name, chat_id=chat_id,
                 topic_enabled=rules.notify_enabled and rules.library_notify,
-                strm_status=strm_status, media_refresh=media_refresh,
+                strm_status=downstream["strm"], media_refresh=downstream["media_refresh"],
             )
         except Exception as exc:
             logger.warning("整理通知失败 type=%s", type(exc).__name__)

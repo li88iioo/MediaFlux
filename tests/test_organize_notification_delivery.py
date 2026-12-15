@@ -59,6 +59,20 @@ def _accepted() -> NotificationPublishResult:
 
 
 class OrganizeNotificationDeliveryTests(IsolatedDatabaseTestCase):
+    def test_skipped_handoff_never_advertises_a_queue(self) -> None:
+        for reason in ("无变更", "未启用", "已跳过"):
+            stats = _stats_with_confirmation()
+            stats["strm"] = {"ok": True, "skipped": True, "reason": reason}
+            with self.subTest(reason=reason), patch(
+                "app.modules.telegram_organize_lifecycle.publish_notification_thread",
+                return_value=_accepted(),
+            ) as publish, patch("app.modules.organize_confirmations.publish_confirmation_event", return_value=True):
+                self.assertTrue(Organizer.notify_task_results(stats, OrganizeRules(), chat_id="100"))
+                event = publish.call_args.args[1]
+                self.assertIn(("STRM", reason), event.fields)
+                self.assertIn(("媒体库", "未触发"), event.fields)
+                self.assertNotEqual(event.state, "queued")
+
     def test_recycled_duplicate_is_completed_but_unrecycled_skip_stays_attention(self) -> None:
         for skipped in (1, 2):
             with self.subTest(skipped=skipped):
