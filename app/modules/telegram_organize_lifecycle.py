@@ -38,6 +38,8 @@ _PENDING_STRM_STATES = frozenset({
     "同步中",
     "已触发",
     "后台规格补全进行中",
+    "等待 STRM 提交",
+    "来源退役，等待完整校准",
 })
 _TERMINAL_DELIVERY_FAILURES = frozenset({
     "failed",
@@ -547,9 +549,24 @@ def update_organize_lifecycle_confirmations(
     scan_incomplete = bool(baseline.get("scan_incomplete"))
     downstream_failed = _event_downstream_failed(previous)
     parent = previous.lifecycle.get("parent") or {}
+    correction = outcomes.get("correction") or {}
+    correction_pending = any(
+        label in _PENDING_STRM_STATES for label in correction.get("strm", "").split("；")
+    )
+    if correction:
+        # 全部入库都来自 Web 纠正时，原整理没有独立的 STRM 结果。
+        # 混合批次保留自动整理的运行号、刷新交接和错误，单列纠正回执。
+        if (counts["moved"] == outcomes["corrected_files"] and not downstream_failed
+                and not previous.lifecycle.get("downstream", {}).get("strm_run_id")):
+            fields = _replace_field(fields, "STRM", correction["strm"])
+            fields = _replace_field(fields, "媒体库", correction["media_refresh"])
+        else:
+            fields = _replace_field(fields, "Web 纠正", f'STRM {correction["strm"]} · 媒体库 {correction["media_refresh"]}')
     parent_attention = bool(
         stopped
         or scan_incomplete
+        or correction.get("partial")
+        or correction.get("error")
         or parent.get("cleanup_failed")
         or counts["confirm"]
         or counts["skipped"]
@@ -584,10 +601,10 @@ def update_organize_lifecycle_confirmations(
             if previous.lines else " 部分入库明细缺少记录，暂未展开作品明细。"
         )
 
-    strm_status = _field_value(previous, "STRM")
+    strm_status = dict(fields).get("STRM")
     if stopped:
         lifecycle_state = "stopped"
-    elif strm_status in _PENDING_STRM_STATES:
+    elif correction_pending or strm_status in _PENDING_STRM_STATES:
         lifecycle_state = "queued"
     elif attention:
         lifecycle_state = "partial"
@@ -612,6 +629,7 @@ def update_organize_lifecycle_confirmations(
             "error": str(previous.footer) if downstream_failed else "",
         }), "parent": {
             **parent,
+            "correction_pending": correction_pending,
             "title": ("⏹️ 光鸭整理已停止" if stopped else
                       "⚠️ 光鸭整理部分完成" if parent_attention else "✅ 光鸭整理完成"),
             "footer": footer,
@@ -733,7 +751,7 @@ def _project_downstream(
     }
     failed = bool(partial or error or refresh_handoff)
     state = (parent["state"] if parent["state"] in {"stopped", "failed"} else
-             "queued" if strm_status.strip() in _PENDING_STRM_STATES else
+             "queued" if parent.get("correction_pending") or strm_status.strip() in _PENDING_STRM_STATES else
              "partial" if failed else parent["state"])
     fields = _replace_field(previous.fields, "STRM", strm_status)
     if refresh_handoff:

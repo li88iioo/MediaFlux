@@ -924,6 +924,77 @@ class OrganizeConfirmationMediaRollupTests(IsolatedDatabaseTestCase):
     def _rollup(self, task: str) -> bool:
         return organize_confirmations._maybe_update_parent_organize_rollup(task, chat_id=self.chat)
 
+    def test_web_correction_reconciles_late_receipts_on_same_parent(self) -> None:
+        task = "rollup-web"
+        stats = {"total": 1, "need_confirm": 1, "notification_actionable_confirmation_groups": 1,
+                 "notification_actionable_confirmation_files": 1}
+        self.assertTrue(publish_organize_lifecycle(
+            task, stats, source_name="隔离来源", chat_id=self.chat, strm_status="无变更", media_refresh="未触发",
+        ))
+        token = self._candidate(task, stats, "web", 1)
+        log_id = db.add_organize_log(
+            "guangya", "/old.mkv", "/new.mkv", "web-0", "success",
+            operation_type="reorganize", operation_token="web-move",
+        )
+        result = {"resolution": "reorganized", "moved": 1, "_correction_operations": {str(log_id): "web-move"}}
+        confirmations_repo.project_reorganized_downstream(result, {str(log_id): {
+            "operation_token": "web-move", "run_id": None, "notify": True,
+            "downstream": {"strm": "已排队", "media_refresh": "等待 STRM 完成", "partial": False, "error": ""},
+        }})
+        self._finish(token, result)
+
+        def receipt(run, refresh):
+            organize_confirmations.update_reorganized_confirmation_downstream(
+                {"confirmation_id": token, "log_id": log_id, "operation_token": "web-move"},
+                strm_status="完成", media_refresh=refresh, strm_run_id=run, partial=False, error="",
+            )
+
+        def finish_during_edit(*args, **kwargs):
+            self.edit.side_effect = None
+            receipt(2545, "Jellyfin 已排队")
+            return TelegramSendResult(True, message_id=501)
+
+        self.edit.side_effect = finish_during_edit
+        self.assertTrue(self._rollup(task))
+        self.assertEqual(self._thread(task).event.state, "queued")
+        self.assertEqual(organize_confirmations._reconcile_unapplied_parent_rollups(), 1)
+        self.assertIn(("媒体库", "Jellyfin 已排队"), self._thread(task).event.fields)
+        receipt(2545, "Jellyfin 请求已受理")
+        self.assertTrue(organize_confirmations._dispatch_due_confirmation_delivery(token))
+        self.assertFalse(organize_confirmations._reconcile_unapplied_parent_rollups())
+        final = self._thread(task)
+        self.assertEqual((final.message_id, final.event.state), (501, "completed"))
+        self.assertIn(("STRM", "完成"), final.event.fields)
+        self.assertIn(("媒体库", "Jellyfin 请求已受理"), final.event.fields)
+        receipt(2545, "Jellyfin 请求已受理")
+        receipt(2544, "过期")
+        self.assertFalse(self._rollup(task))
+        self.assertEqual(self._thread(task).revision, final.revision)
+
+    def test_web_and_automatic_results_keep_separate_receipts_in_mixed_batch(self) -> None:
+        task = "rollup-mixed"
+        stats = self._parent(task, [self._episode(1, 3)], pending=2, groups=2)
+        for label, status, refresh in (
+            ("done", "完成", "Jellyfin 请求已受理"), ("pending", "已排队", "等待 STRM 完成"),
+        ):
+            token = self._candidate(task, stats, label, 1)
+            self._finish(token, {
+                "resolution": "reorganized", "moved": 1, "_correction_operations": {"1": label},
+                "_downstream": {"strm": status, "media_refresh": refresh, "partial": False, "error": ""},
+            })
+        self.assertTrue(self._rollup(task))
+        self.assertTrue(update_organize_lifecycle_downstream(
+            task, chat_id=self.chat, strm_status="失败", media_refresh="未触发",
+            partial=True, error="原批次同步失败", strm_run_id=32,
+        ))
+        event = self._thread(task).event
+        self.assertEqual(event.state, "queued")
+        self.assertEqual(dict(event.fields)["STRM"], "失败")
+        self.assertIn("完成；已排队", str(dict(event.fields)["Web 纠正"]))
+        self.assertIn("Jellyfin 请求已受理", str(dict(event.fields)["Web 纠正"]))
+        self.assertEqual(event.lifecycle["downstream"]["strm_run_id"], 32)
+        self.assertEqual(event.footer, "原批次同步失败")
+
     def test_confirmation_rollup_keeps_original_cleanup_failure(self) -> None:
         task = "rollup-cleanup-failure"
         stats = {

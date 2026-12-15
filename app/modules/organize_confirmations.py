@@ -1091,7 +1091,7 @@ def _latest_confirmation_rows(rows: list) -> list:
 
 
 def _confirmation_rollup(rows: list) -> tuple[dict, dict] | None:
-    """在全部候选进入终态后，生成一次父任务汇总增量。"""
+    """从最新一批终态候选重算汇总，迟到的刷新回执不会重复累计入库数。"""
     latest_rows = _latest_confirmation_rows(rows)
     if not latest_rows:
         return None
@@ -1133,6 +1133,9 @@ def _confirmation_rollup(rows: list) -> tuple[dict, dict] | None:
         "expired": 0,
     }
     media_items = []
+    corrections = []
+    corrected_files = 0
+    missing_receipt = False
     for row in latest_rows:
         payload = payloads.get(int(row["id"])) or decode_json_object(
             row["payload_json"]
@@ -1150,6 +1153,13 @@ def _confirmation_rollup(rows: list) -> tuple[dict, dict] | None:
             failed = safe_int(result.get("failed"), 0, minimum=0)
             unresolved = safe_int(result.get("need_confirm"), 0, minimum=0)
             outcomes["moved"] += moved
+            if moved and result.get("resolution") == "reorganized" and result.get("_correction_operations"):
+                corrected_files += moved
+                receipt = result.get("_downstream")
+                if isinstance(receipt, dict) and receipt.get("strm"):
+                    corrections.append(receipt)
+                else:
+                    missing_receipt = True
             media_items.extend(read_organize_media_items(result, moved=moved))
             outcomes["metadata"] += safe_int(
                 result.get("metadata_moved"), 0, minimum=0,
@@ -1168,7 +1178,13 @@ def _confirmation_rollup(rows: list) -> tuple[dict, dict] | None:
             outcomes["expired"] += file_count
         else:
             outcomes["failed"] += file_count
-    return baseline, {**outcomes, "media_items": media_items}
+    summary: dict[str, Any] = {**outcomes, "media_items": media_items}
+    if corrected_files:
+        summary["corrected_files"] = corrected_files
+        summary["correction"] = organize_confirmations_repo.summarize_reorganized_receipts(
+            corrections, missing=missing_receipt,
+        )
+    return baseline, summary
 
 
 def _maybe_update_parent_organize_rollup(
@@ -1205,22 +1221,18 @@ def _maybe_update_parent_organize_rollup(
         return accepted
 
 
+def _reconcile_parent_rollup(row: Row) -> bool:
+    task_id = str(row["organize_task_id"] or "")
+    try:
+        return _maybe_update_parent_organize_rollup(task_id, chat_id=str(row["chat_id"] or ""))
+    except Exception as exc:  # noqa: BLE001 - 单卡投递已经结算，父汇总失败留给下一轮维护。
+        logger.warning("人工确认父汇总恢复失败 task=%s type=%s", task_id[:32], type(exc).__name__)
+        return False
+
+
 def _reconcile_unapplied_parent_rollups(*, limit: int = 50) -> int:
-    updated = 0
-    for row in organize_confirmations_repo.list_unapplied_organize_confirmation_tasks(limit=limit):
-        try:
-            if _maybe_update_parent_organize_rollup(
-                str(row["organize_task_id"] or ""),
-                chat_id=str(row["chat_id"] or ""),
-            ):
-                updated += 1
-        except Exception as exc:  # noqa: BLE001 - 单个父汇总失败不能中断维护循环。
-            logger.warning(
-                "人工确认父汇总恢复失败 task=%s type=%s",
-                str(row["organize_task_id"] or "")[:32],
-                type(exc).__name__,
-            )
-    return updated
+    rows = organize_confirmations_repo.list_unapplied_organize_confirmation_tasks(limit=limit)
+    return sum(_reconcile_parent_rollup(row) for row in rows)
 
 
 def enqueue_expired_confirmation_delivery(conn, row: Row, *, timestamp: str) -> None:
@@ -1654,6 +1666,10 @@ def _dispatch_due_confirmation_delivery(token: str = "") -> bool:
                 "Telegram 整理回执已移交，但投递租约已变化 token=%s",
                 token[:6],
             )
+        elif (expected_revision is None and confirmation is not None and confirmation["organize_task_id"]
+              and not confirmation["rollup_applied"] and confirmation["status"] == "completed"
+              and decode_json_object(confirmation["result_json"]).get("resolution") == "reorganized"):
+            _reconcile_parent_rollup(confirmation)
         return True
 
     attempts = max(0, int(item["attempts"] or 0))

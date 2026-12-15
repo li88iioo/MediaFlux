@@ -832,8 +832,8 @@ def mark_organize_confirmation_rollup_applied(
     with db.get_conn() as conn:
         cursor = conn.executemany(
             "UPDATE organize_confirmations SET rollup_applied=1,updated_at=? "
-            "WHERE id=? AND status=? AND rollup_applied=0",
-            ((timestamp, row["id"], row["status"]) for row in rows),
+            "WHERE id=? AND status=? AND result_json IS ? AND rollup_applied=0",
+            ((timestamp, row["id"], row["status"], row["result_json"]) for row in rows),
         )
         return cursor.rowcount
 
@@ -1615,21 +1615,24 @@ def fail_interrupted_running_confirmations_conn(
     )
 
 
-def _summarize_reorganized_receipts(receipts: list[dict], *, missing: bool = False) -> dict:
-    strm = list(dict.fromkeys(item["strm"] for item in receipts if item["strm"]))
+def summarize_reorganized_receipts(receipts: list[dict], *, missing: bool = False) -> dict:
+    """跨来源、文件和确认组按同一规则合并已校验的纠正回执。"""
+    strm = list(dict.fromkeys(
+        label for item in receipts for label in item["strm"].split("；") if label
+    ))
     if missing:
         strm.append("回执缺失")
     elif "完成" in strm and set(strm) <= {"完成", "未启用", "已跳过", "无变更", "退役清理完成"}:
         strm = ["完成"]
     refresh = list(dict.fromkeys(
-        label for item in receipts for label in item["media_refresh"].split(" / ") if label
+        label for item in receipts for label in item.get("media_refresh", "").split(" / ") if label
     ))
     if missing:
         refresh.append("部分成员状态未知" if receipts else "状态未知")
     return {
         "strm": "；".join(strm), "media_refresh": " / ".join(refresh),
-        "partial": missing or any(item["partial"] for item in receipts),
-        "error": "；".join(dict.fromkeys(item["error"] for item in receipts if item["error"]))[:500],
+        "partial": missing or any(item.get("partial") for item in receipts),
+        "error": "；".join(dict.fromkeys(item["error"] for item in receipts if item.get("error")))[:500],
     }
 
 
@@ -1642,7 +1645,7 @@ def project_reorganized_downstream(result: dict, entries: dict) -> None:
     }
     result["_correction_receipts"] = matched
     result["_downstream_run_id"] = max((entry["run_id"] or 0 for entry in matched.values()), default=0)
-    result["_downstream"] = _summarize_reorganized_receipts(
+    result["_downstream"] = summarize_reorganized_receipts(
         [entry["downstream"] for entry in matched.values()], missing=len(matched) < len(operations),
     )
 
@@ -1696,7 +1699,7 @@ def _project_reorganized_strm_work(entry: dict) -> None:
         else:
             receipts.extend(work["downstream"] for work in source["changes"].values())
     entry["run_id"] = run_id or None
-    entry["downstream"] = _summarize_reorganized_receipts(receipts)
+    entry["downstream"] = summarize_reorganized_receipts(receipts)
 
 
 def _freeze_reorganized_strm_work(entry: dict, targets: dict[str, list[str]]) -> None:
@@ -1739,11 +1742,15 @@ def _recover_legacy_reorganized_strm_work(
 
 def _save_reorganized_downstream(conn: sqlite3.Connection, row: sqlite3.Row, result: dict, *, notify: bool) -> None:
     completed = row["status"] == "completed"
+    previous = result.get("_downstream")
     if completed:
         project_reorganized_downstream(result, result["_correction_receipts"])
     timestamp = db.now()
-    conn.execute("UPDATE organize_confirmations SET result_json=?,updated_at=? WHERE id=?",
-                 (json.dumps(result, ensure_ascii=False), timestamp, row["id"]))
+    # 编辑通知时可能刚好收到下一次刷新回执。仅可见结果变化才重新汇总，旧快照不能认领新结果。
+    changed = completed and notify and bool(row["organize_task_id"]) and previous != result["_downstream"]
+    conn.execute("UPDATE organize_confirmations SET result_json=?,updated_at=?,"
+                 "rollup_applied=CASE WHEN ? THEN 0 ELSE rollup_applied END WHERE id=?",
+                 (json.dumps(result, ensure_ascii=False), timestamp, changed, row["id"]))
     if completed and notify and row["chat_id"]:
         from app.modules.organize_confirmations import enqueue_reorganized_confirmation_delivery
 
