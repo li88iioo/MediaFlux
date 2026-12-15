@@ -1176,6 +1176,42 @@ class BangumiProviderTests(unittest.TestCase):
         )
         self.assertEqual(provider.user_agent, "Configured-Agent/2.0")
 
+    def test_slow_calendar_shares_read_budget_across_attempts_only(self):
+        now = [0.0]
+
+        class SlowSession(FakeSession):
+            def get(self, url, **kwargs):
+                now[0] += 10
+                return super().get(url, **kwargs)
+
+        session = SlowSession(FakeResponse({}, 502), FakeResponse(self.calendar()), FakeResponse(bangumi_subject()))
+        provider = BangumiProvider(session=session, calendar_clock=lambda: now[0])
+        page = provider.list_items("calendar", "tv", 1, {})
+        provider.get_detail("1", "tv")
+        self.assertTrue(page.items)
+        self.assertEqual([kwargs["timeout"] for _, kwargs in session.calls], [(5, 35), (5, 25), (5, 15)])
+
+    def test_calendar_does_not_repeat_a_full_read_timeout(self):
+        now = [0.0]
+
+        def timeout(*args, **kwargs):
+            now[0] += 35.1
+            raise requests.ReadTimeout()
+
+        session = Mock()
+        session.get.side_effect = timeout
+        provider = BangumiProvider(session=session, calendar_clock=lambda: now[0])
+        with self.assertRaises(ProviderTimeout):
+            provider.list_items("calendar", "tv", 1, {})
+        session.get.assert_called_once()
+
+    def test_calendar_respects_upstream_retry_after(self):
+        provider, session = self.make_provider(FakeResponse({}, 503, {"Retry-After": "60"}))
+        with self.assertRaises(ProviderUnavailable) as error:
+            provider.list_items("calendar", "tv", 1, {})
+        self.assertEqual(error.exception.retry_after, 60)
+        self.assertEqual(len(session.calls), 1)
+
     def test_weekly_calendar_flattens_all_seven_groups_before_paging(self):
         provider, session = self.make_provider(FakeResponse(self.calendar()), page_size=5)
 
@@ -1294,9 +1330,12 @@ class BangumiProviderTests(unittest.TestCase):
         self.assertEqual(card.year, "")
 
     def test_invalid_calendar_shape_is_structured(self):
-        provider, _ = self.make_provider(FakeResponse({"items": []}))
-        with self.assertRaises(ProviderInvalidResponse):
-            provider.list_items("weekly", "tv", 1, {})
+        for invalid in ({"items": []}, [], [{"weekday": {"id": 1}, "items": None}]):
+            with self.subTest(invalid=invalid):
+                provider, _ = self.make_provider(FakeResponse(invalid), FakeResponse(self.calendar()))
+                with self.assertRaises(ProviderInvalidResponse):
+                    provider.list_items("weekly", "tv", 1, {})
+                self.assertTrue(provider.list_items("weekly", "tv", 1, {}).items)
 
 
 class ProviderLifecycleTests(unittest.TestCase):
@@ -1320,20 +1359,20 @@ class ProviderLifecycleTests(unittest.TestCase):
     def test_bangumi_provider_close_is_idempotent_and_blocks_cached_reads(self):
         session = FakeSession()
         provider = BangumiProvider(session=session)
-        provider._calendar_payload = []
+        provider._calendar_cards = ()
 
         provider.close()
         provider.close()
 
         self.assertEqual(session.close_calls, 1)
-        self.assertIsNone(provider._calendar_payload)
+        self.assertIsNone(provider._calendar_cards)
         with self.assertRaises(ProviderUnavailable):
             provider.list_items("calendar", "tv", 1, {})
 
     def test_bangumi_close_never_waits_for_calendar_while_holding_close_lock(self):
         session = FakeSession()
         provider = BangumiProvider(session=session)
-        provider._calendar_payload = []
+        provider._calendar_cards = ()
 
         class AssertCloseUnlocked:
             def __enter__(inner_self):
@@ -1346,7 +1385,7 @@ class ProviderLifecycleTests(unittest.TestCase):
         provider._calendar_lock = cast(LockType, AssertCloseUnlocked())
 
         self.assertTrue(provider.close())
-        self.assertIsNone(provider._calendar_payload)
+        self.assertIsNone(provider._calendar_cards)
 
     def test_douban_provider_close_deduplicates_shared_session(self):
         session = FakeSession()

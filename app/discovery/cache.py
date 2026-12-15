@@ -123,6 +123,10 @@ class DiscoveryCache:
                 return CacheLookup("miss")
         except (TypeError, ValueError):
             return CacheLookup("miss")
+        # 旧版本曾把刷新失败时的降级周历写成新页，首次读取就应触发后台刷新。
+        health = payload.get("provider")
+        if isinstance(health, dict) and health.get("name") == "bangumi" and health.get("status") == "degraded":
+            expires_at = now
         if expires_at > now:
             return CacheLookup("fresh", payload, row["last_error"] or "")
         if stale_until > now:

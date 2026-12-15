@@ -30,6 +30,7 @@ from app.logger import get_logger
 
 logger = get_logger(__name__)
 
+_CALENDAR_READ_SECONDS = 35.0
 _BANGUMI_IMAGE_HOSTS = {"lain.bgm.tv"}
 
 
@@ -69,7 +70,7 @@ class BangumiProvider(DiscoveryProvider):
         user_agent: str | None = None,
         session: requests.Session | Any | None = None,
         clock: Callable[[], datetime] | None = None,
-        timeout: TimeoutValue = DEFAULT_TIMEOUT,
+        timeout: TimeoutValue | None = None,
         page_size: int = 20,
         calendar_ttl_seconds: int | None = None,
         calendar_attempts: int = 2,
@@ -84,7 +85,8 @@ class BangumiProvider(DiscoveryProvider):
         self.user_agent = (user_agent or configured_agent or "MediaFlux/1.0").strip()
         self.session = session or requests.Session()
         self.clock = clock or datetime.now
-        self.timeout = timeout
+        self.timeout = timeout if timeout is not None else DEFAULT_TIMEOUT
+        self.calendar_timeout = timeout if timeout is not None else (DEFAULT_TIMEOUT[0], _CALENDAR_READ_SECONDS)
         self.page_size = max(1, min(page_size, 100))
         configured_ttl = (
             config.get("BANGUMI_CALENDAR_CACHE_TTL_SECONDS") if config is not None
@@ -98,10 +100,9 @@ class BangumiProvider(DiscoveryProvider):
             300, (calendar_ttl_seconds if calendar_ttl_seconds is not None else default_ttl)
         )
         self.calendar_attempts = max(1, min(calendar_attempts, 2))
-        self.calendar_retry_seconds = max(30, min(300, self.calendar_ttl_seconds))
         self._calendar_clock = calendar_clock or time.monotonic
         self._calendar_lock = threading.Lock()
-        self._calendar_payload: list[Any] | None = None
+        self._calendar_cards: tuple[MediaCard, ...] | None = None
         self._calendar_expires_at = 0.0
         self._calendar_is_stale = False
         self._close_call_lock = threading.Lock()
@@ -134,7 +135,7 @@ class BangumiProvider(DiscoveryProvider):
                 if closed is False:
                     return False
             with self._calendar_lock:
-                self._calendar_payload = None
+                self._calendar_cards = None
                 self._calendar_expires_at = 0.0
                 self._calendar_is_stale = False
             with self._close_lock:
@@ -142,43 +143,76 @@ class BangumiProvider(DiscoveryProvider):
                 self._closing = False
             return True
 
-    def _get(self, path: str, *, expected_type: type) -> Any:
+    def _get(self, path: str, *, expected_type: type, timeout: TimeoutValue) -> Any:
         self._ensure_open()
         try:
             response = self.session.get(
                 f"{self.base_url}{path}",
                 headers={"User-Agent": self.user_agent, "Accept": "application/json"},
-                timeout=self.timeout,
+                timeout=timeout,
             )
             return response_json(response, expected_type=expected_type)
         except (requests.Timeout, requests.RequestException) as exc:
             raise map_request_error(exc) from exc
 
-    def _calendar(self) -> tuple[list[Any], bool]:
-        """复用完整周历；不同 weekday 只在本地派生，失败时保留旧快照。"""
-        now = float(self._calendar_clock())
+    def _parse_calendar(self, calendar: list[Any]) -> tuple[MediaCard, ...]:
+        if not calendar:
+            raise ProviderInvalidResponse("Bangumi Calendar 响应为空")
+        flattened: list[MediaCard] = []
+        for group in calendar:
+            if not isinstance(group, dict):
+                raise ProviderInvalidResponse("Bangumi Calendar 响应结构无效")
+            weekday_data = group.get("weekday")
+            items = group.get("items")
+            if not isinstance(weekday_data, dict) or not isinstance(items, list):
+                raise ProviderInvalidResponse("Bangumi Calendar 响应结构无效")
+            try:
+                upstream_weekday = int(weekday_data["id"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ProviderInvalidResponse("Bangumi weekday 响应无效") from exc
+            weekday = 7 if upstream_weekday == 0 else upstream_weekday
+            if weekday < 1 or weekday > 7:
+                raise ProviderInvalidResponse("Bangumi weekday 响应无效")
+            for raw in items:
+                if isinstance(raw, dict) and (card := self._card(raw, weekday)):
+                    flattened.append(card)
+        return tuple(flattened)
+
+    def _fetch_calendar(self, started: float) -> tuple[MediaCard, ...]:
+        timeout = self.calendar_timeout
+        try:
+            payload = self._get("/calendar", expected_type=list, timeout=timeout)
+        except (ProviderTimeout, ProviderUnavailable) as exc:
+            if self.calendar_attempts == 1 or exc.retry_after:
+                raise
+            # 快速失败可补试一次，慢请求已耗尽读取预算时直接回退。
+            connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
+            remaining = read - (self._calendar_clock() - started)
+            if remaining <= 0:
+                raise
+            payload = self._get("/calendar", expected_type=list, timeout=(min(connect, remaining), remaining))
+        return self._parse_calendar(payload)
+
+    def _calendar(self) -> tuple[tuple[MediaCard, ...], bool]:
+        """整周校验、解析成功后才替换快照，所有星期和分页共用。"""
         with self._calendar_lock:
-            if self._calendar_payload is not None and now < self._calendar_expires_at:
-                return self._calendar_payload, self._calendar_is_stale
+            now = self._calendar_clock()
+            if self._calendar_cards is not None and now < self._calendar_expires_at:
+                return self._calendar_cards, self._calendar_is_stale
 
-            last_error: ProviderTimeout | ProviderUnavailable | None = None
-            for _attempt in range(self.calendar_attempts):
-                try:
-                    payload = self._get("/calendar", expected_type=list)
-                except (ProviderTimeout, ProviderUnavailable) as exc:
-                    last_error = exc
-                    continue
-                self._calendar_payload = payload
-                self._calendar_is_stale = False
-                self._calendar_expires_at = float(self._calendar_clock()) + self.calendar_ttl_seconds
-                return payload, False
-
-            if self._calendar_payload is not None:
+            try:
+                cards = self._fetch_calendar(now)
+            except (ProviderTimeout, ProviderUnavailable, ProviderInvalidResponse) as exc:
+                if self._calendar_cards is None:
+                    raise
                 self._calendar_is_stale = True
-                self._calendar_expires_at = float(self._calendar_clock()) + self.calendar_retry_seconds
-                return self._calendar_payload, True
-            assert last_error is not None
-            raise last_error
+                self._calendar_expires_at = self._calendar_clock() + max(300, exc.retry_after)
+                return self._calendar_cards, True
+
+            self._calendar_cards = cards
+            self._calendar_is_stale = False
+            self._calendar_expires_at = self._calendar_clock() + self.calendar_ttl_seconds
+            return cards, False
 
     def list_items(
         self,
@@ -194,7 +228,6 @@ class BangumiProvider(DiscoveryProvider):
         if media_type not in {"tv", "all"}:
             raise ProviderInvalidResponse("Bangumi 仅支持动画条目")
         page = max(1, page)
-        calendar, calendar_stale = self._calendar()
 
         selected_weekday: int | None = None
         raw_weekday = (filters or {}).get("weekday")
@@ -208,38 +241,18 @@ class BangumiProvider(DiscoveryProvider):
         elif category == "today":
             selected_weekday = self.clock().isoweekday()
 
-        flattened: list[MediaCard] = []
-        for group in calendar:
-            if not isinstance(group, dict):
-                raise ProviderInvalidResponse("Bangumi Calendar 响应结构无效")
-            weekday_data = group.get("weekday")
-            items = group.get("items")
-            if not isinstance(weekday_data, dict) or not isinstance(items, list):
-                raise ProviderInvalidResponse("Bangumi Calendar 响应结构无效")
-            weekday_id = weekday_data.get("id")
-            if weekday_id is None:
-                raise ProviderInvalidResponse("Bangumi weekday 响应无效")
-            try:
-                upstream_weekday = int(weekday_id)
-            except (TypeError, ValueError) as exc:
-                raise ProviderInvalidResponse("Bangumi weekday 响应无效") from exc
-            weekday = 7 if upstream_weekday == 0 else upstream_weekday
-            if weekday < 1 or weekday > 7:
-                raise ProviderInvalidResponse("Bangumi weekday 响应无效")
-            if selected_weekday is not None and weekday != selected_weekday:
-                continue
-            for raw in items:
-                if isinstance(raw, dict):
-                    card = self._card(raw, weekday)
-                    if card:
-                        flattened.append(card)
+        cards, calendar_stale = self._calendar()
+        if selected_weekday is not None:
+            cards = tuple(card for card in cards if card.weekday == selected_weekday)
 
         start = (page - 1) * self.page_size
         end = start + self.page_size
         return DiscoveryPage(
-            items=tuple(flattened[start:end]),
+            items=cards[start:end],
+            cached=calendar_stale,
+            stale=calendar_stale,
             page=page,
-            has_more=end < len(flattened),
+            has_more=end < len(cards),
             provider=ProviderHealth(
                 name=self.name,
                 status="degraded" if calendar_stale else "healthy",
@@ -250,7 +263,7 @@ class BangumiProvider(DiscoveryProvider):
     def get_detail(self, external_id: str, media_type: str) -> MediaCard:
         if media_type not in {"tv", "all"}:
             raise ProviderInvalidResponse("Bangumi 仅支持动画条目")
-        payload = self._get(f"/v0/subjects/{(external_id or '').strip()}", expected_type=dict)
+        payload = self._get(f"/v0/subjects/{(external_id or '').strip()}", expected_type=dict, timeout=self.timeout)
         card = self._card(payload, None)
         if card is None:
             raise ProviderInvalidResponse("Bangumi 详情响应结构无效")

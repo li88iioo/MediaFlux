@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from tests.support import seed_external_mapping
+from tests.support import FakeHttpSession, FakeJsonResponse, seed_external_mapping
 import asyncio
 import tempfile
 import threading
@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from app import database, sdk
 from app.repositories import discovery as discovery_repo
 from app.discovery.cache import DiscoveryCache
+from app.discovery.providers.bangumi import BangumiProvider
 from app.discovery.models import (
     DiscoveryPage,
     MediaCard,
@@ -460,6 +461,46 @@ class DiscoveryServiceTests(unittest.TestCase):
                 self.assertEqual(collected["items"], page["items"])
                 fetch.assert_called_once()
                 self.assertEqual((card.year, card.release_date), (year, release_date))
+
+    def test_bangumi_degraded_page_saved_by_older_version_refreshes_on_read(self):
+        provider = FakeProvider()
+        provider.name = "bangumi"
+        self.registry.register(provider)
+        key = self.cache.make_key("bangumi", "calendar", "tv", 1, {})
+        page = DiscoveryPage(provider=ProviderHealth("bangumi", "degraded", "使用缓存周历"))
+        self.cache.set_success(key, "bangumi", page.to_dict(), ttl_seconds=21600, stale_seconds=86400)
+
+        previous = self.service.list_items("bangumi", "calendar", "tv")
+        self.assertTrue(previous.stale)
+        current = self.service.list_items("bangumi", "calendar", "tv")
+        self.assertFalse(current.stale)
+        self.assertEqual(current.provider.status, "healthy")
+        self.assertEqual(provider.calls, 1)
+
+    def test_bangumi_refresh_failure_does_not_renew_old_weekday_pages(self):
+        def week(title):
+            return FakeJsonResponse([
+                {"weekday": {"id": day}, "items": [{"id": day, "name_cn": title}]}
+                for day in range(1, 8)
+            ])
+
+        http = FakeHttpSession([week("旧排期"), FakeJsonResponse({}, 502), FakeJsonResponse({}, 502),
+                                week("新排期")])
+        self.registry.register(BangumiProvider(
+            session=http, calendar_ttl_seconds=300, calendar_clock=lambda: self.now.timestamp(),
+        ))
+        self.service.list_items("bangumi", "calendar", "tv")
+        self.now += timedelta(seconds=301)
+        stale = self.service.list_items("bangumi", "calendar", "tv", filters={"weekday": "1"})
+        self.assertTrue(stale.cached and stale.stale)
+        self.assertEqual(stale.items[0].title, "旧排期")
+        self.assertEqual(stale.provider.status, "degraded")
+
+        self.now += timedelta(seconds=301)
+        fresh = self.service.list_items("bangumi", "calendar", "tv", filters={"weekday": "1"})
+        self.assertFalse(fresh.stale)
+        self.assertEqual(fresh.items[0].title, "新排期")
+        self.assertEqual(len(http.calls), 4)
 
     def test_stale_cache_returns_old_page_and_refreshes_once(self):
         self.service.list_items("tmdb", "popular", "movie", 1, {})

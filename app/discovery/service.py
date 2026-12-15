@@ -331,7 +331,7 @@ class DiscoveryService:
                 raise self._cached_error(lookup)
             try:
                 result = self._fetch_and_store(cache_key, provider, category, media_type, page, filters)
-                return self._decorate(result, cached=False, stale=False)
+                return self._decorate(result, cached=result.cached, stale=result.stale)
             except ProviderError:
                 fallback = self.cache.get(cache_key)
                 if fallback.status == "stale" and fallback.payload:
@@ -356,6 +356,9 @@ class DiscoveryService:
                 raise
             if not isinstance(result, DiscoveryPage):
                 raise TypeError("Provider must return DiscoveryPage")
+            # 上游刷新失败时返回的旧快照不能续期为新的成功页。
+            if result.stale:
+                return result
             payload = replace(result, cached=False, stale=False).to_dict()
             self._write_cache_if_open(lambda: self.cache.set_success(
                 cache_key,
@@ -432,8 +435,8 @@ class DiscoveryService:
                 lookup = self.cache.get(cache_key)
                 if lookup.status in {"fresh", "error"} or self._catalog_backoff(provider):
                     return True
-                self._fetch_and_store(cache_key, provider, category, media_type, page, filters)
-                return True
+                result = self._fetch_and_store(cache_key, provider, category, media_type, page, filters)
+                return not result.stale
         except ProviderError as exc:
             return bool(exc.retry_after)
         except (TypeError, ValueError):
