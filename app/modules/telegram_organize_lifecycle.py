@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, Sequence
@@ -41,17 +40,6 @@ _PENDING_STRM_STATES = frozenset({
     "等待 STRM 提交",
     "来源退役，等待完整校准",
 })
-_TERMINAL_DELIVERY_FAILURES = frozenset({
-    "failed",
-    "outcome_unknown",
-    "suppressed",
-})
-_TERMINAL_LIFECYCLE_STATES = frozenset({
-    "completed",
-    "partial",
-    "failed",
-    "stopped",
-})
 _CONFIRMATION_ROLLUP_VERSION = 1
 _INCOMPLETE_MEDIA_STATUS_MARKER = "暂不生成最终缺集结论"
 _refresh_recovery_after_id = 0
@@ -64,61 +52,6 @@ def _field_value(event: NotificationEvent, label: str) -> str:
         for current_label, value in event.fields
         if str(current_label or "").strip() == label
     ), "")
-
-
-def organize_lifecycle_downstream_settled(event: NotificationEvent) -> bool:
-    """按持久机器状态判断终态；仅为升级前 outbox 保留文案兼容。"""
-    state = (event.state or "").strip().lower()
-    if state:
-        return state in _TERMINAL_LIFECYCLE_STATES
-    # 兼容升级前已经持久化、尚未送达且没有 state 字段的事件。新事件不得
-    # 依赖展示文案驱动状态机。
-    strm_status = _field_value(event, "STRM")
-    return bool(strm_status and strm_status not in _PENDING_STRM_STATES)
-
-
-def wait_for_organize_lifecycle_delivery(
-    task_id: str,
-    *,
-    chat_id: str = "",
-    timeout_seconds: float = 30 * 60,
-    poll_seconds: float = 0.5,
-    cancel_event: threading.Event | None = None,
-) -> bool:
-    """等待整理链路终态的最新 revision 真正送达 Telegram。
-
-    整理完成只代表 STRM 已排队，不能据此提前清除 ``typing``。只有同一
-    生命周期卡片写入 STRM/媒体库终态，且 outbox 确认最新 revision 已投递，
-    才允许调用方结束输入状态。
-    """
-    thread_key = f"organize:{(task_id or '').strip()}"
-    if thread_key == "organize:":
-        return False
-    timeout = max(0.0, float(timeout_seconds or 0.0))
-    interval = max(0.05, min(float(poll_seconds or 0.5), 5.0))
-    deadline = time.monotonic() + timeout
-    while True:
-        snapshot = get_notification_thread_snapshot(
-            thread_key,
-            topic=NotificationTopic.ORGANIZE,
-            chat_id=chat_id,
-        )
-        if snapshot is not None:
-            settled = organize_lifecycle_downstream_settled(snapshot.event)
-            if settled and snapshot.current_revision_delivered:
-                return True
-            if settled and snapshot.status in _TERMINAL_DELIVERY_FAILURES:
-                return False
-
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        wait_seconds = min(interval, remaining)
-        if cancel_event is not None:
-            if cancel_event.wait(wait_seconds):
-                return False
-        else:
-            time.sleep(wait_seconds)
 
 
 def _counts(stats: Mapping[str, Any]) -> dict[str, int]:

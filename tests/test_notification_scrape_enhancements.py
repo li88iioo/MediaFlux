@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from app import notifier
 from app.clients.guangya import GuangYaClient, GuangYaFile
@@ -212,93 +212,89 @@ class NotificationEmojiTests(unittest.TestCase):
         rendered = notifier.render_event(NotificationEvent("STRM 同步失败"))
         self.assertIn("<b>❌ STRM 同步失败</b>", rendered)
 
-    def test_organize_command_uses_temporary_progress_without_redundant_start_event(self):
+    def test_organize_command_dismisses_progress_when_the_result_card_takes_over(self):
         from app.bot import handlers
 
         manager = Mock()
         manager.start.return_value = {"ok": True, "task_id": "task-1", "run_id": 41}
-        manager.task_result.return_value = {
-            "id": "task-1", "status": "completed", "current_source": "",
-            "notification_sent": True,
-        }
-        terminal_state = manager.task_result.return_value
-        progress = Mock(message_thread_id=None, source_message=None)
-        handlers._task_lock.acquire()
-        def assert_business_slot_released(*_args):
-            self.assertFalse(handlers._task_lock.locked())
+        states = iter((
+            {
+                "id": "task-1", "status": "running", "current_source": "电影",
+                "group_progress": {"current_index": 1, "total": 2, "current_group": "片名"},
+            },
+            {"id": "task-1", "status": "completed", "notification_sent": True},
+        ))
+        progress = Mock(mode="", message_thread_id=None, source_message=None)
+        lock = threading.Lock()
+
+        def read_task_result(_task_id):
+            self.assertTrue(lock.locked())
+            self.assertTrue(handlers._organize_running)
+            return next(states)
+
+        def dismiss_progress(_fallback):
+            self.assertFalse(lock.locked())
             self.assertFalse(handlers._organize_running)
 
-        with patch("app.modules.organize_tasks.get_organize_manager", return_value=manager), patch.object(
-            handlers, "send_event_result"
-        ) as send_mock, patch.object(
-            handlers, "_await_organize_lifecycle", side_effect=assert_business_slot_released
-        ) as lifecycle_wait:
+        manager.task_result.side_effect = read_task_result
+        progress.dismiss.side_effect = dismiss_progress
+        with (
+            patch.object(handlers, "_task_lock", lock),
+            patch.object(handlers, "_organize_running", True),
+            patch.object(handlers.time, "sleep"),
+            patch("app.modules.organize_tasks.get_organize_manager", return_value=manager),
+            patch.object(handlers, "send_event_result") as send_mock,
+        ):
+            lock.acquire()
             handlers._do_organize(
                 "123", [{"id": "source", "name": "电影"}], "target", progress
             )
 
         send_mock.assert_not_called()
+        progress.begin.assert_called_once_with(
+            "<b>光鸭整理进行中</b>\n范围：1 个来源目录", repeat_typing=False,
+        )
         progress.bind_task_run.assert_called_once_with("guangya_organize", 41)
         progress.dismiss_source_message.assert_called_once_with()
-        manager.task_result.assert_called_once_with("task-1")
+        self.assertEqual(manager.task_result.call_args_list, [call("task-1"), call("task-1")])
         manager.task_status.assert_not_called()
-        lifecycle_wait.assert_called_once_with("123", terminal_state, progress)
-        progress.dismiss.assert_not_called()
-        progress.finish.assert_not_called()
-
-    def test_organize_progress_closes_only_after_latest_card_is_delivered(self):
-        from app.bot import handlers
-
-        progress = Mock()
-        progress.finished_event = threading.Event()
-        state = {"id": "task-lifecycle"}
-        with patch(
-            "app.modules.telegram_organize_lifecycle.wait_for_organize_lifecycle_delivery",
-            return_value=True,
-        ) as lifecycle_wait:
-            handlers._finish_organize_progress_when_lifecycle_settles(
-                "123", state, progress,
-            )
-
-        lifecycle_wait.assert_called_once_with(
-            "task-lifecycle",
-            chat_id="123",
-            timeout_seconds=handlers._ORGANIZE_LIFECYCLE_WAIT_SECONDS,
-            cancel_event=progress.finished_event,
-        )
+        progress.update.assert_called_once()
+        self.assertIn("媒体目录：1/2 · 片名", progress.update.call_args.args[0])
         progress.dismiss.assert_called_once_with("光鸭整理已结束。")
         progress.finish.assert_not_called()
 
     def test_organize_command_keeps_terminal_result_when_summary_was_not_sent(self):
         from app.bot import handlers
 
-        manager = Mock()
-        manager.start.return_value = {"ok": True, "task_id": "task-2", "run_id": 42}
-        manager.task_result.return_value = {
-            "id": "task-2",
-            "status": "partial",
-            "current_source": "",
-            "notification_sent": False,
-            "stats": {"total": 3, "moved": 2, "need_confirm": 1, "failed": 0},
-        }
-        progress = Mock(message_thread_id=None, source_message=None)
-        handlers._task_lock.acquire()
-        with patch("app.modules.organize_tasks.get_organize_manager", return_value=manager):
-            handlers._do_organize(
-                "123", [{"id": "source", "name": "电影"}], "target", progress
-            )
+        cases = (
+            ("partial", {"total": 3, "moved": 2, "need_confirm": 1}, "", ("光鸭整理部分完成", "视频 3", "需确认 1")),
+            ("failed", {}, "云盘连接失败", ("光鸭整理失败", "云盘连接失败")),
+        )
+        for status, stats, error, expected in cases:
+            with self.subTest(status=status):
+                manager = Mock()
+                manager.start.return_value = {"ok": True, "task_id": "task-2", "run_id": 42}
+                manager.task_result.return_value = {
+                    "id": "task-2", "status": status, "notification_sent": False,
+                    "stats": stats, "error": error,
+                }
+                progress = Mock(mode="", message_thread_id=None, source_message=None)
+                handlers._task_lock.acquire()
+                with patch("app.modules.organize_tasks.get_organize_manager", return_value=manager):
+                    handlers._do_organize(
+                        "123", [{"id": "source", "name": "电影"}], "target", progress
+                    )
 
-        progress.bind_task_run.assert_called_once_with("guangya_organize", 42)
-        progress.dismiss_source_message.assert_called_once_with()
-        manager.task_result.assert_called_once_with("task-2")
-        manager.task_status.assert_not_called()
-        progress.dismiss.assert_not_called()
-        progress.finish.assert_called_once()
-        rendered = progress.finish.call_args.args[0]
-        self.assertIn("光鸭整理部分完成", rendered)
-        self.assertIn("视频 3", rendered)
-        self.assertIn("需确认 1", rendered)
-
+                self.assertFalse(handlers._task_lock.locked())
+                progress.bind_task_run.assert_called_once_with("guangya_organize", 42)
+                progress.dismiss_source_message.assert_called_once_with()
+                manager.task_result.assert_called_once_with("task-2")
+                manager.task_status.assert_not_called()
+                progress.dismiss.assert_not_called()
+                progress.finish.assert_called_once()
+                rendered = progress.finish.call_args.args[0]
+                for line in expected:
+                    self.assertIn(line, rendered)
 
     def test_organize_command_fails_closed_when_task_identity_is_missing(self):
         from app.bot import handlers
@@ -360,12 +356,14 @@ class NotificationEmojiTests(unittest.TestCase):
             )
 
         progress.dismiss_source_message.assert_not_called()
+        progress.begin.assert_not_called()
         progress.finish.assert_not_called()
         progress.bot.edit_message_text.assert_called_once_with(
             "<b>光鸭整理未启动</b>\n目录不可用", 123, 9,
             parse_mode="HTML", reply_markup=None,
         )
         manager.task_result.assert_not_called()
+        self.assertFalse(handlers._task_lock.locked())
 
 
 

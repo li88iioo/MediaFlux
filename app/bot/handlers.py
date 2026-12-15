@@ -77,7 +77,6 @@ _task_lock = threading.Lock()
 _sync_running = False
 _organize_running = False
 _local_organize_running = False
-_ORGANIZE_LIFECYCLE_WAIT_SECONDS = 30 * 60
 _ORGANIZE_LABELS = {"guangya": "光鸭整理", "local": "本地下载整理", "all": "全部整理"}
 _ORGANIZE_CALLBACK_PREFIX = "tgc:o:"
 _ORGANIZE_LOGIN_CALLBACK_PREFIX = "tgc:l:"
@@ -3565,47 +3564,6 @@ def _organize_terminal_progress(state: dict) -> str:
     return "\n".join(lines)
 
 
-def _finish_organize_progress_when_lifecycle_settles(
-    chat_id: object,
-    state: dict,
-    progress: TelegramProgress,
-) -> None:
-    """保持 typing，直到整理卡片的 STRM/媒体库终态真实送达。"""
-    from app.modules.telegram_organize_lifecycle import (
-        wait_for_organize_lifecycle_delivery,
-    )
-
-    task_id = str(state.get("id") or "").strip()
-    delivered = wait_for_organize_lifecycle_delivery(
-        task_id,
-        chat_id=str(chat_id),
-        timeout_seconds=_ORGANIZE_LIFECYCLE_WAIT_SECONDS,
-        cancel_event=progress.finished_event,
-    )
-    if progress.finished_event.is_set():
-        return
-    if delivered:
-        progress.dismiss("光鸭整理已结束。")
-        return
-    progress.finish(
-        "<b>光鸭整理已完成，结果卡仍在收尾</b>\n"
-        "STRM 或媒体库状态可能仍在后台更新；请稍后查看结果卡，"
-        "也可使用 /status 核对运行状态。"
-    )
-
-
-def _await_organize_lifecycle(
-    chat_id: object,
-    state: dict,
-    progress: TelegramProgress,
-) -> None:
-    """整理后台线程继续等待完整链路，避免进度与互斥状态过早结束。"""
-    progress.update(
-        "<b>光鸭整理已完成，正在收尾</b>\n结果卡已生成，正在等待 STRM 与媒体库状态回写…"
-    )
-    _finish_organize_progress_when_lifecycle_settles(chat_id, state, progress)
-
-
 def _detach_organize_confirmation(
     progress: TelegramProgress | None,
     *,
@@ -3645,10 +3603,15 @@ def _show_organize_admission_failure(
     return True
 
 
-def _begin_organize_progress(progress: TelegramProgress, title: str, detail: str) -> None:
+def _begin_organize_progress(
+    progress: TelegramProgress, title: str, detail: str, *, repeat_typing: bool = True,
+) -> None:
     if not progress.mode:
         try:
-            progress.begin(f"<b>{html.escape(title)}</b>\n{html.escape(detail)}")
+            progress.begin(
+                f"<b>{html.escape(title)}</b>\n{html.escape(detail)}",
+                repeat_typing=repeat_typing,
+            )
         except Exception as exc:
             logger.warning("Telegram 整理进度启动失败 type=%s", type(exc).__name__)
 
@@ -3701,7 +3664,9 @@ def _run_guangya_organize_stage(
             "stats": {},
         }
     if progress is not None:
-        _begin_organize_progress(progress, progress_title, f"范围：{len(sources)} 个来源目录")
+        _begin_organize_progress(
+            progress, progress_title, f"范围：{len(sources)} 个来源目录", repeat_typing=False,
+        )
         progress.bind_task_run("guangya_organize", result.get("run_id"))
     _detach_organize_confirmation(progress, accepted_title="整理任务已接纳")
 
@@ -4068,7 +4033,7 @@ def _do_organize(
     progress: TelegramProgress | None = None,
     user_id: str = "",
 ):
-    """后台执行光鸭多源整理；业务终态后不再占用互斥锁等待 TG 回执。"""
+    """后台执行光鸭多源整理，业务终态后先释放互斥再收尾临时进度。"""
     global _organize_running
     slot_released = False
 
@@ -4091,8 +4056,6 @@ def _do_organize(
             notify_results=True,
             progress_title="光鸭整理进行中",
         )
-        # STRM/媒体库结果卡的投递确认最长可等待 30 分钟，但它已不是整理
-        # 写操作的一部分。先释放业务互斥槽，避免 Telegram 网络状态阻塞后续任务。
         release_maintenance_slot()
         if progress is not None:
             if state.get("admitted") is False and _show_organize_admission_failure(
@@ -4101,7 +4064,7 @@ def _do_organize(
             ):
                 return
             if state.get("notification_sent"):
-                _await_organize_lifecycle(chat_id, state, progress)
+                progress.dismiss("光鸭整理已结束。")
             else:
                 progress.finish(_organize_terminal_progress(state))
         elif str(state.get("status") or "") == "failed":

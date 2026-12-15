@@ -323,12 +323,41 @@ class TelegramProgressTests(IsolatedDatabaseTestCase):
             source_message=source,
             timeout_seconds=60,
         )
-        progress.begin("搜索中")
+        with patch("app.bot.progress.threading.Thread") as worker:
+            progress.begin("搜索中")
         try:
-            self.assertIn(("100", "typing", 77), bot.actions)
+            action = ("100", "typing", 77)
+            self.assertEqual(bot.actions, [action])
             self.assertEqual(bot.rich_drafts[-1][3]["message_thread_id"], 77)
+            heartbeat = worker.call_args.kwargs["target"]
+            with patch.object(progress.finished_event, "wait", side_effect=(False, True)):
+                heartbeat()
+            self.assertEqual(bot.actions, [action, action])
         finally:
             progress.finish("搜索完成")
+
+    def test_background_progress_keeps_updates_and_timeout_without_repeating_typing(self):
+        bot = _RichBot()
+        progress = TelegramProgress(bot, _TELEBOT, "100", "光鸭整理", timeout_seconds=60)
+        with patch("app.bot.progress.threading.Thread") as worker:
+            progress.begin("整理已接纳", repeat_typing=False)
+
+        try:
+            self.assertTrue(progress.update("正在整理第 2 个目录"))
+            self.assertIn("正在整理第 2 个目录", bot.rich_drafts[-1][2])
+            heartbeat = worker.call_args.kwargs["target"]
+            with patch.object(progress.finished_event, "wait", side_effect=(False, True)) as wait:
+                heartbeat()
+
+            wait.assert_called_once_with(60)
+            self.assertEqual(bot.actions, [("100", "typing", None)])
+            self.assertIn("状态等待超时", bot.rich_drafts[-1][2])
+        finally:
+            progress.finish("光鸭整理完成")
+
+        self.assertIn("光鸭整理完成", bot.rich_messages[-1][1])
+        self.assertEqual(bot.rich_drafts[-1][2], "")
+        self.assertEqual(db.kv_get("telegram_pending_operations_v1"), "[]")
 
     def test_restart_recovery_keeps_draft_cleanup_and_fallback_in_forum_topic(self):
         _register_pending({

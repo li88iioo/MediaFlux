@@ -15,10 +15,7 @@ from app.modules.organize_probe_notifications import (
     tag_probe_changes,
 )
 from app.modules.telegram_download_lifecycle import publish_download_lifecycle
-from app.modules.telegram_organize_lifecycle import (
-    organize_lifecycle_downstream_settled,
-    update_organize_lifecycle_downstream,
-)
+from app.modules.telegram_organize_lifecycle import update_organize_lifecycle_downstream
 from app.notifier import NotificationEvent, TelegramSendResult
 from tests.support import IsolatedDatabaseTestCase
 
@@ -180,4 +177,3 @@ class ProbeParentProjectionTests(IsolatedDatabaseTestCase):
         snapshot = center.get_notification_thread_snapshot("organize:synthetic-parent", topic="organize", chat_id="chat-a")
         assert snapshot is not None
         self.assertEqual(snapshot.event.state, "queued")
-        self.assertFalse(organize_lifecycle_downstream_settled(snapshot.event))

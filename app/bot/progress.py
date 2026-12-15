@@ -313,7 +313,7 @@ class TelegramProgress:
     def terminal_outcome_unknown(self) -> bool:
         return bool(self._terminal_result and self._terminal_result.outcome_unknown)
 
-    def begin(self, rendered: str) -> "TelegramProgress":
+    def begin(self, rendered: str, *, repeat_typing: bool = True) -> "TelegramProgress":
         source = self.source_message
         self.message_thread_id = _normalized_message_thread_id(
             getattr(source, "message_thread_id", None)
@@ -388,7 +388,7 @@ class TelegramProgress:
         })
         _register_active(self)
         threading.Thread(
-            target=self._typing_heartbeat,
+            target=partial(self._typing_heartbeat, repeat_typing),
             name=f"tg-progress-{self.operation_id[:8]}",
             daemon=True,
         ).start()
@@ -409,10 +409,12 @@ class TelegramProgress:
             task_run_id=normalized_run_id,
         )
 
-    def _typing_heartbeat(self) -> None:
-        deadline = time.monotonic() + max(30.0, float(self.timeout_seconds))
-        while not self._stop.wait(4.0):
-            if time.monotonic() >= deadline:
+    def _typing_heartbeat(self, repeat_typing: bool) -> None:
+        timeout = max(30.0, float(self.timeout_seconds))
+        deadline = time.monotonic() + timeout
+        interval = 4.0 if repeat_typing else timeout
+        while not self._stop.wait(interval):
+            if not repeat_typing or time.monotonic() >= deadline:
                 with self._io_lock:
                     if self._finished:
                         return
@@ -797,7 +799,7 @@ class TelegramProgress:
         """仅移除临时进度，不把清理失败升级为需要重投的业务终态。
 
         ``finish()`` 负责可靠投递真正的成功/失败结果；``dismiss()`` 只用于
-        已由其他通道发送终态后的占位清理。即使 Telegram 暂时无法删除草稿，
+        已由其他通道接管结果后的占位清理。即使 Telegram 暂时无法删除草稿，
         也必须移除持久化记录，避免服务重启后补发一条误导性的“已结束”回执。
         """
         with self._io_lock:

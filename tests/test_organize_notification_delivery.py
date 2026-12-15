@@ -17,11 +17,9 @@ from app.modules.telegram_notification_center import (
 from app.modules.telegram_organize_lifecycle import (
     build_organize_confirmation_rollup,
     build_organize_lifecycle_event,
-    organize_lifecycle_downstream_settled,
     publish_organize_lifecycle,
     update_organize_lifecycle_confirmations,
     update_organize_lifecycle_downstream,
-    wait_for_organize_lifecycle_delivery,
 )
 from app.notifier import NotificationEvent, TelegramSendResult, render_event
 from app.repositories import organize_confirmations as confirmations_repo
@@ -208,50 +206,14 @@ class OrganizeNotificationDeliveryTests(IsolatedDatabaseTestCase):
         self.assertIn(("STRM", "未启用或无变更"), calls[0].fields)
         self.assertIn(("媒体库", "未触发"), calls[0].fields)
 
-    def test_lifecycle_waits_for_terminal_revision_to_be_delivered(self) -> None:
-        pending = NotificationEvent(
-            "整理完成",
-            fields=(("STRM", "已排队"), ("媒体库", "等待 STRM 完成")),
-            state="queued",
-        )
-        terminal = NotificationEvent(
-            "整理完成",
-            fields=(("STRM", "完成"), ("媒体库", "Jellyfin 已排队")),
-            state="completed",
-        )
-        snapshots = (
-            NotificationThreadSnapshot(pending, "sent", 1, 1, 91),
-            NotificationThreadSnapshot(terminal, "pending", 2, 1, 91),
-            NotificationThreadSnapshot(terminal, "sent", 2, 2, 91),
-        )
-        cancel_event = Mock()
-        cancel_event.wait.return_value = False
-
-        with patch(
-            "app.modules.telegram_organize_lifecycle.get_notification_thread_snapshot",
-            side_effect=snapshots,
-        ) as snapshot_reader:
-            delivered = wait_for_organize_lifecycle_delivery(
-                "task-wait",
-                chat_id="100",
-                timeout_seconds=1,
-                poll_seconds=0.05,
-                cancel_event=cancel_event,
-            )
-
-        self.assertTrue(delivered)
-        self.assertEqual(snapshot_reader.call_count, 3)
-        self.assertEqual(cancel_event.wait.call_count, 2)
-        self.assertFalse(organize_lifecycle_downstream_settled(pending))
-        self.assertTrue(organize_lifecycle_downstream_settled(terminal))
-
-    def test_typed_unknown_state_is_fail_closed(self) -> None:
+    def test_unknown_state_survives_outbox_without_inference_from_strm_text(self) -> None:
         event = NotificationEvent(
             "整理完成",
             fields=(("STRM", "完成"),),
             state="future-state",
         )
-        self.assertFalse(organize_lifecycle_downstream_settled(event))
+        restored = center.deserialize_notification_event(center.serialize_notification_event(event))
+        self.assertEqual(restored.state, "future-state")
 
     def test_lifecycle_builder_sets_machine_state(self) -> None:
         pending = build_organize_lifecycle_event(

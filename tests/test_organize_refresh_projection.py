@@ -421,9 +421,7 @@ def test_refresh_ack_does_not_clear_probe_work(transport, probe_status, strm_sta
     assert event.state == state
     assert dict(event.fields)["STRM"] == strm_status
     assert dict(event.fields)["媒体库"] == QUEUED
-    if probe_status == "queued":
-        assert not lifecycle.organize_lifecycle_downstream_settled(event)
-    else:
+    if probe_status == "failed":
         assert event.lifecycle["downstream"]["partial"] is True
 
 
