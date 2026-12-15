@@ -5592,7 +5592,7 @@ body:has(.discovery-dialog[open]) { overflow: hidden; }
 .proxy-instance-copy { min-width: 0; }
 .proxy-instance-copy > div { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .proxy-instance-copy strong { font-size: 14px; font-weight: 600; color: var(--text-primary); }
-.proxy-instance-copy p { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 5px; color: var(--text-muted); font-size: 12px; flex-wrap: wrap; overflow: hidden; }
+.proxy-instance-copy p { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 5px; color: var(--text-muted); font-size: 12px; flex-wrap: wrap; }
 .proxy-instance-copy p svg { width: 13px; height: 13px; flex: 0 0 auto; }
 .proxy-url-chip {
     display: inline-flex;
@@ -7557,5 +7557,5 @@ html[data-subscription-initial-tab="runs"] #subscriptionPanelRuns { display: blo
 /* 视觉隐藏的勾选框把键盘焦点画在紧邻的可见替身上（开关、来源勾选、站点标签）。 */
 input:focus-visible + :is(.toggle-slider, .nsfw-source-check, [data-indexer-site-chip]) { outline: 2px solid color-mix(in srgb, currentColor 40%, transparent); outline-offset: 2px; }
 
-/* 原生 select 的轮廓由可见外壳承担，键盘操作保留单层中性焦点。 */
-.discovery-filter-control:has(.form-select:focus-visible) { outline: 2px solid color-mix(in srgb, currentColor 40%, transparent); outline-offset: 2px; }
+/* 筛选栏可横向滚动，焦点线画在外壳内侧，避免滚动区裁切。 */
+.discovery-filter-control:has(.form-select:focus-visible) { outline: 2px solid color-mix(in srgb, currentColor 40%, transparent); outline-offset: -2px; }

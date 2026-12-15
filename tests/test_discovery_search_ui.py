@@ -1497,6 +1497,8 @@ class DiscoveryResourceSiteFilterBrowserTests(unittest.TestCase):
                 const select = wrapper.querySelector('select');
                 const rect = wrapper.getBoundingClientRect();
                 const style = getComputedStyle(wrapper);
+                const region = wrapper.parentElement.getBoundingClientRect();
+                const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
                 const selectStyle = getComputedStyle(select);
                 if (focused && (document.activeElement !== select
                     || !wrapper.matches(':focus-within')
@@ -1510,6 +1512,8 @@ class DiscoveryResourceSiteFilterBrowserTests(unittest.TestCase):
                     wrapperShadow: style.boxShadow,
                     wrapperBorders: [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor],
                     wrapperOutline: style.outlineStyle,
+                    outlineFits: rect.top - ring >= region.top && rect.bottom + ring <= region.bottom
+                        && rect.left - ring >= region.left && rect.right + ring <= region.right,
                     selectOutline: selectStyle.outlineStyle,
                     selectShadow: selectStyle.boxShadow,
                 };
@@ -1539,6 +1543,7 @@ class DiscoveryResourceSiteFilterBrowserTests(unittest.TestCase):
         self.assertTrue(keyboard["active"])
         self.assertTrue(keyboard["focusVisible"])
         self.assertEqual(keyboard["wrapperOutline"], "solid")
+        self.assertTrue(keyboard["outlineFits"])
         self.assertEqual(keyboard["wrapperShadow"], "none")
         self.assertEqual(keyboard["wrapperBorders"], initial["wrapperBorders"])
         self.assertEqual(len(set(keyboard["wrapperBorders"])), 1)
