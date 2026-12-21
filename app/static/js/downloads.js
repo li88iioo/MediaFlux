@@ -1090,6 +1090,12 @@ async function saveTorrentCachePolicy(){
 
 torrentCachePolicyButton?.addEventListener('click',openTorrentCachePolicy);
 torrentCachePolicySave?.addEventListener('click',saveTorrentCachePolicy);
+
+const downloadMagnetButton = document.getElementById('downloadAddMagnet');
+const downloadMagnetBatch = window.magnetBatch?.create(document.getElementById('magnetBatchDialog'), {
+    onReceipt: () => { if (!document.hidden) void loadOverview(false); },
+});
+downloadMagnetButton?.addEventListener('click', () => downloadMagnetBatch?.open(downloadMagnetButton));
 torrentCacheRetentionDays?.addEventListener('keydown',event=>{
     if(event.key==='Enter'){
         event.preventDefault();

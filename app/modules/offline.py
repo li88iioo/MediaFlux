@@ -846,7 +846,7 @@ def build_offline_file_choices(
                     reason = f"命中排除词: {keyword}"
                     break
             if not reason and extension not in allowed_exts:
-                reason = "扩展名不允许"
+                reason = "该扩展名默认不选"
             if not reason and minimum_size and item["size"] < minimum_size:
                 reason = f"小于 {rules.min_file_mb} MB"
             if not reason and is_sample_media_path(item["name"]):

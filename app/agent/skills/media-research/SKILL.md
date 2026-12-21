@@ -60,6 +60,8 @@
 
 时间线的 `data.destination_evidence` 按光鸭、qB 分别记录去向。`guangya.receiving` 是接收记录，整理后的文件看同一时间线的 `data.organize_evidence.files`，阶段和未核验范围见 `data.stages/gaps`。明确问当前是否还在或缺完整路径时，对有关联的真实 ID 用 `cloud.info(file_id, include_path=True)` 定点核验。暂存、已整理和媒体库可见分别作答；历史记录缺失就说明已知落点及缺口，无需遍历媒体库。用户查询整个实时队列时用 `downloads.tasks` 或 `cloud.offline_tasks`。
 
+用户贴多条磁力询问区别时只回答问题。批量选文件可在下载中心「添加下载」粘贴整段，或直接将磁力列表发给 Web Agent 或 Telegram。不要把整批拆成逐条解析和反复确认。
+
 普通网页/分享不用 submit；光鸭离线选集先用 `cloud.resolve_offline`，再提交非空 `file_indexes` 和同次 `manifest_digest`，没有剩余项就停下。详见 /skills/cloud-files/references/examples.md 第 10 节。补库用 `resources.missing_workflows`，明确可重试失败才调 `downloads.retry`，未知受理不重投。
 
 光鸭整理/STRM 见 cloud-files；qB 从 timeline 的 `data.activities` 中 local_media 取 id → `local.task`，待人工/失败先 `local.preview` 再按需 `local.retry`。归档用 `local.verify_library`，需精准刷新则 `local.refresh_library` 后再验。其他电影用 `library.presence`、剧用 `library.audit(..., refresh=True)` 核原目标。受理/阶段结束不等于入库；partial/unknown 保留未覆盖范围，索引可见不证明可播放。

@@ -19,6 +19,7 @@ import html
 import logging
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -1403,11 +1404,15 @@ def _ensure_command_menu(bot) -> bool:
 
 
 def _register_commands(bot, telebot):
+    from app.bot import magnet_batch
     from app.bot.agent_adapter import AGENT_EXECUTOR, telegram_agent_access
     from app.bot.agent_attachments import receive_agent_torrent
 
     if not AGENT_EXECUTOR.start():
         raise RuntimeError("上一代 Telegram Agent 任务尚未结束")
+    if not magnet_batch.EXECUTOR.start():
+        raise RuntimeError("上一代 Telegram 磁力批次尚未结束")
+    magnet_cards = magnet_batch.BatchCards(bot, telebot.types, _reply_to_source)
 
     def submit_agent(function, *args, source, control=False):
         message = getattr(source, "message", None)
@@ -1435,6 +1440,19 @@ def _register_commands(bot, telebot):
             return handler(msg, *args, **kwargs)
 
         return wrapped
+
+    def send_agent_text(msg, instruction=None):
+        from app.bot.agent_adapter import handle_agent_message
+
+        handler = handle_agent_message if instruction is None else partial(handle_agent_message, instruction=instruction)
+        submit_agent(handler, bot, telebot, msg, source=msg)
+
+    def magnet_owner(source):
+        try:
+            return magnet_batch.batch_owner(*_telegram_identity(source), _telegram_thread_id(source))
+        except ValueError:
+            _send_rejection(bot, source, "无法确认当前 Telegram 身份")
+            return None
 
     def topic_platform_capabilities():
         try:
@@ -1629,7 +1647,8 @@ def _register_commands(bot, telebot):
         sections = [
             "<b>MediaFlux Bot</b>\n\n"
             "发送磁力、ED2K、HTTP(S) 链接或 .torrent 文件，"
-            "可单独下载到光鸭或 qBittorrent，也可同时下载到光鸭默认目录和 qBittorrent。",
+            "可单独下载到光鸭或 qBittorrent，也可同时下载到光鸭默认目录和 qBittorrent。\n"
+            "多条磁力可一起粘贴或存为 .txt，批量选集后统一确认。单条磁力需要选集时，用「选文件」开头粘贴链接。",
             "<b>资源搜索</b>\n"
             "/media_search 片名 — 搜索媒体资源\n"
             "/媒体搜索 片名 — 搜索媒体资源",
@@ -2034,8 +2053,16 @@ def _register_commands(bot, telebot):
     def receive_document(msg):
         document = msg.document
         filename = str(document.file_name or "")
-        if Path(filename).suffix.lower() != ".torrent":
-            _reply_to_source(bot, msg, "暂不支持该文件，仅可发送 .torrent 种子文件")
+        extension = Path(filename).suffix.lower()
+        mime_type = str(getattr(document, "mime_type", "") or "").partition(";")[0].strip().casefold()
+        if extension == ".txt" and mime_type != "application/x-bittorrent":
+            owner = magnet_owner(msg)
+            if owner:
+                intent, text = magnet_batch.text_intent(str(getattr(msg, "caption", "") or ""), document=True)
+                magnet_cards.intake(msg, owner, intent, text, on_chat=send_agent_text, document=True)
+            return
+        if extension != ".torrent":
+            _reply_to_source(bot, msg, "请发送 .torrent 种子文件或包含磁力的 .txt 文件")
             return
         caption = str(getattr(msg, "caption", "") or "").strip().split(maxsplit=1)
         if (
@@ -2107,17 +2134,18 @@ def _register_commands(bot, telebot):
         )
 
         url = extract_download_url(msg.text)
+        intent, magnet_text = magnet_batch.text_intent(msg.text, url)
+        if intent:
+            if not _reject_unauthorized_group_write(bot, msg) and (owner := magnet_owner(msg)):
+                magnet_cards.intake(msg, owner, intent, magnet_text, on_chat=send_agent_text)
+            return
         if not url:
-            from app.bot.agent_adapter import handle_agent_message
-
-            submit_agent(handle_agent_message, bot, telebot, msg, source=msg)
+            send_agent_text(msg)
             return
         try:
             route = route_download_url(url)
             if route == "web":
-                from app.bot.agent_adapter import handle_agent_message
-
-                submit_agent(handle_agent_message, bot, telebot, msg, source=msg)
+                send_agent_text(msg)
                 return
             if _reject_unauthorized_group_write(bot, msg):
                 return
@@ -2158,6 +2186,13 @@ def _register_commands(bot, telebot):
         except Exception as exc:
             logger.warning("Telegram 链接处理失败 (%s)", type(exc).__name__)
             _reply_to_source(bot, msg, "链接处理失败，请检查链接后重试")
+
+    @bot.callback_query_handler(
+        func=lambda call: str(getattr(call, "data", "")).startswith(magnet_batch.CALLBACK_PREFIX)
+    )
+    def choose_magnet_batch(call):
+        if not _reject_unauthorized_group_write(bot, call) and (owner := magnet_owner(call)):
+            magnet_cards.callback(call, owner)
 
     @bot.callback_query_handler(
         func=lambda call: str(getattr(call, "data", "")).startswith("tgc:")
@@ -4354,9 +4389,11 @@ def _stop_bot_locked(timeout: float = 5.0, *, cancel_operations: bool = True) ->
         qr_done = guangya_qr.invalidate()
     if recovery_stop is not None:
         recovery_stop.set()
+    from app.bot import magnet_batch
     from app.bot.agent_adapter import AGENT_EXECUTOR
 
     agent_finished = AGENT_EXECUTOR.stop(timeout=timeout, cancel_queries=cancel_operations)
+    magnets_finished = magnet_batch.EXECUTOR.stop(timeout=timeout, cancel_queries=cancel_operations)
     if bot is not None:
         try:
             if cancel_operations:
@@ -4411,7 +4448,7 @@ def _stop_bot_locked(timeout: float = 5.0, *, cancel_operations: bool = True) ->
         indexer_finished = False
         logger.warning("停止 Telegram 资源站服务失败 type=%s", type(exc).__name__)
     qr_finished = qr_done is None or qr_done.wait(timeout)
-    return thread_finished and recovery_finished and agent_finished and indexer_finished and qr_finished
+    return thread_finished and recovery_finished and agent_finished and magnets_finished and indexer_finished and qr_finished
 
 
 def stop_bot(timeout: float = 5.0) -> bool:

@@ -1348,9 +1348,17 @@ class AgentUXBrowserTests(unittest.TestCase):
         self.assertFalse(_query_bodies(page))
         self.assertLessEqual(page.evaluate('document.documentElement.scrollWidth'), 390)
 
-    def test_magnet_with_draft_text_or_explicit_quote_stays_in_chat(self):
+    def test_magnet_with_an_explicit_question_stays_in_chat(self):
         from playwright.sync_api import expect
 
+        self.source = """window.magnetBatch = {
+            create: () => ({}), textTooLong: () => false,
+            preview: async (text, {automatic}) => {
+                window.__magnetConsultations = [...(window.__magnetConsultations || []), {text, automatic}];
+                if (!automatic || !text.startsWith('请解释这个链接 ')) throw new Error('仅首条咨询需要预览判断');
+                return {chat: true};
+            },
+        };""" + self.source
         answer = '可继续核对资源。'
         page = self.page({'queryEvents': [harness._event(1, 'turn.completed', {'status': 'success', 'answer': answer})]})
         prompt = page.locator('#agentPrompt')
@@ -1359,11 +1367,13 @@ class AgentUXBrowserTests(unittest.TestCase):
         _paste_prompt(page, magnet)
         self.assertEqual(prompt.input_value(), '请解释这个链接 ' + magnet)
         prompt.press('Enter')
+        page.wait_for_function("window.__kernelCalls.filter(call => call.url === '/api/agent/query').length === 1")
         self.assertEqual(_query_bodies(page)[0]['message'], '请解释这个链接 ' + magnet)
         expect(page.locator('#agentSend')).to_have_attribute('aria-busy', 'false')
 
         prompt.fill(f'`{MAGNET}`')
         prompt.press('Enter')
+        page.wait_for_function("window.__kernelCalls.filter(call => call.url === '/api/agent/query').length === 2")
         self.assertEqual(_query_bodies(page)[1]['message'], f'`{MAGNET}`')
         expect(page.locator('#agentSend')).to_have_attribute('aria-busy', 'false')
 
@@ -1371,8 +1381,10 @@ class AgentUXBrowserTests(unittest.TestCase):
         _paste_prompt(page, MAGNET + TRACKERS)
         self.assertEqual(prompt.input_value(), MAGNET + TRACKERS)
         prompt.press('Enter')
+        page.wait_for_function("window.__kernelCalls.filter(call => call.url === '/api/agent/query').length === 3")
         self.assertEqual(_query_bodies(page)[2]['message'], MAGNET + TRACKERS)
         self.assertEqual(_query_bodies(page)[2]['reply_to'], {'text': answer})
+        self.assertEqual(page.evaluate("window.__magnetConsultations"), [{"text": "请解释这个链接 " + magnet, "automatic": True}])
         self.assertEqual(page.locator('.agent-download-card').count(), 0)
         self.assertFalse(page.evaluate("window.__kernelCalls.some(call => call.url.startsWith('/api/downloads/direct/') || call.url === '/api/share/inspect')"))
 

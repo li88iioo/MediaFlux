@@ -186,7 +186,7 @@ class TelegramAgentAttachmentTests(IsolatedDatabaseTestCase):
         self.assertFalse(self._file_requests())
         self.download.assert_not_called()
         self.assertEqual(len(self.messages), len(cases))
-        self.assertTrue(all("仅可发送 .torrent 种子文件" in msg["text"] for msg in self.messages))
+        self.assertTrue(all("请发送 .torrent 种子文件或包含磁力的 .txt 文件" in msg["text"] for msg in self.messages))
 
     def test_invalid_torrent_does_not_run_agent_or_create_download(self):
         self.remote_size = None

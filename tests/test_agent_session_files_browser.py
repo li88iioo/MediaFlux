@@ -70,7 +70,7 @@ class AgentSessionFilesBrowserTests(unittest.TestCase):
         page.wait_for_load_state("load")
         self.posts.clear()
         page.goto(origin + "/agent")
-        self.attach = page.get_by_role("button", name="添加种子文件", exact=True)
+        self.attach = page.get_by_role("button", name="添加种子或磁力列表", exact=True)
 
     def tearDown(self):
         self.assertEqual(self.errors, [])
@@ -111,7 +111,7 @@ class AgentSessionFilesBrowserTests(unittest.TestCase):
         assert name in draft and file["id"] in draft
         assert self.posts == ["/api/downloads/direct/preview", upload_path]
 
-    def test_non_torrent_extensions_are_rejected_by_the_picker(self):
+    def test_picker_rejects_files_outside_torrents_and_magnet_lists(self):
         page = self.page
         page.set_viewport_size({"width": 320, "height": 700})
         composer = page.locator("#agentComposer")
@@ -119,7 +119,7 @@ class AgentSessionFilesBrowserTests(unittest.TestCase):
         assert composer.get_by_role("button").count() == 1
         assert composer.locator("details").count() == 0
         picker = composer.locator("input[type=file]")
-        assert picker.get_attribute("accept") == ".torrent"
+        assert picker.get_attribute("accept") == ".torrent,.txt,text/plain"
         prompt = page.locator("#agentPrompt")
         prompt.fill("选择剧集")
         attach_box = self.attach.bounding_box()
@@ -137,8 +137,10 @@ class AgentSessionFilesBrowserTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.choose(name, payload, mime_type)
-                toast = page.get_by_text("请选择 .torrent 种子文件。", exact=True)
+                message = "请选择 .torrent 种子或 .txt 磁力列表。"
+                toast = page.locator(".app-toast-message").filter(has_text=message)
                 toast.wait_for()
+                assert page.locator("#agentResponseStatus").inner_text() == message
                 toast.click()
                 toast.wait_for(state="hidden")
                 assert self.posts == []

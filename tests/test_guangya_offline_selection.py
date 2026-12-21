@@ -298,7 +298,7 @@ class GuangYaOfflineSelectionDomainTests(unittest.TestCase):
         self.assertEqual([item["index"] for item in choices if item["selected"]], [0])
         self.assertEqual(
             {item["index"]: item["exclude_reason"] for item in choices},
-            {0: "", 1: "命中排除词: sample", 2: "小于 200 MB", 3: "扩展名不允许", 4: "解析器标记为排除"},
+            {0: "", 1: "命中排除词: sample", 2: "小于 200 MB", 3: "该扩展名默认不选", 4: "解析器标记为排除"},
         )
         self.assertTrue(choices[-1]["locked"])
         self.assertFalse(choices[1]["locked"])
@@ -619,7 +619,7 @@ class GuangYaOfflineSelectionWorkflowTests(unittest.TestCase):
     def test_ed2k_single_file_facts_obey_the_same_video_size_and_exclusion_rules(self):
         cases = (
             ("Feature%20%E7%89%87%E5%90%8D.mkv", 200 * 1024 * 1024, ""),
-            ("readme.txt", 500 * 1024 * 1024, "扩展名不允许"),
+            ("readme.txt", 500 * 1024 * 1024, "该扩展名默认不选"),
             ("Small.mp4", 200 * 1024 * 1024 - 1, "小于 200 MB"),
             ("Feature.s%61mple.mkv", 500 * 1024 * 1024, "命中排除词"),
             ("Sample.mkv", 500 * 1024 * 1024, "样片不自动下载"),
@@ -1095,7 +1095,7 @@ class GuangYaOfflineSelectionWorkflowTests(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertIn("没有符合仅视频规则", result["error"])
-        self.assertIn("扩展名不允许", result["error"])
+        self.assertIn("该扩展名默认不选", result["error"])
         client.create_dir.assert_not_called()
         self.assertEqual(client.selection_calls, [])
         self.assertEqual(client.legacy_calls, [])
@@ -1116,7 +1116,7 @@ class GuangYaOfflineSelectionWorkflowTests(unittest.TestCase):
             [0, 1],
         )
         self.assertTrue(all(
-            item["exclude_reason"] == "扩展名不允许" for item in choices[2:]
+            item["exclude_reason"] == "该扩展名默认不选" for item in choices[2:]
         ))
 
     def test_magnet_manifest_retries_transient_resolve_exception(self):

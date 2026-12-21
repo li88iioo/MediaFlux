@@ -1,0 +1,48 @@
+<dialog class="magnet-batch-dialog" id="magnetBatchDialog" aria-labelledby="magnetBatchTitle" hidden>
+    <section class="magnet-batch-shell">
+        <header class="magnet-batch-header">
+            <h2 id="magnetBatchTitle" tabindex="-1" autofocus>导入磁力</h2>
+            <button type="button" class="icon-btn" data-modal-close aria-label="关闭磁力导入"><i data-lucide="x"></i></button>
+        </header>
+        <div class="magnet-batch-body">
+            <div class="magnet-batch-entry" data-magnet-entry>
+                <label for="magnetBatchText">磁力链接或列表</label>
+                <textarea id="magnetBatchText" class="form-input" rows="7" spellcheck="false" autocomplete="off" aria-describedby="magnetBatchHelp"></textarea>
+                <div class="magnet-batch-input-tools">
+                    <p id="magnetBatchHelp">可粘贴带标题的列表或导入 TXT，每次最多 50 个不同资源。</p>
+                    <button type="button" class="jump-btn" data-magnet-file-button><i data-lucide="file-up"></i>导入 TXT</button>
+                    <input type="file" accept=".txt,text/plain" data-magnet-file hidden>
+                </div>
+            </div>
+            <div data-magnet-review hidden>
+                <div class="magnet-batch-tools">
+                    <div class="magnet-batch-destination">
+                        <label for="magnetBatchTarget">下载目标</label>
+                        <select id="magnetBatchTarget" class="form-select"></select>
+                        <p data-magnet-counts></p>
+                    </div>
+                    <div class="magnet-batch-selection" role="group" aria-label="批量选择">
+                        <button type="button" class="jump-btn" data-magnet-select="all">全选</button>
+                        <button type="button" class="jump-btn" data-magnet-select="archives">排除已归档</button>
+                        <button type="button" class="jump-btn" data-magnet-select="invert">反选</button>
+                        <button type="button" class="jump-btn" data-magnet-select="media">仅媒体</button>
+                        <label class="magnet-batch-versions"><input type="checkbox" data-magnet-versions>允许同集多版本</label>
+                    </div>
+                </div>
+                <ul class="magnet-batch-list" aria-label="磁力资源" data-magnet-rows></ul>
+            </div>
+            <div data-magnet-receipt hidden>
+                <ul class="magnet-batch-list" aria-label="逐条下载回执" data-magnet-results></ul>
+                <a class="jump-btn magnet-batch-records" href="/downloads?view=logs" data-magnet-records>查看下载记录</a>
+            </div>
+        </div>
+        <footer class="magnet-batch-footer">
+            <p data-magnet-status role="status" aria-live="polite" aria-atomic="true"></p>
+            <div class="magnet-batch-actions">
+                <button type="button" class="jump-btn" data-modal-close data-magnet-dismiss>取消</button>
+                <button type="button" class="jump-btn" data-magnet-edit hidden>修改列表</button>
+                <button type="button" class="btn btn-primary" data-magnet-primary>预览文件</button>
+            </div>
+        </footer>
+    </section>
+</dialog>

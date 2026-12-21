@@ -1,6 +1,7 @@
 """下载管理 API：qBittorrent 实时状态与统一下载日志。"""
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -8,6 +9,8 @@ import time
 from fastapi import APIRouter, Body, Depends, File, Form, Query, Request, UploadFile
 
 from app import config
+from app.agent.owner_routes import web_kernel_owner
+from app.modules import magnet_batch
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
 from app.clients.qbittorrent import (
@@ -38,7 +41,7 @@ from app.repositories.download_requests import (
     download_request_attention_stages,
     retry_download_local_import,
 )
-from app.web import api_error, api_response, require_api_login
+from app.web import api_error, api_response, csrf_token, require_api_login
 from app.repositories.download_requests import DOWNLOAD_TARGETS
 
 logger = get_logger(__name__)
@@ -607,6 +610,46 @@ def qb_action(action: str, request: Request, data: dict | None = Body(default=No
         return api_error("连接失败，请检查地址、认证信息和网络", 502)
     finally:
         close_qbittorrent_client(client)
+
+
+def _batch_owner(request: Request) -> str:
+    require_api_login(request)
+    username, _ = config.web_credentials()
+    session = hashlib.sha256(csrf_token(request).encode()).hexdigest()
+    return f"{web_kernel_owner(username)}|browser={session}"
+
+
+@router.post("/magnets/preview")
+def preview_magnets(request: Request, body: dict = Body(...)):
+    owner = _batch_owner(request)
+    try:
+        return api_response(magnet_batch.preview(
+            body.get("text", ""), owner=owner, automatic=body.get("automatic", False),
+            append_to=body.get("append_to", ""),
+        ))
+    except ValueError as exc:
+        return api_error(str(exc))
+
+
+@router.post("/magnets/submit")
+def submit_magnets(request: Request, body: dict = Body(...)):
+    owner = _batch_owner(request)
+    try:
+        return api_response(magnet_batch.submit(
+            body.get("token", ""), owner=owner, target=body.get("target", ""),
+            items=body.get("items", []), nsfw_source_id=body.get("nsfw_source_id"),
+        ))
+    except ValueError as exc:
+        return api_error(str(exc))
+
+
+@router.post("/magnets/cancel")
+def cancel_magnets(request: Request, body: dict = Body(...)):
+    owner = _batch_owner(request)
+    try:
+        return api_response(magnet_batch.cancel(body.get("token", ""), owner=owner))
+    except ValueError as exc:
+        return api_error(str(exc))
 
 
 _MAX_TORRENT_BYTES = 4 * 1024 * 1024

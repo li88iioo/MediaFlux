@@ -1,7 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Media Agent - MediaFlux{% endblock %}
 {% block body_class %}agent-page-body{% endblock %}
-{% block page_styles %}<link rel="stylesheet" href="{{ static_url('css/agent.css') }}">{% endblock %}
+{% block page_styles %}
+<link rel="stylesheet" href="{{ static_url('css/agent.css') }}">
+<link rel="stylesheet" href="{{ static_url('css/magnet-batch.css') }}">
+{% endblock %}
 {% block workspace_bar %}
 <div class="agent-mobile-bar">
     <button class="icon-btn workspace-menu-btn" id="toggleSidebar" aria-label="菜单" title="打开导航"><i data-lucide="menu"></i></button>
@@ -39,14 +42,15 @@
                     <div class="agent-reply-bar-text"><small>正在回复</small><p id="agentReplyText"></p></div>
                     <button type="button" class="agent-reply-cancel" id="agentReplyCancel" aria-label="取消回复" title="取消回复"><i data-lucide="x"></i></button>
                 </div>
-                <button type="button" class="agent-attach" id="agentAttach" aria-label="添加种子文件" title="添加 .torrent 种子（也可直接粘贴磁力链接）" disabled><i data-lucide="plus"></i></button>
-                <input type="file" id="agentAttachFile" accept=".torrent" hidden>
+                <button type="button" class="agent-attach" id="agentAttach" aria-label="添加种子或磁力列表" title="添加 .torrent 种子或 TXT 磁力列表" disabled><i data-lucide="plus"></i></button>
+                <input type="file" id="agentAttachFile" accept=".torrent,.txt,text/plain" hidden>
                 <div class="agent-composer-input-wrap">
                     <label class="sr-only" for="agentPrompt">输入要交给 Agent 的任务</label>
                     <textarea id="agentPrompt" aria-describedby="agentDraftHelp" rows="1" maxlength="12000" placeholder="询问 MediaFlux" data-active-placeholder="继续描述或调整任务" autocomplete="off"></textarea>
                 </div>
                 <span class="agent-submit-slot">
                     <button type="button" class="agent-send agent-stop" id="agentStopSession" aria-label="停止任务" aria-describedby="agentSessionStopHelp" aria-busy="false" title="停止任务" hidden disabled><i data-lucide="square"></i></button>
+                    <button type="button" class="agent-send agent-stop" id="agentCancelMagnet" aria-label="取消磁力预览" title="正在解析磁力，点击取消" hidden><i data-lucide="x"></i></button>
                     <button type="submit" class="agent-send" id="agentSend" aria-label="发送" title="发送 (Enter)" hidden disabled><i data-lucide="arrow-up"></i></button>
                 </span>
             </form>
@@ -86,5 +90,9 @@
         <p class="sr-only" id="agentResponseStatus" role="status" aria-live="polite" aria-atomic="true"></p>
     </div>
 </section>
+{% include "_magnet_batch.html" %}
 {% endblock %}
-{% block scripts %}<script src="{{ static_url('js/agent.js') }}" defer></script>{% endblock %}
+{% block scripts %}
+<script src="{{ static_url('js/magnet-batch.js') }}" defer></script>
+<script src="{{ static_url('js/agent.js') }}" defer></script>
+{% endblock %}

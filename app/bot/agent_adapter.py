@@ -160,8 +160,9 @@ def _request_id(source: Any, text: str) -> str:
 class TelegramAgentExecutor:
     """有界执行同步 Telegram 业务；普通查询可取消，确认写入只等待结束。"""
 
-    def __init__(self, *, max_queries: int = 8, max_controls: int = 2):
+    def __init__(self, *, max_queries: int = 8, max_controls: int = 2, name: str = "telegram-agent"):
         self._limits = (max_queries, max_controls)
+        self._name = name
         self._lock = threading.RLock()
         self._pool: ThreadPoolExecutor | None = None
         self._jobs: dict[Future, tuple[bool, tuple[str, int] | None]] = {}
@@ -173,7 +174,7 @@ class TelegramAgentExecutor:
             if self._pool is not None:
                 return not self._closing
             self._pool = ThreadPoolExecutor(
-                max_workers=sum(self._limits), thread_name_prefix="telegram-agent",
+                max_workers=sum(self._limits), thread_name_prefix=self._name,
             )
             self._cancellation = CancellationToken()
             self._closing = False
@@ -201,7 +202,7 @@ class TelegramAgentExecutor:
         with self._lock:
             self._jobs.pop(future, None)
         if not future.cancelled() and (exc := future.exception()) is not None:
-            logger.warning("Telegram Agent 后台处理失败 type=%s", type(exc).__name__)
+            logger.warning("%s 后台处理失败 type=%s", self._name, type(exc).__name__)
 
     def stop(self, *, timeout: float = 5.0, cancel_queries: bool = True) -> bool:
         with self._lock:

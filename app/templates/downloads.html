@@ -1,7 +1,11 @@
 {% extends "base.html" %}
 {% block title %}下载 - MediaFlux{% endblock %}
 {% block page_title %}下载管理{% endblock %}
+{% block page_styles %}<link rel="stylesheet" href="{{ static_url('css/magnet-batch.css') }}">{% endblock %}
 {% block page_actions %}
+<button type="button" class="jump-btn download-add-trigger" id="downloadAddMagnet">
+    <i data-lucide="plus"></i><span>添加下载</span>
+</button>
 <button type="button" class="jump-btn download-cache-policy-trigger" id="torrentCachePolicyBtn" title="配置原始种子恢复缓存">
     <i data-lucide="database-zap"></i><span>种子缓存</span>
 </button>
@@ -215,8 +219,10 @@
         </footer>
     </form>
 </div>
+{% include "_magnet_batch.html" %}
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ static_url('js/magnet-batch.js') }}"></script>
 <script src="{{ static_url('js/downloads.js') }}"></script>
 {% endblock %}

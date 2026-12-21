@@ -13,6 +13,7 @@
     const emptyPlaceholder = promptInput?.placeholder;
     const sendButton = document.getElementById('agentSend');
     const sessionStopButton = document.getElementById('agentStopSession');
+    const magnetCancelButton = document.getElementById('agentCancelMagnet');
     const submitSlot = sessionStopButton?.parentElement;
     const attachButton = document.getElementById('agentAttach');
     const newSessionButton = document.getElementById('agentNewSession');
@@ -39,6 +40,11 @@
     const MAX_DRAFTS = 20;
     const REPLY_LIMIT = 2000;
     const DOWNLOAD_RECEIPT_PREFIX = '下载提交回执：';
+    const MAGNET_TEXT = /magnet:\?/i;
+    const magnetBatch = window.magnetBatch;
+    const magnetDialog = magnetBatch?.create(document.getElementById('magnetBatchDialog'), {onReceipt: appendMagnetReceipt});
+    let magnetCheck = null;
+    let attachmentRead = 0;
     let scopedTrustBar = null;
     let scopedTrustExpiryTimer = null;
 
@@ -262,14 +268,17 @@
     }
 
     function saveDraft() {
-        const text = clipText(promptInput?.value, promptLimit);
+        const value = promptInput?.value || '';
+        const magnet = MAGNET_TEXT.test(value);
+        const text = magnet ? value : clipText(value, promptLimit);
         memoryDrafts.set(sessionId, text);
         if (memoryDrafts.size > MAX_DRAFTS) memoryDrafts.delete(memoryDrafts.keys().next().value);
         if (!draftScope) return;
         const drafts = readDrafts();
         const looksSensitive = /(?:password|passwd|api[_-]?key|secret|token|cookie|authorization|密码|密钥|令牌)\s*[:=]/i.test(text) || /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text);
-        if (text && !looksSensitive) drafts[sessionId] = {text, updated_at: Date.now()};
-        else delete drafts[sessionId];
+        if (text && text.length <= promptLimit && !looksSensitive && (!magnet || standaloneMagnet(text))) {
+            drafts[sessionId] = {text, updated_at: Date.now()};
+        } else delete drafts[sessionId];
         const bounded = Object.fromEntries(Object.entries(drafts)
             .sort((a, b) => b[1].updated_at - a[1].updated_at).slice(0, MAX_DRAFTS));
         try { sessionStorage.setItem(DRAFT_PREFIX + draftScope, JSON.stringify(bounded)); } catch (_) { /* storage optional */ }
@@ -519,7 +528,12 @@
 
     function standaloneMagnet(text) {
         const url = text.trim();
-        return /^magnet:\?[^\s<>"`]*$/i.test(url) ? url : '';
+        return /^magnet:\?[^\s<>"`，；、。！？【】（）]+$/i.test(url) && !MAGNET_TEXT.test(url.slice(8)) ? url : '';
+    }
+
+    function quotedMagnet(text) {
+        const value = text.trim();
+        return value.startsWith('`') && value.endsWith('`') && standaloneMagnet(value.slice(1, -1));
     }
 
     function guangyaShareLink(text) {
@@ -547,6 +561,9 @@
     }
 
     function clearDownloadCards() {
+        cancelMagnetCheck();
+        attachmentRead += 1;
+        magnetDialog?.close({restoreFocus: false, detach: true});
         for (const node of downloadCards.keys()) removeTranscriptItem(node);
     }
 
@@ -561,6 +578,19 @@
     function dismissDownloadCard(node) {
         removeTranscriptItem(node);
         setConsoleEmpty(!transcript?.childElementCount);
+    }
+
+    function appendMagnetReceipt(result) {
+        const view = appendMessage('download');
+        registerDownloadCard(view.item, {sessionId});
+        const card = element('section', 'agent-download-card');
+        const link = element('a', 'jump-btn', '查看下载记录');
+        link.href = result.failed ? '/downloads?view=issues' : '/downloads?view=logs';
+        card.append(element('strong', 'agent-download-title', '磁力导入回执'),
+            element('p', 'agent-download-meta', '已提交 ' + result.submitted + ' 条 · 未全部受理 ' + result.failed
+                + ' 条 · 跳过 ' + result.skipped + ' 条'), link);
+        view.body.append(card);
+        scrollToBottom();
     }
 
     // 与 Telegram 共用分享快照及幂等转存接口；选择和确认由用户完成，不调用模型。
@@ -799,12 +829,20 @@
         }
         renderTargets(preview.targets);
         const setChoicesDisabled = disabled => radios.forEach((input, index) => { input.disabled = disabled || !targets[index].ready; });
-        const selectFiles = source.file ? element('button', 'agent-download-cancel', '用 Agent 选文件') : null;
+        const selectFiles = source.file ? element('button', 'agent-download-cancel', '用 Agent 选文件')
+            : magnetDialog ? element('button', 'agent-download-cancel', '选择文件') : null;
         if (selectFiles) {
-            const summary = meta.textContent;
-            let savedTorrent = null;
             selectFiles.type = 'button';
             actions.insertBefore(selectFiles, cancel);
+        }
+        if (source.url && selectFiles) {
+            selectFiles.addEventListener('click', () => magnetDialog.open(selectFiles, {
+                text: source.url, start: true, preferred: chosen(), onSubmit: () => dismissDownloadCard(view.item),
+            }));
+        }
+        if (source.file && selectFiles) {
+            const summary = meta.textContent;
+            let savedTorrent = null;
             selectFiles.addEventListener('click', async () => {
                 submit.disabled = selectFiles.disabled = cancel.disabled = true;
                 setChoicesDisabled(true);
@@ -2806,18 +2844,19 @@
         const stopping = sessionStopOwners.has(sessionId);
         const inputBlocked = busy || stopping;
         const showStop = inputBlocked || pendingSessionEffects;
-        submitSlot?.toggleAttribute('data-background-wait', pendingSessionEffects);
+        submitSlot?.toggleAttribute('data-background-wait', pendingSessionEffects && !magnetCheck);
+        if (magnetCancelButton) magnetCancelButton.hidden = !magnetCheck;
         if (sendButton) {
-            sendButton.hidden = inputBlocked || !promptInput?.value.trim();
-            sendButton.disabled = inputBlocked || initialRestore || !promptInput?.value.trim();
+            sendButton.hidden = inputBlocked || Boolean(magnetCheck) || !promptInput?.value.trim();
+            sendButton.disabled = sendButton.hidden || initialRestore;
         }
         if (sessionStopButton) {
-            sessionStopButton.hidden = !showStop;
+            sessionStopButton.hidden = !showStop || Boolean(magnetCheck);
             sessionStopButton.disabled = initialRestore || stopping;
             sessionStopButton.setAttribute('aria-busy', String(stopping));
         }
         if (attachButton) attachButton.disabled = initialRestore || Boolean(startupController);
-        nextActions?.querySelectorAll('[data-agent-action-key]').forEach(button => { button.disabled = inputBlocked || initialRestore; });
+        nextActions?.querySelectorAll('[data-agent-action-key]').forEach(button => { button.disabled = inputBlocked || initialRestore || Boolean(magnetCheck); });
     }
 
     function resizePrompt() {
@@ -2841,6 +2880,53 @@
     function openMagnetCard(url) {
         clearPrompt();
         void createDownloadCard({url});
+    }
+
+    function cancelMagnetCheck() {
+        if (!magnetCheck) return;
+        magnetCheck = null;
+        syncSend();
+    }
+
+    function magnetNotice(message) {
+        announce(responseStatus, message);
+        window.showToast?.(message, 'warning');
+    }
+
+    async function routeMagnet(message, {sendToChat = false} = {}) {
+        if (!magnetDialog) {
+            magnetNotice('磁力预览暂不可用，请稍后重试。');
+            return;
+        }
+        const owner = {
+            sessionId, sessionGeneration: sessionLoadGeneration, draft: promptInput.value,
+            replyTo: replyDraft, message, sendToChat,
+        };
+        const stillCurrent = () => magnetCheck === owner && isCurrentSessionOwner(owner)
+            && promptInput.value === owner.draft && replyDraft === owner.replyTo;
+        magnetCheck = owner;
+        syncSend();
+        announce(responseStatus, '正在检查磁力链接');
+        let data;
+        try {
+            data = await magnetBatch.preview(message, {automatic: true});
+        } catch (error) {
+            if (stillCurrent()) magnetNotice(error.message || '磁力预览失败，请重试。');
+        } finally {
+            if (!stillCurrent()) {
+                magnetBatch.discard(data?.token);
+                data = null;
+            }
+            if (magnetCheck === owner) cancelMagnetCheck();
+        }
+        if (!data) return;
+        if (data.chat === true) {
+            if (!owner.sendToChat) return;
+            if (message.length > promptLimit) magnetNotice('对话内容过长，请缩短问题后重试。');
+            else if (canSendQuery()) void sendChatQuery(message);
+            return;
+        }
+        if (magnetDialog.open(promptInput, {text: message, prepared: data}) && data.items.length) clearPrompt();
     }
 
     function queryRequest(message, requestId, signal, selection = null, targetSessionId = sessionId, actionKey = '', replyTo = '', candidateRef = '') {
@@ -3024,20 +3110,34 @@
     async function sendQuery(text, actionKey = '') {
         const message = text.trim();
         if (!message || !canSendQuery()) return;
-        if (!actionKey && !replyDraft) {
+        if (magnetCheck) {
+            if (!actionKey && magnetCheck.message === message) magnetCheck.sendToChat = true;
+            return;
+        }
+        if (!actionKey) {
             const magnet = standaloneMagnet(message);
-            if (magnet) {
+            if (magnet && !replyDraft) {
                 openMagnetCard(magnet);
                 return;
             }
-            // 磁力链接的 tracker 也可能含 HTTP 地址，混合文本仍由对话处理。
-            const shareUrl = !/magnet:\?\S/i.test(message) && guangyaShareLink(message);
-            if (shareUrl) {
-                clearPrompt();
-                void createShareCard(shareUrl);
-                return;
+            if (MAGNET_TEXT.test(message)) {
+                if (!magnet && !quotedMagnet(message)) {
+                    await routeMagnet(message, {sendToChat: true});
+                    return;
+                }
+            } else if (!replyDraft) {
+                const shareUrl = guangyaShareLink(message);
+                if (shareUrl) {
+                    clearPrompt();
+                    void createShareCard(shareUrl);
+                    return;
+                }
             }
         }
+        await sendChatQuery(message, actionKey);
+    }
+
+    async function sendChatQuery(message, actionKey = '') {
         clearReceiptObserverForNewRequest();
         const replyTo = actionKey ? '' : replyDraft;
         const candidateRef = replyTo ? replyCandidateRef : '';
@@ -4412,7 +4512,7 @@
     });
     promptInput?.addEventListener('compositionstart', () => { composingPrompt = true; });
     promptInput?.addEventListener('compositionend', () => { composingPrompt = false; });
-    promptInput?.addEventListener('input', () => { resizePrompt(); saveDraft(); });
+    promptInput?.addEventListener('input', () => { cancelMagnetCheck(); resizePrompt(); saveDraft(); });
     let scrollPillFrame = 0;
     transcript?.addEventListener('scroll', () => {
         followOutput = transcriptNearBottom();
@@ -4423,6 +4523,11 @@
     function handlePageHide(event) {
         saveDraft();
         if (!event.persisted) clearDownloadCards();
+        else {
+            cancelMagnetCheck();
+            attachmentRead += 1;
+            magnetDialog?.close({restoreFocus: false, detach: true});
+        }
         if (activeRequest?.receiptOnly) receiptResumeNeeded = true;
         ++sessionLoadGeneration;
         ++sessionNavigationGeneration;
@@ -4455,30 +4560,66 @@
         composer?.requestSubmit();
     });
     sessionStopButton?.addEventListener('click', stopSessionTasks);
+    magnetCancelButton?.addEventListener('click', () => {
+        cancelMagnetCheck();
+        announce(responseStatus, '已取消磁力预览，已保留输入');
+        promptInput?.focus();
+    });
     newSessionButton?.addEventListener('click', startNewSession);
     document.getElementById('agentRestoreRetry')?.addEventListener('click', restoreInitialSession);
     document.getElementById('agentRestoreNew')?.addEventListener('click', startNewSession);
     mainChatButton?.addEventListener('click', openMainChat);
     const attachFile = document.getElementById('agentAttachFile');
     attachButton?.addEventListener('click', () => attachFile?.click());
-    attachFile?.addEventListener('change', () => {
+    attachFile?.addEventListener('change', async () => {
         const file = attachFile.files?.[0];
         attachFile.value = '';
         if (!file || attachButton?.disabled || viewingChannel) return;
+        const read = ++attachmentRead;
+        cancelMagnetCheck();
+        if (/\.txt$/i.test(file.name) && magnetDialog) {
+            const owner = {sessionId, sessionGeneration: sessionLoadGeneration};
+            try {
+                const text = await magnetBatch.readTextFile(file);
+                if (read === attachmentRead && isCurrentSessionOwner(owner)) {
+                    magnetDialog.open(attachButton, {text, start: true});
+                }
+            } catch (error) {
+                if (read === attachmentRead && isCurrentSessionOwner(owner)) magnetNotice(error.message);
+            }
+            return;
+        }
         if (!/.+\.torrent$/i.test(file.name)) {
-            window.showToast?.('请选择 .torrent 种子文件。', 'warning');
+            magnetNotice('请选择 .torrent 种子或 .txt 磁力列表。');
             return;
         }
         void createDownloadCard({file});
     });
     promptInput?.addEventListener('paste', (event) => {
-        if (event.defaultPrevented || !canSendQuery() || composingPrompt || replyDraft) return;
-        const url = standaloneMagnet(event.clipboardData?.getData('text/plain') || '');
-        if (!url) return;
+        if (event.defaultPrevented || viewingChannel || composingPrompt) return;
+        const text = (event.clipboardData?.getData('text/plain') || '').replace(/\r\n?/g, '\n');
+        if (!MAGNET_TEXT.test(text)) return;
         const {value, selectionStart, selectionEnd} = promptInput;
-        if ((value.slice(0, selectionStart) + value.slice(selectionEnd)).trim()) return;
+        const before = value.slice(0, selectionStart);
+        const after = value.slice(selectionEnd);
+        const merged = before + text + after;
         event.preventDefault();
-        openMagnetCard(url);
+        if (magnetBatch?.textTooLong(merged)) {
+            magnetNotice('列表超过 262144 字符，请缩短后重试。');
+            return;
+        }
+        cancelMagnetCheck();
+        const startPreview = canSendQuery() && !replyDraft && !(before + after).trim();
+        const url = startPreview && standaloneMagnet(text);
+        if (url) {
+            openMagnetCard(url);
+            return;
+        }
+        promptInput.value = merged;
+        promptInput.setSelectionRange(before.length + text.length, before.length + text.length);
+        resizePrompt();
+        saveDraft();
+        if (startPreview && !quotedMagnet(merged)) void routeMagnet(merged.trim());
     });
     channelList?.addEventListener('click', (event) => {
         const open = event.target.closest('[data-channel-open]');
