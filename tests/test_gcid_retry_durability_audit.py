@@ -114,7 +114,7 @@ class GCIDRetryDurabilityAuditTests(IsolatedDatabaseTestCase):
             task_id,
             [{"path": "Film.mkv", "size": 1, "gcid": "gcid-film", "status": "failed"}],
         )
-        gcid_import._finish_task(task_id)
+        db.update_gcid_import_task(task_id, status="failed", failed_count=1)
         return task_id
 
     def test_retry_token_survives_runtime_reset_even_when_retry_failed(self):

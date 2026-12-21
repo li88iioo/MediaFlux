@@ -538,7 +538,7 @@ class GCIDImportAPITests(InitializedWebTestCase):
         db.replace_gcid_import_items(task_id, [
             {"path": "Old.mkv", "size": 10, "gcid": "gcid-old", "status": "failed"},
         ])
-        gcid_import._finish_task(task_id)
+        db.update_gcid_import_task(task_id, status="failed", failed_count=1)
         items_before = db.list_gcid_import_items(task_id)
 
         history = self.client.get("/api/tools/gcid/import/tasks")

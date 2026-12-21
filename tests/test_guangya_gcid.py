@@ -156,6 +156,7 @@ class GuangyaGCIDImporterTests(TestCase):
                     ("list_dir", "target"),
                     (_STATUS, {"taskId": "task-1"}),
                     (_CANCEL, {"taskIds": ["task-1"]}),
+                    ("list_dir", "target"),
                 ])
                 self.assertFalse(drive.replies)
 
@@ -239,7 +240,41 @@ class GuangyaGCIDImporterTests(TestCase):
         drive.reply(_CANCEL, {"code": 0}, status=503)
 
         self.assertEqual(self._import(drive), GCIDImportItemResult(False, error_code="cancel_failed"))
-        self.assertEqual(drive.calls[-1], (_CANCEL, {"taskIds": ["task-1"]}))
+        self.assertEqual(drive.calls[-2:], [(_CANCEL, {"taskIds": ["task-1"]}), ("list_dir", "target")])
+
+    def test_landing_during_cleanup_is_reported_as_success(self):
+        for http_status in (200, 503):
+            with self.subTest(http_status=http_status):
+                drive = _Drive()
+                drive.reply(_TOKEN, _TASK)
+                drive.reply(_FLASH, _MISS)
+                for _ in range(4):
+                    drive.reply(_STATUS, _PENDING)
+
+                def landed_during_cancel(drive=drive):
+                    drive.landed()
+                    return {"code": 0, "data": {"taskIds": ["task-1"]}}
+
+                drive.reply(_CANCEL, landed_during_cancel, status=http_status)
+                self.assertEqual(self._import(drive), GCIDImportItemResult(True, "file-1"))
+                self.assertEqual(self._import(drive), GCIDImportItemResult(True, "file-1"))
+                self.assertEqual(sum(operation == _TOKEN for operation, _ in drive.calls), 1)
+                self.assertEqual(drive.calls.count((_CANCEL, {"taskIds": ["task-1"]})), 1)
+                self.assertFalse(drive.replies)
+
+    def test_cancel_uncertainty_survives_unavailable_final_directory(self):
+        drive = _Drive()
+        drive.reply(_TOKEN, _TASK)
+        drive.reply(_FLASH, _MISS)
+        for _ in range(4):
+            drive.reply(_STATUS, _PENDING)
+
+        def lose_directory():
+            self.enterContext(patch.object(drive, "list_dir", side_effect=TimeoutError))
+            return {}
+
+        drive.reply(_CANCEL, lose_directory, status=503)
+        self.assertEqual(self._import(drive).error_code, "cancel_failed")
 
     def test_existing_name_conflict_is_rejected_before_starting_upload(self):
         for existing in ({"size": 43}, {"gcid": "different"}):

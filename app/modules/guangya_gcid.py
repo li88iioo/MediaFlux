@@ -263,8 +263,8 @@ class GuangyaGCIDImporter:
             if file_id:
                 return self._verify_file(parent_id, name, size, gcid, file_id)
             if _pending_for(status, task_id):
-                self._cancel_task(task_id)
-                raise _ImportFailure("not_matched")
+                landed = self._cancel_and_recheck(task_id, parent_id, name)
+                return self._existing_file(landed, parent_id, size, gcid)
         raise _ImportFailure("verify_failed")
 
     def _await_status(self, task_id: str, *, attempts: int) -> dict:
@@ -277,11 +277,24 @@ class GuangyaGCIDImporter:
                 sleep(1)
         return response
 
-    def _cancel_task(self, task_id: str) -> None:
+    def _cancel_and_recheck(self, task_id: str, parent_id: str, name: str) -> GuangYaFile:
+        """取消应答丢失时仍核对落盘结果，目录也不可读时保留取消未确认的事实。"""
         try:
             reply = self._request(_CANCEL, {"taskIds": [task_id]})
+            task_ids = _payload(reply).get("taskIds")
+            if task_ids is not None and (not isinstance(task_ids, list) or task_id not in task_ids):
+                raise _ImportFailure("cancel_failed")
         except Exception as exc:
-            raise _ImportFailure("cancel_failed") from exc
-        task_ids = _payload(reply).get("taskIds")
-        if task_ids is not None and (not isinstance(task_ids, list) or task_id not in task_ids):
-            raise _ImportFailure("cancel_failed")
+            try:
+                landed = self._child(parent_id, name)
+            except _ImportFailure:
+                raise
+            except Exception as lookup_error:
+                raise _ImportFailure("cancel_failed") from lookup_error
+            if landed is None:
+                raise _ImportFailure("cancel_failed") from exc
+            return landed
+        landed = self._child(parent_id, name)
+        if landed is None:
+            raise _ImportFailure("not_matched")
+        return landed

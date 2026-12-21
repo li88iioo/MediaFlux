@@ -32,6 +32,7 @@ class GCIDResultReadsAuditTests(IsolatedDatabaseTestCase):
                 for i in range(count)
             ],
         )
+        db.update_gcid_import_task(task_id, status="running")
         return task_id
 
     @contextmanager
@@ -75,7 +76,7 @@ class GCIDResultReadsAuditTests(IsolatedDatabaseTestCase):
     def test_finish_task_counts_in_sql_and_materializes_only_its_samples(self):
         task_id = self._task()
         with self._reads() as reads:
-            result = gcid_import._finish_task(task_id)
+            result, = gcid_import.list_tasks(limit=1)
         self.assertEqual(
             (result["status"], result["success_count"], result["failed_count"]),
             ("failed", 0, 2000),
@@ -102,7 +103,7 @@ class GCIDResultReadsAuditTests(IsolatedDatabaseTestCase):
         gcid_import._update_item(
             rows[0]["id"], status="success", remote_file_id="first"
         )
-        result = gcid_import._finish_task(task_id)
+        result, = gcid_import.list_tasks(limit=1)
         self.assertEqual(
             (result["status"], result["success_count"], result["failed_count"]),
             ("partial_success", 1, 2),
@@ -111,7 +112,8 @@ class GCIDResultReadsAuditTests(IsolatedDatabaseTestCase):
             [r["id"] for r in result["failed_samples"]], [r["id"] for r in rows[1:]]
         )
         db.replace_gcid_import_items(task_id, [])
-        empty = gcid_import._finish_task(task_id)
+        db.update_gcid_import_task(task_id, status="failed", success_count=0, failed_count=0)
+        empty, = gcid_import.list_tasks(limit=1)
         self.assertEqual(
             (empty["status"], empty["success_count"], empty["failed_count"]),
             ("failed", 0, 0),

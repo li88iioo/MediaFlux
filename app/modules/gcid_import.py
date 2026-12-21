@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Generator
@@ -128,6 +129,7 @@ _preview_store = GCIDImportPreviewStore()
 _operation_lock = threading.RLock()
 _RETRY_REPLAY_KEY = "gcid_import.retry_replays:v1"
 _RETRY_REPLAY_LIMIT = 512
+_RETRY_RECEIPTS_PREFIX = "gcid_import.retry_receipts:v1:"
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _LOGIN_REQUIRED = "请先登录光鸭账号，再选择导入目标目录"
 _ITEM_ERRORS = {
@@ -309,6 +311,10 @@ def _task_lock(task_id: int) -> CrossProcessLock:
     return CrossProcessLock(f"gcid-import-{task_id}")
 
 
+def _retry_receipts_key(task_id: int) -> str:
+    return f"{_RETRY_RECEIPTS_PREFIX}{task_id}"
+
+
 @contextmanager
 def _claim_task_for_run(task_id: int, *, retry_token: str = "") -> Generator[bool, None, None]:
     """先取得执行锁，再提交任务领取及重试凭据，锁保持到执行结束。"""
@@ -335,18 +341,24 @@ def _claim_task_for_run(task_id: int, *, retry_token: str = "") -> Generator[boo
                 if retry_token:
                     replays[key] = None
                     _write_retry_replays(conn, replays)
+                    db.kv_set_conn(conn, _retry_receipts_key(task_id), "pending")
         yield claimed
 
 
 def _update_item(
-    item_id: int, *, status: str, remote_file_id: str = "", error: str = ""
+    item_id: int, *, status: str, remote_file_id: str = "", error: str = "",
+    completed_retry_task_id: int | None = None,
 ) -> None:
     with db.get_conn() as conn:
-        conn.execute(
+        updated = conn.execute(
             "UPDATE gcid_import_items SET status=?,remote_file_id=?,error=?,updated_at=? "
             "WHERE id=?",
             (status, remote_file_id, error[:1000], db.now(), item_id),
-        )
+        ).rowcount
+        if updated != 1:
+            raise ImportTaskNotFound("GCID 导入明细不存在")
+        if completed_retry_task_id is not None:
+            db.kv_set_conn(conn, _retry_receipts_key(completed_retry_task_id), "complete")
 
 
 def _failed_samples(task_id: int, limit: int = 3) -> list[dict[str, Any]]:
@@ -356,33 +368,87 @@ def _failed_samples(task_id: int, limit: int = 3) -> list[dict[str, Any]]:
     ]
 
 
-def _count_task_items(task_id: int) -> tuple[int, int, int, int]:
-    with db.get_conn() as conn:
-        counts = conn.execute(
-            "SELECT COUNT(*),COUNT(CASE WHEN status='success' THEN 1 END),"
-            "COUNT(CASE WHEN status='failed' THEN 1 END),"
-            "COUNT(CASE WHEN status='running' THEN 1 END) FROM gcid_import_items WHERE task_id=?",
-            (task_id,),
-        ).fetchone()
+_ItemCounts = tuple[int, int, int, int]
+
+
+def _count_task_items(conn: sqlite3.Connection, task_id: int) -> _ItemCounts:
+    counts = conn.execute(
+        "SELECT COUNT(*),COUNT(CASE WHEN status='success' THEN 1 END),"
+        "COUNT(CASE WHEN status='failed' THEN 1 END),"
+        "COUNT(CASE WHEN status='running' THEN 1 END) FROM gcid_import_items WHERE task_id=?",
+        (task_id,),
+    ).fetchone()
     return counts[0], counts[1], counts[2], counts[3]
 
 
-def serialize_task(row, *, failed_samples: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def _settle_task_result(row: sqlite3.Row) -> tuple[sqlite3.Row, _ItemCounts | None]:
+    """在任务锁内按明细结算，无法确认本轮完成时仅返回进度。"""
+    if row["status"] != "running":
+        return row, None
     task_id = row["id"]
-    status = row["status"]
-    # 持久 running 卡住旧提交。只有确认无执行者，才在回执中显示中断。
-    if status == "running":
-        lock = _task_lock(task_id)
-        if lock.acquire(blocking=False):
-            try:
-                row = db.get_gcid_import_task(task_id) or row
-                status = "interrupted" if row["status"] == "running" else row["status"]
-            finally:
-                lock.release()
+    with db.get_conn() as conn:
+        progress = _count_task_items(conn, task_id)
+        total, success_count, failed_count, _ = progress
+        if not total or total != row["file_count"] or total != success_count + failed_count:
+            return row, progress
+
+        retry_key = _retry_receipts_key(task_id)
+        receipts = conn.execute(
+            "SELECT value FROM settings_kv WHERE key=?", (retry_key,),
+        ).fetchone()
+        if receipts is not None:
+            if receipts["value"] != "complete":
+                return row, progress
+        elif row["failed_count"] and failed_count:
+            # 旧版重试没有本轮凭据，明细里的失败可能是上轮遗留。
+            return row, progress
+
+        if not failed_count:
+            status, error = "success", ""
+        elif success_count:
+            status, error = "partial_success", f"{failed_count} 个文件导入失败"
+        else:
+            status, error = "failed", "GCID 导入失败"
+        settled = conn.execute(
+            "UPDATE gcid_import_tasks SET status=?,success_count=?,failed_count=?,error=?,updated_at=? "
+            "WHERE id=? AND status='running' RETURNING *",
+            (status, success_count, failed_count, error, db.now(), task_id),
+        ).fetchone()
+        if settled is None:
+            return row, progress
+        if receipts is not None:
+            conn.execute("DELETE FROM settings_kv WHERE key=?", (retry_key,))
+        return settled, None
+
+
+def _resolve_running_task(row: sqlite3.Row) -> tuple[sqlite3.Row, _ItemCounts | None]:
+    if row["status"] != "running":
+        return row, None
+    task_id = row["id"]
+    lock = _task_lock(task_id)
+    if not lock.acquire(blocking=False):
+        return row, None
+    try:
+        return _settle_task_result(db.get_gcid_import_task(task_id) or row)
+    finally:
+        lock.release()
+
+
+def serialize_task(
+    row: sqlite3.Row, interrupted_progress: _ItemCounts | None = None, *,
+    failed_samples: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    task_id = row["id"]
+    status = "interrupted" if interrupted_progress is not None else row["status"]
     pending_count = unknown_count = 0
     if row["status"] == "running":
-        total, success_count, failed_count, unknown_count = _count_task_items(task_id)
+        progress = interrupted_progress
+        if progress is None:
+            with db.get_conn() as conn:
+                progress = _count_task_items(conn, task_id)
+        total, success_count, failed_count, unknown_count = progress
         pending_count = total - success_count - failed_count - unknown_count
+        unknown_count += max(0, row["file_count"] - total)
     else:
         success_count = row["success_count"]
         failed_count = row["failed_count"]
@@ -406,10 +472,17 @@ def serialize_task(row, *, failed_samples: list[dict[str, Any]] | None = None) -
 
 
 def list_tasks(limit: int = 30) -> list[dict[str, Any]]:
-    return [serialize_task(row) for row in db.list_gcid_import_tasks(limit)]
+    return [serialize_task(*_resolve_running_task(row)) for row in db.list_gcid_import_tasks(limit)]
 
 
 def clear_finished_tasks() -> dict[str, int]:
+    with db.get_conn() as conn:
+        running = conn.execute(
+            "SELECT * FROM gcid_import_tasks WHERE status='running' AND file_count>0"
+        ).fetchall()
+    for row in running:
+        _resolve_running_task(row)
+
     finished = "status IN ('success','partial_success','failed')"
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -431,23 +504,9 @@ def clear_finished_tasks() -> dict[str, int]:
 
 
 def _finish_task(task_id: int) -> dict[str, Any]:
-    total, success_count, failed_count, _ = _count_task_items(task_id)
-    if total and success_count == total:
-        status, error = "success", ""
-    elif success_count:
-        status, error = "partial_success", f"{failed_count} 个文件导入失败"
-    else:
-        status, error = "failed", "GCID 导入失败"
     # 发布终态前留存通知所需的失败样本，历史随后即可安全清除。
     samples = _failed_samples(task_id)
-    row = db.update_gcid_import_task(
-        task_id,
-        status=status,
-        success_count=success_count,
-        failed_count=failed_count,
-        error=error,
-    )
-    return serialize_task(row, failed_samples=samples)
+    return serialize_task(*_settle_task_result(_require_task(task_id)), failed_samples=samples)
 
 
 def _execute_items(
@@ -458,13 +517,14 @@ def _execute_items(
     target_dir_id: str,
     retry: bool,
 ) -> dict[str, Any]:
-    notifier.notify_gcid_import_started(
-        task_id=task_id,
-        file_count=len(items),
-        total_size=sum(row["size"] for row in items),
-        retry=retry,
-    )
-    for row in items:
+    if items:
+        notifier.notify_gcid_import_started(
+            task_id=task_id,
+            file_count=len(items),
+            total_size=sum(row["size"] for row in items),
+            retry=retry,
+        )
+    for index, row in enumerate(items, start=1):
         item_id = row["id"]
         _update_item(item_id, status="running")
         outcome = importer.import_file(
@@ -474,18 +534,20 @@ def _execute_items(
             gcid=row["gcid"],
             md5=row["md5"],
         )
-        if outcome.success:
-            _update_item(
-                item_id,
-                status="success",
-                remote_file_id=_safe_remote_file_id(outcome.remote_file_id),
-            )
-        else:
+        error = ""
+        if not outcome.success:
             if outcome.error_code == "not_matched" and not row["md5"]:
                 error = "清单缺少 MD5，光鸭仅按 GCID 未命中"
             else:
                 error = _ITEM_ERRORS.get(outcome.error_code, "光鸭文件导入失败，请检查登录或稍后重试")
-            _update_item(item_id, status="failed", error=error)
+        # 同一事务保存最后一条重试回执和本轮完成凭据。
+        _update_item(
+            item_id,
+            status="success" if outcome.success else "failed",
+            remote_file_id=_safe_remote_file_id(outcome.remote_file_id) if outcome.success else "",
+            error=error,
+            completed_retry_task_id=task_id if retry and index == len(items) else None,
+        )
     return _finish_task(task_id)
 
 
@@ -496,7 +558,7 @@ def _validate_operation_token(value: str) -> str:
     return token
 
 
-def _require_task(task_id: int):
+def _require_task(task_id: int) -> sqlite3.Row:
     row = db.get_gcid_import_task(task_id)
     if row is None:
         raise ImportTaskNotFound("GCID 导入任务不存在")
@@ -508,20 +570,21 @@ def _run_task(
 ) -> tuple[dict[str, Any], bool]:
     with _claim_task_for_run(task_id, retry_token=retry_token) as claimed:
         if not claimed:
-            return serialize_task(_require_task(task_id)), True
+            return serialize_task(*_resolve_running_task(_require_task(task_id))), True
         retry = bool(retry_token)
         task = _execute_items(
             task_id, db.list_gcid_import_items(task_id, "failed" if retry else "previewed"),
             importer=importer, target_dir_id=target_dir_id, retry=retry,
         )
-    notifier.notify_gcid_import_finished(
-        task_id=task_id,
-        status=task["status"],
-        success_count=task["success_count"],
-        failed_count=task["failed_count"],
-        failed_samples=task["failed_samples"],
-        retry=retry,
-    )
+    if task["status"] != "interrupted":
+        notifier.notify_gcid_import_finished(
+            task_id=task_id,
+            status=task["status"],
+            success_count=task["success_count"],
+            failed_count=task["failed_count"],
+            failed_samples=task["failed_samples"],
+            retry=retry,
+        )
     return task, False
 
 
@@ -555,7 +618,7 @@ def run_preview(
             ):
                 raise OperationTokenConflict("operation_token 已绑定其他 GCID 导入任务")
             if existing["status"] != "previewed":
-                return serialize_task(existing), True
+                return serialize_task(*_resolve_running_task(existing)), True
 
         if not snapshot.manifest.file_count:
             raise ValueError("清单中没有可导入的文件")
@@ -579,9 +642,11 @@ def retry_task(
 ) -> tuple[dict[str, Any], bool]:
     token = _validate_operation_token(operation_token)
     with _operation_lock:
-        row = _require_task(task_id)
-        if row["status"] == "running" or _retry_was_recorded(task_id, token):
-            return serialize_task(_require_task(task_id)), True
+        row, interrupted = _resolve_running_task(_require_task(task_id))
+        if row["status"] == "running":
+            return serialize_task(row, interrupted), True
+        if _retry_was_recorded(task_id, token):
+            return serialize_task(*_resolve_running_task(_require_task(task_id))), True
         if not db.list_gcid_import_items(task_id, "failed", limit=1):
             raise ValueError("任务没有可重试的失败项")
         with _open_importer() as (importer, account_key):
