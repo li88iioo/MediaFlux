@@ -15,6 +15,7 @@ from ..models import (
     IndexerCapabilities,
     IndexerItem,
     IndexerPage,
+    IndexerProviderError,
     IndexerSearchRequest,
     ResolvedDownload,
 )
@@ -122,6 +123,8 @@ class NyaaAdapter(DirectResultAdapter):
                 return page
             last_page = page
         assert last_page is not None
+        if last_page.errors:
+            raise HttpInvalidResponse("Nyaa search response contained no readable resource rows")
         return last_page
 
     def _search_categories(self, request: IndexerSearchRequest) -> tuple[str, ...]:
@@ -170,11 +173,17 @@ class NyaaAdapter(DirectResultAdapter):
             _search_page_number(str(anchor.get("href") or ""), base_url=base_url) > request.page
             for anchor in soup.select(".pagination a[href]")
         )
+        errors = ()
+        if len(items) != len(rows):
+            error = HttpInvalidResponse("Nyaa search response contained unreadable resource rows")
+            errors = (IndexerProviderError(self.site_id, error.code, error.public_message),)
         return IndexerPage(
             items=items,
             page=request.page,
             has_more=has_more,
             pagination_supported=True,
+            errors=errors,
+            complete=not errors,
         )
 
     @staticmethod

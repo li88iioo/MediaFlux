@@ -106,6 +106,47 @@ class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertFalse(service._cache)  # 未覆盖范围不能缓存成全站无结果。
 
+    async def test_malformed_catalog_candidate_cannot_create_an_exhausted_episode_search(self):
+        first = candidate(201, "Example Show S02", 2023)
+        second = candidate(202, "Example Show S02", 2023)
+        first_hash, second_hash = "a" * 40, "b" * 40
+        request = IndexerMediaSearchRequest.create(
+            title="Example Show", year=2023, media_type="tv", season=2, episode=6,
+        )
+        for found in (False, True):
+            with self.subTest(found=found):
+                routes = {
+                    API: response(API, api([first, dict(second, id="")])),
+                    detail_url(201): response(detail_url(201), detail_html(201, add_default=found)),
+                    down_url(201): response(down_url(201), download_html(201, [
+                        ("Example Show S02E06 1080p", magnet(first_hash)),
+                    ])),
+                    detail_url(202): response(detail_url(202), detail_html(202)),
+                    down_url(202): response(down_url(202), download_html(202, [
+                        ("Example Show S02E06 2160p", magnet(second_hash)),
+                    ])),
+                }
+                http = FakeHttp(routes)
+                service = self.service(http)
+                result = await service.search_media(request, scope="agent")
+                status, = search_site_statuses(service, result)
+                first_calls = list(http.calls)
+                routes[API] = response(API, api([first, second]))
+                repeated = await service.search_media(request, scope="agent")
+
+                self.assertEqual((result.partial, result.site_page_states["kpkuang"].coverage_complete, repeated.cached),
+                                 (True, False, found))
+                self.assertEqual((status["status"], status["code"], status["retryable"]),
+                                 ("partial" if found else "error", "invalid_response", True))
+                self.assertEqual([magnet_infohash(item.magnet) for item in result.items], [first_hash] if found else [])
+                self.assertEqual(first_calls, [API, detail_url(201), *([down_url(201)] if found else [])])
+                self.assertEqual(repeated.partial, found)
+                self.assertEqual(repeated.site_page_states["kpkuang"].coverage_complete, not found)
+                self.assertEqual([magnet_infohash(item.magnet) for item in repeated.items],
+                                 [first_hash if found else second_hash])
+                self.assertIn("episode_exact", repeated.items[0].match_reasons)
+                self.assertEqual(http.calls.count(API), 1 if found else 2)
+
     async def test_bad_magnet_keeps_verified_results_and_public_partial_status(self):
         id = 95
         infohash = "a" * 40
@@ -235,30 +276,41 @@ class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_second_season_beats_original_year_catalog(self):
         infohash = "b" * 40
-        http = FakeHttp({
-            API: response(API, api([
-                candidate(201, "Example Show", 2023, score=100),
-                candidate(202, "Example Show S02", 2026, score=1),
-                candidate(203, "Example Show S01", 2023, score=100),
-            ])),
-            detail_url(202): response(detail_url(202), detail_html(202)),
-            down_url(202): response(
-                down_url(202), download_html(202, [("Example Show S02E12.1080p", magnet(infohash))])
-            ),
-        })
-        result = await self.service(http).search_media(
-            IndexerMediaSearchRequest.create(
-                title="Example Show", year=2023, media_type="tv", season=2, episode=12
-            ),
-            scope="agent",
+        target = candidate(202, "Example Show S02", 2026, score=1)
+        request = IndexerMediaSearchRequest.create(
+            title="Example Show", year=2023, media_type="tv", season=2, episode=12,
         )
+        for catalog in ([candidate(201, "Example Show", 2023, score=100), target,
+                         candidate(203, "Example Show S01", 2023, score=100)], [target]):
+            with self.subTest(candidates=len(catalog)):
+                http = FakeHttp({
+                    API: response(API, api(catalog)),
+                    detail_url(202): response(detail_url(202), detail_html(202)),
+                    down_url(202): response(
+                        down_url(202), download_html(202, [("Example Show S02E12.1080p", magnet(infohash))]),
+                    ),
+                })
+                service = self.service(http)
+                result = await service.search_media(request, scope="agent")
 
-        self.assertEqual([magnet_infohash(item.magnet) for item in result.items], [infohash])
-        self.assertIn("episode_exact", result.items[0].match_reasons)
-        self.assertEqual(http.calls, [API, detail_url(202), down_url(202)])
-        self.assertFalse(result.errors)
-        self.assertFalse(result.partial)
-        self.assertTrue(result.complete)
+                self.assertEqual([magnet_infohash(item.magnet) for item in result.items], [infohash])
+                self.assertIn("episode_exact", result.items[0].match_reasons)
+                self.assertEqual(http.calls, [API, detail_url(202), down_url(202)])
+                self.assertTrue(result.complete)
+                self.assertEqual(result.sites_succeeded, ("kpkuang",))
+                status, = search_site_statuses(service, result)
+                if len(catalog) > 1:
+                    self.assertTrue(result.partial)
+                    self.assertFalse(result.site_page_states["kpkuang"].coverage_complete)
+                    self.assertEqual((status["status"], status["code"], status["retryable"]),
+                                     ("partial", "coverage_limited", False))
+                    self.assertEqual([error.code for error in result.errors], ["coverage_limited"])
+                    self.assertIn("1/3", result.errors[0].message)
+                else:
+                    self.assertFalse(result.partial)
+                    self.assertTrue(result.site_page_states["kpkuang"].coverage_complete)
+                    self.assertEqual((status["status"], status["code"]), ("success", None))
+                    self.assertFalse(result.errors)
 
     async def test_movie_first_season_and_unmarked_catalog_keep_strict_year_filter(self):
         for media_type, season, episode, catalog_title in (
@@ -360,21 +412,24 @@ class KPkuangServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(service._inflight)
         self.assertNotIn("kpkuang", service._breaker_states)
 
-        # 未完成快照不能冒充完整缓存；下一次必须重新请求，完成后才能命中缓存。
+        # 未结束的快照不缓存。下一次重新请求，收尾后保留实际的候选覆盖范围。
         http.routes[down_url(401)] = response(
             down_url(401), download_html(401, [("Example Show S01E01.1080p", magnet(infohash))])
         )
         retried = await service.search_media(request, scope="agent")
         self.assertEqual(queries, ["Example Show", "Alternate Show", "Example Show"])
         self.assertFalse(retried.cached)
-        self.assertFalse(retried.partial)
+        self.assertTrue(retried.partial)
         self.assertTrue(retried.complete)
+        self.assertFalse(retried.site_page_states["kpkuang"].coverage_complete)
+        self.assertEqual([error.code for error in retried.errors], ["coverage_limited"])
         self.assertEqual([magnet_infohash(item.magnet) for item in retried.items], [infohash])
         calls = list(http.calls)
         cached = await service.search_media(request, scope="agent")
         self.assertTrue(cached.cached)
         self.assertTrue(cached.complete)
-        self.assertFalse(cached.partial)
+        self.assertTrue(cached.partial)
+        self.assertEqual(cached.errors, retried.errors)
         self.assertEqual(http.calls, calls)
 
 

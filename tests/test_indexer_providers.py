@@ -24,7 +24,7 @@ from app.indexers.providers.nyaa import NyaaAdapter
 from app.indexers.providers.piratebay import PirateBayAdapter
 from app.indexers.registry import IndexerRegistry, build_default_registry
 from app.indexers.result_store import IndexerResultStore
-from app.indexers.service import IndexerService
+from app.indexers.service import IndexerService, search_site_statuses
 
 _INDEXER_FIXTURES = Path(__file__).with_name("fixtures") / "indexers"
 NYAA_HTML = (_INDEXER_FIXTURES / "nyaa-search.html").read_bytes()
@@ -419,6 +419,8 @@ class IndexerProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(page.items), 1)
         self.assertEqual(page.items[0].title, "Tefuda ga Oome no Victoria 04")
         self.assertEqual(page.items[0].detail_url, "https://nyaa.si/view/123")
+        self.assertFalse(page.complete)
+        self.assertEqual([error.code for error in page.errors], ["invalid_response"])
 
     async def test_nyaa_falls_back_to_mirror_when_primary_is_unavailable(self):
         class ScriptedHttpClient:
@@ -439,8 +441,14 @@ class IndexerProviderTests(unittest.IsolatedAsyncioTestCase):
                     body=body,
                 )
 
-        for failure in ((429, b""), httpx.ConnectError("connection refused"), httpx.RemoteProtocolError("disconnected")):
-            with self.subTest(failure=type(failure).__name__):
+        broken_last_page = NYAA_HTML.split(b'<ul class="pagination">')[0].replace(b"/view/123", b"/unrecognized/123")
+        for name, failure in (
+            ("rate_limited", (429, b"")),
+            ("connection_refused", httpx.ConnectError("connection refused")),
+            ("disconnected", httpx.RemoteProtocolError("disconnected")),
+            ("unreadable_last_page", (200, broken_last_page)),
+        ):
+            with self.subTest(failure=name):
                 http = ScriptedHttpClient([failure, (200, NYAA_HTML), (200, NYAA_HTML)])
                 adapter = NyaaAdapter(
                     site_id="nyaa",
@@ -619,7 +627,10 @@ class IndexerProviderTests(unittest.IsolatedAsyncioTestCase):
             first = await service.search_media(IndexerMediaSearchRequest.create(title="Frieren", media_type="tv"))
             self.assertEqual(first.items, [])
             self.assertTrue(first.has_more)
-            self.assertEqual(first.site_page_states["nyaa"].next_page, 2)
+            self.assertTrue(first.partial)
+            self.assertEqual([error.code for error in first.errors], ["invalid_response"])
+            self.assertEqual((first.site_page_states["nyaa"].next_page,
+                              first.site_page_states["nyaa"].coverage_complete), (2, False))
             self.assertEqual(len(http.calls), 1)
             http.responses = []
             second = await service.search_media(IndexerMediaSearchRequest.create(title="Frieren", media_type="tv", page=2))
@@ -661,6 +672,39 @@ class IndexerProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(http.calls), 1)
         self.assertEqual(http.calls[0]["params"], {"searchstr": "Frieren"})
         self.assertEqual(http.calls[0]["headers"]["Referer"], "https://mikanani.me/")
+
+    async def test_mikan_malformed_rows_keep_verified_candidates_and_retry(self):
+        broken_row = (b'<tr class="js-search-results-row"><td></td>'
+                      b'<td><a href="/Home/Episode/broken">Frieren 02</a></td></tr>')
+        for keep_valid in (False, True):
+            with self.subTest(keep_valid=keep_valid):
+                broken = (MIKAN_HTML.replace(b"</tbody>", broken_row + b"</tbody>") if keep_valid
+                          else b"<table><tbody>" + broken_row + b"</tbody></table>")
+                http = FakeHttpClient(MIKAN_HTML)
+                http.responses = [broken] if keep_valid else [broken, broken]
+                adapter = MikanAdapter(http=http)
+                service = IndexerService(registry=IndexerRegistry({"mikan": adapter}), result_store=IndexerResultStore())
+                try:
+                    request = IndexerMediaSearchRequest.create(title="Frieren")
+                    first = await service.search_media(request)
+                    state, = search_site_statuses(service, first)
+                    self.assertEqual((state["status"], state["code"]),
+                                     ("partial" if keep_valid else "error", "invalid_response"))
+                    self.assertFalse(first.site_page_states["mikan"].coverage_complete)
+                    self.assertEqual(len(first.items), int(keep_valid))
+
+                    # 全坏时普通重查也不能命中假的空缓存；有可用项时显式重试补全。
+                    recovered = await service.search_media(request, retry=keep_valid)
+                    self.assertFalse(recovered.cached)
+                    self.assertFalse(recovered.partial)
+                    self.assertEqual([item.title for item in recovered.items], ["[LoliHouse] Frieren 01 [1080p]"])
+                    self.assertEqual([call["url"] for call in http.calls], [
+                        "https://mikanani.me/Home/Search",
+                        *([] if keep_valid else ["https://mikanime.tv/Home/Search"]),
+                        "https://mikanani.me/Home/Search",
+                    ])
+                finally:
+                    await service.aclose()
 
     async def test_mikan_fixture_extracts_torrent_size_and_published_time(self):
         fixture = (_INDEXER_FIXTURES / "mikan-search.html").read_bytes()

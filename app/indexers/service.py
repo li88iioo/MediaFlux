@@ -367,7 +367,8 @@ class IndexerService:
                 # 不缩短同时等待同一检索的其它请求的预算。
                 result.partial = True
                 result.complete = False
-                known = set(result.sites_succeeded) | {error.site_id for error in result.errors}
+                known = {site_id for site_id, state in result.site_page_states.items() if state.coverage_complete}
+                known.update(error.site_id for error in result.errors)
                 result.errors.extend(self._public_error(site_id, IndexerTimeout("caller search timeout"))
                                      for site_id in selected if site_id not in known)
                 return stable_view(result) if on_progress is not None else result
@@ -467,7 +468,19 @@ class IndexerService:
                 return
             previous = outcomes.get(site_id)
             if previous is not None and previous.page is not None:
-                result_page = replace(result_page, items=self._merge_plan_items(previous.page.items, result_page.items))
+                previous_page = previous.page
+                items = self._merge_plan_items(previous_page.items, result_page.items)
+                omissions = max(
+                    0,
+                    (previous_page.total_items or 0) - len(previous_page.items),
+                    (result_page.total_items or 0) - len(result_page.items),
+                )
+                result_page = replace(
+                    result_page, items=items, total_items=len(items) + omissions,
+                    has_more=previous_page.has_more or result_page.has_more,
+                    pagination_supported=previous_page.pagination_supported or result_page.pagination_supported,
+                    errors=tuple(dict.fromkeys((*previous_page.errors, *result_page.errors))),
+                )
             outcomes[site_id] = _ProviderOutcome(site_id, page=replace(result_page, complete=False), query=plans[site_id][0])
             progress.set()
 
@@ -1028,14 +1041,6 @@ class IndexerService:
         sort_mode: str,
         retry: bool,
     ) -> _ProviderOutcome:
-        circuit_error = self._circuit_error(site_id)
-        if circuit_error is not None:
-            return _ProviderOutcome(
-                site_id=site_id,
-                error=circuit_error,
-                query=queries[0] if queries else "",
-                attempts=0,
-            )
         adapter = self.registry.get(site_id)
         timeout_overhead: Callable[[], float] | None = getattr(adapter, "search_timeout_overhead_seconds", None)
         overhead_seconds = (
@@ -1067,7 +1072,6 @@ class IndexerService:
                     site_id, IndexerTimeout("search variant budget exhausted"),
                 ))
                 break
-            attempts_made = attempts
             media_type = (
                 ranking_context.media_type if ranking_context is not None else ""
             )
@@ -1089,14 +1093,15 @@ class IndexerService:
                 timeout_seconds=remaining_seconds if attempts > 1 else None,
             )
             outcome.query = query
-            outcome.attempts = attempts
+            attempts_made += outcome.attempts
             duration_ms += outcome.duration_ms
             if outcome.error is not None:
                 if outcome.error.code == "query_rejected":
                     if last_outcome is None:
                         last_error = outcome
                     continue  # 输入问题不是站点故障，允许尝试下一个完整别名。
-                self._record_circuit_failure(site_id, code=outcome.error.code)
+                if outcome.attempts:
+                    self._record_circuit_failure(site_id, code=outcome.error.code)
                 last_error = outcome
                 break
             if last_error is not None and last_error.error is not None and last_error.error.code == "query_rejected":
@@ -1137,12 +1142,13 @@ class IndexerService:
                 fallback_query=query,
             ):
                 break
-            if merged_items and site_id in {"nyaa", "dygang", "ys5266", "kpkuang"} and attempts < len(queries):
-                # 平滑查询间先交付已知结果，下一别名失败/取消不抹掉已返回证据。
+            if (merged_items or has_more) and attempts < len(queries):
+                # 下一别名超时或取消时仍可交付此前取得的候选和分页。
                 report_page(site_id, IndexerPage(
                     items=list(merged_items), page=page, has_more=has_more,
                     pagination_supported=pagination_supported, complete=False,
                     errors=tuple(page_errors.values()),
+                    total_items=len(merged_items) + reported_omissions,
                 ))
         outcome = last_error or last_outcome
         if outcome is None:
@@ -1299,6 +1305,11 @@ class IndexerService:
         immediate = code in {"rate_limited", "security_error", "challenge_required"}
         with self._breaker_lock:
             previous = self._breaker_states.get(site_id)
+            if previous is not None and previous.open_until is not None:
+                if previous.open_until <= now:
+                    previous = None
+                elif not immediate:
+                    return
             failures = (previous.failures if previous is not None else 0) + 1
             open_until = (
                 now + timedelta(seconds=self.breaker_cooldown_seconds)
@@ -1325,6 +1336,9 @@ class IndexerService:
         *,
         timeout_seconds: float | None = None,
     ) -> _ProviderOutcome:
+        circuit_error = self._circuit_error(site_id)
+        if circuit_error is not None:
+            return _ProviderOutcome(site_id, error=circuit_error)
         adapter = self.registry.get(site_id)
         started = perf_counter()
         try:
@@ -1348,6 +1362,10 @@ class IndexerService:
                 else max(0.001, min(default_timeout_seconds, float(timeout_seconds)))
             )
             async with self._loop_semaphore():
+                # 排队期间可能有并发请求触发冷却，发出前再次核对。
+                circuit_error = self._circuit_error(site_id)
+                if circuit_error is not None:
+                    return _ProviderOutcome(site_id, error=circuit_error)
                 page = await asyncio.wait_for(
                     adapter.search(request), timeout=provider_timeout_seconds
                 )
@@ -1360,6 +1378,7 @@ class IndexerService:
             return _ProviderOutcome(
                 site_id=site_id,
                 page=page,
+                attempts=1,
                 duration_ms=round((perf_counter() - started) * 1000),
             )
         except asyncio.TimeoutError:
@@ -1372,6 +1391,7 @@ class IndexerService:
             outcome = self._error_outcome(
                 site_id, IndexerUnavailable("unexpected provider failure")
             )
+        outcome.attempts = 1
         outcome.duration_ms = round((perf_counter() - started) * 1000)
         return outcome
 

@@ -15,6 +15,7 @@ from ..models import (
     IndexerCapabilities,
     IndexerItem,
     IndexerPage,
+    IndexerProviderError,
     IndexerSearchRequest,
     ResolvedDownload,
 )
@@ -150,7 +151,14 @@ class MikanAdapter(DirectResultAdapter):
             item = self._parse_row(row, base_url=response_base_url)
             if item is not None:
                 items.append(item)
-        return IndexerPage(items=items, page=1, has_more=False, pagination_supported=False)
+        errors = ()
+        if len(items) != len(rows):
+            error = HttpInvalidResponse("Mikan search response contained unreadable resource rows")
+            if not items:
+                raise error  # 由原端点回落逻辑尝试镜像。
+            errors = (IndexerProviderError(self.site_id, error.code, error.public_message),)
+        return IndexerPage(items=items, page=1, has_more=False, pagination_supported=False,
+                           errors=errors, complete=not errors)
 
     def _parse_row(self, row, *, base_url: str) -> IndexerItem | None:
         title_anchor = row.select_one('a.magnet-link-wrap[href]') or row.select_one(

@@ -148,7 +148,7 @@ class KPkuangAdapter(DirectResultAdapter):
             )
         # 实站偶发返回code=0/js空串，稍后同词却有资源；不能当成“无资源”。
         # 仅对这类可恢复响应补查一次，仍受service整轮时间预算约束。
-        candidates = None
+        catalog = None
         for _ in range(2):
             async with self._search_lock:
                 if self._search_finished is not None:
@@ -164,14 +164,18 @@ class KPkuangAdapter(DirectResultAdapter):
                 finally:
                     self._search_finished = time.monotonic()
             self._check_status(response)
-            candidates = self._parse_candidates(self._body(response.body))
-            if candidates is not None:
+            catalog = self._parse_candidates(self._body(response.body))
+            if catalog is not None:
                 break
-        if candidates is None:
+        if catalog is None:
             raise IndexerUnavailable(
                 "KPkuang returned an inconclusive search response",
                 public_message=KPKUANG_SEARCH_INCONCLUSIVE_MESSAGE,
             )
+        candidates, catalog_incomplete = catalog
+        catalog_errors = self._provider_errors(
+            [HttpInvalidResponse("KPkuang search results contained invalid candidates")] if catalog_incomplete else []
+        )
         media = IndexerMediaSearchRequest.create(
             title=request.query,
             year=None,  # 目录年份取API字段，不能把数字片名误判为发行年份。
@@ -211,8 +215,6 @@ class KPkuangAdapter(DirectResultAdapter):
             candidate_sort_key((0, entry[0], entry[2]), request.sort_mode),
         ))
         candidates = [entry[1] for entry in ranked]
-        if not candidates:
-            return self._page(request, [])
 
         items: list[IndexerItem] = []
         errors: list[HttpError] = []
@@ -220,7 +222,6 @@ class KPkuangAdapter(DirectResultAdapter):
         fatal_error: HttpError | None = None
         seen_hashes: set[str] = set()
         checked = 0
-        candidate_limit_reached = False
         for checked, candidate in enumerate(candidates[:_MAX_CANDIDATES], start=1):
             candidate_id = candidate["id"]
             detail_url = fixed_host_join(self.base_url, f"{_CONFIG['detail_path_prefix']}{candidate_id}.html")
@@ -246,7 +247,7 @@ class KPkuangAdapter(DirectResultAdapter):
                 report_page(self.site_id, self._page(
                     request,
                     list(items),
-                    errors=self._provider_errors(errors),
+                    errors=catalog_errors + self._provider_errors(errors),
                     complete=False,
                 ))
                 if request.episode is not None and any(
@@ -254,13 +255,11 @@ class KPkuangAdapter(DirectResultAdapter):
                     for item in new_items
                 ):
                     break  # 先交付已取得的候选；后续别名超时也不能抹掉精确季集结果。
-        else:
-            candidate_limit_reached = checked < len(candidates)
 
         if errors and successful_details == 0:
             raise fatal_error or errors[0]
-        provider_errors = self._provider_errors(errors)
-        if candidate_limit_reached:
+        provider_errors = catalog_errors + self._provider_errors(errors)
+        if fatal_error is None and checked < len(candidates):
             provider_errors += (IndexerProviderError(
                 self.site_id, "coverage_limited",
                 f"本轮仅检索 {checked}/{len(candidates)} 个作品候选，未检索部分仍未知；可细化片名、年份或季集",
@@ -316,7 +315,7 @@ class KPkuangAdapter(DirectResultAdapter):
         return body
 
     @staticmethod
-    def _parse_candidates(body: bytes) -> list[dict[str, Any]] | None:
+    def _parse_candidates(body: bytes) -> tuple[list[dict[str, Any]], bool] | None:
         try:
             text = body.decode("utf-8-sig")
             wrapper = re.fullmatch(r"\s*cb\s*\((.*)\)\s*;?\s*", text, re.DOTALL)
@@ -355,7 +354,7 @@ class KPkuangAdapter(DirectResultAdapter):
             candidates.append({"id": candidate_id, "title": title, "year": year})
         if values and not candidates:
             raise HttpInvalidResponse("KPkuang search results contained no valid candidates")
-        return candidates
+        return candidates, len(candidates) != len(values)
 
     async def _fetch_page(self, url: str, referer: str) -> bytes:
         response = await self._get(url, headers={"Referer": referer})

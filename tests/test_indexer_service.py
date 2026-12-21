@@ -4,6 +4,7 @@ import asyncio
 import os
 import threading
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import cast
 from unittest.mock import AsyncMock, patch
@@ -28,7 +29,7 @@ from app.indexers.providers.base import IndexerAdapter, report_page
 from app.indexers.ranking import candidate_sort_key
 from app.indexers.registry import IndexerRegistry
 from app.indexers.result_store import IndexerResultStore
-from app.indexers.service import IndexerService
+from app.indexers.service import IndexerService, search_payload
 
 HASH = "0123456789abcdef0123456789abcdef01234567"
 
@@ -448,6 +449,47 @@ class IndexerServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result.partial)
                 self.assertEqual(result.errors[0].code, "timeout")
                 self.assertTrue(adapter.cancelled)
+
+    async def test_total_timeout_keeps_earlier_alias_pagination_and_candidates(self):
+        first = item("btbtla", "Demo S01E01", magnet=f"magnet:?xt=urn:btih:{HASH}")
+        second = item("btbtla", "Demo S01E03", magnet="magnet:?xt=urn:btih:" + "b" * 40)
+        next_page = item("btbtla", "Demo S01E02", magnet="magnet:?xt=urn:btih:" + "c" * 40)
+        prior_error = IndexerProviderError("btbtla", "coverage_limited", "partial catalog")
+        adapter = FakeAdapter("btbtla")
+        service = self.service([adapter], site_timeout_seconds=2, total_timeout_seconds=0.15)
+        request = IndexerMediaSearchRequest.create(title="Demo", aliases=["演示"], season=1, episode=2)
+        cancelled = asyncio.Event()
+
+        async def search(request):
+            if request.page == 2:
+                return IndexerPage([next_page], 2, False, True)
+            if request.query == "Demo":
+                return IndexerPage([first], 1, True, True, errors=(prior_error,), total_items=3)
+            report_page("btbtla", IndexerPage([second], 1, False, True, complete=False))
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        with patch.object(adapter, "search", side_effect=search) as provider:
+            result = await service.search_media(request)
+            self.assertTrue(cancelled.is_set())
+            self.assertEqual({entry.title for entry in result.items}, {first.title, second.title})
+            self.assertEqual([error.code for error in result.errors], ["timeout", "coverage_limited"])
+            self.assertEqual(result.site_collected_counts, {"btbtla": 4})
+            self.assertEqual(result.site_truncated_counts, {"btbtla": 2})
+            self.assertTrue(result.complete and result.partial)
+            self.assertTrue(result.has_more)
+            self.assertEqual(result.site_page_states["btbtla"].next_page, 2)
+            self.assertFalse(result.site_page_states["btbtla"].coverage_complete)
+
+            cached = await service.search_media(request)
+            self.assertTrue(cached.cached and cached.has_more)
+            following = await service.search_media(replace(request, page=2))
+            self.assertEqual([entry.title for entry in following.items], [next_page.title])
+            self.assertFalse(following.partial or following.has_more)
+            self.assertEqual([(call.args[0].query, call.args[0].page) for call in provider.call_args_list],
+                             [("Demo", 1), ("演示", 1), ("Demo", 2)])
 
     async def test_retired_site_in_old_request_never_executes_or_expands_scope(self):
         active = FakeAdapter("btbtla", [item("btbtla", "valid resource")])
@@ -1553,6 +1595,82 @@ class IndexerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cooled.errors[0].code, "security_error")
         self.assertEqual(cooled.errors[0].message, "上游地址未通过安全校验，已暂时冷却")
 
+    async def test_search_queued_before_rate_limit_waits_for_recovery(self):
+        started, queued, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class QueuedAdapter(FakeAdapter):
+            async def wait_for_search_slot(self, request):
+                if request.query == "Queued":
+                    queued.set()
+
+            async def search(self, request):
+                self.calls += 1
+                if request.query == "Limited":
+                    started.set()
+                    await release.wait()
+                    raise IndexerRateLimited("slow down")
+                return IndexerPage(self.items, request.page, False, True)
+
+        adapter = QueuedAdapter("nyaa", [item("nyaa", "Queued recovered")])
+        service = self.service([adapter], max_concurrency=1, site_timeout_seconds=2, total_timeout_seconds=3)
+        request = IndexerMediaSearchRequest.create(title="Queued")
+        first = asyncio.create_task(service.search("Limited"))
+        second = None
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            second = asyncio.create_task(service.search_media(request, retry=True))
+            await asyncio.wait_for(queued.wait(), 1)
+            release.set()
+            limited, blocked = await asyncio.wait_for(asyncio.gather(first, second), 1)
+            self.assertEqual([error.code for error in limited.errors], ["rate_limited"])
+            self.assertEqual([error.code for error in blocked.errors], ["rate_limited"])
+            self.assertEqual(blocked.site_attempt_counts, {"nyaa": 0})
+            self.assertFalse(blocked.site_page_states["nyaa"].coverage_complete)
+            self.assertEqual(adapter.calls, 1)
+
+            self.now += timedelta(seconds=301)
+            recovered = await service.search_media(request, retry=True)
+            self.assertEqual([entry.title for entry in recovered.items], ["Queued recovered"])
+            self.assertEqual(recovered.site_attempt_counts, {"nyaa": 1})
+            self.assertFalse(recovered.cached)
+            self.assertEqual(adapter.calls, 2)
+        finally:
+            release.set()
+            await asyncio.gather(first, *([second] if second is not None else []), return_exceptions=True)
+            await service.aclose()
+
+    async def test_late_transient_failure_does_not_remove_active_rate_limit(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class LateFailureAdapter(FakeAdapter):
+            async def search(self, request):
+                if request.query == "late":
+                    self.calls += 1
+                    started.set()
+                    await release.wait()
+                    raise IndexerUnavailable("older request failed")
+                return await super().search(request)
+
+        adapter = LateFailureAdapter("nyaa", error=IndexerRateLimited("slow down"))
+        service = self.service([adapter], site_timeout_seconds=2, total_timeout_seconds=3)
+        pending = asyncio.create_task(service.search("late"))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            limited = await service.search("limited")
+            self.assertEqual([error.code for error in limited.errors], ["rate_limited"])
+            release.set()
+            late = await asyncio.wait_for(pending, 1)
+            self.assertEqual([error.code for error in late.errors], ["unavailable"])
+
+            cooled = await service.search("during cooldown")
+            self.assertEqual([error.code for error in cooled.errors], ["rate_limited"])
+            self.assertEqual(cooled.site_attempt_counts, {"nyaa": 0})
+            self.assertEqual(adapter.calls, 2)
+        finally:
+            release.set()
+            await asyncio.gather(pending, return_exceptions=True)
+            await service.aclose()
+
     async def test_transient_unavailable_still_needs_threshold(self):
         adapter = FakeAdapter("mikan", error=IndexerUnavailable("blip"))
         service = self.service([adapter], breaker_cooldown_seconds=300)
@@ -1787,6 +1905,43 @@ class IndexerServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CallerDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mikan_caller_timeout_keeps_first_query_and_marks_site_partial(self):
+        first = item("mikan", "Demo S01E01", magnet=f"magnet:?xt=urn:btih:{HASH}")
+        request = IndexerMediaSearchRequest.create(title="Demo", season=1, episode=2)
+        cancelled = asyncio.Event()
+        adapter = FakeAdapter("mikan")
+        service = IndexerService(
+            registry=IndexerRegistry({"mikan": adapter}), result_store=IndexerResultStore(),
+            site_timeout_seconds=2, total_timeout_seconds=3,
+        )
+
+        async def search(query):
+            if query.query == "Demo 02":
+                return IndexerPage([first], 1, False, False)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        try:
+            with patch.object(adapter, "search", side_effect=search) as provider:
+                result = await service.search_media(request, timeout_seconds=0.15)
+                self.assertEqual([call.args[0].query for call in provider.call_args_list], ["Demo 02", "Demo"])
+                self.assertTrue(cancelled.is_set())
+                self.assertEqual([entry.title for entry in result.items], [first.title])
+                self.assertTrue(result.partial)
+                self.assertFalse(result.complete or result.cached)
+                self.assertEqual([(error.site_id, error.code) for error in result.errors], [("mikan", "timeout")])
+                statuses = search_payload(service, result)["site_statuses"]
+                self.assertEqual([(row["site_id"], row["status"]) for row in statuses], [("mikan", "partial")])
+            adapter.items = [item("mikan", "Demo S01E02", magnet=f"magnet:?xt=urn:btih:{HASH}")]
+            fresh = await service.search_media(request)
+            self.assertFalse(fresh.cached)
+            self.assertEqual([entry.title for entry in fresh.items], ["Demo S01E02"])
+            self.assertFalse(fresh.partial)
+        finally:
+            await service.aclose()
+
     async def test_retry_during_cancel_cleanup_does_not_join_cancelled_search(self):
         entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
