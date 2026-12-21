@@ -323,7 +323,14 @@
         if (!validProvider || !validMediaType || !validExternalId) return null;
         if (provider === 'bangumi' && mediaType !== 'tv') return null;
         if ((provider === 'tmdb' || provider === 'bangumi') && !/^\d{1,20}$/.test(externalId)) return null;
-        return {provider, media_type: mediaType, external_id: externalId, resource_focus: resourceFocus};
+        const item = {provider, media_type: mediaType, external_id: externalId, resource_focus: resourceFocus};
+        const season = params.get('season');
+        const episode = params.get('episode');
+        if (mediaType === 'tv' && resourceFocus && /^(?:\d{1,2}|100)$/.test(season)
+            && /^(?:[1-9]\d{0,2}|1000)$/.test(episode)) {
+            item.resourcePosition = {season: Number(season), episode: Number(episode)};
+        }
+        return item;
     }
 
     function detailIdentityFromLocation() {
@@ -340,13 +347,13 @@
             return `/search?${search.toString()}`;
         }
         const returnTo = String(params.get('return_to') || '').trim();
-        return ['/rss#media', '/rss#watchlist'].includes(returnTo) ? returnTo : '';
+        return ['/rss#media', '/rss#watchlist', '/rss#calendar'].includes(returnTo) ? returnTo : '';
     }
 
     function clearDetailLocation() {
         const url = new URL(window.location.href);
         let changed = false;
-        ['detail_provider', 'detail_type', 'detail_id', 'return_query', 'return_to', 'resource_focus'].forEach((key) => {
+        ['detail_provider', 'detail_type', 'detail_id', 'return_query', 'return_to', 'resource_focus', 'season', 'episode'].forEach((key) => {
             if (url.searchParams.has(key)) {
                 url.searchParams.delete(key);
                 changed = true;
@@ -390,6 +397,9 @@
         } else if (returnTo === '/rss#watchlist') {
             label = '返回收藏清单';
             title = '关闭并返回收藏清单';
+        } else if (returnTo === '/rss#calendar') {
+            label = '返回追更日历';
+            title = '关闭并返回追更日历';
         }
         root.querySelectorAll('[data-discovery-dialog-close]').forEach((button) => {
             button.setAttribute('aria-label', label);
@@ -1415,6 +1425,7 @@
             aliases,
             year: detail.year || item.year || null,
             media_type: detail.media_type || item.media_type || '',
+            ...item.resourcePosition,
             sort_mode: sortMode,
             page,
         };
@@ -3076,7 +3087,9 @@
         const headTitle = elements.dialogBody?.querySelector('.discovery-resource-head h3');
         if (!headTitle) return;
         const siteName = activeResourceSiteName();
-        headTitle.replaceChildren('索引结果', node('span', 'discovery-resource-head-hint', `（${siteName}）`));
+        const position = state.resourceSearchContext?.item.resourcePosition;
+        headTitle.replaceChildren(position ? '索引结果 · ' + resourcePositionLabel(position) : '索引结果',
+            node('span', 'discovery-resource-head-hint', `（${siteName}）`));
     }
 
     function resourcePanel(item, detail, mappingPayload = {}) {

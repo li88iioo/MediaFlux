@@ -1,10 +1,16 @@
 """统一订阅中心 API：媒体追更与现有 RSS 订阅聚合。"""
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Body, Query, Request
+import httpx
+from fastapi import APIRouter, Body, HTTPException, Query, Request
 
+from app.clients.http import HttpError
+from app.discovery.calendar.models import SourceUnavailable
+from app.discovery.calendar.poster_http import mikan_poster_key
+from app.repositories.subscription_calendar import calendar_poster_episode
 from app.repositories import rss as rss_repo
 from app.repositories import media_subscriptions as media_subscriptions_repo
 from app.repositories import discovery as discovery_repo
@@ -16,7 +22,7 @@ from app.modules.media_subscriptions import (
     MediaSubscriptionError,
     get_media_subscription_service,
 )
-from app.routes.discovery_image import encode_poster_token, poster
+from app.routes.discovery_image import encode_poster_token, platform_poster_response, poster
 from app.web import api_error, api_response, require_api_login
 from app.discovery.models import DISCOVERY_PROVIDERS
 
@@ -103,6 +109,7 @@ def subscription_stats(request: Request):
     rss = rss_repo.get_rss_stats()
     return api_response({
         **media,
+        "watchlist_total": discovery_repo.list_media_watchlist_with_total(1)[1],
         "form_defaults": dict(media_subscriptions_repo.MEDIA_SUBSCRIPTION_DEFAULTS),
         "rss_total": rss.get("subscription_total", 0),
         "rss_active": rss.get("active_subscriptions", 0),
@@ -110,6 +117,47 @@ def subscription_stats(request: Request):
         "rss_entry_total": rss.get("entry_total", 0),
         "total": media.get("media_total", 0) + rss.get("subscription_total", 0),
     })
+
+
+@router.get("/calendar")
+def subscription_calendar(request: Request, view: str = "week", day: str = "", refresh: bool = False):
+    require_api_login(request)
+    try:
+        payload = request.app.state.subscription_calendar.snapshot(view, day, refresh=refresh)
+    except ValueError as exc:
+        return api_error(str(exc))
+    for series in payload["series"].values():
+        provider, key = series.pop("poster_provider"), series.pop("poster_key")
+        if not key:
+            continue
+        try:
+            token = encode_poster_token(provider, key)
+        except HTTPException:
+            continue
+        series["poster_url"] = f"/api/subscriptions/poster/{provider}/{token}"
+    for event in payload["events"]:
+        if entry_id := event.pop("poster_entry_id", None):
+            event["poster_url"] = f"/api/subscriptions/calendar/rss/{entry_id}/poster"
+    return api_response(payload)
+
+
+@router.get("/calendar/rss/{entry_id}/poster")
+async def calendar_rss_poster(request: Request, entry_id: int):
+    require_api_login(request)
+    if not 0 < entry_id < 2**63 or request.query_params:
+        raise HTTPException(status_code=400, detail="无效的海报请求")
+    episode_id = await asyncio.to_thread(calendar_poster_episode, entry_id)
+    if not episode_id:
+        raise HTTPException(status_code=404, detail="此条目没有可用的海报")
+    # 浏览器只加载可见发布的图片。与剧集排期读取分开限并发，避免整月逐条访问。
+    async with request.app.state.subscription_calendar.poster_slots:
+        try:
+            key = await mikan_poster_key(episode_id)
+        except (SourceUnavailable, HttpError, httpx.HTTPError, TimeoutError) as exc:
+            raise HTTPException(status_code=502, detail="暂时无法读取作品海报") from exc
+        if not key:
+            raise HTTPException(status_code=404, detail="未找到作品海报")
+        return await platform_poster_response("mikan", key)
 
 
 @router.get("/media")

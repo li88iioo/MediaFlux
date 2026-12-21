@@ -2,20 +2,47 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 import httpx
+from bs4 import BeautifulSoup
 
 from app.clients.http import FixedHostHttpClient
+from app.indexers.config import MIKAN_URL
 from app.modules.image_payload import (
     SAFE_IMAGE_MIME_TYPES,
     ImagePayloadError,
     matches_image_magic,
 )
 
-from .http import _bounded_resolver
-from .posters import canonical_platform_poster_key
+from .http import CalendarHttp, _bounded_resolver
+from .posters import (
+    PLATFORM_IMAGE_HOSTS,
+    canonical_platform_poster_key,
+    platform_poster_key,
+)
 
 MAX_PLATFORM_IMAGE_BYTES = 2 * 1024 * 1024
+
+
+async def mikan_poster_key(episode_id: str) -> str:
+    """只认本分集页面的作品海报，排除正文截图和其它推荐。"""
+    if not re.fullmatch("[0-9a-f]{40}", episode_id):
+        return ""
+    client = CalendarHttp(PLATFORM_IMAGE_HOSTS["mikan"], max_requests=1)
+    try:
+        page = await client.get_text(f"{MIKAN_URL}Home/Episode/{episode_id}")
+    finally:
+        await client.aclose()
+    soup = BeautifulSoup(page, "lxml")
+    if not soup.select_one(f'a.episode-btn[href$="/{episode_id}.torrent"]'):
+        return ""
+    posters = soup.select(".bangumi-poster[style]")
+    if len(posters) != 1:
+        return ""
+    style = str(posters[0]["style"])
+    match = re.search(r"""background-image:\s*url\(\s*['"]?(/images/Bangumi/[^'")\s]+)""", style)
+    return platform_poster_key("mikan", MIKAN_URL.rstrip("/") + match[1]) if match else ""
 
 
 async def fetch_platform_poster(source: str, key: str, *, transport=None, resolver=None) -> tuple[bytes, str]:

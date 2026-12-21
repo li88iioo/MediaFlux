@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
 from typing import Any, Iterable
 
 from app.modules.media_identity import build_media_key, normalize_tmdb_id, parse_episode_label
@@ -27,6 +30,30 @@ _RSS_DUE = """i.enabled=1 AND i.refresh_interval_minutes>0 AND MAX(
          ELSE datetime(i.last_refreshed_at, '+' || i.refresh_interval_minutes || ' minutes') END,
     COALESCE(datetime(retry.updated_at, '+' || retry.value || ' minutes'), '')
 ) <= datetime(?)"""
+
+
+_RSS_TIMEZONE = ZoneInfo("Asia/Shanghai")
+_ISO_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}.*")
+
+
+def rss_publication_time(value: str | None) -> str | None:
+    """订阅刷新和日历按北京时间归日，无偏移量的旧记录保留原时间。"""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    try:
+        if len(raw) == 10:
+            day = date.fromisoformat(raw).isoformat()
+            return day if day == raw else None
+        timestamp = datetime.fromisoformat(raw) if _ISO_TIMESTAMP.fullmatch(raw) else parsedate_to_datetime(raw)
+        if timestamp.tzinfo is not None:
+            offset = timestamp.utcoffset()
+            if offset is not None and abs(offset) > timedelta(hours=14):
+                return None
+            timestamp = timestamp.astimezone(_RSS_TIMEZONE).replace(tzinfo=None)
+        return timestamp.isoformat(sep=" ", timespec="seconds")
+    except (ValueError, OverflowError):
+        return None
 
 
 def rss_alert_key(sub_id: int, *, feed: bool = False) -> str:
@@ -562,7 +589,7 @@ def add_rss_entry_with_media(
     normalized_reason = (skip_reason or "").strip()[:160]
     # 同集候选在绑定时被跳过，只留下认领时间。没有投递身份或失败记录时仍可重评。
     duplicate_guid = connection.execute(
-        "SELECT e.id,e.title,e.payload,e.status,e.processed_at,e.feed_key,"
+        "SELECT e.id,e.title,e.payload,e.status,e.processed_at,e.feed_key,e.pub_date,"
         "m.tmdb_id,m.media_key,m.season,m.episode,m.skip_reason,"
         "(COALESCE(e.processed,0)=(e.status='skipped') AND e.download_request_id IS NULL "
         "AND e.download_request_key='' AND e.download_backend='' "
@@ -574,6 +601,10 @@ def add_rss_entry_with_media(
         (_RSS_MEDIA_DUPLICATE_REASON, sub_id, guid, feed_key),
     ).fetchone()
     duplicate_result = {"id": None, "status": "duplicate_guid", "skip_reason": ""}
+    # 同源原条目再次出现才能纠正旧版本丢失的时区，保留处理状态及下载回执。
+    if (duplicate_guid is not None and feed_key and duplicate_guid["feed_key"] == feed_key
+            and duplicate_guid["title"] == title and pub_date and duplicate_guid["pub_date"] != pub_date):
+        connection.execute("UPDATE rss_entries SET pub_date=? WHERE id=?", (pub_date, duplicate_guid["id"]))
     if duplicate_guid is not None and (not duplicate_guid["unconsumed"] or duplicate_guid["title"] != title):
         return duplicate_result
     # 原来源重新返回条目后才重评，编辑订阅地址本身不会放回下载队列。
@@ -912,7 +943,7 @@ def list_rss_entries(
     elif order == "received_asc":
         sql += " ORDER BY e.id ASC"
     elif order in {"published_desc", "unprocessed_first"}:
-        # pub_date 由 parser 规范为 SQLite 可解析的 YYYY-MM-DD HH:MM；
+        # pub_date 由 parser 规范为 SQLite 可解析的 YYYY-MM-DD HH:MM:SS；
         # 不可信或缺失日期回退本地入库时间，并用 id 保证稳定顺序。
         sql += " ORDER BY "
         if order == "unprocessed_first":

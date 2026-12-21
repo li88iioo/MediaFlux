@@ -6653,6 +6653,7 @@ html[data-subscription-initial-tab] #subscriptionTabMedia b {
 }
 html[data-subscription-initial-tab="rss"] #subscriptionTabRss,
 html[data-subscription-initial-tab="watchlist"] #subscriptionTabWatchlist,
+html[data-subscription-initial-tab="calendar"] #subscriptionTabCalendar,
 html[data-subscription-initial-tab="runs"] #subscriptionTabRuns {
     color: var(--accent);
     background: var(--accent-soft);
@@ -6677,6 +6678,7 @@ html[data-subscription-initial-tab="watchlist"] #subscriptionTabWatchlist b {
 html[data-subscription-initial-tab] #subscriptionPanelMedia { display: none !important; }
 html[data-subscription-initial-tab="rss"] #subscriptionPanelRss,
 html[data-subscription-initial-tab="watchlist"] #subscriptionPanelWatchlist,
+html[data-subscription-initial-tab="calendar"] #subscriptionPanelCalendar,
 html[data-subscription-initial-tab="runs"] #subscriptionPanelRuns { display: block !important; }
 .subscription-panel-head,
 .subscription-section-toolbar {

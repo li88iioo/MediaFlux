@@ -114,6 +114,157 @@ class SubscriptionReceiptBrowserTests(IsolatedDatabaseTestCase):
             window.appAlert = value => { window.receipts.push(value); return alert(value); };
         }""")
 
+    def test_calendar_mobile_month_filters_and_episode_search(self):
+        import os
+
+        from playwright.sync_api import expect
+
+        from app.modules import subscription_calendar
+        from app.repositories import rss as rss_repo
+        from tests.test_subscription_calendar import facts
+
+        self.enterContext(patch.dict(os.environ, {"DISCOVERY_ENABLED": "1", "INDEXER_SEARCH_ENABLED": "1"}))
+        self.enterContext(patch.object(subscription_calendar, "calendar_dates", return_value=("2026-12-20", "2026-12-14")))
+        self.enterContext(patch.object(subscription_calendar, "get_calendar_service")).return_value.get_week.return_value = {"days": []}
+        discovery_repo.add_media_watchlist("tmdb", "233", "tv", "跨越星海")
+        self.addCleanup(discovery_repo.delete_media_watchlist, "tmdb", "233", "tv")
+        feed = rss_repo.add_rss_subscription("仅 RSS 追更", "https://example.invalid/feed", media_tmdb_id="234")
+        self.addCleanup(rss_repo.delete_rss_subscription, feed)
+
+        def series(identity, start, end, **kwargs):
+            self.assertIn(identity, {"233", "234"})
+            if start.year != 2026:
+                return facts()
+            return facts([(2, 7, "2026-12-19")], inventory={(2, 7)} if identity == "234" else set())
+
+        read = self.enterContext(patch.object(subscription_calendar, "read_series_schedule", side_effect=series))
+        page = self.page
+        page.set_viewport_size({"width": 320, "height": 850})
+        page.goto("http://app.test/rss?calendar_day=2026-12-19#calendar")
+        expect(page.get_by_role("tab", name="追更日历")).to_have_attribute("aria-selected", "true")
+        expect(page.locator(".fc-card")).to_have_count(2)
+        expect(page.locator(".fc-dates button")).to_have_count(7)
+        expect(page.locator("#subscriptionWatchlistBadge")).to_have_text("1")
+        page.select_option("#fc-source", "rss")
+        expect(page.locator(".fc-card")).to_have_count(1)
+        expect(page.locator(".fc-state")).to_have_text("已入库")
+        page.select_option("#fc-source", "")
+        page.select_option("#fc-status", "missing")
+        expect(page.locator(".fc-card")).to_have_count(1)
+        self.assertEqual(read.call_count, 2)
+        page.locator('[data-calendar-view="month"]').click()
+        expect(page.locator(".fc-dates button")).to_have_count(31)
+        expect(page.locator(".fc-card")).to_contain_text("S02E07")
+        for width in (320, 390, 1280):
+            page.set_viewport_size({"width": width, "height": 900})
+            self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), width)
+            self.assertTrue(page.locator(".fc-dates, .fc-tools, .fc-card").evaluate_all(
+                "nodes => nodes.every(n => n.scrollWidth <= n.clientWidth)"
+            ))
+        page.get_by_role("button", name="下一月").click()
+        expect(page.locator("#fc-period")).to_contain_text("2027 年 1 月")
+        expect(page.locator(".fc-empty")).to_contain_text("没有符合")
+        page.get_by_role("button", name="上一月").click()
+        page.route("**/api/discovery/detail/tmdb/tv/233", lambda route: route.fulfill(json={"detail": {
+            "tmdb_id": "233", "media_type": "tv", "title": "跨越星海", "provider": "tmdb", "external_id": "233",
+        }}))
+        page.route("**/api/indexers/search", lambda route: route.fulfill(json={"items": [], "total": 0}))
+        with page.expect_request("**/api/indexers/search", timeout=5000) as search:
+            page.get_by_role("link", name="检索资源 跨越星海 S02E07").click()
+        payload = assert_present(search.value.post_data_json)
+        self.assertEqual((payload["title"], payload["season"], payload["episode"]), ("跨越星海", 2, 7))
+        self.assertFalse(any("download" in path and method == "POST" for method, path in self.requests))
+
+    def test_calendar_mixed_feed_release_cards_keep_original_and_collapse_notes(self):
+        import base64
+
+        from playwright.sync_api import expect
+
+        from app.indexers.config import MIKAN_URL
+        from app.modules import subscription_calendar
+        from app.repositories import rss as rss_repo
+        from tests.test_subscription_calendar import facts
+
+        feed = rss_repo.add_rss_subscription("蜜柑", "https://example.invalid/feed")
+        self.addCleanup(rss_repo.delete_rss_subscription, feed)
+        titles = ["至高之力", "一觉醒来就有了最强装备跟太空船 决定以自家独栋建筑为目标当佣兵自由过活"]
+        entry_ids = []
+        for i, title in enumerate(titles):
+            entry = rss_repo.add_rss_entry_with_media(
+                feed, f"[ANi] Example / {title} - 12 [1080P][Baha][WEB-DL][AAC AVC][CHT][MP4]",
+                f"release-{i}", pub_date=f"2026-12-20 00:0{i + 1}", payload=json.dumps({
+                    "link": f"{MIKAN_URL}Home/Episode/{i:040x}", "series_title": title,
+                    "resolution": "1080p", "episode": "E12",
+                }),
+            )
+            entry_ids.append(entry["id"])
+        for identity, title in (("7", "师兄啊师兄"), ("8", "完美世界")):
+            discovery_repo.add_media_watchlist("tmdb", identity, "tv", title)
+            self.addCleanup(discovery_repo.delete_media_watchlist, "tmdb", identity, "tv")
+        def schedule(key, *args, **kwargs):
+            if key == "7":
+                return dict(facts(), status="Ended")
+            return dict(facts(), schedule_complete=False, issues=["TMDB 部分分集缺少确切播出日期"])
+
+        self.enterContext(patch.object(subscription_calendar, "read_series_schedule", side_effect=schedule))
+        page = self.page
+        pixel = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==")
+        page.route(f"**/calendar/rss/{entry_ids[0]}/poster", lambda route: route.fulfill(content_type="image/png", body=pixel))
+        page.route(f"**/calendar/rss/{entry_ids[1]}/poster", lambda route: route.fulfill(status=502))
+        page.set_viewport_size({"width": 320, "height": 970})
+        page.goto("http://app.test/rss?calendar_day=2026-12-20#calendar")
+        expect(page.locator(".fc-card .fc-title")).to_have_text(titles)
+        expect(page.locator(".fc-card .fc-facts").first).to_have_text("第 12 集 · 1080p")
+        page.wait_for_function("document.querySelector('.fc-cover img')?.naturalWidth === 1")
+        expect(page.locator(".fc-card").last.locator(".fc-cover img")).to_have_count(0)
+        expect(page.locator(".fc-fold p")).to_have_count(1)
+        page.locator(".fc-fold summary").click()
+        expect(page.locator(".fc-fold p")).to_contain_text("完美世界")
+        page.locator(".fc-original summary").last.click()
+        expect(page.locator(".fc-original[open] div")).to_contain_text("[Baha][WEB-DL]")
+        self.assertTrue(page.locator(".fc-card").evaluate_all("cards => cards.every(c => c.scrollWidth <= c.clientWidth)"))
+        page.select_option("#fc-source", "rss")
+        expect(page.locator(".fc-fold")).to_be_hidden()
+        expect(page.locator(".fc-card")).to_have_count(2)
+        self.assertFalse(any(method != "GET" for method, _ in self.requests))
+
+    def test_calendar_ignores_late_week_and_keeps_cards_on_refresh_failure(self):
+        from playwright.sync_api import expect
+
+        from app.modules import subscription_calendar
+        from tests.test_subscription_calendar import facts
+
+        discovery_repo.add_media_watchlist("tmdb", "777", "tv", "星海")
+        self.addCleanup(discovery_repo.delete_media_watchlist, "tmdb", "777", "tv")
+        with patch.object(subscription_calendar, "read_series_schedule") as read:
+            read.side_effect = lambda key, start, end, **kw: facts([(1, start.day, start.isoformat())])
+            page = self.page
+            page.goto("http://app.test/rss?calendar_day=2026-12-07#calendar")
+            expect(page.locator(".fc-card")).to_contain_text("S01E07")
+            page.evaluate("""() => {
+                const real = window.fetch;
+                window.fetch = async (url, options) => {
+                    const response = await real(url, options);
+                    if (String(url).includes('day=2026-12-14')) {
+                        const payload = await response.json();
+                        await new Promise(resolve => window.releaseWeek = resolve);
+                        return Response.json(payload);
+                    }
+                    return response;
+                };
+            }""")
+            advance = page.get_by_role("button", name="下一周")
+            advance.click()
+            page.wait_for_function("typeof window.releaseWeek === 'function'")
+            advance.click()
+            expect(page.locator(".fc-card")).to_contain_text("S01E21")
+            page.evaluate("() => { window.releaseWeek(); window.originalCard = document.querySelector('.fc-card'); }")
+            page.route("**/api/subscriptions/calendar?*refresh=true", lambda route: route.fulfill(status=503, json={}))
+            page.get_by_role("button", name="刷新排期和库存").click()
+            expect(page.locator("#fc-progress")).to_contain_text("读取失败")
+            expect(page.locator(".fc-card")).to_contain_text("S01E21")
+            self.assertTrue(page.evaluate("window.originalCard === document.querySelector('.fc-card')"))
+
     def test_search_links_open_the_matching_media_and_rss_filters(self):
         from playwright.sync_api import expect
         from app.repositories import rss as rss_repo

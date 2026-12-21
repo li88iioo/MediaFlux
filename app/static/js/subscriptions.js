@@ -176,7 +176,13 @@
         params.set('detail_provider', String(item.provider || 'tmdb'));
         params.set('detail_type', String(item.media_type || 'tv'));
         params.set('detail_id', String(item.external_id || item.tmdb_id || ''));
-        if (resourceFocus) params.set('resource_focus', '1');
+        if (resourceFocus) {
+            params.set('resource_focus', '1');
+            if (Number.isInteger(item.season) && Number.isInteger(item.episode)) {
+                params.set('season', String(item.season));
+                params.set('episode', String(item.episode));
+            }
+        }
         if (returnTo) params.set('return_to', returnTo);
         return `/discovery?${params.toString()}`;
     }
@@ -428,6 +434,7 @@
                 subscriptionStatRssPending: stats.rss_pending,
                 subscriptionMediaBadge: stats.media_total,
                 subscriptionRssBadge: stats.rss_total,
+                subscriptionWatchlistBadge: stats.watchlist_total,
             };
             Object.entries(values).forEach(([id, value]) => {
                 const element = document.getElementById(id);
@@ -748,8 +755,10 @@
         }
     }
 
+    let calendar;
+
     function activateTab(name, {focus = false} = {}) {
-        const normalized = ['media', 'rss', 'watchlist', 'runs'].includes(name) ? name : 'media';
+        const normalized = elements.tabs.some(tab => tab.dataset.subscriptionTab === name) ? name : 'media';
         const nextPanel = elements.panels.find((panel) => panel.dataset.subscriptionPanel === normalized);
         state.activeTab = normalized;
         elements.tabs.forEach((tab) => {
@@ -766,7 +775,15 @@
         });
         const url = new URL(window.location.href);
         url.hash = normalized === 'media' ? '' : normalized;
+        if (normalized !== 'calendar') {
+            url.searchParams.delete('calendar_day');
+            url.searchParams.delete('calendar_view');
+        }
         window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+        if (normalized === 'calendar') {
+            calendar ??= window.createSubscriptionCalendar({apiJSON, node, icon, mediaDetailURL, discoveryEnabled, renderIcons});
+        }
+        calendar?.setActive(normalized === 'calendar');
         if (normalized === 'media' && !state.loaded.media) return loadMedia({preserve: false});
         if (normalized === 'rss') return window.ensureRssPanelLoaded?.() || Promise.resolve();
         if (normalized === 'watchlist' && !state.loaded.watchlist) return loadWatchlist({preserve: false});
@@ -1395,7 +1412,7 @@
     document.addEventListener('mediaflux:rss-stats-updated', () => { void loadStats(); });
 
     const initialTab = window.location.hash.replace('#', '');
-    activateTab(['rss', 'watchlist', 'runs'].includes(initialTab) ? initialTab : 'media');
+    activateTab(initialTab);
     delete document.documentElement.dataset.subscriptionInitialTab;
     loadStats();
 })();

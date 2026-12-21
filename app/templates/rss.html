@@ -3,10 +3,11 @@
 {% block page_title %}订阅{% endblock %}
 
 {% block page_styles %}
+<link rel="stylesheet" href="{{ static_url('css/subscription-calendar.css') }}">
 <script>
 (() => {
     const initialTab = window.location.hash.slice(1);
-    if (new Set(['rss', 'watchlist', 'runs']).has(initialTab)) {
+    if (new Set(['rss', 'watchlist', 'calendar', 'runs']).has(initialTab)) {
         document.documentElement.dataset.subscriptionInitialTab = initialTab;
     }
 })();
@@ -47,6 +48,9 @@
         </button>
         <button type="button" class="subscription-tab" id="subscriptionTabWatchlist" role="tab" aria-selected="false" aria-controls="subscriptionPanelWatchlist" data-subscription-tab="watchlist">
             <i data-lucide="bookmark"></i><span>收藏清单</span><b id="subscriptionWatchlistBadge">0</b>
+        </button>
+        <button type="button" class="subscription-tab" id="subscriptionTabCalendar" role="tab" aria-selected="false" aria-controls="subscriptionPanelCalendar" data-subscription-tab="calendar">
+            <i data-lucide="calendar-days"></i><span>追更日历</span>
         </button>
         <button type="button" class="subscription-tab" id="subscriptionTabRuns" role="tab" aria-selected="false" aria-controls="subscriptionPanelRuns" data-subscription-tab="runs">
             <i data-lucide="history"></i><span>运行记录</span>
@@ -127,6 +131,42 @@
     <section class="subscription-panel" id="subscriptionPanelWatchlist" role="tabpanel" aria-labelledby="subscriptionTabWatchlist" data-subscription-panel="watchlist" hidden>
         <header class="subscription-panel-head"><div class="subscription-heading"><div class="subscription-heading-line"><span class="subscription-eyebrow">WATCHLIST</span><span class="subscription-heading-divider" aria-hidden="true">/</span><h2>收藏清单</h2></div><p>收藏不再只是标记：可查看档案、搜索资源，或转为自动追更订阅。</p></div><button type="button" class="jump-btn subscription-refresh" id="refreshSubscriptionWatchlist"><i data-lucide="refresh-cw"></i><span>刷新</span></button></header>
         <div class="subscription-list-frame" aria-live="polite" aria-busy="false"><div class="subscription-watchlist-grid" id="subscriptionWatchlist"></div></div>
+    </section>
+
+    <section class="subscription-panel follow-calendar" id="subscriptionPanelCalendar" role="tabpanel" aria-labelledby="subscriptionTabCalendar" data-subscription-panel="calendar" data-search-enabled="{{ 'true' if resource_results_enabled else 'false' }}" hidden>
+        <header class="fc-tools">
+            <div class="fc-period">
+                <h2 id="fc-period">追更日历</h2>
+                <button type="button" class="fc-control" data-calendar-step="-1" aria-label="上一周"><i data-lucide="chevron-left"></i></button>
+                <button type="button" class="fc-control" data-calendar-step="1" aria-label="下一周"><i data-lucide="chevron-right"></i></button>
+                <button type="button" class="fc-control fc-today">今天</button>
+            </div>
+            <div class="fc-actions">
+                <select class="form-select" id="fc-source" aria-label="追更来源">
+                    <option value="">全部来源</option><option value="media">媒体订阅</option>
+                    <option value="rss">RSS 订阅</option><option value="watchlist">收藏清单</option>
+                </select>
+                <select class="form-select" id="fc-status" aria-label="追更状态">
+                    <option value="">全部状态</option><option value="present">已入库</option>
+                    <option value="missing">已播未入库</option><option value="active">下载 / 处理中</option>
+                    <option value="scheduled">今日 / 待播</option><option value="attention">待核实 / 异常</option>
+                </select>
+                <div class="fc-mode" role="group" aria-label="日历视图">
+                    <button type="button" data-calendar-view="week" aria-pressed="true">周</button>
+                    <button type="button" data-calendar-view="month" aria-pressed="false">月</button>
+                </div>
+                <button type="button" class="fc-control fc-refresh" title="刷新排期和库存" aria-label="刷新排期和库存"><i data-lucide="refresh-cw"></i><span>刷新排期</span></button>
+            </div>
+        </header>
+        <div class="fc-overview"><span id="fc-counts"></span><span id="fc-progress" role="status"></span></div>
+        <div class="fc-body">
+            <div class="fc-dates" role="group" aria-label="选择日期"></div>
+            <section class="fc-agenda" aria-labelledby="fc-heading">
+                <h3 id="fc-heading"></h3>
+                <div class="fc-items"></div>
+            </section>
+        </div>
+        <details class="fc-fold" hidden><summary></summary><div></div></details>
     </section>
 
     <section class="subscription-panel" id="subscriptionPanelRuns" role="tabpanel" aria-labelledby="subscriptionTabRuns" data-subscription-panel="runs" hidden>
@@ -898,5 +938,6 @@ window.ensureRssPanelLoaded=()=>{
 };
 </script>
 {% if discovery_enabled %}<script src="{{ static_url('js/discovery.js') }}" defer></script>{% endif %}
+<script src="{{ static_url('js/subscription-calendar.js') }}"></script>
 <script src="{{ static_url('js/subscriptions.js') }}"></script>
 {% endblock %}

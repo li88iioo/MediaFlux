@@ -306,6 +306,10 @@ async def calendar_poster(request: Request, source: str, token: str):
     if request.query_params:
         raise HTTPException(status_code=400, detail="unexpected platform poster parameters")
     key = decode_poster_token("calendar-" + source, token)
+    return await platform_poster_response(source, key)
+
+
+async def platform_poster_response(source: str, key: str) -> Response:
     try:
         content, content_type = await fetch_platform_poster(source, key)
     except (ImagePayloadError, HttpError, httpx.HTTPError, TimeoutError) as exc:

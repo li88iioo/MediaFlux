@@ -836,10 +836,13 @@ def create_app(*, start_background: bool = False) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        from app.modules.subscription_calendar import SubscriptionCalendar
+
         # 正常启动和网页初装完成共享同一个服务生命周期，不启动第二套Web服务器。
         async with AsyncExitStack() as lifetime:
             lifetime.enter_context(runtime_lifecycle_guard(config.PATHS))
             _app.state.gcid_exports = GCIDExports()
+            _app.state.subscription_calendar = SubscriptionCalendar()
             activation_lock = asyncio.Lock()
 
             async def activate_runtime():
@@ -864,6 +867,7 @@ def create_app(*, start_background: bool = False) -> FastAPI:
                     await activate_runtime()
                 yield
             finally:
+                await asyncio.to_thread(_app.state.subscription_calendar.close)
                 _app.state.gcid_exports.close()
                 _app.state.activate_runtime = None
 

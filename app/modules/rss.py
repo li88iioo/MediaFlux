@@ -470,7 +470,7 @@ class MikanParser:
             it: Mapping[str, Any] = raw_entry
             torrent, content_type = self._extract_download(it)
             guid = it.get("id") or it.get("guid") or it.get("link") or it.get("title", "")
-            pub = self._format_date(it.get("published") or it.get("updated") or "")
+            pub = rss_repo.rss_publication_time(it.get("published") or it.get("updated")) or ""
             title = it.get("title", "").strip()
             if not title:
                 continue
@@ -512,16 +512,6 @@ class MikanParser:
         if enclosures:
             return enclosures[0]
         return link, ""
-
-    @staticmethod
-    def _format_date(raw: str) -> str:
-        if not raw:
-            return ""
-        try:
-            dt = datetime.strptime(raw[:25], "%a, %d %b %Y %H:%M:%S")
-            return dt.strftime("%Y-%m-%d %H:%M")
-        except Exception:
-            return raw[:19]
 
     @staticmethod
     def _parse_title(title: str) -> dict:
