@@ -115,7 +115,7 @@ class PatrolPolicyUnitTests(unittest.TestCase):
         with (
             patch.object(scheduler, "_enabled", return_value=True),
             patch.object(scheduler, "_interval_seconds", return_value=6 * 60 * 60),
-            patch.object(scheduler, "_notifications_enabled", return_value=False),
+            patch("app.modules.agent_library_patrol_scheduler.patrol_notifications_enabled", return_value=False),
             patch(
                 "app.repositories.agent_library_patrol.reschedule_agent_library_patrol"
             ) as reschedule,

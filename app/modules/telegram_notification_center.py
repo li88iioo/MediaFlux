@@ -22,6 +22,7 @@ from app.modules.telegram_notification_policy import (
     NotificationImportance,
     NotificationTopic,
     allows_notification,
+    patrol_notifications_enabled,
 )
 from app.notifier import (
     NotificationAction,
@@ -67,6 +68,7 @@ _THREAD_MESSAGE_LIMIT = 3800
 _MAX_LOGICAL_KEY_BYTES = 240
 _AGENT_INTERACTION_LOGICAL_KEY_PREFIX = "agent-effect:"
 _AGENT_INTERACTION_EVENT_KEY_PREFIX = "tg:event:agent:agent-effect:"
+_AUTOMATION_EVENT_PREFIX = "tg:event:agent:automation:"
 _AGENT_INTERACTION_STATE = "agent_effect_reply"
 _AGENT_CONTINUATION_KEY_PREFIX = "agent-continuation:"
 _AGENT_CONTINUATION_STATE = "agent_continuation_reply"
@@ -143,6 +145,12 @@ def serialize_notification_event(event: NotificationEvent) -> str:
 
 
 def deserialize_notification_event(payload: str) -> NotificationEvent:
+    event, _ = _decode_notification(payload)
+    return event
+
+
+def _decode_notification(payload: str) -> tuple[NotificationEvent, dict]:
+    """正文、投递位置和会话身份都来自同一份已解析的消息。"""
     try:
         data = json.loads(payload or "{}")
     except (TypeError, ValueError) as exc:
@@ -188,7 +196,7 @@ def deserialize_notification_event(payload: str) -> NotificationEvent:
         state=str(data.get("state") or ""),
         lifecycle=dict(data["lifecycle"]) if isinstance(data.get("lifecycle"), dict) else {},
         action_columns=2 if data.get("action_columns") == 2 else 1,
-    )
+    ), data
 
 
 def _topic(value: NotificationTopic | str) -> str:
@@ -355,14 +363,12 @@ def _agent_interaction_enabled() -> bool:
     return is_agent_enabled() and config.get_bool("TG_AGENT_ENABLED", False)
 
 
-def _is_agent_interaction_item(item: dict, event: NotificationEvent) -> bool:
-    return (
-        str(item.get("topic") or "") == NotificationTopic.AGENT.value
-        and str(item.get("event_key") or "").startswith(
-            _AGENT_INTERACTION_EVENT_KEY_PREFIX
-        )
-        and (event.state or "") == _AGENT_INTERACTION_STATE
-    )
+def _interaction_rejection(stored: dict) -> str:
+    if not _agent_interaction_enabled():
+        return "AgentInteractionDisabled"
+    if "_agent_effect_delivery" in stored and not isinstance(stored["_agent_effect_delivery"], Mapping):
+        return "InvalidAgentInteractionIdentity"
+    return ""
 
 
 def _allows_dispatch(item: dict) -> bool:
@@ -614,27 +620,43 @@ def _send_agent_delivery_item(
         return send(delivery)
 
 
+def _agent_notice_current(key: str, chat_id: str, message_thread_id: int | None) -> bool:
+    """后台通知跨队列重试时核对原订阅；交互回执沿自己的会话校验。"""
+    if key.startswith(_AUTOMATION_EVENT_PREFIX):
+        from app.modules.media_automation_rules import automation_delivery_current
+
+        return automation_delivery_current(
+            key[len(_AUTOMATION_EVENT_PREFIX):].rpartition(":")[0], chat_id, message_thread_id,
+        )
+    if key.startswith("tg:event:agent:agent-library-patrol:"):
+        return patrol_notifications_enabled() and is_agent_enabled() and chat_id == notification_target_chat_id()
+    return True
+
+
 def _dispatch_item(item: dict) -> bool:
     notification_id = int(item["id"])
     generation = int(item["lease_generation"])
     claimed_revision = int(item["revision"])
-    event = None
-    continuation_delivery = None
-    interaction_delivery = None
-    agent_interaction = False
-    continuation_candidate = (
-        str(item.get("topic") or "") == NotificationTopic.AGENT.value
-        and str(item.get("event_key") or "").startswith(AGENT_CONTINUATION_EVENT_PREFIX)
+    topic = item.get("topic")
+    key = str(item.get("event_key") or "")
+    chat_id = str(item.get("chat_id") or "")
+    try:
+        event, stored = _decode_notification(str(item.get("event_json") or ""))
+    except ValueError:
+        event, stored = None, {}
+
+    continuation_delivery = interaction_delivery = None
+    agent_interaction = (
+        topic == NotificationTopic.AGENT.value and key.startswith(_AGENT_INTERACTION_EVENT_KEY_PREFIX)
+        and event is not None and event.state == _AGENT_INTERACTION_STATE
     )
-    if continuation_candidate:
+    if topic == NotificationTopic.AGENT.value and key.startswith(AGENT_CONTINUATION_EVENT_PREFIX):
         try:
-            stored = json.loads(str(item.get("event_json") or "{}"))
-            event = deserialize_notification_event(str(item.get("event_json") or ""))
             continuation_delivery = stored["_agent_continuation_delivery"]
             route = normalize_delivery_route(
                 continuation_delivery["delivery_route"], owner=continuation_delivery["owner"],
             )
-            if event.state != _AGENT_CONTINUATION_STATE or route.get("chat_id") != str(item.get("chat_id") or ""):
+            if event is None or event.state != _AGENT_CONTINUATION_STATE or route.get("chat_id") != chat_id:
                 raise ValueError("Agent continuation route mismatch")
         except (KeyError, TypeError, ValueError):
             suppress_agent_continuation_group(
@@ -642,64 +664,28 @@ def _dispatch_item(item: dict) -> bool:
                 reason="InvalidAgentContinuationDelivery",
             )
             return False
-    interaction_candidate = (
-        str(item.get("topic") or "") == NotificationTopic.AGENT.value
-        and str(item.get("event_key") or "").startswith(
-            _AGENT_INTERACTION_EVENT_KEY_PREFIX
-        )
-    )
-    if interaction_candidate:
-        try:
-            candidate = deserialize_notification_event(
-                str(item.get("event_json") or "")
+    elif agent_interaction:
+        if reason := _interaction_rejection(stored):
+            suppress_notification(
+                notification_id, lease_generation=generation, claimed_revision=claimed_revision, reason=reason,
             )
-        except ValueError:
-            pass
-        else:
-            if _is_agent_interaction_item(item, candidate):
-                event = candidate
-                agent_interaction = True
-                if not _agent_interaction_enabled():
-                    suppress_notification(
-                        notification_id,
-                        lease_generation=generation,
-                        claimed_revision=claimed_revision,
-                        reason="AgentInteractionDisabled",
-                    )
-                    return True
-                stored = json.loads(item["event_json"])
-                interaction_delivery = stored.get("_agent_effect_delivery")
-                if "_agent_effect_delivery" in stored and not isinstance(interaction_delivery, Mapping):
-                    suppress_notification(
-                        notification_id,
-                        lease_generation=generation,
-                        claimed_revision=claimed_revision,
-                        reason="InvalidAgentInteractionIdentity",
-                    )
-                    return True
-
-    if event is None and not _allows_dispatch(item):
+            return True
+        interaction_delivery = stored.get("_agent_effect_delivery")
+    elif not _allows_dispatch(item):
         suppress_notification(
-            notification_id,
-            lease_generation=generation,
-            claimed_revision=claimed_revision,
+            notification_id, lease_generation=generation, claimed_revision=claimed_revision,
             reason="NotificationPolicyDisabled",
         )
         return True
     if event is None:
-        try:
-            event = deserialize_notification_event(str(item.get("event_json") or ""))
-        except ValueError as exc:
-            fail_notification(
-                notification_id,
-                lease_generation=generation,
-                claimed_revision=claimed_revision,
-                error=f"InvalidEventPayload:{type(exc).__name__}",
-            )
-            return False
+        fail_notification(
+            notification_id, lease_generation=generation, claimed_revision=claimed_revision,
+            error="InvalidEventPayload:ValueError",
+        )
+        return False
 
     edit_only = False
-    if str(item.get("topic") or "") == NotificationTopic.DOWNLOAD.value:
+    if topic == NotificationTopic.DOWNLOAD.value:
         try:
             from app.modules.telegram_download_lifecycle import (
                 download_notification_obsolescence,
@@ -726,9 +712,8 @@ def _dispatch_item(item: dict) -> bool:
             )
             return False
 
-    chat_id = str(item.get("chat_id") or "")
     message_id = int(item.get("message_id") or 0)
-    if str(item.get("topic") or "") == NotificationTopic.CONFIRMATION.value and obsolete_confirmation_retry(
+    if topic == NotificationTopic.CONFIRMATION.value and obsolete_confirmation_retry(
         str(item.get("thread_key") or ""), str(item.get("event_json") or ""), chat_id=chat_id,
     ):
         return suppress_notification(
@@ -737,7 +722,6 @@ def _dispatch_item(item: dict) -> bool:
         )
     message_thread_id = None
     try:
-        stored = json.loads(str(item.get("event_json") or "{}"))
         if "_delivery_route" in stored:
             route = normalize_delivery_route(stored["_delivery_route"])
             if route.get("chat_id") != chat_id:
@@ -749,7 +733,21 @@ def _dispatch_item(item: dict) -> bool:
             error="InvalidTelegramDeliveryRoute",
         )
         return False
-    if message_thread_id is None and str(item.get("topic") or "") == NotificationTopic.DOWNLOAD.value:
+    if topic == NotificationTopic.AGENT.value and not agent_interaction and continuation_delivery is None:
+        try:
+            current = _agent_notice_current(key, chat_id, message_thread_id)
+        except Exception as exc:
+            retry_notification(
+                notification_id, lease_generation=generation, claimed_revision=claimed_revision,
+                error=f"AgentNotificationStateUnavailable:{type(exc).__name__}",
+            )
+            return False
+        if not current:
+            return suppress_notification(
+                notification_id, lease_generation=generation, claimed_revision=claimed_revision,
+                reason="AgentNotificationSuperseded",
+            )
+    if message_thread_id is None and topic == NotificationTopic.DOWNLOAD.value:
         thread_key = str(item.get("thread_key") or "")
         if thread_key.startswith("download:"):
             from app.modules.telegram_topic_routing import download_request_thread
@@ -776,6 +774,9 @@ def _dispatch_item(item: dict) -> bool:
                 return TelegramSendResult(ok=False, error="NotificationLeaseLost")
         if edit_only:
             return TelegramSendResult(ok=False, error="HistoricalVerification", status_code=410)
+        if message_id > 0 and not agent_interaction and not allows_notification(str(item["importance"])):
+            # 允许收尾旧卡的例外不能用来创建新消息。
+            return TelegramSendResult(ok=False, error="NotificationPolicyDisabled", status_code=410)
         return send_event_result(event, **send_kwargs)
 
     try:
@@ -848,7 +849,7 @@ def _dispatch_item(item: dict) -> bool:
             except Exception as exc:
                 logger.warning("Telegram Agent 卡片终态读取失败 type=%s", type(exc).__name__)
         return completed
-    if edit_only and outcome.error == "HistoricalVerification":
+    if outcome.status_code == 410 and outcome.error in {"HistoricalVerification", "NotificationPolicyDisabled"}:
         return suppress_notification(
             notification_id, lease_generation=generation, claimed_revision=claimed_revision,
             reason=outcome.error,

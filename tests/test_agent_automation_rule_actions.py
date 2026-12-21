@@ -26,6 +26,7 @@ class AutomationRuleTests(IsolatedDatabaseTestCase):
         self.addCleanup(enabled.stop)
         with db.get_conn() as conn:
             conn.execute("DELETE FROM media_automation_rules")
+            conn.execute("DELETE FROM telegram_notification_outbox")
         self.context = ToolContext(
             owner=web_kernel_owner(config.web_credentials()[0]), session_id="test-session"
         )
@@ -39,6 +40,69 @@ class AutomationRuleTests(IsolatedDatabaseTestCase):
         route_config.start()
         self.addCleanup(route_config.stop)
         self.clock = datetime(2026, 9, 5, 21, 0, tzinfo=timezone(timedelta(hours=8)))
+
+    def test_queued_digest_rechecks_the_original_rule_at_delivery(self):
+        from app.modules import telegram_notification_center as center
+        from app.notifier import TelegramSendResult
+
+        owner = self.context.owner
+
+        def save(**args):
+            preview = prepare_set_digest(args, owner=owner)
+            return set_digest(args, expected_snapshot=preview["snapshot"], owner=owner)["data"]
+
+        with (
+            patch("app.modules.telegram_notification_policy.notifications_enabled", return_value=True),
+            patch("app.modules.telegram_notification_policy.notification_level", return_value="standard"),
+            patch.object(center, "wake_telegram_notification_dispatcher"),
+            patch.object(center, "send_event_result", return_value=TelegramSendResult(True, message_id=7)) as send,
+        ):
+            # 同时到期的三条规则，入队后只停用和修改其中两条。
+            stopped, changed, keep = [save(enabled=True, hour=21, send_empty=True) for _ in range(3)]
+            self.assertEqual(drain_automation_rules(now=datetime.fromisoformat(keep["next_run_at"])), 3)
+            save(enabled=False, rule_id=stopped["rule_id"])
+            save(enabled=True, rule_id=changed["rule_id"], hour=22)
+            db.init_db()
+            center.drain_telegram_notifications()
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs["chat_id"], "123")
+            with db.get_conn() as conn:
+                rows = conn.execute("SELECT event_key,status FROM telegram_notification_outbox WHERE topic='agent'").fetchall()
+            self.assertEqual(len(rows), 3)
+            for row in rows:
+                self.assertEqual(row["status"], "sent" if keep["rule_id"] in row["event_key"] else "suppressed")
+
+    def test_digest_retry_does_not_send_after_destination_or_agent_change(self):
+        from app.modules import telegram_notification_center as center
+        from app.notifier import TelegramSendResult
+
+        owner = self.context.owner
+        args = {"enabled": True, "hour": 7, "send_empty": True}
+        current = config.get
+        with (
+            patch("app.modules.telegram_notification_policy.notifications_enabled", return_value=True),
+            patch("app.modules.telegram_notification_policy.notification_level", return_value="standard"),
+            patch.object(center, "wake_telegram_notification_dispatcher"),
+            patch.object(center, "send_event_result", return_value=TelegramSendResult(False, status_code=429)) as send,
+        ):
+            saved = set_digest(args, expected_snapshot=prepare_set_digest(args, owner=owner)["snapshot"], owner=owner)["data"]
+            due = datetime.fromisoformat(saved["next_run_at"])
+            for day, change in enumerate(("destination", "disable")):
+                with self.subTest(change=change):
+                    send.reset_mock()
+                    self.assertEqual(drain_automation_rules(now=due + timedelta(days=day)), 1)
+                    self.assertFalse(center.drain_telegram_notifications())
+                    self.assertEqual(send.call_count, 1)
+                    send.reset_mock()
+                    with db.get_conn() as conn:
+                        conn.execute("UPDATE telegram_notification_outbox SET next_attempt_at='2000-01-01 00:00:00' WHERE status='retry_wait'")
+                    with (
+                        patch("app.modules.media_automation_rules.is_agent_enabled", return_value=change != "disable"),
+                        patch.object(config, "get", side_effect=lambda key, *a, **kw:
+                                     "999" if key == "TG_CHAT_ID" and change == "destination" else current(key, *a, **kw)),
+                    ):
+                        center.drain_telegram_notifications()
+                    send.assert_not_called()
 
     def test_digest_prepares_without_writing_and_ownership_rejects(self):
         args = {"enabled": True, "hour": 21}
@@ -297,6 +361,47 @@ class AutomationRuleTests(IsolatedDatabaseTestCase):
             self.assertEqual(
                 publish.call_args_list[0].args[0], publish.call_args_list[1].args[0]
             )
+
+    def test_digest_restart_after_midnight_retains_the_due_day_and_waits_for_tonight(self):
+        from app.modules import telegram_notification_center as center
+        from app.repositories.agent_jobs import agent_job_owner_digest
+
+        owner = self.context.owner
+        row = rules.save_rule(
+            agent_job_owner_digest(owner),
+            kind="daily_summary",
+            settings={"hour": 21, "minute": 0, "send_empty": True,
+                      "notification_owner": owner, "notification_chat_id": "123"},
+            enabled=True,
+            next_run_at=self.clock.isoformat(),
+        )
+        assert row is not None
+
+        def queued_days():
+            with db.get_conn() as conn:
+                return [item["event_key"].rsplit(":", 2)[-2] for item in conn.execute(
+                    "SELECT event_key FROM telegram_notification_outbox WHERE topic='agent' ORDER BY id"
+                )]
+
+        with (
+            patch("app.modules.telegram_notification_policy.notifications_enabled", return_value=True),
+            patch("app.modules.telegram_notification_policy.notification_level", return_value="standard"),
+            patch.object(center, "wake_telegram_notification_dispatcher"),
+        ):
+            # 模拟出站记录已提交，进程在推进规则前退出，随后跨午夜重新领取。
+            with patch.object(rules, "finish_rule", return_value=False):
+                self.assertEqual(drain_automation_rules(now=self.clock), 0)
+            self.assertEqual(queued_days(), ["2026-09-05"])
+            db.init_db()
+            self.assertEqual(drain_automation_rules(now=self.clock + timedelta(hours=4)), 1)
+            self.assertEqual(queued_days(), ["2026-09-05"])
+            next_due = self.clock + timedelta(days=1)
+            saved = rules.get_rule(agent_job_owner_digest(owner), row["id"])
+            assert saved is not None
+            self.assertEqual(saved["next_run_at"], next_due.isoformat())
+            self.assertEqual(drain_automation_rules(now=next_due), 1)
+            self.assertEqual(drain_automation_rules(now=next_due), 0)
+            self.assertEqual(queued_days(), ["2026-09-05", "2026-09-06"])
 
     def test_summary_clock_rolls_to_next_day(self):
         self.assertEqual(

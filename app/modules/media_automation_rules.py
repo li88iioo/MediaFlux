@@ -110,8 +110,25 @@ def _authorized_notification_chat(rule: dict[str, Any]) -> str:
     return ""
 
 
-def next_summary_at(settings: dict[str, Any], now: datetime | None = None) -> str:
-    clock = now or datetime.now().astimezone()
+def automation_delivery_current(logical_key: str, chat_id: str, message_thread_id: int | None) -> bool:
+    """首次发送和重试均核对入队时的规则版本与原投递位置。"""
+    rule_id, _, suffix = logical_key.partition(":")
+    revision, _, occurrence = suffix.partition(":")
+    if not revision.isdecimal() or not occurrence or not chat_id:
+        return False
+    with config.runtime_config_read_guard():
+        rule = rules.delivery_rule(rule_id, revision)
+        if not rule or not is_agent_enabled() or _authorized_notification_chat(rule) != chat_id:
+            return False
+        if rule["settings"].get("notification_message_thread_id") != message_thread_id:
+            return False
+        # 活动跟踪在终态入队后自动停用，不改版本；这条终态仍应投递一次。
+        if rule["kind"] == "activity_follow":
+            return occurrence == "terminal"
+        return rule["kind"] == "daily_summary" and rule["enabled"]
+
+
+def _next_summary_slot(settings: dict[str, Any], clock: datetime) -> datetime:
     candidate = clock.replace(
         hour=int(settings["hour"]),
         minute=int(settings["minute"]),
@@ -120,7 +137,11 @@ def next_summary_at(settings: dict[str, Any], now: datetime | None = None) -> st
     )
     if candidate <= clock:
         candidate += timedelta(days=1)
-    return candidate.isoformat(timespec="seconds")
+    return candidate
+
+
+def next_summary_at(settings: dict[str, Any], now: datetime | None = None) -> str:
+    return _next_summary_slot(settings, now or datetime.now().astimezone()).isoformat(timespec="seconds")
 
 
 _DIGEST_DEFAULTS = {"hour": 0, "minute": 0, "errors_only": False, "send_empty": False}
@@ -217,7 +238,10 @@ def set_digest(arguments: dict[str, Any], *, owner: str, expected_snapshot: dict
 
 def _daily_summary(rule: dict[str, Any], now: datetime) -> RuleDelivery:
     settings = rule["settings"]
-    summary = today_content_summary(now=now)
+    next_slot = _next_summary_slot(settings, now)
+    # 迟到时汇总最近已到的一个计划日，跨午夜重试仍使用该日的幂等键。
+    slot = next_slot - timedelta(days=1)
+    summary = today_content_summary(now=slot)
     errors_only = bool(settings.get("errors_only", False))
     groups = (
         ("追更", "subscription_runs"),
@@ -225,7 +249,7 @@ def _daily_summary(rule: dict[str, Any], now: datetime) -> RuleDelivery:
         ("RSS", "rss_entries"),
         ("下载", "downloads"),
     )
-    fields = [("日期", str(summary.get("local_date", now.date().isoformat())))]
+    fields = [("日期", str(summary.get("local_date", slot.date().isoformat())))]
     total = 0
     for label, key in groups:
         counts = summary.get(key, {})
@@ -280,8 +304,8 @@ def _daily_summary(rule: dict[str, Any], now: datetime) -> RuleDelivery:
         )
     return RuleDelivery(
         event,
-        f"{rule['id']}:{rule['revision']}:{now.date().isoformat()}",
-        next_summary_at(settings, now),
+        f"{rule['id']}:{rule['revision']}:{slot.date().isoformat()}",
+        next_slot.isoformat(timespec="seconds"),
         "error" if errors_only else "result",
     )
 

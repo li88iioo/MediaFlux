@@ -50,6 +50,15 @@ def notifications_enabled() -> bool:
     return config.get_bool("TG_NOTIFICATION_ENABLED")
 
 
+def patrol_notifications_enabled() -> bool:
+    """巡检与 Telegram 两级队列共用同一投递条件。"""
+    return (
+        config.get_bool("AGENT_LIBRARY_PATROL_ENABLED", False)
+        and config.get_bool("AGENT_LIBRARY_PATROL_NOTIFY_ENABLED", False)
+        and notifications_enabled()
+    )
+
+
 def allows_notification(
     importance: NotificationImportance | str,
     *,

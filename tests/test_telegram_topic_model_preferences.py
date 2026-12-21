@@ -392,13 +392,12 @@ class TelegramTopicAndModelPreferenceTests(unittest.TestCase):
             "topic": "download",
             "thread_key": "download:17",
             "event_key": "download:17:complete",
-            "event_json": "{}",
+            "event_json": center.serialize_notification_event(event),
             "chat_id": "100",
             "message_id": 0,
         }
         with (
             patch.object(center, "_allows_dispatch", return_value=True),
-            patch.object(center, "deserialize_notification_event", return_value=event),
             patch(
                 "app.modules.telegram_download_lifecycle.download_notification_obsolescence",
                 return_value="",

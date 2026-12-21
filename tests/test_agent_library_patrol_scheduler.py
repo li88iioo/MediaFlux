@@ -481,6 +481,7 @@ class AgentLibraryPatrolDatabaseTests(IsolatedDatabaseTestCase):
 class AgentLibraryPatrolSchedulerTests(IsolatedDatabaseTestCase):
     def setUp(self) -> None:
         with db.get_conn() as conn:
+            conn.execute("DELETE FROM telegram_notification_outbox")
             conn.execute("DELETE FROM agent_library_patrol_notification_outbox")
             conn.execute("DELETE FROM agent_library_patrol")
         self.clock = MutableClock(datetime(2026, 8, 3, 12, 0, 0))
@@ -495,6 +496,8 @@ class AgentLibraryPatrolSchedulerTests(IsolatedDatabaseTestCase):
     ):
 
         def get_bool(key: str, default: bool | None = None) -> bool:
+            if key == "AGENT_LLM_ENABLED":
+                return True
             if key == "AGENT_LIBRARY_PATROL_ENABLED":
                 return enabled
             if key == "AGENT_LIBRARY_PATROL_NOTIFY_ENABLED":
@@ -907,6 +910,43 @@ class AgentLibraryPatrolSchedulerTests(IsolatedDatabaseTestCase):
         notification = agent_library_patrol_repo.list_agent_library_patrol_notifications()[0]
         self.assertEqual(notification["status"], "discarded")
         self.assertEqual(notification["payload_json"], "")
+
+    def test_patrol_changes_after_handoff_stop_telegram_retries(self):
+        scheduler = AgentLibraryPatrolScheduler(
+            audit_executor=Mock(side_effect=_recurring_patrol_results()), clock=self.clock,
+        )
+        sender = Mock(return_value=TelegramSendResult(False, status_code=429))
+        destination = Mock(return_value="100")
+        with (
+            self._config(notify=True),
+            patch.object(notification_policy, "notification_level", return_value="standard"),
+            patch.multiple(
+                notification_center, notification_target_chat_id=destination,
+                send_event_result=sender, _dispatch_stop=Event(),
+                wake_telegram_notification_dispatcher=Mock(),
+            ),
+        ):
+            for day, change in enumerate(("notify", "chat", "unchanged"), 3):
+                with self.subTest(change=change):
+                    self.clock.value = datetime(2026, 8, day, 12, 0, 0)
+                    sender.reset_mock()
+                    destination.return_value = "100"
+                    sender.return_value = TelegramSendResult(False, status_code=429)
+                    self.assertEqual(scheduler.run_once(), 1)
+                    self.assertEqual(scheduler.dispatch_notification_once(), 1)
+                    sender.assert_called_once()
+                    with db.get_conn() as conn:
+                        retry = conn.execute("UPDATE telegram_notification_outbox SET next_attempt_at='2000-01-01 00:00:00' WHERE status='retry_wait'")
+                        self.assertEqual(retry.rowcount, 1)
+                    destination.return_value = "200" if change == "chat" else "100"
+                    sender.return_value = TelegramSendResult(True, message_id=42)
+                    with self._config(notify=change != "notify"):
+                        scheduler.reload()
+                        notification_center.drain_telegram_notifications()
+                    self.assertEqual(sender.call_count, 2 if change == "unchanged" else 1)
+            with db.get_conn() as conn:
+                rows = conn.execute("SELECT status FROM telegram_notification_outbox ORDER BY id")
+                self.assertEqual([row[0] for row in rows], ["suppressed", "suppressed", "sent"])
 
     def test_notification_disabled_after_claim_does_not_start_sender(self):
         sender = Mock(return_value=True)

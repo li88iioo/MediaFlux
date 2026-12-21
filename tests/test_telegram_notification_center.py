@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -712,6 +712,37 @@ class TelegramNotificationCenterTests(IsolatedDatabaseTestCase):
         sender.assert_called_once()
         editor.assert_called_once()
         self.assertEqual(tuple(editor.call_args.args[0].actions), ())
+
+    @patch("app.modules.telegram_notification_center.edit_event_result")
+    @patch("app.modules.telegram_notification_center.send_event_result")
+    def test_downgraded_level_blocks_replacement_after_old_card_edit_fails(self, sender, editor) -> None:
+        from app.modules.telegram_organize_lifecycle import (
+            publish_organize_lifecycle,
+            update_organize_lifecycle_downstream,
+        )
+
+        sender.return_value = TelegramSendResult(ok=True, message_id=91)
+        editor.return_value = TelegramSendResult(
+            ok=False, status_code=400, error="Bad Request: message to edit not found",
+        )
+        with self._agent_switches(notification_level="standard"):
+            initial = publish_organize_lifecycle("deleted-card", {"moved": 1}, source_name="来源", chat_id="100")
+        self.assertTrue(initial.delivered)
+
+        with self._agent_switches(notification_level="essential"):
+            terminal = update_organize_lifecycle_downstream(
+                "deleted-card", chat_id="100", strm_status="完成", media_refresh="已刷新", strm_run_id=42,
+            )
+            drain_telegram_notifications(event_key=initial.event_key)
+
+        self.assertTrue(terminal.accepted)
+        self.assertEqual(terminal.event_key, initial.event_key)
+        self.assertEqual(editor.call_args.kwargs["message_id"], 91)
+        editor.assert_called_once()
+        sender.assert_called_once()
+        row = get_notification(initial.event_key)
+        assert row is not None
+        self.assertEqual((row["status"], row["last_error"]), ("suppressed", "NotificationPolicyDisabled"))
 
     @patch("app.modules.telegram_notification_center.edit_event_result")
     @patch("app.modules.telegram_notification_center.send_event_result")
@@ -1474,6 +1505,63 @@ class TelegramNotificationCenterTests(IsolatedDatabaseTestCase):
         assert row is not None
         self.assertEqual(row["status"], "sent")
         self.assertEqual(row["message_id"], 7)
+
+    def test_manual_confirmation_edit_recovery_delivers_the_previously_blocked_tail(self) -> None:
+        from app.bot.agent_adapter import prepare_agent_continuation_delivery
+        from app.repositories.telegram_notifications import (
+            _MAX_ATTEMPTS,
+            AGENT_DELIVERY_PREFIX_TERMINATED,
+            get_agent_continuation_group,
+            requeue_agent_confirmation_edit,
+        )
+        from tests.telegram_delivery_test_harness import offline_telegram_delivery
+
+        plan_id = "multipart-confirmation"
+        _, identity = self._effect_delivery(plan_id)
+        route = {"chat_id": "100", "message_thread_id": 9}
+        payload = prepare_agent_continuation_delivery(
+            {"session_id": identity["session_id"], "turn_id": "long-receipt", "status": "success",
+             "answer": "\n\n".join(f"条目 {index} " + "已归档" * 100 for index in range(29)),
+             "effect_result": {"ok": True, "summary": "整理完成"}},
+            owner=identity["owner"], session_id=identity["session_id"],
+            lifecycle_id=identity["lifecycle_id"], delivery_route=route, delivery_id="foreground:long-receipt",
+        )
+        self.assertEqual(len(payload["parts"]), 3)
+        payload["parts"][0].update(edit_message_id=91, confirmed_plan_id=plan_id, confirmed_approval_id=7)
+        bot = Mock()
+        bot.edit_message_text.side_effect = TimeoutError("edit interrupted")
+        bot.send_message.side_effect = [SimpleNamespace(message_id=92), SimpleNamespace(message_id=93)]
+
+        with offline_telegram_delivery(bot, chat_id=100, user_id=456):
+            published = notification_center.publish_agent_continuation_parts(payload, wake=False)
+            self.assertTrue(published.queued)
+            started = datetime.now()
+            for attempt in range(_MAX_ATTEMPTS):
+                now = (started + timedelta(hours=attempt + 1)).strftime("%Y-%m-%d %H:%M:%S")
+                with patch.object(db, "now", return_value=now):
+                    self.assertFalse(drain_telegram_notifications(limit=1))
+            first, *tail = get_agent_continuation_group(published.event_key)
+            self.assertEqual((first["status"], first["attempts"]), ("failed", _MAX_ATTEMPTS))
+            self.assertEqual([part["last_error"] for part in tail], [AGENT_DELIVERY_PREFIX_TERMINATED] * 2)
+            bot.send_message.assert_not_called()
+
+            self.assertTrue(requeue_agent_confirmation_edit(
+                event_key=first["event_key"], owner=identity["owner"], session_id=identity["session_id"],
+                lifecycle_id=identity["lifecycle_id"], plan_id=plan_id, route=route, message_id=91,
+            ))
+            bot.edit_message_text.side_effect = None
+            bot.edit_message_text.return_value = SimpleNamespace(message_id=91)
+            recovered = notification_center.deliver_agent_continuation_group(published.event_key)
+
+            self.assertTrue(recovered.delivered)
+            rows = get_agent_continuation_group(published.event_key)
+            self.assertEqual([(row["status"], row["message_id"]) for row in rows], [("sent", n) for n in (91, 92, 93)])
+            self.assertEqual([call.kwargs["text"] for call in bot.send_message.call_args_list],
+                             [part["html"] for part in payload["parts"][1:]])
+            self.assertEqual([call.kwargs["message_thread_id"] for call in bot.send_message.call_args_list], [9, 9])
+            self.assertTrue(notification_center.deliver_agent_continuation_group(published.event_key).delivered)
+            self.assertEqual(bot.edit_message_text.call_count, _MAX_ATTEMPTS + 1)
+            self.assertEqual(bot.send_message.call_count, 2)
 
     @patch("app.modules.telegram_notification_center.edit_event_result")
     @patch("app.modules.telegram_notification_center.send_event_result")

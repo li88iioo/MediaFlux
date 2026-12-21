@@ -15,7 +15,8 @@ from tests.support import IsolatedDatabaseTestCase
 
 class TodaySummaryDeliveryAuditTests(IsolatedDatabaseTestCase):
     def setUp(self) -> None:
-        self.clock = datetime.now().astimezone()
+        # 今日汇总应在规则实际到期时领取，避免测试执行时刻早于 21 点。
+        self.clock = datetime.now().astimezone().replace(hour=21, minute=0, second=0, microsecond=0)
         self.stamp = self.clock.strftime("%Y-%m-%d 12:00:00")
         with db.get_conn() as conn:
             for table in (
@@ -75,6 +76,10 @@ class TodaySummaryDeliveryAuditTests(IsolatedDatabaseTestCase):
         self.assertEqual(fields["日期"], day)
         self.assertEqual(fields["下载"], "取消 1")
         self.assertEqual(fields["相关作品"], "昨日任务")
+        recovered = automation._daily_summary(self._rule(), tick + timedelta(hours=2))
+        self.assertEqual(recovered.logical_key, delivery.logical_key)
+        self.assertEqual(recovered.notification, delivery.notification)
+        self.assertEqual(recovered.next_run_at, self.clock.isoformat())
         self.assertEqual(today_summary()["event_count"], 81)
 
     def test_errors_only_includes_older_failure_without_unrelated_titles(self) -> None:

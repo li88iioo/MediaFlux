@@ -130,6 +130,14 @@ def get_rule(owner_digest: str, rule_id: str) -> dict[str, Any] | None:
         return _read_rule(conn, owner_digest, rule_id)
 
 
+def delivery_rule(rule_id: str, revision: str) -> dict[str, Any] | None:
+    """只读出生成待投递消息的那一版规则。手动启停和改订都会推进版本。"""
+    with db.get_conn() as conn:
+        return _row(conn.execute(
+            "SELECT * FROM media_automation_rules WHERE id=? AND revision=?", (rule_id, revision),
+        ).fetchone())
+
+
 def save_rule(
     owner_digest: str,
     *,

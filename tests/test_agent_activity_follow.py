@@ -22,6 +22,7 @@ class ActivityFollowTests(IsolatedDatabaseTestCase):
         self.addCleanup(enabled.stop)
         with db.get_conn() as conn:
             conn.execute('DELETE FROM media_automation_rules')
+            conn.execute('DELETE FROM telegram_notification_outbox')
             conn.execute('DELETE FROM download_request_keys')
             conn.execute('DELETE FROM download_log')
             conn.execute('DELETE FROM download_requests')
@@ -65,6 +66,38 @@ class ActivityFollowTests(IsolatedDatabaseTestCase):
             row = rules.get_rule(agent_job_owner_digest(owner), saved['data']['rule_id'])
             assert row is not None
             self.assertFalse(row['enabled'])
+
+    def test_follow_terminal_from_previous_revision_is_not_delivered_after_restart(self):
+        from app.modules import telegram_notification_center as center
+        from app.notifier import TelegramSendResult
+
+        with (
+            patch('app.modules.telegram_notification_policy.notifications_enabled', return_value=True),
+            patch('app.modules.telegram_notification_policy.notification_level', return_value='standard'),
+            patch.object(center, 'wake_telegram_notification_dispatcher'),
+            patch.object(center, 'send_event_result', return_value=TelegramSendResult(True, message_id=34)) as send,
+        ):
+            first = self.save()['data']['rule_id']
+            download_requests_repo.update_download_request(self.identifier, status='completed', gy_status='completed')
+            now = datetime.now().astimezone() + timedelta(seconds=5)
+            self.assertEqual(drain_automation_rules(now=now), 1)
+            # 上次终态已入队后，用户又为同一任务开始一轮跟踪。
+            self.assertEqual(self.save()['data']['rule_id'], first)
+            self.assertEqual(drain_automation_rules(now=now), 1)
+            db.init_db()
+            # 发送前查询规则失败，还没调用 Telegram，可以安全重试。
+            import sqlite3
+            with patch.object(rules, 'delivery_rule', side_effect=sqlite3.OperationalError("busy")):
+                center.drain_telegram_notifications()
+            send.assert_not_called()
+            with db.get_conn() as conn:
+                retry = conn.execute("UPDATE telegram_notification_outbox SET next_attempt_at='2000-01-01 00:00:00' WHERE status='retry_wait'")
+                self.assertEqual(retry.rowcount, 2)
+            center.drain_telegram_notifications()
+            send.assert_called_once()
+            with db.get_conn() as conn:
+                rows = conn.execute("SELECT status FROM telegram_notification_outbox WHERE topic='agent' ORDER BY id")
+                self.assertEqual([item[0] for item in rows], ['suppressed', 'sent'])
 
     def test_follow_confirmation_rejects_changed_physical_topic(self):
         from dataclasses import replace

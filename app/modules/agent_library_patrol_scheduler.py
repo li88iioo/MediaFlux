@@ -32,6 +32,7 @@ from app.modules.agent_library_patrol_notifications import (
     serialize_patrol_notification_payload,
 )
 from app.modules.telegram_notification_center import NotificationPublishResult
+from app.modules.telegram_notification_policy import patrol_notifications_enabled
 from app.notifier import TelegramSendResult
 
 logger = get_logger(__name__)
@@ -112,7 +113,7 @@ class AgentLibraryPatrolScheduler:
         else:
             agent_library_patrol_repo.cancel_agent_library_patrol_lease(next_run_at=current)
         with self._notification_gate:
-            if not self._notifications_enabled():
+            if not patrol_notifications_enabled():
                 agent_library_patrol_repo.discard_agent_library_patrol_notifications()
         self._wake_event.set()
 
@@ -294,7 +295,7 @@ class AgentLibraryPatrolScheduler:
                 last_finished_at=current,
                 result_fingerprint=result_fingerprint,
                 notification_payload_json=notification_payload_json,
-                enqueue_notification=(complete and self._notifications_enabled()),
+                enqueue_notification=(complete and patrol_notifications_enabled()),
             )
         if not updated:
             logger.info("Agent 全库缺集巡检结果已被更新租约丢弃")
@@ -344,7 +345,7 @@ class AgentLibraryPatrolScheduler:
         with self._notification_gate:
             if not self._runtime_allows(generation_guard):
                 return 0
-            if not self._notifications_enabled():
+            if not patrol_notifications_enabled():
                 agent_library_patrol_repo.discard_agent_library_patrol_notifications()
                 return 0
             current = self._now()
@@ -366,7 +367,7 @@ class AgentLibraryPatrolScheduler:
                     next_attempt_at=current,
                 )
                 return 0
-            if not self._notifications_enabled():
+            if not patrol_notifications_enabled():
                 agent_library_patrol_repo.discard_agent_library_patrol_notification(
                     notification_id,
                     expected_lease_generation=generation,
@@ -475,15 +476,6 @@ class AgentLibraryPatrolScheduler:
     @staticmethod
     def _enabled() -> bool:
         return config.get_bool("AGENT_LIBRARY_PATROL_ENABLED", False)
-
-    @staticmethod
-    def _notifications_enabled() -> bool:
-        from app.modules.telegram_notification_policy import notifications_enabled
-
-        return (
-            config.get_bool("AGENT_LIBRARY_PATROL_NOTIFY_ENABLED", False)
-            and notifications_enabled()
-        )
 
     @staticmethod
     def _max_series() -> int:

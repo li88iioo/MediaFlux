@@ -820,7 +820,7 @@ def complete_notification(
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT revision FROM telegram_notification_outbox WHERE id=? "
+            "SELECT revision,event_key,last_error FROM telegram_notification_outbox WHERE id=? "
             "AND status='sending' AND lease_generation=?",
             (notification_id, lease_generation),
         ).fetchone()
@@ -844,6 +844,15 @@ def complete_notification(
                 lease_generation,
             ),
         )
+        if cur.rowcount and status == "sent" and row["last_error"] == _AGENT_EDIT_MANUAL:
+            # 原卡确实恢复后，才释放此前仅因缺少前序回执而停止的未发送分段。
+            group = _continuation_group(row["event_key"])
+            conn.execute(
+                "UPDATE telegram_notification_outbox SET status='pending',delivered_revision=0,"
+                "last_error='',next_attempt_at=?,updated_at=? WHERE event_key>=? AND event_key<? "
+                "AND status='suppressed' AND last_error=? AND sent_at IS NULL",
+                (stamp, stamp, group, group + ":", AGENT_DELIVERY_PREFIX_TERMINATED),
+            )
         return bool(cur.rowcount)
 
 

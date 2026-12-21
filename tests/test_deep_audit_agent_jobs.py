@@ -204,7 +204,7 @@ def test_history_scheduled_patrol_missing_progress_never_publishes_completion():
     worker = AgentLibraryPatrolScheduler(audit_executor=executor, clock=lambda: NOW)
     with (
         patch.object(worker, "_enabled", return_value=True),
-        patch.object(worker, "_notifications_enabled", return_value=False),
+        patch("app.modules.agent_library_patrol_scheduler.patrol_notifications_enabled", return_value=False),
     ):
         assert worker.run_once() == 1
     get_agent_library_patrol_result = agent_library_patrol_repo.get_agent_library_patrol()
@@ -236,7 +236,7 @@ def test_history_scheduled_patrol_valid_progress_preserves_prior_findings():
     with (
         patch.object(worker, "_enabled", return_value=True),
         patch.object(worker, "_max_series", return_value=2),
-        patch.object(worker, "_notifications_enabled", return_value=False),
+        patch("app.modules.agent_library_patrol_scheduler.patrol_notifications_enabled", return_value=False),
     ):
         assert worker.run_once() == 1
     executor.assert_called_once_with(
