@@ -91,6 +91,7 @@ _review_wakeup = threading.Event()
 _review_thread: threading.Thread | None = None
 _review_accepting = False
 _rollup_guard = threading.Lock()
+_rollup_after_id = 0
 _TERMINAL_CONFIRMATION_STATUSES = frozenset({
     "completed", "failed", "expired", "cancelled",
 })
@@ -381,10 +382,14 @@ def episode_research_receipt_from_row(row) -> dict | None:
         audit = json.loads(str(row["review_result_json"] or "{}"))
     except (TypeError, ValueError, KeyError, IndexError) as exc:
         raise DirectoryScrapeConflictError("识别复核审计损坏，请重新执行整理") from exc
+    return _episode_research_receipt(audit, review_status=row["review_status"])
+
+
+def _episode_research_receipt(audit: object, *, review_status: str) -> dict | None:
     if not isinstance(audit, dict) or audit.get("entry_mode") != "episode_research":
         return None
     receipt = audit.get("episode_research_receipt")
-    if receipt is None and audit.get("candidate_index") is None and row["review_status"] in {"pending", "waiting", "running", "abstained", "failed", "cancelled"}:
+    if receipt is None and audit.get("candidate_index") is None and review_status in {"pending", "waiting", "running", "abstained", "failed", "cancelled"}:
         return None  # 未形成研究建议仍可普通手动选片；不能隐式采用任何改号映射。
     if not isinstance(receipt, dict):
         raise DirectoryScrapeConflictError("季集研究缺少有效证据回执")
@@ -1231,7 +1236,10 @@ def _reconcile_parent_rollup(row: Row) -> bool:
 
 
 def _reconcile_unapplied_parent_rollups(*, limit: int = 50) -> int:
-    rows = organize_confirmations_repo.list_unapplied_organize_confirmation_tasks(limit=limit)
+    global _rollup_after_id
+    # 按父任务轮转。尚待人工选择或原消息缺失的批次不能永久占住第一页。
+    rows = organize_confirmations_repo.list_unapplied_organize_confirmation_tasks(limit=limit, after_id=_rollup_after_id)
+    _rollup_after_id = rows[-1]["first_id"] if rows else 0
     return sum(_reconcile_parent_rollup(row) for row in rows)
 
 
@@ -1796,7 +1804,8 @@ def _process_recognition_review_row(row, *, discovery_scraper: TMDBScraper | Non
 
     review_options: dict[str, Any] = {"discovery_scraper": discovery_scraper} if discovery_scraper is not None else {}
     checkpoint = decode_json_object(row["review_result_json"]).get("continuation")
-    if isinstance(checkpoint, dict) and checkpoint:
+    # 旧版本可能在入队前留下完整回执。没有可续跑的检查点时从冻结范围重新核验。
+    if isinstance(checkpoint, dict) and checkpoint and checkpoint.get("complete") is not True:
         review_options["checkpoint"] = checkpoint
     decision = review_confirmation_payload(payload, **review_options)
     audit = decision.audit_payload()
@@ -1843,10 +1852,7 @@ def _process_recognition_review_row(row, *, discovery_scraper: TMDBScraper | Non
             "summary": "Agent 主动复核已关闭，保留人工确认",
         })
 
-    # 先保存不含工具原始载荷的最小审计，再由数据库原子竞争 pending
-    # 所有权。人工若已确认，Agent 会安全退出。
-    if organize_confirmations_repo.save_organize_confirmation_review(row, status="running", result=audit) is None:
-        return "ownership_lost"
+    # 入队与完整审计一并提交，提交前仍保留可续跑的检查点。
     assert decision.candidate_index is not None
     try:
         start_confirmation(
@@ -1855,6 +1861,7 @@ def _process_recognition_review_row(row, *, discovery_scraper: TMDBScraper | Non
             chat_id=str(row["chat_id"] or ""),
             actor="agent",
             expected_review_started_at=row["review_started_at"],
+            review_audit=audit,
         )
     except (ValueError, DirectoryScrapeConflictError) as exc:
         current = organize_confirmations_repo.get_organize_confirmation(token)
@@ -2121,6 +2128,7 @@ def start_confirmation(
     dispatch: bool = True,
     expected_snapshot: tuple[str, str] | None = None,
     expected_review_started_at: str | None = None,
+    review_audit: dict | None = None,
 ) -> dict:
     """持久化确认选择；人工与 Agent 竞争同一个一次性 pending 所有权。"""
     normalized_actor = (actor or "human").strip().lower()
@@ -2172,7 +2180,8 @@ def start_confirmation(
     if normalized_actor == "agent" and not explicit_approval and _clean_review_candidate(candidate) and status == "pending":
         _validate_agent_clean_authorization(payload, candidate)
     if normalized_actor == "agent" and status == "pending":
-        receipt = episode_research_receipt_from_row(preview)
+        receipt = (_episode_research_receipt(review_audit, review_status="approved")
+                   if review_audit is not None else episode_research_receipt_from_row(preview))
         if receipt is not None:
             from app.modules.episode_research_service import (
                 revalidate_episode_research_receipt,
@@ -2206,6 +2215,7 @@ def start_confirmation(
             explicit_approval=explicit_approval,
             expected_snapshot=expected_snapshot,
             expected_review_started_at=expected_review_started_at,
+            review_audit=review_audit,
             event_json=(
                 serialize_notification_event(_confirmation_selected_event(preview, payload, candidate))
                 if _confirmation_delivery_enabled(payload) else ""
@@ -3161,7 +3171,9 @@ def recover_cloud_archive_settlement(after_id: int = 0, *, token: str = "") -> i
             )
         downstream = stats.get("_downstream")
         if stats.get("_downstream_run_id") and isinstance(downstream, dict):
-            # STRM 已经从原确认获得事实并发布，不再次触发同一归档。
+            # 回执先落库，进程可能在更新原消息前中断。补投影后才结清待办。
+            if rules.notify_enabled:
+                _publish_confirmation_downstream(token, chat_id=chat_id)
             organize_confirmations_repo.set_confirmation_strm_handoff(
                 token, {"ok": True, "run_id": stats["_downstream_run_id"]}, downstream,
             )
@@ -3486,7 +3498,8 @@ def _execute_guangya_confirmation(
         manual_retry = automatic_handoff and _clean_confirmation_retry_is_current(payload, client)
         retry_saved = False
         message_id = _confirmation_message_id(payload)
-        if manual_retry or (clean_boundary is None and not batch_automatic and retryable and delivery_enabled):
+        # Web 也从 SQLite 读取新票；是否投递通知由 enqueue_delivery 控制。
+        if manual_retry or (clean_boundary is None and not batch_automatic and retryable):
             try:
                 detail_failure = isinstance(exc, MetaTubeDetailError) and not automatic_handoff
                 retry, actions = _prepare_confirmation_retry(

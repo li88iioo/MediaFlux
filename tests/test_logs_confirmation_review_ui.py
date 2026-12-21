@@ -137,6 +137,12 @@ CONFIRMATION_API = r"""
         }
         if(suffix==='/submit'){
             if(config.submitError)return reply({error:'连接中断'},503);
+            if(config.lostReceipt){
+                const [entry]=body.entries;
+                config.items.find(item=>item.confirmation_id===entry.confirmation_id).status='queued';
+                return reply({items:[{...entry,status:'unknown',accepted:false}],accepted:0,failed:1,
+                    uncertain_summary:'已接纳 0 组，1 组待核对。请刷新批次，勿重复提交。'});
+            }
             const items=body.entries.map(entry=>{
                 const item=config.items.find(item=>item.confirmation_id===entry.confirmation_id);
                 item.status=config.rejectedTokens?.includes(entry.confirmation_id)?'failed':'queued';
@@ -831,6 +837,21 @@ class LogsConfirmationReviewBrowserTests(support.LogsBrowserCase):
         self.assertIn('没有可确认项', self.page.locator('#confirmationReviewState').inner_text())
         self.assertTrue(self.page.locator('#confirmationReviewSubmit').is_disabled())
         self.assertFalse(any(call['suffix'] in {'/selection', '/review', '/preview', '/submit'} for call in self.calls()))
+
+    def test_lost_queue_receipt_refreshes_the_original_group_without_retry(self):
+        self.page.set_viewport_size({'width': 390, 'height': 844})
+        self.open(groups(1))
+        self.select_all()
+        self.page.locator('#confirmationReviewPrepare').click()
+        self.idle()
+        self.page.evaluate('window.__confirmationConfig.lostReceipt=true')
+        self.page.locator('#confirmationReviewSubmit').click()
+        self.page.wait_for_function("document.querySelector('#confirmationReviewList').textContent.includes('已入队')")
+        message = self.page.locator('#confirmationReviewState').inner_text()
+        self.assertIn('1 组待核对', message)
+        self.assertNotIn('未入队', message)
+        self.assertEqual(len(self.calls('/submit')), 1)
+        self.assertTrue(self.page.locator('#confirmationReviewSubmit').is_disabled())
 
     def test_uncertain_submit_restores_server_batch_without_retry(self):
         self.open(groups(1))

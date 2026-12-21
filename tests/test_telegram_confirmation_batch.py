@@ -789,6 +789,29 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertGreater(self._snapshot().revision, before)
         self.assertTrue(self._action("确认全部已核验建议"))
 
+    def test_lost_queue_receipt_does_not_tell_the_user_to_resubmit(self):
+        from sqlite3 import OperationalError
+
+        first, second = self._create()
+        for token in (first, second):
+            self._review(token)
+        batch.publish_batch_summary(self.batch_id, chat_id="100", deliver_now=True)
+        original = confirmations.start_confirmation
+
+        def lose_receipt(token, index, **kwargs):
+            receipt = original(token, index, **kwargs)
+            if token == first:
+                raise OperationalError("lost acknowledgement")
+            return receipt
+
+        with patch.object(confirmations, "start_confirmation", side_effect=lose_receipt):
+            notice = self._callback(self._action("确认全部已核验建议"))
+        self.assertEqual([self._confirmation(token)["status"] for token in (first, second)], ["queued", "queued"])
+        self.assertIn("已接纳 1 组", notice)
+        self.assertIn("1 组待核对", notice)
+        self.assertNotIn("未提交", notice)
+        self.assertNotIn("重试", notice)
+
     def test_partial_submission_reports_each_outcome_and_keeps_rejected_group_pending(self):
         first, second = self._create()
         for token in (first, second):
@@ -1052,6 +1075,60 @@ class TelegramConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.sent.assert_called_once()
         self.assertEqual(self.edited.call_args.kwargs["message_id"], 77)
         self.assertEqual(self.edited.call_args.args[0], finished)
+
+    def test_restart_projects_saved_refresh_receipt_onto_original_mixed_batch(self):
+        from app.modules.organize_tasks import OrganizeTaskManager
+
+        self.rules = replace(self.rules, notify_enabled=True, target_dir_id="archive")
+        archived, skipped, failed = self._create(3)
+        self.assertTrue(batch.publish_batch_summary(self.batch_id, chat_id="100", deliver_now=True))
+        for token in (archived, failed):
+            organize_confirmations_repo.claim_organize_confirmation(token, chat_id="100", selected_index=0)
+            self.assertIsNotNone(organize_confirmations_repo.claim_queued_organize_confirmation(token))
+        organize_confirmations_repo.fail_organize_confirmation_with_delivery(
+            failed, error="归档失败", event_json="", chat_id="100", message_id=77, enqueue_delivery=False,
+        )
+        self.assertEqual(service.skip_confirmations([skipped], chat_id="100")["skipped"], 1)
+        self.assertEqual(notifications.drain_telegram_notifications(), 1)
+        payload, candidate, _ = confirmations._selected_candidate(self._confirmation(archived))
+        confirmations._complete_cloud_archive_receipt(
+            archived, payload, candidate, {"total": 1, "moved": 1}, chat_id="100", actor="human",
+        )
+        self.assertTrue(confirmations._dispatch_due_confirmation_delivery(archived))
+        self.assertEqual(notifications.drain_telegram_notifications(), 1)
+        self.assertIn("STRM：等待回执", render_event(self._snapshot().event))
+
+        # 模拟后台回执保存后、更新原批次消息前进程退出。
+        with patch.object(confirmations, "_publish_confirmation_downstream", side_effect=OSError):
+            with self.assertRaises(OSError):
+                confirmations.update_confirmation_lifecycle_downstream(
+                    archived, chat_id="100", strm_status="完成", media_refresh="Jellyfin 请求已受理",
+                    strm_run_id=99,
+                )
+        db.init_db()
+        manager = OrganizeTaskManager()
+        self.addCleanup(manager.shutdown)
+        with patch.object(OrganizeRules, "from_config", return_value=self.rules), patch.object(
+            Organizer, "trigger_post_actions",
+        ) as handoff:
+            manager._retry_task_settlement()
+            self.assertEqual(notifications.drain_telegram_notifications(), 1)
+            final = self._snapshot()
+            self.assertEqual(final.event.lifecycle["confirmation_batch"]["progress"],
+                             {"completed": 1, "cancelled": 1, "failed": 1})
+            self.assertEqual(final.event.lifecycle["confirmation_batch"]["downstream"],
+                             {"completed": 1, "partial": 1, "submitted": 0, "waiting": 0})
+            self.assertIn("归档失败", render_event(final.event))
+            self.assertEqual(self.edited.call_args.kwargs["message_id"], 77)
+            self.assertEqual(final.message_id, 77)
+            manager._retry_task_settlement()
+            self.assertFalse(confirmations.update_confirmation_lifecycle_downstream(
+                archived, chat_id="100", strm_status="失败", media_refresh="未触发", strm_run_id=98,
+            ))
+            self.assertEqual(self._snapshot().revision, final.revision)
+            handoff.assert_not_called()
+        self.sent.assert_called_once()
+        self.assertIsNone(organize_confirmations_repo.next_cloud_archive_settlement(token=archived))
 
     def test_batch_shows_cleanup_failures_and_keeps_normal_retention_quiet(self):
         tokens = self._create(4)

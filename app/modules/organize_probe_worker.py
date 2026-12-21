@@ -41,7 +41,7 @@ class _ProbeCompensationFailed(RuntimeError):
 
 
 class _ProbeHandoffUnavailable(RuntimeError):
-    """改名已提交但交接未确认；保留载荷重试，不消耗探测次数。"""
+    """写回或交接尚未确认；保留任务重试，不消耗探测次数。"""
 
 
 class OrganizeProbeWorker:
@@ -126,6 +126,8 @@ class OrganizeProbeWorker:
                         recovery_pending = False
                     worked = self._process_one()
                 except Exception:
+                    # 独占消费且本次执行已退出，可在下一轮恢复未写回状态的领取。
+                    recovery_pending = True
                     logger.exception("媒体规格后台补全轮询异常")
                     worked = False
                 if worked:
@@ -340,13 +342,14 @@ class OrganizeProbeWorker:
                 raise _ProbeHandoffUnavailable("改名已提交，操作步骤收尾待重试") from failure
             rollback_errors: list[str] = []
             by_file = {str(item["file_id"]): item for item in items}
-            for file_id, _current_name, old_name in reversed(journal):
+            for file_id, target_name, old_name in reversed(journal):
                 item = by_file[file_id]
+                parent_id = str(item.get("current_parent_id") or "")
                 try:
                     restore_guangya_file(client, GuangYaFile(
                         file_id, old_name, False, int(item.get("size") or 0),
-                        str(item.get("etag") or ""), str(item.get("current_parent_id") or ""),
-                    ))
+                        str(item.get("etag") or ""), parent_id,
+                    ), operation_locations=[(parent_id, target_name)])
                     if not organize_history_repo.finish_organize_operation_step(step_ids[file_id], "rolled_back"):
                         raise RuntimeError("补偿步骤状态未持久化")
                 except Exception as exc:
@@ -495,9 +498,14 @@ class OrganizeProbeWorker:
 
         from app.modules.media_probe import probe_media_profile
 
+        def validate_result() -> None:
+            current = self._verify_snapshot(client.file_info(remote.file_id), video)
+            if (current.size, current.etag) != (remote.size, remote.etag):
+                raise _ProbeCompletionCancelled("文件版本在探测期间已变化")
+
         profile = probe_media_profile(
             remote, client, enabled=True, timeout=30, cache_only=False,
-            cancel_event=self._stop_event,
+            cancel_event=self._stop_event, validate_result=validate_result,
         )
         if self._stop_event.is_set():
             raise InterruptedError("服务正在停止")
@@ -532,9 +540,13 @@ class OrganizeProbeWorker:
             self._current_job_id = job_id
         try:
             handoff_completed = self._execute_job(job)
-            if not organize_probe_repo.complete_organize_probe_job(
-                job_id, owner=self._owner, handoff_completed=handoff_completed,
-            ):
+            try:
+                acknowledged = organize_probe_repo.complete_organize_probe_job(
+                    job_id, owner=self._owner, handoff_completed=handoff_completed,
+                )
+            except sqlite3.Error as exc:
+                raise _ProbeHandoffUnavailable("规格补全完成状态暂不可写入") from exc
+            if not acknowledged:
                 raise _ProbeHandoffUnavailable("任务 lease 已变化，未确认规格补全完成")
             # noop 也是本批次的已提交终态，不能仅在发生 STRM 交接时收尾。
             try:
@@ -549,7 +561,6 @@ class OrganizeProbeWorker:
             organize_probe_repo.release_organize_probe_job(
                 job_id, owner=self._owner, delay_seconds=30, reason=exc,
             )
-            notification_error = "后台规格补全交接尚未完成，将保留任务重试。"
         except _ProbeCompletionCancelled as exc:
             if organize_probe_repo.cancel_organize_probe_job(job_id, owner=self._owner, reason=exc):
                 notification_error = "后台规格补全因身份或快照变化取消，请在 Web 运行记录中复核。"

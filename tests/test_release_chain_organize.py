@@ -133,6 +133,26 @@ class ForegroundReplacementCompensationTests(IsolatedDatabaseTestCase):
         self.assertFalse(log["legacy_incomplete"])
         self.assertEqual(audit["file_name"], "Archive.mkv")
 
+    def test_failed_replacement_preserves_user_changes_to_backup(self):
+        for field, value in (("name", "我的版本.mkv"), ("parent_id", "saved")):
+            with self.subTest(field=field):
+                cloud = MemoryCloud()
+                rename = cloud.rename
+
+                def lose_response(file_id, name, *, rename=rename, cloud=cloud, field=field, value=value):
+                    rename(file_id, name)
+                    if "mediaflux-backup" in name:
+                        setattr(cloud.files[file_id], field, value)
+                        raise TimeoutError("备份已被用户修改，响应丢失")
+                    return True
+
+                with patch.object(cloud, "rename", side_effect=lose_response):
+                    log, audit = self._execute(cloud)
+                self.assertEqual(getattr(cloud.files["video"], field), value)
+                self.assertEqual(len(cloud.calls), 1)
+                self.assertTrue(log["legacy_incomplete"])
+                self.assertIn("人工核验", audit["reason"])
+
     def test_foreground_uncertain_backup_restore_requires_manual_review(self):
         for failure in ("unreadable", "rollback_fails", "ineffective_ack"):
             with self.subTest(failure=failure):
@@ -405,6 +425,7 @@ class ReleaseChainCompensationTests(IsolatedDatabaseTestCase):
             restore_guangya_file(
                 cloud,
                 GuangYaFile("video", "Archive.mkv", False, 100, "etag", "target"),
+                operation_locations=[("target", "Archive-1080p.mkv")],
             )
 
     def test_probe_interrupted_write_intent_freezes_instead_of_external_cancel(self):

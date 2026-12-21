@@ -241,14 +241,18 @@ def test_write_schema_rejects_invalid_or_model_supplied_authority(runtime, batch
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("accepted,failed", [(1, 1), (0, 2)])
-def test_receipt_preserves_per_item_rejections_without_claiming_completion(runtime, batches, accepted, failed):
+@pytest.mark.parametrize("accepted,unknown", [(1, False), (0, False), (1, True), (0, True)])
+def test_receipt_preserves_per_item_rejections_without_claiming_completion(runtime, batches, accepted, unknown):
+    failed = 2 - accepted
     entries = batches.frozen["entries"][:2]
     batches.frozen["entries"] = entries
     batches.frozen["items"] = batches.frozen["items"][:2]
     items = [{**entry, "status": "queued" if i < accepted else "failed",
               "error": "" if i < accepted else "已由其他确认选定"} for i, entry in enumerate(entries)]
     batches.submit_choices.return_value = {"accepted": accepted, "failed": failed, "items": items}
+    if unknown:
+        items[-1].update(status="unknown", error="请核对队列")
+        batches.submit_choices.return_value["uncertain_summary"] = f"已接纳 {accepted} 组，1 组待核对。请刷新批次，勿重复提交。"
 
     async def check():
         store = SQLiteKernelStore()
@@ -258,7 +262,11 @@ def test_receipt_preserves_per_item_rejections_without_claiming_completion(runti
         assert plan is not None
         result = (await effects.execute_confirmed(plan.plan_id, context=context)).outcome.public_content
         assert result["ok"] is bool(accepted)
-        assert result["status"] == ("accepted" if accepted else "failed")
+        if unknown:
+            assert result["status"] == ("partial" if accepted else "outcome_unknown")
+            assert "1 组待核对" in result["summary"] and "未受理" not in result["summary"]
+        else:
+            assert result["status"] == ("accepted" if accepted else "failed")
         assert result["data"]["items"] == items
         assert (result["data"]["accepted"], result["data"]["failed"]) == (accepted, failed)
         assert result["data"]["confirmation_ids"] == [entry["confirmation_id"] for entry in entries]

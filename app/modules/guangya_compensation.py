@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 
 from app.clients.guangya import GuangYaFile
 
@@ -15,7 +16,9 @@ class GuangYaCompensationError(RuntimeError):
         self.snapshot = snapshot
 
 
-def restore_guangya_file(client, expected: GuangYaFile) -> GuangYaFile:
+def restore_guangya_file(
+    client, expected: GuangYaFile, *, operation_locations: Sequence[tuple[str, str]]
+) -> GuangYaFile:
     """根据实际对象状态恢复名字/父目录，并复核最终状态；不删除任何对象。
 
     不采信调用者在异常前留下的 current 变量。状态不可读时拒绝盲写；
@@ -44,16 +47,28 @@ def restore_guangya_file(client, expected: GuangYaFile) -> GuangYaFile:
     if not expected.file_id or not expected.name or not expected.parent_id:
         raise GuangYaCompensationError("补偿目标快照不完整，必须人工核验")
     remote = read()
-    changed = False
+    original = (expected.parent_id, expected.name)
+    if (remote.parent_id, remote.name) == original:
+        return remote
+    if (remote.parent_id, remote.name) not in operation_locations:
+        raise GuangYaCompensationError(
+            "补偿时无法确认文件位置和名称仍属于原操作，已保留云端现状，请人工核验", remote
+        )
     try:
         if remote.name != expected.name:
             if client.rename(expected.file_id, expected.name) is False:
                 raise RuntimeError("provider returned false")
-            changed = True
-        if remote.parent_id != expected.parent_id:
-            if client.move([expected.file_id], expected.parent_id) is False:
-                raise RuntimeError("provider returned false")
-            changed = True
+            if remote.parent_id != expected.parent_id:
+                # 两次请求之间也可能被接管。允许改名尚未可见，但不能移动其他位置的文件。
+                latest = read()
+                if (latest.parent_id, latest.name) == original:
+                    return latest
+                if latest.parent_id != remote.parent_id or latest.name not in (remote.name, expected.name):
+                    raise GuangYaCompensationError("补偿期间文件位置已变化，必须人工核验", latest)
+        if remote.parent_id != expected.parent_id and client.move([expected.file_id], expected.parent_id) is False:
+            raise RuntimeError("provider returned false")
+    except GuangYaCompensationError:
+        raise
     except Exception as exc:
         try:
             latest = read()
@@ -62,8 +77,6 @@ def restore_guangya_file(client, expected: GuangYaFile) -> GuangYaFile:
         raise GuangYaCompensationError(
             "云端补偿请求失败，必须人工核验", latest
         ) from exc
-    if not changed:
-        return remote
     # 写 ACK 不代表详情立即可见；只等待同一对象状态收敛，绝不重发写操作。
     for delay in (0, 0.25, 0.5, 1, 2):
         if delay:

@@ -1649,6 +1649,42 @@ class LogDeleteSTRMClosureTests(IsolatedDatabaseTestCase):
             unittest.mock.call([subtitle.file_id]), unittest.mock.call([video.file_id]),
         ])
 
+    def test_restart_recovers_later_recycle_group_when_first_receipt_cannot_commit(self):
+        from app.modules.organize_tasks import OrganizeTaskManager
+
+        blocked, (first,) = self.seed("blocked-recovery")
+        ready, (second,) = self.seed("ready-recovery")
+        paths = [self.index(file) for file in (first, second)]
+        with patch.object(self.service, "_cleanup_recycled_strm", side_effect=OSError("收尾中断")):
+            for log_id in (blocked, ready):
+                self.assertTrue(self.delete(log_id)["warnings"])
+        self.assertTrue(all(path.exists() for path in paths))
+        self.assertEqual(self.remote, {})
+        db.init_db()
+        with db.get_conn() as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_first_recycle_receipt BEFORE UPDATE ON organize_operation_steps
+                WHEN OLD.file_id='blocked-recovery' AND OLD.action='delete'
+                BEGIN SELECT RAISE(ABORT, 'cannot commit first recycle receipt'); END
+            """)
+
+        manager = OrganizeTaskManager()
+        self.addCleanup(manager.shutdown)
+        manager._recycle_recovery_cursor = 0
+        with patch("app.modules.organize_correction.OrganizeCorrectionService", return_value=self.service):
+            manager._retry_task_settlement()
+            self.assertTrue(self.service.detail(blocked)["delete_verification_pending"])
+            self.assertTrue(paths[1].exists())
+            manager._retry_task_settlement()
+
+        self.assertTrue(self.service.detail(blocked)["delete_verification_pending"])
+        self.assertFalse(self.service.detail(ready)["delete_verification_pending"])
+        self.assertFalse(paths[1].exists())
+        self.assertEqual(len(strm_repo.list_strm_refresh_entries()), 2)
+        self.assertEqual(self.client.delete.call_args_list, [
+            unittest.mock.call([first.file_id]), unittest.mock.call([second.file_id]),
+        ])
+
     def test_only_confirmed_cloud_deletions_are_cleaned_after_partial_failure(self):
         log_id, files = self.seed(subtitle=True)
         video, subtitle = [self.index(file) for file in files]

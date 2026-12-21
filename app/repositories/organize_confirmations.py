@@ -234,6 +234,10 @@ def _log_confirmation_owners(
         WITH matches AS (
             SELECT l.id AS log_id,l.file_id,c.token,c.status,c.expires_at,
                    json_type({_CLOUD_PAYLOAD_SQL},?) IS NOT NULL AS manual_season_correction,
+                   CASE WHEN json_valid(c.review_result_json) THEN CASE
+                       WHEN json_extract(c.review_result_json,'$.source')='human'
+                       THEN json_extract(c.review_result_json,'$.candidate_index') END
+                   END AS manual_candidate_index,
                    ROW_NUMBER() OVER (PARTITION BY l.id ORDER BY c.id DESC) AS latest
             FROM organize_log l
             JOIN organize_confirmations c ON c.id>=?
@@ -593,6 +597,7 @@ def save_organize_confirmation_selections(
             retry_index, _ = confirmation_retry(row, payload, conn=conn)
             if retry_index is not None and retry_index != candidate_index:
                 raise ValueError("该重试确认已绑定其他候选")
+            _require_no_running_correction(conn, row["payload_json"])
             payload["review_only"] = True
             try:
                 previous_review = json.loads(row["review_result_json"] or "{}")
@@ -810,7 +815,7 @@ def list_organize_confirmations_for_task(
         ).fetchall()
 
 
-def list_unapplied_organize_confirmation_tasks(limit: int = 50) -> list[sqlite3.Row]:
+def list_unapplied_organize_confirmation_tasks(limit: int = 50, *, after_id: int = 0) -> list[sqlite3.Row]:
     """列出有终态但尚未回写原汇总的父任务，供启动恢复与定时收口。"""
     resolved_limit = max(1, min((limit or 50), 500))
     with db.get_conn() as conn:
@@ -819,8 +824,8 @@ def list_unapplied_organize_confirmation_tasks(limit: int = 50) -> list[sqlite3.
             "FROM organize_confirmations WHERE organize_task_id<>'' "
             "AND rollup_applied=0 AND status IN ('completed','failed','expired','cancelled') "
             "AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$.organize_rollup')='object' ELSE 0 END "
-            "GROUP BY organize_task_id,chat_id ORDER BY first_id ASC LIMIT ?",
-            (resolved_limit,),
+            "GROUP BY organize_task_id,chat_id ORDER BY (first_id<=?),first_id LIMIT ?",
+            (after_id, resolved_limit),
         ).fetchall()
 
 
@@ -909,11 +914,14 @@ def claim_organize_confirmation(
     token: str, *, chat_id: str, selected_index: int, actor: str = "human",
     event_json: str = "", message_id: int | None = None, explicit_approval: bool = False,
     expected_snapshot: tuple[str, str] | None = None, expected_review_started_at: str | None = None,
+    review_audit: dict | None = None,
 ) -> sqlite3.Row:
-    """原子保存确认选择与接纳回执；过期、越权和重放统一拒绝。"""
+    """原子保存确认选择、自动复核证据和接纳回执。"""
     normalized_actor = (actor or "human").strip().lower()
     if normalized_actor not in {"human", "agent"}:
         raise ValueError("确认执行者无效")
+    if review_audit is not None and (normalized_actor != "agent" or explicit_approval or expected_review_started_at is None):
+        raise ValueError("自动复核证据缺少对应的领取")
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         timestamp = db.now()
@@ -949,6 +957,7 @@ def claim_organize_confirmation(
                 "UPDATE organize_confirmations SET status='queued',selected_index=?,"
                 "payload_json=CASE WHEN ? THEN json_set(payload_json,'$._explicit_approval',json('true')) ELSE payload_json END,"
                 "queued_at=?,confirmation_actor=?,task_id=?,error='',"
+                "review_result_json=COALESCE(?,review_result_json),"
                 "review_status=CASE "
                 "WHEN ?='agent' THEN 'approved' "
                 "WHEN ?='human' AND review_status IN ('waiting','pending','running') THEN 'cancelled' "
@@ -963,6 +972,7 @@ def claim_organize_confirmation(
                 "AND COALESCE(json_extract(payload_json,'$.review_only'),0)=0))",
                 (
                     selected_index, explicit_approval, queued_at, normalized_actor, f"queue-{int(row['id']):06d}",
+                    json.dumps(review_audit, ensure_ascii=False, separators=(",", ":"), default=str) if review_audit is not None else None,
                     normalized_actor, normalized_actor,
                     normalized_actor, timestamp,
                     normalized_actor, timestamp,

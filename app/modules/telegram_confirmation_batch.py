@@ -646,8 +646,8 @@ def handle_batch_callback(
                                 page=page, detail_token="", deliver_now=True)
             raise ValueError("建议已变化，摘要已刷新，请查看后重新确认")
         result = submit_choices(preview["entries"], preview["digest"], chat_id=chat_id)
-        notice = f"已接纳 {result['accepted']} 组，未提交 {result['failed']} 组"
-        failed = next((item for item in result["items"] if not item.get("accepted") and item.get("error")), None)
+        notice = result.get("uncertain_summary") or f"已接纳 {result['accepted']} 组，未提交 {result['failed']} 组"
+        failed = next((item for item in result["items"] if item.get("status") == "rejected" and item.get("error")), None)
         if failed:
             notice += f"；{truncate_telegram_text(failed['error'], 90)}"
     if not _publish_batch_view(

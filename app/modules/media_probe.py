@@ -8,6 +8,7 @@ import re
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
@@ -635,6 +636,7 @@ def probe_media_profile(
     budget: ProbeBudget | None = None,
     download_url_lock: threading.Lock | None = None,
     cancel_event: CancelSignal | None = None,
+    validate_result: Callable[[], None] | None = None,
 ) -> MediaProfile | None:
     if not enabled:
         return None
@@ -650,6 +652,8 @@ def probe_media_profile(
     )
     profile = media_profile_from_cache(cached, source_hint=file.name)
     if profile is not None:
+        if validate_result is not None:
+            validate_result()
         return profile
     if _failure_cache_active(cached):
         if budget is not None:
@@ -739,13 +743,6 @@ def probe_media_profile(
             if cancel_event is not None and cancel_event.is_set():
                 return None
             profile = parse_ffprobe_payload(json.loads(result.stdout or "{}"), source_hint=file.name)
-            if profile.render():
-                _write_success_cache(
-                    str(file.file_id), str(file.etag or ""), int(file.size or 0), profile,
-                )
-                return profile
-            last_reason = "empty_media_profile"
-            break
         except _ProbeCancelled:
             return None
         except subprocess.TimeoutExpired:
@@ -788,6 +785,19 @@ def probe_media_profile(
             last_reason = type(exc).__name__
             last_detail = _sanitize_probe_error(exc)
             break
+        else:
+            if not profile.render():
+                last_reason = "empty_media_profile"
+                break
+            # 调用方复核失败时直接交还其业务状态，不能缓存为成功或探测失败。
+            if validate_result is not None:
+                validate_result()
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            _write_success_cache(
+                str(file.file_id), str(file.etag or ""), int(file.size or 0), profile,
+            )
+            return profile
 
     ttl_seconds = 600 if last_reason == "timeout" else 60 if last_reason == "download_url_unavailable" else 120
     _write_failure_cache(file, last_reason, ttl_seconds=ttl_seconds)

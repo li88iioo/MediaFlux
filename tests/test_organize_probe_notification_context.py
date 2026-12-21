@@ -640,6 +640,40 @@ class ProbeNotificationDeliveryTests(IsolatedDatabaseTestCase):
         self.assertNotIn("后台规格补全进行中", self.rows()[0]["event_json"])
         self.assertEqual(json.loads(self.rows()[0]["event_json"])["state"], "completed")
 
+    def test_failed_completion_write_remains_pending_until_ack_can_commit(self):
+        context = self.context()
+        self.parent(context)
+        job_id, _change = self.pending_job(context)
+        with db.get_conn() as conn:
+            conn.execute("UPDATE organize_probe_queue SET max_attempts=1,pending_strm_changes_json='[]' WHERE id=?", (job_id,))
+            conn.execute("CREATE TRIGGER reject_probe_completion BEFORE UPDATE OF status ON organize_probe_queue "
+                         "WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT, 'temporary completion failure'); END")
+        self.publish(context)
+        before = self.rows()[0]
+        worker = OrganizeProbeWorker()
+        with patch.object(worker, "_execute_job", return_value=False):
+            try:
+                self.assertTrue(worker._process_one())
+            finally:
+                with db.get_conn() as conn:
+                    conn.execute("DROP TRIGGER reject_probe_completion")
+            with db.get_conn() as conn:
+                self.assertEqual(tuple(conn.execute(
+                    "SELECT status,attempts FROM organize_probe_queue WHERE id=?", (job_id,),
+                ).fetchone()), ("retry_wait", 0))
+                conn.execute("UPDATE organize_probe_queue SET next_attempt_at='2000-01-01 00:00:00' WHERE id=?", (job_id,))
+            self.assertEqual(self.rows(), [before])
+            self.assertTrue(worker._process_one())
+
+        with db.get_conn() as conn:
+            self.assertEqual(tuple(conn.execute(
+                "SELECT status,attempts FROM organize_probe_queue WHERE id=?", (job_id,),
+            ).fetchone()), ("completed", 0))
+        current, = self.rows()
+        self.assertEqual(current["id"], before["id"])
+        self.assertEqual(json.loads(current["event_json"])["state"], "completed")
+        self.assertEqual(current["importance"], "result")
+
     def test_notification_exception_never_reopens_committed_terminal_job(self):
         from app.modules.organize_probe_worker import _ProbeCompletionCancelled
         context = self.context()

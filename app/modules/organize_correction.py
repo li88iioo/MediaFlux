@@ -10,6 +10,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
 from app import database as db
@@ -209,7 +210,7 @@ class OrganizeCorrectionService:
             item["status"] == "deleted" for item in items
         )
         if confirmation_id:
-            self._reorganize_confirmation_id(log_id, status, expected=confirmation_id)
+            self._reorganize_confirmation(log_id, status, expected=confirmation_id)
         busy = status in BUSY_STATUSES
         data["items"] = items
         data["related_logs"] = [dict(row) for row in organize_history_repo.list_related_organize_logs(log_id)]
@@ -265,9 +266,9 @@ class OrganizeCorrectionService:
         return data
 
     @staticmethod
-    def _reorganize_confirmation_id(
+    def _reorganize_confirmation(
         log_id: int, status: str, *, expected: str | None = None, missing_season: bool = False, conn=None,
-    ) -> str:
+    ) -> tuple[str, int | None]:
         owner = (organize_confirmations_repo.correction_log_confirmation(log_id, expected_token=expected or "", conn=conn)
                  if status == "manual" else None)
         if owner is not None and (
@@ -280,7 +281,7 @@ class OrganizeCorrectionService:
             raise DirectoryScrapeConflictError("原待确认组已变化，请刷新后重新选择")
         if missing_season and token and owner is not None and owner["manual_season_correction"]:
             raise DirectoryScrapeConflictError("这组文件仍缺少可用季号，请填写季号后重新预览")
-        return token
+        return token, owner["manual_candidate_index"] if token and owner is not None else None
 
     @staticmethod
     def _validate_confirmation_log_selection(entries: list[dict]) -> None:
@@ -468,6 +469,7 @@ class OrganizeCorrectionService:
         completed: list[dict] = []
         failed: list[dict] = []
         warnings: list[str] = []
+        download_finalizers: dict[str, Callable[[], list[str]]] = {}
 
         prepared_deletes: dict[int, list[CorrectionItem]] = {}
         cleanup_directories: list[GuangYaFile] = []
@@ -512,7 +514,9 @@ class OrganizeCorrectionService:
             version = int(entry["expected_version"])
             try:
                 if action == "reorganize":
-                    result = self._execute_reorganize(log_id, token, version, previews[log_id])
+                    result = self._execute_reorganize(
+                        log_id, token, version, previews[log_id], deferred_download_finalizers=download_finalizers,
+                    )
                 elif action == "revert":
                     result = self.revert_latest(log_id, token, version)
                 else:
@@ -524,6 +528,8 @@ class OrganizeCorrectionService:
             except Exception as exc:
                 logger.error("批量操作失败 action=%s log=%s type=%s", action, log_id, type(exc).__name__)
                 failed.append({"log_id": log_id, "error": str(exc)})
+        for finalize in download_finalizers.values():
+            warnings.extend(finalize())
         empty_dirs_cleaned = 0
         if action == "delete" and completed:
             owners = {
@@ -678,7 +684,7 @@ class OrganizeCorrectionService:
         *, provider: str = "", external_id: str = "", confirmation_id: str = "",
     ) -> dict:
         detail = self.detail(log_id, confirmation_id=confirmation_id) if confirmation_id else self.detail(log_id)
-        owner = self._reorganize_confirmation_id(
+        owner, manual_candidate_index = self._reorganize_confirmation(
             log_id, detail["status"], expected=confirmation_id or None,
             missing_season=media_type == "tv" and season is None,
         )
@@ -794,6 +800,7 @@ class OrganizeCorrectionService:
             "log_id": log_id,
             "version": int(detail.get("version") or 1),
             "confirmation_id": owner,
+            **({"_manual_candidate_index": manual_candidate_index} if owner else {}),
             **({"_season_selected": True} if owner and match.media_type == "tv" and season is not None else {}),
             "match": {
                 "tmdb_id": match.tmdb_id, "title": match.title, "year": match.year,
@@ -836,7 +843,7 @@ class OrganizeCorrectionService:
         if organize_history_repo.has_organize_recycle_operation(log_id, operation_token):
             raise DirectoryScrapeConflictError("原回收令牌已使用，请重新预览并确认新操作")
         if not owner:
-            self._reorganize_confirmation_id(log_id, current["status"], expected="")
+            self._reorganize_confirmation(log_id, current["status"], expected="")
         if not self.client.logged_in:
             raise ValueError("光鸭未登录，无法重新整理")
 
@@ -1062,45 +1069,61 @@ class OrganizeCorrectionService:
             fields["error"] = f"{error}; 读取补偿后快照失败: {snapshot_exc}"
         db.update_organize_log_item(item.id, **fields)
 
-    def _rollback_remote(self, item: CorrectionItem, current_parent_id: str,
-                         current_name: str, target_parent_id: str,
-                         target_name: str) -> None:
+    def _rollback_remote(self, item: CorrectionItem, *operation_locations: tuple[str, str]) -> None:
         restore_guangya_file(
             self.client,
-            GuangYaFile(item.file_id, target_name, False, item.size, item.etag, target_parent_id),
+            GuangYaFile(item.file_id, item.current_name, False, item.size, item.etag, item.current_parent_id),
+            operation_locations=operation_locations,
         )
+
+    def _verify_intermediate_location(self, item: CorrectionItem, expected: tuple[str, str]) -> None:
+        original = (item.current_parent_id, item.current_name)
+        # 写入确认可能早于详情更新。只等待旧位置消失，发现第三种位置立即停止。
+        for delay in (0, 0.25, 0.5, 1, 2):
+            if delay:
+                time.sleep(delay)
+            remote = self.client.file_info(item.file_id)
+            if remote is None:
+                continue
+            if remote.file_id != item.file_id or remote.is_dir:
+                break
+            location = (remote.parent_id, remote.name)
+            if location == expected:
+                return
+            if location != original:
+                break
+        raise DirectoryScrapeConflictError("无法核实上一步后的文件位置和名称，已停止后续写入，请人工核验")
 
     def _apply_transition(self, item: CorrectionItem, target_parent_id: str,
                           target_name: str, step_id: int, *,
                           rename_first: bool) -> AppliedTransition:
-        current_parent_id = item.current_parent_id
-        current_name = item.current_name
-        write_attempted = False
-        try:
-            if rename_first and current_name != target_name:
-                write_attempted = True
-                self.client.rename(item.file_id, target_name)
-                current_name = target_name
-            if current_parent_id != target_parent_id:
-                write_attempted = True
-                self.client.move([item.file_id], target_parent_id)
-                current_parent_id = target_parent_id
-            if not rename_first and current_name != target_name:
-                write_attempted = True
-                self.client.rename(item.file_id, target_name)
-                current_name = target_name
-        except Exception as exc:
-            if not write_attempted:
-                raise
+        # 整组预检后，目录准备或前序成员的写入仍可能让该快照过期。
+        self._verify_item(item)
+        original = current = (item.current_parent_id, item.current_name)
+        intermediate = (original[0], target_name) if rename_first else (target_parent_id, original[1])
+        for location in (intermediate, (target_parent_id, target_name)):
+            if location == current:
+                continue
+            if current != original:
+                try:
+                    self._verify_intermediate_location(item, current)
+                except Exception as exc:
+                    self._snapshot_after_rollback_failure(item, exc)
+                    raise
             try:
-                self._rollback_remote(
-                    item, current_parent_id, current_name,
-                    item.current_parent_id, item.current_name,
-                )
-            except Exception as rollback_exc:
-                self._snapshot_after_rollback_failure(item, rollback_exc)
-                raise RuntimeError(f"{exc}; 当前文件补偿失败: {rollback_exc}") from exc
-            raise
+                if location[0] != current[0]:
+                    self.client.move([item.file_id], location[0])
+                else:
+                    self.client.rename(item.file_id, location[1])
+            except Exception as exc:
+                try:
+                    # 响应丢失时，请求可能已经提交，也可能停在上一个位置。
+                    self._rollback_remote(item, current, location)
+                except Exception as rollback_exc:
+                    self._snapshot_after_rollback_failure(item, rollback_exc)
+                    raise RuntimeError(f"{exc}; 当前文件补偿失败: {rollback_exc}") from exc
+                raise
+            current = location
         return AppliedTransition(
             item=item,
             before_parent_id=item.current_parent_id,
@@ -1115,10 +1138,7 @@ class OrganizeCorrectionService:
             try:
                 self._rollback_remote(
                     transition.item,
-                    transition.after_parent_id,
-                    transition.after_name,
-                    transition.before_parent_id,
-                    transition.before_name,
+                    (transition.after_parent_id, transition.after_name),
                 )
                 db.update_organize_log_item(
                     transition.item.id,
@@ -1659,20 +1679,20 @@ class OrganizeCorrectionService:
     def _verified_download_recovery(self, expected: dict | None) -> dict | None:
         if expected is None:
             return None
-        from app.modules.download_staging_cleanup import _empty_tree, cleanup_report
+        from app.modules.download_staging_cleanup import _empty_tree, _RetainDirectory, cleanup_report
         from app.repositories.download_staging_reconcile import (
             reorganized_source_evidence,
         )
 
         members = reorganized_source_evidence(str(expected['gy_target_dir']))
         if not members:
-            raise RuntimeError("原下载仍有未完成或缺少凭据的媒体组，未恢复失败请求")
+            raise _RetainDirectory("protected", "原下载仍有未完成或缺少凭据的媒体组，已保留目录，请核对整理日志")
         # 文件 ID、位置、名称、大小和 etag 都需与已提交成员一致；不能只信 success。
         for member in members:
             remote = self._verify_item(self._to_item(member))
             if (remote.is_dir or remote.size != member['size']
                     or (remote.etag or '').lower() != str(member['etag']).lower()):
-                raise RuntimeError("重整成员的云端身份尚未核实，未恢复失败请求")
+                raise _RetainDirectory("unavailable", "未能核实重新整理后的云端文件，已保留目录，请核对文件版本")
         # 复用现有严格空树扫描，不让未记日志的残留、分页/身份异常被成功记录掩盖。
         _empty_tree(self.client, expected, set(), cleanup_report())
         return {'request': expected, 'members': members}
@@ -1682,7 +1702,7 @@ class OrganizeCorrectionService:
         cleanup_source: bool = True, file_ids: list[str], correction_confirmation_id: str,
     ) -> list[str]:
         """成功提交后闭环旧确认，并复用现有来源/下载隔离目录收尾。"""
-        from app.modules.download_staging_cleanup import source_inside_protected_staging
+        from app.modules.download_staging_cleanup import _RetainDirectory, source_inside_protected_staging
         from app.modules.organize_confirmations import _finalize_confirmed_downloads
         from app.modules.organize_tasks import (
             OrganizeTaskManager,
@@ -1755,6 +1775,8 @@ class OrganizeCorrectionService:
                     _cleanup_manual_source_root(
                         self.organizer, cleanup_source_id, "", rules, stats, trigger_type="manual",
                     )
+        except _RetainDirectory as exc:
+            warnings.append(str(exc))
         except Exception as exc:  # noqa: BLE001 - 收尾失败不能回滚已持久化的整理结果。
             reason = (
                 f"{exc}（{exc.operation}）"
@@ -1825,8 +1847,11 @@ class OrganizeCorrectionService:
             logger.warning(warnings[-1])
         return warnings
 
-    def _execute_reorganize(self, log_id: int, operation_token: str,
-                            expected_version: int, preview: dict, *, confirmation_actor: str = "human") -> dict:
+    def _execute_reorganize(
+        self, log_id: int, operation_token: str, expected_version: int, preview: dict, *,
+        confirmation_actor: str = "human",
+        deferred_download_finalizers: dict[str, Callable[[], list[str]]] | None = None,
+    ) -> dict:
         items = self._load_items(log_id)
         if [(item.id, item.file_id, item.role, item.current_parent_id, item.current_name) for item in items] != [
             (item["item_id"], item["file_id"], item["role"], item["from_parent_id"], item["from_name"])
@@ -1853,7 +1878,8 @@ class OrganizeCorrectionService:
             and previous_log["current_parent_id"] != previous_log["original_parent_id"]
         )
         cleanup_directories, cleanup_protected, cleanup_warnings = ([], set(), [])
-        staging_request = self._staging_request_snapshot(str(previous_log['source_dir_id'] or ''))
+        source_dir_id = str(previous_log['source_dir_id'] or '')
+        staging_request = self._staging_request_snapshot(source_dir_id)
         request_snapshot = staging_request if staging_request and (
             staging_request['organize_status'] in ('failed', 'partial') or int(staging_request['organize_started'] or 0) < 0
         ) else None
@@ -1869,10 +1895,12 @@ class OrganizeCorrectionService:
             if organize_history_repo.has_organize_recycle_operation(log_id, operation_token, conn=conn):
                 raise DirectoryScrapeConflictError("原回收令牌已使用，请重新预览并确认新操作")
             # 同一确认单可从运行恢复到待选季。旧预览即使日志版本未变化，也不能沿用默认季号写入。
-            correction_confirmation_id = self._reorganize_confirmation_id(
+            correction_confirmation_id, manual_candidate_index = self._reorganize_confirmation(
                 log_id, previous_log["status"], expected=owner, conn=conn,
                 missing_season=match["media_type"] == "tv" and not preview.get("_season_selected"),
             )
+            if manual_candidate_index != preview.get("_manual_candidate_index"):
+                raise DirectoryScrapeConflictError("原待确认组的人工选择已变化，请重新预览")
             if not correction_confirmation_id and previous_log["status"] != "manual":
                 correction_confirmation_id = organize_confirmations_repo.previous_correction_confirmation(
                     conn, log_id, str(previous_log["operation_token"] or ""),
@@ -1952,7 +1980,7 @@ class OrganizeCorrectionService:
                     created_dirs, target_root_id=preview["target_root_id"],
                     source_root_id=previous_log["source_dir_id"] or "", trigger="correction_empty_dir_cleanup",
                 )
-            if step_id is None and correction_confirmation_id and previous_log["status"] == "manual":
+            if step_id is None and correction_confirmation_id:
                 organize_history_repo.release_unstarted_correction(previous_log, operation_token)
             else:
                 db.update_organize_log(log_id, status=failure_status, error=str(exc))
@@ -1969,12 +1997,17 @@ class OrganizeCorrectionService:
             trigger="reorganize_empty_dir_cleanup",
         )
         warnings = [*cleanup_warnings, *directory_warnings, *post_warnings]
-        warnings.extend(self._finalize_reorganized_source(
-            str(previous_log["source_dir_id"] or "") if previous_log else "", rules,
+        finalize = partial(
+            self._finalize_reorganized_source, source_dir_id, rules,
             request_snapshot=request_snapshot, cleanup_source=not already_archived,
             file_ids=[item.file_id for item in items if item.role == 'video'],
             correction_confirmation_id=correction_confirmation_id,
-        ))
+        )
+        if request_snapshot is not None and deferred_download_finalizers is not None:
+            # 同一隔离下载等本批文件都有结果，再按首次成功操作的原请求复核一次。
+            deferred_download_finalizers.setdefault(source_dir_id, finalize)
+        else:
+            warnings.extend(finalize())
         warnings.extend(self._notify_reorganize_result(preview, items, rules))
         return {
             "success": True, "log_id": log_id, "target_dir_id": target_id,
@@ -2521,6 +2554,9 @@ def recover_organize_recycle_verification(after_step_id: int) -> int | None:
     except OrganizeWriteOutcomeUnknown:
         # 证据尚不可用时保留原步骤，后续可从日志单独核对。
         pass
+    except Exception as exc:
+        # 单组无法结算时保留待核验回执，继续处理后面的组。
+        logger.warning("回收回执待恢复 log=%s type=%s", row["log_id"], type(exc).__name__)
     finally:
         service.close()
     return int(row["step_id"])

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from collections.abc import Iterator, Mapping
 
 from app import database as db
@@ -545,6 +546,17 @@ def submit_choices(entries: list[dict], digest: str, *, chat_id: str | None = No
         except ValueError as exc:
             items.append({"confirmation_id": row["token"], "accepted": False, "status": "rejected",
                           "error": redact_sensitive_text(str(exc))})
+        except sqlite3.Error as exc:
+            logger.warning("整理批量确认入队状态待核对 token=%s type=%s", row["token"][:6], type(exc).__name__)
+            items.append({"confirmation_id": row["token"], "accepted": False, "status": "unknown",
+                          "error": "暂时无法确认入队状态，请刷新批次核对"})
     confirmations.wake_confirmation_dispatcher()
-    return {"items": items, "accepted": sum(bool(item["accepted"]) for item in items),
-            "failed": sum(not item["accepted"] for item in items)}
+    accepted = sum(item["accepted"] for item in items)
+    failed = len(items) - accepted
+    result = {"items": items, "accepted": accepted, "failed": failed}
+    # 保留 failed 的未取得受理回执口径。中断可能发生在落库后，不能提示用户直接重投。
+    unknown = sum(item.get("status") == "unknown" for item in items)
+    if unknown:
+        rejected = f"，未提交 {failed - unknown} 组" if failed > unknown else ""
+        result["uncertain_summary"] = f"已接纳 {accepted} 组{rejected}，{unknown} 组待核对。请查看批次状态，勿重复提交。"
+    return result

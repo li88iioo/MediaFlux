@@ -6,7 +6,7 @@ from typing import cast
 
 import json
 import sqlite3
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -167,6 +167,33 @@ class OrganizeProbeHandoffTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.row()["pending_strm_changes_json"], "[]")
         self.assertEqual(self.row()["status"], "retry_wait")
         self.assertEqual(len(self.client.renames), 4)
+
+    def test_compensation_preserves_user_rename_after_companion_write(self):
+        self.enqueue()
+        user_name = "用户新字幕名.chs.srt"
+        rename = self.client.rename
+
+        def rename_with_external_change(file_id, name):
+            if file_id == "video-15":
+                subtitle = self.client.files["subtitle-15"]
+                self.client.files["subtitle-15"] = replace(subtitle, name=user_name)
+                return False
+            return rename(file_id, name)
+
+        with patch.object(self.client, "rename", side_effect=rename_with_external_change):
+            self.assertTrue(self.worker._process_one())
+
+        self.assertEqual(self.client.files["subtitle-15"].name, user_name)
+        self.assertEqual(self.client.files["video-15"].name, self.old_name)
+        self.assertEqual(len(self.client.renames), 1)
+        log = db.get_organize_log(self.log_id)
+        assert log is not None
+        self.assertEqual(log["status"], "partial_failed")
+        items = {item["file_id"]: item for item in db.list_organize_log_items(self.log_id)}
+        self.assertEqual(items["subtitle-15"]["status"], "rollback_failed")
+        self.assertEqual(items["subtitle-15"]["current_name"], user_name)
+        self.assertEqual(self.row()["pending_strm_changes_json"], "[]")
+        self.scheduler.trigger.assert_not_called()
 
     def test_expired_lease_at_commit_rolls_back_remote_without_audit_update(self):
         self.enqueue()

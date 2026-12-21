@@ -886,6 +886,23 @@ class OrganizeConfirmationMediaRollupTests(IsolatedDatabaseTestCase):
     def _rollup(self, task: str) -> bool:
         return organize_confirmations._maybe_update_parent_organize_rollup(task, chat_id=self.chat)
 
+    def test_rollup_recovery_passes_unfinished_batches_and_revisits_them(self) -> None:
+        first = self._parent("open", [], pending=2, groups=2)
+        self._finish(self._candidate("open", first, "done", 1), {"moved": 1})
+        pending = self._candidate("open", first, "later", 1)
+        second = self._parent("ready", [], pending=1, groups=1)
+        self._finish(self._candidate("ready", second, "done", 1), {"moved": 1})
+
+        # 模拟重启后只有定时维护在恢复。第一批仍等用户，不能阻塞后面的回执。
+        for _ in range(2):
+            organize_confirmations._reconcile_unapplied_parent_rollups(limit=1)
+        self.assertEqual(self._thread("ready").event.state, "completed")
+        self.assertEqual(self._thread("open").revision, 1)
+        self._finish(pending, {"moved": 1})
+        self.assertEqual(organize_confirmations._reconcile_unapplied_parent_rollups(limit=1), 1)
+        self.assertEqual(dict(self._thread("open").event.fields)["整理"], "视频 2 · 入库 2")
+        self.assertEqual(self._thread("ready").revision, 2)
+
     def test_web_correction_reconciles_late_receipts_on_same_parent(self) -> None:
         task = "rollup-web"
         stats = {"total": 1, "need_confirm": 1, "notification_actionable_confirmation_groups": 1,

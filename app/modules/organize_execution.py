@@ -77,6 +77,16 @@ def execute_organize_plans(
 
     apply_notification_context(stats, notification_context)
 
+    def move_and_rename(source: GuangYaFile, role: str, destination: str, name: str, journal: list) -> None:
+        # 只登记已经发起的变更。移动未返回时，不能把计划中的新名称当成自己的写入。
+        locations = [(destination, source.name)]
+        if source.parent_id:
+            journal.append((source, role, locations))
+        organizer.client.move([source.file_id], destination)
+        if name != source.name:
+            locations.append((destination, name))
+            organizer.client.rename(source.file_id, name)
+
     def write_plan_audit(plan, match, destination, status, outcome, items):
         payload = {
             "source_dir_id": source_dir_id,
@@ -488,7 +498,8 @@ def execute_organize_plans(
                 )
                 continue
             actual_name = p.original_name
-            write_journal: list[tuple[GuangYaFile, str]] = []
+            write_journal: list[tuple[GuangYaFile, str, list[tuple[str, str]]]] = []
+
             try:
                 if existing:
                     organizer._verify_remote_snapshot(existing, role="待替换旧文件")
@@ -498,6 +509,7 @@ def execute_organize_plans(
                     )
                     write_journal.append((
                         replace(existing, name=existing_original_name, parent_id=target_id), "replacement",
+                        [(target_id, replacement_backup_name)],
                     ))
                     organizer.client.rename(existing.file_id, replacement_backup_name)
                     existing.name = replacement_backup_name
@@ -508,36 +520,23 @@ def execute_organize_plans(
                 organizer._verify_remote_snapshot(video_original, role="待整理视频")
                 if write_guard is not None:
                     write_guard(p, "commit")
-                if p.original_parent_id:
-                    write_journal.append((video_original, "video"))
-                organizer.client.move([p.file_id], target_id)
+                move_and_rename(video_original, "video", target_id, video_target_name, write_journal)
                 if video_target_name != p.original_name:
-                    organizer.client.rename(p.file_id, video_target_name)
                     actual_name = video_target_name
                     stats["renamed"] += 1
                 for item, target_name in companion_targets:
-                    organizer._verify_remote_snapshot(
-                        GuangYaFile(
-                            item.file_id, item.name, False, item.size, item.etag,
-                            item.parent_id or p.original_parent_id,
-                        ),
-                        role="伴随文件",
-                    )
+                    source = replace(item, parent_id=item.parent_id or p.original_parent_id)
+                    organizer._verify_remote_snapshot(source, role="伴随文件")
                     companion_guard = _optional_guard_method(write_guard, "before_companion_write")
                     if callable(companion_guard):
                         companion_guard(p, item, target_id, target_name)
-                    write_journal.append((
-                        replace(item, parent_id=item.parent_id or p.original_parent_id), "companion",
-                    ))
-                    organizer.client.move([item.file_id], target_id)
-                    if target_name != item.name:
-                        organizer.client.rename(item.file_id, target_name)
+                    move_and_rename(source, "companion", target_id, target_name, write_journal)
                     moved_metadata.append((item, target_name))
             except Exception:
                 # 所有写意图都先记录原快照；无论响应是否收到，按逆序回读并补偿。
-                for item, role in reversed(write_journal):
+                for item, role, locations in reversed(write_journal):
                     try:
-                        restore_guangya_file(organizer.client, item)
+                        restore_guangya_file(organizer.client, item, operation_locations=locations)
                     except Exception as rollback_exc:
                         rollback_incomplete = True
                         if role == "companion":

@@ -24,6 +24,10 @@ from app import database as db
 from app.repositories import strm as strm_repo
 from app.clients.guangya import GuangYaFile
 from app.modules.directory_scrape_errors import DirectoryScrapeStateError
+from app.modules.guangya_compensation import (
+    GuangYaCompensationError,
+    restore_guangya_file,
+)
 from app.modules.organize import (
     OrganizeContext, OrganizePlan, OrganizePlanningResult, OrganizeRules, Organizer,
 )
@@ -390,7 +394,6 @@ class OrganizeRobustnessTests(IsolatedDatabaseTestCase):
 
     def test_remote_restore_requires_manual_review_without_blind_writes_when_lookup_fails(self) -> None:
         """状态不可读不能证明补偿完成，也不应盲目回放云端改名/移动。"""
-        from app.modules.guangya_compensation import GuangYaCompensationError, restore_guangya_file
 
         operations: list[tuple] = []
 
@@ -408,13 +411,27 @@ class OrganizeRobustnessTests(IsolatedDatabaseTestCase):
 
         item = GuangYaFile("video", "Movie.mkv", False, 100, "etag", "source")
         with self.assertRaisesRegex(GuangYaCompensationError, "人工核验"):
-            restore_guangya_file(Client(), item)
+            restore_guangya_file(Client(), item, operation_locations=[("target", "Movie.mkv")])
         self.assertEqual(operations, [])
+
+    def test_restore_does_not_move_a_file_taken_over_between_compensation_steps(self) -> None:
+        from dataclasses import replace
+        from unittest.mock import Mock
+
+        expected = GuangYaFile("video", "Movie.mkv", False, 100, "etag", "source")
+        before = replace(expected, name="Renamed.mkv", parent_id="target")
+        user_copy = replace(expected, parent_id="saved")
+        client = Mock()
+        client.file_info.side_effect = [before, user_copy]
+        with self.assertRaises(GuangYaCompensationError) as error:
+            restore_guangya_file(client, expected, operation_locations=[("target", "Renamed.mkv")])
+        self.assertEqual(error.exception.snapshot, user_copy)
+        client.rename.assert_called_once_with("video", "Movie.mkv")
+        client.move.assert_not_called()
 
     def test_remote_restore_waits_for_visibility_without_repeating_writes(self) -> None:
         from dataclasses import replace
         from unittest.mock import Mock
-        from app.modules.guangya_compensation import GuangYaCompensationError, restore_guangya_file
 
         expected = GuangYaFile("video", "Movie.mkv", False, 100, "etag", "source")
         before = replace(expected, name="Renamed.mkv", parent_id="target")
@@ -425,16 +442,17 @@ class OrganizeRobustnessTests(IsolatedDatabaseTestCase):
         ):
             with self.subTest(error=error), patch("app.modules.guangya_compensation.time.sleep") as sleep:
                 client = Mock()
-                client.file_info.side_effect = states
+                client.file_info.side_effect = [before, *states]
                 client.rename.return_value = client.move.return_value = True
+                locations = [(before.parent_id, before.name)]
                 if error:
                     with self.assertRaisesRegex(GuangYaCompensationError, error):
-                        restore_guangya_file(client, expected)
+                        restore_guangya_file(client, expected, operation_locations=locations)
                 else:
-                    self.assertEqual(restore_guangya_file(client, expected), expected)
+                    self.assertEqual(restore_guangya_file(client, expected, operation_locations=locations), expected)
                 client.rename.assert_called_once_with("video", "Movie.mkv")
                 client.move.assert_called_once_with(["video"], "source")
-                self.assertEqual(client.file_info.call_count, len(states))
+                self.assertEqual(client.file_info.call_count, 1 + len(states))
                 self.assertLessEqual(sum(call.args[0] for call in sleep.call_args_list), 3.75)
 
 

@@ -1255,7 +1255,7 @@ else { loadOverview(); loadOrganize(); }
     const state={selected:new Set(),batch:[],cache:new Map(),drafts:new Map(),items:[],tokens:[],
         page:1,pages:0,total:0,active:'',filters:{},counts:{},truncated:false,reviewEnabled:false,
         serial:0,previewSerial:0,preview:null,busy:false,loading:false,synced:false,timer:null};
-    const statuses={pending:'待确认',queued:'已入队',running:'整理中',completed:'已完成',failed:'失败',expired:'已过期',cancelled:'已取消'};
+    const statuses={pending:'待确认',queued:'已入队',running:'整理中',completed:'已完成',failed:'失败',expired:'已过期',cancelled:'已取消',unknown:'待核对',rejected:'未入队'};
     const reviewStatuses={waiting:'等待发起只读复核',pending:'复核排队中',queued:'复核排队中',running:'只读复核中',approved:'复核已有建议',abstained:'复核弃权',completed:'复核完成',failed:'复核失败',unavailable:'复核不可用',cancelled:'复核已取消'};
     const activeReviewStatuses=new Set(['pending','queued','running']);
     const resolutionStates={verified:'已核验',unresolved:'待补充证据',conflict:'存在冲突',unavailable:'资料暂不可用',pending:'待核验',not_applicable:'不涉及季集编号'};
@@ -1859,7 +1859,7 @@ else { loadOverview(); loadOrganize(); }
         catch(error){el('Scope').value='batch';state.active='';say(`提交状态待核实：${error.message}。请刷新当前批次，系统不会自动重试。`,true);return;}
         merge((data.items||[]).map(receipt=>({...state.cache.get(receipt.confirmation_id),...receipt})));
         el('Scope').value='batch';state.active='';state.page=1;
-        say(`后台已接收 ${data.accepted??0} 组${data.failed?`，${data.failed} 组未入队`:''}；运行状态会自动刷新。`,Boolean(data.failed));
+        say(data.uncertain_summary||`后台已接收 ${data.accepted??0} 组${data.failed?`，${data.failed} 组未入队`:''}；运行状态会自动刷新。`,Boolean(data.failed));
         // 保留回执供网络刷新失败时核对；最终以服务器查询状态恢复。
         state.items=state.batch.map(token=>state.cache.get(token)).filter(Boolean);render();
         setTimeout(()=>load(1,true),0);

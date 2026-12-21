@@ -28,10 +28,11 @@ class RecognitionReviewRetryTests(IsolatedDatabaseTestCase):
         self.enterContext(patch.object(confirmations, "_notify_recognition_review"))
         self.enabled = self.enterContext(patch.object(feature_gate, "recognition_review_enabled", return_value=True))
 
-    def create(self, token="case", *, ttl=3600, batch="b"):
+    def create(self, token="case", *, ttl=3600, batch="b", **payload_changes):
         payload = {"identity": "作品", "directory": "/作品", "review_only": True,
                    "_confirmation_batch": batch, "files": [{"name": "作品.S01E01.mkv", "file_id": token}],
                    "candidates": [{"title": "作品", "tmdb_id": "42", "provider": "tmdb", "media_type": "tv"}]}
+        payload.update(payload_changes)
         repo.create_organize_confirmation(
             token=token, fingerprint=token, chat_id="chat", source_name="来源", directory_path="/作品",
             payload=payload, expires_at=(self.clock + timedelta(seconds=ttl)).isoformat(sep=" "),
@@ -222,6 +223,118 @@ class RecognitionReviewRetryTests(IsolatedDatabaseTestCase):
         self.assertEqual(after["review_attempts"], before["review_attempts"])
         self.assertEqual(after["review_result_json"], before["review_result_json"])
         self.assertIsNone(repo.claim_next_organize_confirmation_review())
+
+    def test_long_review_resumes_after_interruption_before_auto_confirmation(self):
+        from app.modules import agent_recognition_review as review
+        from app.modules import episode_research_service as research
+        from tests.test_recognition_review_cases import _LongScraper, _long_payload
+        from tests.test_recognition_review_evidence import _model
+
+        payload = _long_payload()
+        payload.update(review_only=False, _batch_auto_confirm=True, source_dir_id="source",
+                       rules={}, _notification_suppressed=True)
+        repo.create_organize_confirmation(
+            token="case", fingerprint=confirmations._fingerprint(payload), chat_id="chat",
+            source_name="来源", directory_path=payload["directory"], payload=payload,
+            expires_at=(self.clock + timedelta(hours=1)).isoformat(sep=" "),
+            review_requested=True, review_ready=True,
+        )
+        scraper = _LongScraper()
+        self.addCleanup(scraper.close)
+        with (
+            patch.object(research, "episode_research_enabled", return_value=False),
+            patch("app.modules.recognition.formats.active_rules", return_value=[]),
+            patch.object(review.ProviderSettings, "from_config", return_value=SimpleNamespace(model="offline", timeout_seconds=2)),
+            patch.object(review, "OpenAICompatibleModelAdapter", side_effect=lambda _settings: _model()),
+            patch.object(review, "_review_async", wraps=review._review_async) as read_window,
+            patch.object(confirmations, "_batch_auto_confirmation_enabled", return_value=True),
+            patch.object(confirmations, "_dispatch_next_queued_confirmation") as dispatch,
+            patch.object(confirmations, "wake_confirmation_dispatcher"),
+        ):
+            first = repo.claim_next_organize_confirmation_review()
+            assert first is not None
+            self.assertEqual(confirmations._process_recognition_review_row(first, discovery_scraper=scraper), "continuation_wait")
+            self.assertEqual(json.loads(self.row()["review_result_json"])["continuation"]["next_index"], 80)
+            self.clock += timedelta(seconds=2)
+            last = repo.claim_next_organize_confirmation_review()
+            assert last is not None
+            with patch.object(repo, "claim_organize_confirmation", side_effect=SystemExit("进程中断")):
+                with self.assertRaises(SystemExit):
+                    confirmations._process_recognition_review_row(last, discovery_scraper=scraper)
+            dispatch.assert_not_called()
+            self.assertEqual(batches.list_confirmations(batch_id="long-case", status="all")["counts"], {"pending": 1})
+
+            self.assertEqual(repo.recover_interrupted_organize_confirmation_reviews(), (1, []))
+            resumed = repo.claim_next_organize_confirmation_review()
+            assert resumed is not None
+            self.assertEqual(confirmations._process_recognition_review_row(resumed, discovery_scraper=scraper), "approved")
+            dispatch.assert_called_once()
+            self.assertEqual([len(call.args[0]["files"]) for call in read_window.await_args_list], [80, 1, 1])
+
+        final = self.row()
+        audit = json.loads(final["review_result_json"])
+        self.assertEqual((final["status"], final["confirmation_actor"], final["selected_index"]), ("queued", "agent", 0))
+        self.assertEqual(len(audit["file_validation"]), 81)
+        self.assertEqual(batches.list_confirmations(batch_id="long-case", status="all")["counts"], {"queued": 1})
+
+    def test_recovering_legacy_completed_audit_restarts_reading_frozen_files(self):
+        from app.modules.recognition_review_cases import case_fingerprint
+        from tests.test_recognition_review_cases import _long_payload
+
+        payload = _long_payload()
+        self.create(files=payload["files"], candidates=payload["candidates"])
+        old = repo.claim_next_organize_confirmation_review()
+        assert old is not None
+        frozen = confirmations.decode_row(old)
+        repo.save_organize_confirmation_review(old, status="running", result={
+            "candidate_index": 0, "entry_mode": "case_chunked",
+            "continuation": {"version": 1, "case_fingerprint": case_fingerprint(frozen),
+                             "file_count": 81, "next_index": 81, "complete": True},
+        })
+        self.assertEqual(repo.recover_interrupted_organize_confirmation_reviews(), (1, []))
+        recovered = repo.claim_next_organize_confirmation_review()
+        assert recovered is not None
+        with patch("app.modules.agent_recognition_review.review_confirmation_payload",
+                   return_value=self.decision(retryable=False, status="abstained")) as review:
+            self.assertEqual(confirmations._process_recognition_review_row(recovered), "abstained")
+        review.assert_called_once_with(frozen)
+        self.assertEqual(self.row()["status"], "pending")
+
+    def test_skip_and_manual_choice_win_before_automatic_enqueue(self):
+        from app.modules.agent_recognition_review import RecognitionReviewDecision
+
+        self.create("skip", allow_skip_terminal=True, review_only=False, _notification_suppressed=True)
+        candidates = [{"title": f"作品 {i}", "tmdb_id": str(i), "provider": "tmdb", "media_type": "tv"} for i in (42, 43)]
+        self.create("manual", candidates=candidates, review_only=False, _notification_suppressed=True)
+        automatic = RecognitionReviewDecision(status="approved", candidate_index=0, reason_code="verified")
+        original_claim = repo.claim_organize_confirmation
+
+        def user_acts_first(token, **kwargs):
+            if token == "skip":
+                self.assertEqual(batches.skip_confirmations([token], chat_id="chat")["skipped"], 1)
+            else:
+                batches.save_selection(token, 1, chat_id="chat")
+            return original_claim(token, **kwargs)
+
+        with (
+            patch("app.modules.agent_recognition_review.review_confirmation_payload", return_value=automatic),
+            patch.object(repo, "claim_organize_confirmation", side_effect=user_acts_first),
+            patch.object(confirmations, "_dispatch_next_queued_confirmation") as dispatch,
+        ):
+            for token in ("skip", "manual"):
+                claimed = repo.claim_next_organize_confirmation_review()
+                assert claimed is not None
+                self.assertEqual(claimed["token"], token)
+                self.assertEqual(confirmations._process_recognition_review_row(claimed), "ownership_lost")
+            dispatch.assert_not_called()
+
+        self.assertEqual(json.loads(self.row("skip")["result_json"])["resolution"], "skipped")
+        manual = json.loads(self.row("manual")["review_result_json"])
+        self.assertEqual((manual["source"], manual["candidate_index"]), ("human", 1))
+        confirmations.start_confirmation("manual", 1, chat_id="chat", dispatch=False)
+        queued = self.row("manual")
+        self.assertEqual((queued["confirmation_actor"], queued["selected_index"]), ("human", 1))
+        self.assertEqual(batches.list_confirmations(batch_id="b", status="all")["counts"], {"cancelled": 1, "queued": 1})
 
     def test_all_reviews_in_a_batch_share_only_the_reader(self):
         self.create("one")

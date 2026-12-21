@@ -768,6 +768,58 @@ class ConfirmationBatchTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.row("one")["status"], "queued")
         self.assertEqual(self.row("two")["status"], "pending")
 
+    def test_batch_submit_preserves_queue_receipts_during_one_storage_failure(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from app.routes import logs_api
+
+        tokens = ("one", "two", "three")
+        for token in tokens:
+            self.create(token, batch="queue-recovery")
+        app = FastAPI()
+        app.include_router(logs_api.router)
+        prefix = "/api/logs/organize/confirmations"
+        entries = [{"confirmation_id": token, "candidate_index": 0} for token in tokens]
+        with patch.object(logs_api, "require_api_login"), TestClient(app, raise_server_exceptions=False) as client:
+            preview = client.post(f"{prefix}/preview", json={"entries": entries})
+            self.assertEqual(preview.status_code, 200)
+            body = {"entries": entries, "digest": preview.json()["digest"]}
+            with db.get_conn() as conn:
+                conn.execute("""
+                    CREATE TRIGGER reject_one_queue_entry BEFORE UPDATE OF status ON organize_confirmations
+                    WHEN OLD.token='two' AND NEW.status='queued' BEGIN
+                        SELECT RAISE(ABORT,'fixture: unable to store queue admission');
+                    END
+                """)
+            with patch.object(confirmations, "wake_confirmation_dispatcher") as wake:
+                response = client.post(f"{prefix}/submit", json=body)
+                self.assertEqual((response.status_code, [self.row(token)["status"] for token in tokens]),
+                                 (200, ["queued", "pending", "queued"]))
+                wake.assert_called_once_with()
+            result = response.json()
+            self.assertEqual((result["accepted"], result["failed"]), (2, 1))
+            self.assertEqual([(item["confirmation_id"], item["accepted"]) for item in result["items"]],
+                             [("one", True), ("two", False), ("three", True)])
+            self.assertEqual(result["items"][1]["status"], "unknown")
+            self.assertNotIn("fixture:", response.text)
+            query = {"batch_id": "queue-recovery", "status": "all"}
+            status = client.get(prefix, params=query)
+            self.assertEqual(status.status_code, 200)
+            self.assertEqual(status.json()["counts"], {"queued": 2, "pending": 1})
+            before = {token: (self.row(token)["queued_at"], self.row(token)["task_id"])
+                      for token in ("one", "three")}
+            with db.get_conn() as conn:
+                conn.execute("DROP TRIGGER reject_one_queue_entry")
+            db.init_db()
+            retry = client.post(f"{prefix}/submit", json=body)
+            self.assertEqual(retry.status_code, 200)
+            self.assertEqual((retry.json()["accepted"], retry.json()["failed"]), (3, 0))
+            self.assertEqual([item.get("replayed", False) for item in retry.json()["items"]], [True, False, True])
+            self.assertEqual({token: (self.row(token)["queued_at"], self.row(token)["task_id"])
+                              for token in before}, before)
+            self.assertEqual(client.get(prefix, params=query).json()["counts"], {"queued": 3})
+
     def test_notification_and_review_mode_do_not_change_file_identity(self):
         payload = self.create("one")
         fingerprint = confirmations._fingerprint(payload)

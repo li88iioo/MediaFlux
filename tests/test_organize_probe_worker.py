@@ -4,10 +4,12 @@ from __future__ import annotations
 from app.clients.guangya import GuangYaClient
 from threading import Thread
 from typing import cast
+import json
 import sqlite3
+import subprocess
 import threading
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from unittest.mock import patch
 
 from app import database as db
@@ -190,6 +192,47 @@ class OrganizeProbeWorkerTests(IsolatedDatabaseTestCase):
         self.assertTrue(worker._consumer_lock.acquire(blocking=False))
         worker._consumer_lock.release()
 
+    def test_live_worker_recovers_when_cancellation_cannot_be_recorded(self):
+        job_id = organize_probe_repo.enqueue_organize_probe_completion(
+            self._create_log(), source_id="target", rel_dir="动漫/示例/Season 1",
+            rules=asdict(OrganizeRules(target_dir_id="target")),
+        )
+        self._make_due()
+        with db.get_conn() as conn:
+            conn.execute("CREATE TRIGGER reject_probe_cancel BEFORE UPDATE OF status ON organize_probe_queue "
+                         "WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT, 'temporary write failure'); END")
+        worker = OrganizeProbeWorker()
+        client = _ProbeCompletionClient([
+            GuangYaFile("video-15", "用户手动改名.mp4", False, 1000, "video-etag", "target-parent"),
+        ])
+        worker._client = cast(GuangYaClient, client)
+        poll_states = []
+        published_states = []
+
+        def get_state():
+            with db.get_conn() as conn:
+                return tuple(conn.execute(
+                    "SELECT status,attempts FROM organize_probe_queue WHERE id=?", (job_id,),
+                ).fetchone())
+
+        def next_poll(_timeout):
+            poll_states.append(get_state())
+            if len(poll_states) == 1:
+                with db.get_conn() as conn:
+                    conn.execute("DROP TRIGGER reject_probe_cancel")
+            else:
+                worker._stop_event.set()
+
+        with patch.object(worker._wake_event, "wait", side_effect=next_poll), patch(
+            "app.modules.organize_probe_notifications.publish_probe_scope",
+            side_effect=lambda *_args, **_kwargs: published_states.append(get_state()),
+        ):
+            worker._loop()
+
+        self.assertEqual(poll_states, [("running", 0), ("cancelled", 0)])
+        self.assertEqual(published_states, [("cancelled", 0)])
+        self.assertEqual(client.renames, [])
+
     def test_queue_snapshot_excludes_token_and_worker_restores_current_server_secret(self):
         log_id = self._create_log()
         configured = OrganizeRules(
@@ -293,6 +336,42 @@ class OrganizeProbeWorkerTests(IsolatedDatabaseTestCase):
 
         self.assertEqual(organize_probe_repo.count_organize_probe_jobs()["cancelled"], 1)
         self.assertEqual(client.renames, [])
+
+    def test_changed_content_is_not_cached_under_the_preprobe_fingerprint(self):
+        from app.modules.media_probe import probe_media_profile
+
+        log_id = self._create_log()
+        organize_probe_repo.enqueue_organize_probe_completion(
+            log_id, source_id="target", rel_dir="动漫/示例/Season 1",
+            rules=asdict(OrganizeRules(target_dir_id="target", link_strm=False)),
+        )
+        self._make_due()
+        initial = [GuangYaFile(
+            item["file_id"], item["current_name"], False, item["size"],
+            item["etag"], item["current_parent_id"],
+        ) for item in db.list_organize_log_items(log_id)]
+        client = _ProbeCompletionClient(initial)
+        worker = OrganizeProbeWorker()
+        worker._client = cast(GuangYaClient, client)
+        old_version = client.files["video-15"]
+
+        def probe_replacement(*_args, **_kwargs):
+            client.files[old_version.file_id] = replace(old_version, etag="replacement-etag")
+            return subprocess.CompletedProcess([], 0, json.dumps({
+                "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080}],
+            }), "")
+
+        with patch.object(client, "get_download_url", return_value="fixture://video", create=True), patch(
+            "app.modules.media_probe._run_ffprobe", side_effect=probe_replacement,
+        ), patch("app.modules.organize_probe_notifications.publish_probe_scope"):
+            self.assertTrue(worker._process_one())
+
+        self.assertEqual(organize_probe_repo.count_organize_probe_jobs()["cancelled"], 1)
+        self.assertEqual(client.renames, [])
+        self.assertIsNone(probe_media_profile(
+            replace(old_version, file_id="copy-of-old-content"), client,
+            enabled=True, cache_only=True,
+        ))
 
     def test_stop_does_not_discard_worker_restarted_during_join(self):
         from unittest.mock import patch

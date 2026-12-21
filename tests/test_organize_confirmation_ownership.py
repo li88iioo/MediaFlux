@@ -41,14 +41,15 @@ def log(ident, source, parent, name):
     return log_id
 
 
-def card(ident, source, parent, name, *, candidate="11"):
+def card(ident, source, parent, name, *, candidate="11", alternate="", size=800_000_000):
     group = {
         "identity": "Fictional Series", "source_dir_id": source, "source_parent_id": parent,
         "directory": f"/{source}/{parent}", "reason": "低置信度",
         "files": [{"file_id": ident, "name": name, "parent_id": parent,
-                   "size": 800_000_000, "season": 1, "episode": 1}],
-        "candidates": [{"tmdb_id": candidate, "title": "Fictional Series", "year": "2021",
-                        "provider": "tmdb", "media_type": "tv", "score": 0.7}],
+                   "size": size, "season": 1, "episode": 1}],
+        "candidates": [{"tmdb_id": media_id, "title": "Fictional Series", "year": "2021",
+                        "provider": "tmdb", "media_type": "tv", "score": 0.7}
+                       for media_id in (candidate, alternate) if media_id],
     }
     actions = confirmations.create_confirmation_actions(
         group, RULES, source_name=source, chat_id="offline", notification_suppressed=True,
@@ -106,6 +107,92 @@ def test_changed_candidate_rescan_only_allows_new_card(tmp_path):
             assert log_states([first, second]) == [("confirmed", "confirmed")] * 2
 
 
+@pytest.mark.parametrize("when", ["before-submit", "before-claim", "after-claim"])
+def test_log_correction_cannot_overwrite_newer_manual_choice(tmp_path, when):
+    from threading import Event
+
+    from app.modules import organize_correction, organize_tasks
+    from tests.test_logs_batch_correction import CANDIDATE, _add_log, _Harness
+
+    with isolated_test_database(), case() as client, ExitStack() as stack:
+        for context in options():
+            stack.enter_context(context)
+        harness = _Harness(tmp_path)
+        stack.callback(harness.close)
+        manager = organize_tasks.OrganizeTaskManager()
+        stack.enter_context(patch.object(manager, "_wake_download_tracker"))
+        stack.enter_context(patch.object(organize_tasks, "get_organize_manager", return_value=manager))
+        stack.enter_context(patch.object(logs_api, "OrganizeCorrectionService", harness.service))
+        stack.enter_context(patch.object(organize_correction, "OrganizeCorrectionService", harness.service))
+        stack.callback(manager.shutdown, timeout=5)
+
+        name = "Series.S01E01.mkv"
+        log_id = _add_log(harness.cloud, name, status="manual")
+        file_id = assert_present(db.get_organize_log(log_id))["file_id"]
+        original = harness.cloud.file_info(file_id)
+        token = card(file_id, "source-config", "source", name, candidate=CANDIDATE["tmdb_id"], alternate="22",
+                     size=harness.cloud.files[file_id]["size"])
+        post(client, "/confirmations/selection", confirmation_id=token, candidate_index=0)
+        endpoint = f"/{log_id}/reorganize"
+        candidate = {**CANDIDATE, "confirmation_id": token}
+        preview = post(client, f"{endpoint}/preview", **candidate)
+        request = {**candidate, "operation_token": "old-choice", "expected_version": preview["version"],
+                   "preview_digest": preview["preview_digest"]}
+
+        entered, proceed = Event(), Event()
+        if when == "before-claim":
+            history = organize_correction.organize_history_repo
+            capture = history.capture_organize_business_snapshot
+
+            def pause(log_id):
+                before = capture(log_id)
+                entered.set()
+                assert proceed.wait(5)
+                return before
+
+            stack.enter_context(patch.object(history, "capture_organize_business_snapshot", pause))
+        if when == "after-claim":
+            organizer = organize_correction.Organizer
+            ensure_dir = organizer._ensure_dir_chain
+
+            def pause_ensure(*args, **kwargs):
+                entered.set()
+                assert proceed.wait(5)
+                return ensure_dir(*args, **kwargs)
+
+            stack.enter_context(patch.object(organizer, "_ensure_dir_chain", pause_ensure))
+        result = None
+        task_id = ""
+        try:
+            if when != "before-submit":
+                task_id = post(client, endpoint, **request)["task_id"]
+                assert entered.wait(5)
+            selection = client.post(PREFIX + "/confirmations/selection",
+                                    json={"confirmation_id": token, "candidate_index": 1})
+            if when == "before-submit":
+                result = client.post(PREFIX + endpoint, json=request).status_code
+        finally:
+            proceed.set()
+        assert manager.shutdown(timeout=5)
+        row = assert_present(repo.get_organize_confirmation(token))
+        if task_id:
+            result = assert_present(manager.task_result(task_id))["status"]
+        if when == "after-claim":
+            assert (selection.status_code, result, row["status"]) == (400, "completed", "completed")
+            assert "正在纠正" in selection.json()["error"]
+            assert json.loads(row["review_result_json"])["candidate_index"] == 0
+            assert harness.cloud.write_calls
+            return
+        assert selection.status_code == 200
+        assert (result, row["status"], harness.cloud.write_calls) == (
+            "failed" if when == "before-claim" else 409, "pending", [],
+        )
+        assert json.loads(row["review_result_json"])["candidate_index"] == 1
+        assert log_states([log_id]) == [("manual", "manual")]
+        assert harness.cloud.file_info(file_id) == original
+        assert not organize_correction.organize_history_repo.list_organize_operation_steps(log_id)
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_historical_source_log_cannot_skip_current_group(legacy):
     with isolated_test_database(), case() as client:
@@ -139,7 +226,7 @@ def _offline_drive(tmp_path):
         def file_info(self, file_id):
             if file_id in self.directories:
                 return GuangYaFile(file_id, self.directory_names[file_id], True,
-                                   parent_id=self.directory_parents[file_id] or "0")
+                                   parent_id=self.directory_parents[file_id] or "0", updated_at=1)
             return super().file_info(file_id)
 
     cloud = Drive(tmp_path / "cloud")
@@ -175,6 +262,100 @@ def _execute(token, *, index):
     return confirmations._execute_confirmation(
         token, payload, payload["candidates"][index], selected_index=index, chat_id="offline",
     )
+
+
+@pytest.mark.parametrize("followup", ["retry", "skip"])
+def test_web_only_multiseason_confirmation_keeps_group_after_temporary_metadata_failure(tmp_path, followup):
+    from app.modules.scraper import TMDBScraper
+
+    with isolated_test_database(), case() as client, ExitStack() as stack:
+        for context in options():
+            stack.enter_context(context)
+        rules = replace(RULES, clean_empty=False)
+        stack.enter_context(patch.object(OrganizeRules, "from_config", return_value=rules))
+        stack.enter_context(patch.object(OrganizeRules, "for_source", return_value=rules))
+        cloud = _offline_drive(tmp_path)
+        _bind_provider(stack, cloud)
+        files = []
+        log_ids = []
+        for season in (1, 2):
+            ident, name = f"s{season}", f"Fictional.Series.S{season:02}E01.mkv"
+            cloud.add_file(ident, name)
+            cloud.files[ident]["size"] = 800_000_000
+            remote = assert_present(cloud.file_info(ident))
+            files.append({"file_id": ident, "name": name, "parent_id": "source", "size": remote.size,
+                          "etag": remote.etag, "season": season, "episode": 1})
+            log_ids.append(log(ident, "source", "source", name))
+        group = {
+            "identity": "Fictional Series", "source_dir_id": "source", "source_parent_id": "source",
+            "directory": "/incoming/Fictional Series", "files": files,
+            "candidates": [
+                {"tmdb_id": ident, "title": "Fictional Series", "year": year, "provider": "tmdb", "media_type": "tv"}
+                for ident, year in (("11", "2001"), ("22", "2020"))
+            ],
+        }
+        task_id = "web-only-multiseason"
+        assert confirmations.schedule_guangya_recognition_reviews(
+            {"task_id": task_id, "confirmation_groups": [group]}, rules, chat_id="offline",
+        ) == 1
+        listing = PREFIX + "/confirmations"
+        [first] = client.get(listing, params={"task_id": task_id}).json()["items"]
+        original = first["confirmation_id"]
+        post(client, "/confirmations/selection", confirmation_id=original, candidate_index=0)
+        post(client, "/confirmations/selection", confirmation_id=original, candidate_index=1)
+        entries = [{"confirmation_id": original, "candidate_index": 1}]
+        preview = post(client, "/confirmations/preview", entries=entries)
+        assert preview["items"][0]["suggestion"]["candidate_index"] == 1
+        assert preview["items"][0]["candidate"]["tmdb_id"] == "22"
+        assert post(client, "/confirmations/submit", entries=entries, digest=preview["digest"])["accepted"] == 1
+
+        original_files = {item["file_id"]: cloud.file_info(item["file_id"]) for item in files}
+        with patch.object(TMDBScraper, "get_detail_with_credits", side_effect=TimeoutError), \
+                pytest.raises(confirmations.ConfirmationRetryableError, match="TMDB 服务暂时不可用"):
+            _execute(original, index=1)
+        assert not cloud.write_calls
+        assert {ident: cloud.file_info(ident) for ident in original_files} == original_files
+        db.init_db()
+        history = client.get(listing, params={"task_id": task_id, "status": "all"}).json()
+        assert history["counts"] == {"pending": 1}
+        [retry] = history["items"]
+        retry_id = retry["confirmation_id"]
+        assert retry_id != original
+        assert [item["tmdb_id"] for item in retry["candidates"]] == ["22"]
+        assert [(item["season"], item["episode"]) for item in retry["files"]] == [(1, 1), (2, 1)]
+        assert log_states(log_ids) == [("manual", "manual")] * 2
+        assert repo.pending_confirmation_tokens_by_log(log_ids) == dict.fromkeys(log_ids, retry_id)
+        assert client.post(PREFIX + "/confirmations/submit", json={
+            "entries": entries, "digest": preview["digest"],
+        }).status_code == 400
+
+        if followup == "skip":
+            result = post(client, "/confirmations/skip", confirmation_ids=[original, retry_id])
+            assert (result["skipped"], result["failed"]) == (1, 1)
+            assert log_states(log_ids) == [("skipped", "skipped")] * 2
+            assert not cloud.write_calls
+            terminal_status, receipt = "cancelled", {"resolution": "skipped"}
+        else:
+            entries = [{"confirmation_id": retry_id, "candidate_index": 1}]
+            preview = post(client, "/confirmations/preview", entries=entries)
+            assert post(client, "/confirmations/submit", entries=entries, digest=preview["digest"])["accepted"] == 1
+            _execute(retry_id, index=1)
+            for item in files:
+                archived = assert_present(cloud.file_info(item["file_id"]))
+                assert f"S{item['season']:02}E01" in archived.name
+                assert cloud.directory_names[archived.parent_id] == f"Season {item['season']}"
+            assert log_states(log_ids) == [("confirmed", "confirmed")] * 2
+            terminal_status, receipt = "completed", {"moved": 2}
+
+        result = client.get(listing, params={"task_id": task_id, "status": "all"}).json()
+        assert result["counts"] == {terminal_status: 1}
+        [settled] = result["items"]
+        assert settled["confirmation_id"] == retry_id
+        assert receipt.items() <= settled["execution"].items()
+        [failed_attempt] = post(client, "/confirmations/query", confirmation_ids=[original])["items"]
+        assert failed_attempt["status"] == "failed" and "TMDB 服务暂时不可用" in failed_attempt["error"]
+        with db.get_conn() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM telegram_notification_outbox").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("followup", ["skip", "retry"])
@@ -243,6 +424,229 @@ def test_batch_target_collision_preserves_pending_group_for_failed_log(tmp_path,
             assert (receipt["resolution"], receipt["organize_log_ids"]) == ("reorganized", [first, second])
             assert receipt["_downstream"]["partial"] is False
         assert dict(assert_present(db.get_organize_log(first))) == first_archive
+
+
+def test_subtitle_failure_then_target_collision_keeps_original_group_receipt(tmp_path):
+    from time import monotonic, sleep
+
+    from app.modules import organize_correction, organize_tasks
+    from tests.test_logs_batch_correction import (
+        CANDIDATE,
+        _entries,
+        _Harness,
+        _pending_group,
+    )
+
+    with isolated_test_database(), case() as client, ExitStack() as stack:
+        for context in options():
+            stack.enter_context(context)
+        rules = replace(RULES, clean_empty=False)
+        stack.enter_context(patch.object(OrganizeRules, "from_config", return_value=rules))
+        stack.enter_context(patch.object(OrganizeRules, "for_source", return_value=rules))
+        harness = _Harness(tmp_path)
+        stack.callback(harness.close)
+        cloud = harness.cloud
+        manager = organize_tasks.OrganizeTaskManager()
+        stack.enter_context(patch.object(manager, "_wake_download_tracker"))
+        for module in (logs_api, organize_correction):
+            stack.enter_context(patch.object(module, "OrganizeCorrectionService", harness.service))
+        for module in (logs_api, organize_tasks):
+            stack.enter_context(patch.object(module, "get_organize_manager", return_value=manager))
+        stack.callback(manager.shutdown, timeout=2)
+
+        def receipt(accepted):
+            task_id = accepted["task_id"]
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                task = manager.task_result(task_id)
+                if task and task["status"] != "running" and manager._lock.acquire(blocking=False):
+                    manager._lock.release()
+                    return task
+                sleep(0.01)
+            pytest.fail("后台纠正没有结算")
+
+        (failed, completed), _ = _pending_group(harness, 2)
+        video = assert_present(db.get_organize_log(failed))["file_id"]
+        other_video = assert_present(db.get_organize_log(completed))["file_id"]
+        members = {video, "subtitle-1"}
+        original = {ident: cloud.file_info(ident) for ident in members}
+        neighbor_name = "Other.Series.S01E03.mkv"
+        cloud.add_file("other-group", neighbor_name)
+        cloud.files["other-group"]["size"] = 800_000_000
+        neighbor_file = cloud.file_info("other-group")
+        log("other-group", "source-config", "source", neighbor_name)
+        neighbor = card("other-group", "source-config", "source", neighbor_name, candidate="22")
+        neighbor_before = dict(assert_present(repo.get_organize_confirmation(neighbor)))
+
+        entries = [{**entry, "confirmation_id": "pending-group"} for entry in _entries([completed, failed])]
+        batch = {"action": "reorganize", "entries": entries, "candidate": CANDIDATE}
+        preview = post(client, "/batch/preview", **batch)
+        assert preview["can_execute"], preview
+        cloud.fail_rename_ids.add("subtitle-1")
+        partial = receipt(post(client, "/batch", **batch, preview_digest=preview["preview_digest"]))
+        assert partial["status"] == "partial", partial
+        assert [row["log_id"] for row in partial["result"]["completed"]] == [completed]
+        assert [row["log_id"] for row in partial["result"]["failed"]] == [failed]
+        assert "test rename failure: subtitle-1" in partial["result"]["failed"][0]["error"]
+        assert {ident: cloud.file_info(ident) for ident in members} == original
+        assert assert_present(repo.get_organize_confirmation("pending-group"))["status"] == "pending"
+        archived = dict(assert_present(db.get_organize_log(completed)))
+
+        endpoint = f"/{failed}/reorganize"
+        cloud.fail_rename_ids.clear()
+        retry = post(client, f"{endpoint}/preview", **CANDIDATE)
+        target = cloud.files[other_video]["parent_id"]
+        occupied = cloud.add_file("external-collision", retry["file_name"], parent_id=target)
+        writes = list(cloud.write_calls)
+        blocked = {
+            **CANDIDATE, "operation_token": "retry-with-collision",
+            "expected_version": retry["version"], "preview_digest": retry["preview_digest"],
+        }
+        assert receipt(post(client, endpoint, **blocked))["status"] == "failed"
+        assert cloud.write_calls == writes
+        assert occupied.is_file()
+        occupied.unlink()
+        cloud.files.pop("external-collision")
+        db.init_db()
+        assert client.post(PREFIX + endpoint, json=blocked).status_code == 409
+
+        retry = post(client, f"{endpoint}/preview", **CANDIDATE)
+        recovered = receipt(post(
+            client, endpoint, **CANDIDATE, operation_token="retry-with-clear-target",
+            expected_version=retry["version"], preview_digest=retry["preview_digest"],
+        ))
+        assert recovered["status"] == "completed", recovered
+        assert {call[1] for call in cloud.write_calls[len(writes):]} == members
+        assert dict(assert_present(db.get_organize_log(completed))) == archived
+        assert assert_present(db.get_organize_log(failed))["tmdb_id"] == CANDIDATE["tmdb_id"]
+        for item in db.list_organize_log_items(failed):
+            remote = cloud.files[item["file_id"]]
+            assert (item["status"], item["current_parent_id"], item["current_name"]) == (
+                "success", target, remote["name"],
+            )
+            assert Path(remote["path"]).is_file() and remote["parent_id"] == target
+        confirmed = assert_present(repo.get_organize_confirmation("pending-group"))
+        assert confirmed["status"] == "completed"
+        outcome = json.loads(confirmed["result_json"])
+        assert (outcome["moved"], outcome["organize_log_ids"]) == (2, sorted([failed, completed]))
+        assert outcome["_downstream"] == {
+            "strm": "未启用", "media_refresh": "未触发", "partial": False, "error": "",
+        }
+        assert dict(assert_present(repo.get_organize_confirmation(neighbor))) == neighbor_before
+        assert cloud.file_info("other-group") == neighbor_file
+
+
+@pytest.mark.parametrize("remaining", ["empty", "unlogged-residual", "failed-member"])
+def test_batch_correction_settles_every_group_of_recovered_download(tmp_path, remaining):
+    from app.modules import organize_tasks
+    from app.modules.organize_correction import OrganizeCorrectionService
+    from app.modules.scraper import TMDBScraper
+    from app.repositories import download_requests
+    from tests.test_logs_batch_correction import CANDIDATE, _OfflineScraper, _entries
+
+    with isolated_test_database(), case() as client, ExitStack() as stack:
+        for context in options():
+            stack.enter_context(context)
+        rules = replace(RULES, clean_empty=False)
+        stack.enter_context(patch.object(OrganizeRules, "from_config", return_value=rules))
+        stack.enter_context(patch.object(OrganizeRules, "for_source", return_value=rules))
+        cloud = _offline_drive(tmp_path)
+        cloud.add_directory("stage", parent_id="source", name="MF-series")
+        service = OrganizeCorrectionService(client=cast(GuangYaClient, cloud), scraper=cast(TMDBScraper, _OfflineScraper()))
+        stack.enter_context(patch.object(logs_api, "OrganizeCorrectionService", return_value=service))
+        manager = organize_tasks.OrganizeTaskManager()
+        stack.enter_context(patch.object(logs_api, "get_organize_manager", return_value=manager))
+        stack.enter_context(patch.object(organize_tasks, "get_organize_manager", return_value=manager))
+        stack.enter_context(patch.object(manager, "_wake_download_tracker"))
+        stack.callback(manager.shutdown, timeout=2)
+
+        request_id, _ = download_requests.create_download_request("fixture-series-pack", "magnet")
+        download_requests.update_download_request(
+            request_id, targets="guangya", status="completed", gy_status="completed", gy_isolated=1,
+            gy_target_dir="stage", gy_staging_parent_dir="source", gy_staging_name="MF-series",
+            gy_staging_cleanup_status="retained", organize_status="partial", organize_started=-1,
+            organize_task_id="original-scan",
+        )
+        tokens = ["group-one", "group-two"]
+        ids = []
+        for episode, token in enumerate(tokens, 1):
+            parent = f"release-{episode}"
+            cloud.add_directory(parent, parent_id="stage")
+            name = f"Fictional.Series.2024.S01E{episode:02d}.mkv"
+            file_id = f"video-{episode}"
+            cloud.add_file(file_id, name, parent_id=parent)
+            etag = cloud.files[file_id]["etag"]
+            directory = f"/MF-series/{parent}"
+            log_id = db.add_organize_log(
+                "guangya", directory, "", file_id, "manual", source_dir_id="stage", media_type="tv",
+                original_parent_id=parent, original_name=name, current_parent_id=parent, current_name=name,
+            )
+            db.add_organize_log_items(log_id, [{
+                "file_id": file_id, "role": "video", "status": "manual", "size": 4, "etag": etag,
+                "original_parent_id": parent, "original_name": name, "current_parent_id": parent, "current_name": name,
+            }])
+            ids.append(log_id)
+            repo.create_organize_confirmation(
+                token=token, fingerprint=token, chat_id="offline", source_name="stage", directory_path=directory,
+                organize_task_id="original-scan", expires_at="2099-01-01 00:00:00",
+                review_requested=True, review_ready=True,
+                payload={
+                    "source_dir_id": "stage", "source_parent_id": parent, "organize_task_id": "original-scan",
+                    "_confirmation_batch": "original-batch", "_notification_suppressed": True,
+                    "download_request_ids": [request_id], "rules": {"clean_empty": False},
+                    "files": [{"file_id": file_id, "parent_id": parent, "name": name, "size": 4, "etag": etag}],
+                },
+            )
+        neighbor = card("other-video", "source", "source", "Other.Series.S01E01.mkv")
+        before_neighbor = dict(assert_present(repo.get_organize_confirmation(neighbor)))
+        failed_member = remaining == "failed-member"
+        if remaining == "unlogged-residual":
+            cloud.add_file("unlogged", "Untracked.mkv", parent_id="stage")
+        elif failed_member:
+            cloud.fail_rename_ids.add("video-2")
+
+        entries = [{**entry, "confirmation_id": token} for entry, token in zip(_entries(ids), tokens, strict=True)]
+        batch = {"action": "reorganize", "entries": entries, "candidate": CANDIDATE}
+        preview = post(client, "/batch/preview", **batch)
+        assert preview["can_execute"], preview
+        assert cloud.write_calls == []
+        accepted = post(client, "/batch", **batch, preview_digest=preview["preview_digest"])
+        assert manager.shutdown(timeout=5)
+        task = assert_present(manager.task_result(accepted["task_id"]))
+        assert task["status"] == ("partial" if failed_member else "completed"), task
+        assert [row["log_id"] for row in task["result"]["completed"]] == (ids[:1] if failed_member else ids)
+        if failed_member:
+            [failure] = task["result"]["failed"]
+            assert failure["log_id"] == ids[1] and "test rename failure: video-2" in failure["error"]
+            assert cloud.files["video-2"]["parent_id"] == "release-2"
+            assert log_states(ids[:1]) == [("success", "success")]
+        else:
+            assert log_states(ids) == [("success", "success")] * 2
+            assert sum(call[0] == "move" for call in cloud.write_calls) == 2
+        assert dict(assert_present(repo.get_organize_confirmation(neighbor))) == before_neighbor
+
+        request = assert_present(download_requests.get_download_request(request_id))
+        frozen = post(client, "/confirmations/query", confirmation_ids=tokens, status="all")
+        warnings = task["result"]["warnings"]
+        assert len(warnings) == 1 and warnings[0].strip(), warnings
+        if remaining != "empty":
+            assert request["organize_status"] == "partial"
+            assert frozen["counts"] == {"pending": 2}
+            assert {row["review_status"] for row in frozen["items"]} == {"pending"}
+            if remaining == "unlogged-residual":
+                assert cloud.files["unlogged"]["parent_id"] == "stage"
+                assert "仍有媒体、伴随或其他文件" in warnings[0]
+            else:
+                assert "未完成或缺少凭据的媒体组" in warnings[0]
+        else:
+            assert request["organize_status"] == "completed"
+            assert request["gy_staging_cleanup_status"] == "skipped"
+            assert "按策略保留" in warnings[0]
+            assert frozen["counts"] == {"completed": 2}
+            assert {row["review_status"] for row in frozen["items"]} == {"cancelled"}
+            assert {row["confirmation_id"]: row["log_ids"] for row in frozen["items"]} == dict(
+                zip(tokens, ([log_id] for log_id in ids), strict=True),
+            )
 
 
 def test_low_confidence_same_season_remakes_archive_separately(tmp_path):

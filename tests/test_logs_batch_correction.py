@@ -781,6 +781,131 @@ def test_batch_receipt_reports_partial_failure_without_replaying_completed_item(
     assert harness.cloud.write_calls == writes_after_partial
 
 
+@pytest.mark.parametrize("changed_member", ["subtitle-1", "file-1"])
+def test_batch_correction_preserves_external_rename_during_media_group(
+    isolated_db, harness: _Harness, monkeypatch: pytest.MonkeyPatch, changed_member: str,
+):
+    del isolated_db
+    cloud = harness.cloud
+    ids = [_add_log(cloud, f"Series.S01E{episode:02}.mkv") for episode in (1, 2)]
+    cloud.add_file("subtitle-1", "Series.S01E01.zh.srt")
+    subtitle = cloud.files["subtitle-1"]
+    db.add_organize_log_items(ids[0], [{
+        "file_id": "subtitle-1", "role": "subtitle", "status": "success",
+        "original_parent_id": "source", "current_parent_id": "source",
+        "original_name": subtitle["name"], "current_name": subtitle["name"],
+        "size": subtitle["size"], "etag": subtitle["etag"],
+    }])
+    service = harness.service()
+    entries = _entries(ids)
+    preview = _preview(service, entries)
+    assert preview["can_execute"] is True
+    rename = cloud.rename
+    external_name = "User renamed" + Path(cloud.files[changed_member]["name"]).suffix
+    if changed_member == "file-1":
+        cloud.fail_rename_ids.add("subtitle-1")
+
+    def rename_during_execution(file_id: str, name: str) -> None:
+        rename(file_id, name)
+        if file_id == "file-1" and name == preview["items"][0]["file_name"]:
+            cloud.external_rename(changed_member, external_name)
+
+    monkeypatch.setattr(cloud, "rename", rename_during_execution)
+    receipt = service.run_batch("reorganize", entries, candidate=CANDIDATE, preview_digest=preview["preview_digest"])
+
+    assert cloud.files[changed_member]["name"] == external_name
+    assert cloud.files[changed_member]["path"].is_file()
+    assert [item["log_id"] for item in receipt["completed"]] == [ids[1]]
+    assert [item["log_id"] for item in receipt["failed"]] == [ids[0]]
+    detail = service.detail(ids[0])
+    video, companion = detail["items"]
+    steps = {step["file_id"]: step["status"] for step in detail["operations"]}
+    if changed_member == "subtitle-1":
+        assert (detail["status"], steps) == ("failed", {"file-1": "rolled_back", "subtitle-1": "failed"})
+        assert video["current_parent_id"] == cloud.files["file-1"]["parent_id"] == "source"
+        assert not any(call[:2] == ("move", "subtitle-1") for call in cloud.write_calls)
+    else:
+        assert (detail["status"], steps) == ("partial_failed", {"file-1": "rollback_failed", "subtitle-1": "failed"})
+        assert (video["status"], video["current_name"]) == ("rollback_failed", external_name)
+        assert video["current_parent_id"] == cloud.files["file-1"]["parent_id"] != "source"
+        assert companion["current_parent_id"] == cloud.files["subtitle-1"]["parent_id"] == "source"
+    writes = list(cloud.write_calls)
+    with pytest.raises(ValueError, match="预览已失效"):
+        service.run_batch("reorganize", entries, candidate=CANDIDATE, preview_digest=preview["preview_digest"])
+    assert cloud.write_calls == writes
+
+
+@pytest.mark.parametrize("action", ["reorganize", "revert"])
+@pytest.mark.parametrize("external_change", [True, False], ids=["external-change", "stale-read"])
+def test_batch_transition_checks_location_between_writes(
+    isolated_db, harness: _Harness, monkeypatch: pytest.MonkeyPatch, action: str, external_change: bool,
+):
+    del isolated_db
+    cloud = harness.cloud
+    ids = [_add_log(cloud, f"Series.S01E{episode:02}.mkv") for episode in (1, 2)]
+    service = harness.service()
+    entries = _entries(ids)
+    digest = str(_preview(service, entries)["preview_digest"])
+    if action == "revert":
+        assert service.run_batch("reorganize", entries, candidate=CANDIDATE, preview_digest=digest)["success"]
+        entries = [{**entry, "operation_token": f"undo-{entry['log_id']}"} for entry in _entries(ids)]
+
+    before = assert_present(cloud.file_info("file-1"))
+    info, move, rename = cloud.file_info, cloud.move, cloud.rename
+    cloud.add_directory("external")
+    lagging = observed_stale = False
+
+    def read(file_id: str) -> GuangYaFile | None:
+        nonlocal lagging, observed_stale
+        if file_id == "file-1" and lagging:
+            lagging = False
+            observed_stale = True
+            return before
+        return info(file_id)
+
+    def move_with_race(file_ids: list[str], parent_id: str) -> None:
+        nonlocal lagging
+        move(file_ids, parent_id)
+        if action == "reorganize" and file_ids == ["file-1"] and parent_id != before.parent_id:
+            if external_change:
+                cloud.external_rename("file-1", "User renamed.mkv")
+            else:
+                lagging = True
+
+    def rename_with_race(file_id: str, name: str) -> None:
+        nonlocal lagging
+        rename(file_id, name)
+        if action == "revert" and file_id == "file-1" and name != before.name:
+            if external_change:
+                move([file_id], "external")
+            else:
+                lagging = True
+
+    monkeypatch.setattr(cloud, "file_info", read)
+    monkeypatch.setattr(cloud, "move", move_with_race)
+    monkeypatch.setattr(cloud, "rename", rename_with_race)
+    result = (
+        service.run_batch(action, entries) if action == "revert"
+        else service.run_batch(action, entries, candidate=CANDIDATE, preview_digest=digest)
+    )
+    remote = assert_present(info("file-1"))
+    if external_change:
+        if action == "reorganize":
+            assert remote.name == "User renamed.mkv"
+        else:
+            assert remote.parent_id == "external"
+        assert [row["log_id"] for row in result["completed"]] == [ids[1]]
+        assert [row["log_id"] for row in result["failed"]] == [ids[0]]
+        detail = service.detail(ids[0])
+        item = detail["items"][0]
+        assert (detail["status"], item["status"]) == ("partial_failed", "rollback_failed")
+        assert (item["current_parent_id"], item["current_name"]) == (remote.parent_id, remote.name)
+    else:
+        assert observed_stale
+        assert result["success"]
+        assert [row["log_id"] for row in result["completed"]] == ids
+
+
 @pytest.fixture
 def logs_api_client(
     isolated_db, harness: _Harness, monkeypatch: pytest.MonkeyPatch,

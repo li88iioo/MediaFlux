@@ -749,10 +749,12 @@ def activity_confirm_organize_tool() -> KernelToolSpec:
                 accepted = submit_choices(frozen["entries"], frozen["digest"], actor="agent")
                 requested = accepted["accepted"]
                 failed = accepted["failed"]
+                data = {**accepted, "confirmation_ids": [entry["confirmation_id"] for entry in frozen["entries"]]}
+                if summary := accepted.get("uncertain_summary"):
+                    return ToolResult(bool(requested), "partial" if requested else "outcome_unknown", summary, data=data)
                 return ToolResult(bool(requested), "accepted" if requested else "failed",
                     f"已受理 {requested} 组、未受理 {failed} 组；整理尚未完成，请按 confirmation_ids 查询队列进度" if requested
-                    else f"整理队列未受理请求，{failed} 组失败",
-                    data={**accepted, "confirmation_ids": [entry["confirmation_id"] for entry in frozen["entries"]]})
+                    else f"整理队列未受理请求，{failed} 组失败", data=data)
         except (ValueError, LookupError, TypeError, ToolPipelineError, AgentRuntimeDisabled, RuntimeFenceError) as exc:
             error = ToolPipelineError(str(exc), code=getattr(exc, "code", "precondition_failed"))
             error.mark_execution_started(False)

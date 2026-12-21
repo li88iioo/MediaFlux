@@ -240,25 +240,30 @@ def reconcile_reorganized_confirmations(
                "NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
                "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id)"]
     params: list = []
-    if source_ids is None:
-        # 实时每个视频只核对相关 pending；启动恢复只扫描一次未决候选，不重扫历史回执。
-        clauses.append("c.status='pending'")
-    elif correction_confirmation_id is None:
-        clauses.append("(c.status IN ('pending','failed','expired','cancelled') OR "
-                       "(c.status='completed' AND CASE WHEN json_valid(c.result_json) THEN "
-                       "json_extract(c.result_json,'$.resolution') END='reorganized'))")
-    if source_ids is not None:
-        clauses.append("CAST(json_extract(c.payload_json,'$.source_dir_id') AS TEXT) IN ("
-                       + ",".join("?" for _ in source_ids) + ")")
-        params.extend(source_ids)
-    if file_ids is not None:
-        clauses.append("EXISTS (SELECT 1 FROM json_each(c.payload_json,'$.files') f "
-                       "WHERE json_extract(CASE WHEN f.type='object' THEN f.value ELSE '{}' END,'$.file_id') "
-                       "IN (SELECT value FROM json_each(?)))")
-        params.append(json.dumps(file_ids))
     with (nullcontext(conn) if conn is not None else db.get_conn()) as connection:
         if conn is None:
             connection.execute('BEGIN IMMEDIATE')
+        if recovery is not None and _recover_reorganized_request(connection, recovery, source_ids=source_ids or []):
+            # 恢复已复核整份下载；一并核销之前归档、曾因下载失败而未完成的同源确认。
+            source_ids = [str(recovery['request']['gy_target_dir'])]
+            file_ids = None
+            correction_confirmation_id = None
+        if source_ids is None:
+            # 启动恢复只扫描未决候选，不重扫历史回执。
+            clauses.append("c.status='pending'")
+        elif correction_confirmation_id is None:
+            clauses.append("(c.status IN ('pending','failed','expired','cancelled') OR "
+                           "(c.status='completed' AND CASE WHEN json_valid(c.result_json) THEN "
+                           "json_extract(c.result_json,'$.resolution') END='reorganized'))")
+        if source_ids is not None:
+            clauses.append("CAST(json_extract(c.payload_json,'$.source_dir_id') AS TEXT) IN ("
+                           + ",".join("?" for _ in source_ids) + ")")
+            params.extend(source_ids)
+        if file_ids is not None:
+            clauses.append("EXISTS (SELECT 1 FROM json_each(c.payload_json,'$.files') f "
+                           "WHERE json_extract(CASE WHEN f.type='object' THEN f.value ELSE '{}' END,'$.file_id') "
+                           "IN (SELECT value FROM json_each(?)))")
+            params.append(json.dumps(file_ids))
         if correction_confirmation_id is not None:
             # 实时纠正优先按准入冻结的主键。无绑定时仅检查待确认，隔离源保留
             # 既有失败/过期恢复；普通日志的纠正无需扫描历史完成记录。
@@ -270,8 +275,6 @@ def reconcile_reorganized_confirmations(
                 clauses.append("c.status IN ('pending','failed','expired','cancelled')")
             else:
                 clauses.append("c.status='pending'")
-        if recovery is not None:
-            _recover_reorganized_request(connection, recovery, source_ids=source_ids or [])
         confirmations = connection.execute(
             "SELECT c.* FROM organize_confirmations c WHERE " + " AND ".join(clauses), params,
         ).fetchall()
