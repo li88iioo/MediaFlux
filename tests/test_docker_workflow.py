@@ -167,9 +167,9 @@ class DockerWorkflowTests(unittest.TestCase):
         self.assertIn("npm ci --ignore-scripts --no-audit --no-fund", test_job)
         self.assertIn("--require-hashes -r requirements-release-runtime.lock", test_job)
         self.assertIn('python -m pip install "pytest==9.2.0"', test_job)
-        self.assertIn('python -m pip install "ruff==0.17.7"', test_job)
+        self.assertIn('python -m pip install "ruff==0.17.8"', test_job)
         self.assertIn('version("pytest") == "9.2.0"', test_job)
-        self.assertIn('version("ruff") == "0.17.7"', test_job)
+        self.assertIn('version("ruff") == "0.17.8"', test_job)
         self.assertIn(
             "ruff check app packaging tests --select F,E9",
             test_job,
@@ -193,7 +193,7 @@ class DockerWorkflowTests(unittest.TestCase):
     def test_type_check_gate_uses_ci_python_and_blocks_before_tests(self) -> None:
         test_job = self.text.split("  test:", 1)[1].split("  smoke:", 1)[0]
         self.assertIn('python -m pip install "pyrefly==1.4.1"', test_job)
-        self.assertIn('"types-PyYAML==6.0.12.20261206" "types-croniter==6.2.4.20261122"', test_job)
+        self.assertIn('"types-PyYAML==6.0.12.20261217" "types-croniter==8.0.0.20261217"', test_job)
         self.assertIn('version("pyrefly") == "1.4.1"', test_job)
         gate = 'pyrefly check --min-severity=warn --python-interpreter-path "$(command -v python)"'
         self.assertIn(gate, test_job)

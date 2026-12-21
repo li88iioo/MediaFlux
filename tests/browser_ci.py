@@ -1,8 +1,9 @@
 """真实浏览器 CI 入口，沿用 _browser 模块、Browser 类或基类和 Playwright 导入标识。"""
 
 import re
-import unittest
 from pathlib import Path
+
+import pytest
 
 
 _BROWSER_TEST = re.compile(
@@ -12,21 +13,40 @@ _BROWSER_TEST = re.compile(
 )
 
 
+class BrowserGate:
+    def __init__(self, modules: list[Path]):
+        self.missing = set(modules)
+        self.skipped: set[str] = set()
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self.missing.difference_update(item.path for item in session.items)
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        if report.skipped:
+            self.skipped.add(report.nodeid)
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.skipped:
+            self.skipped.add(report.nodeid)
+
+
 def main() -> int:
     directory = Path(__file__).resolve().parent
     modules = [
-        f"tests.{path.stem}"
+        path
         for path in sorted(directory.glob("test_*.py"))
         if path.stem.endswith("_browser") or _BROWSER_TEST.search(path.read_text(encoding="utf-8"))
     ]
-    suite = unittest.defaultTestLoader.loadTestsFromNames(modules)
-    if not suite.countTestCases():
+    if not modules:
         print("No browser regression tests collected")
         return 1
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
-    for test, reason in result.skipped:
-        print(f"Browser test skipped: {test}: {reason}")
-    return 0 if result.wasSuccessful() and not result.skipped else 1
+    gate = BrowserGate(modules)
+    result = pytest.main(["-v", "-rs", *map(str, modules)], plugins=[gate])
+    for path in sorted(gate.missing):
+        print(f"No browser regression tests collected: {path.name}")
+    for test in sorted(gate.skipped):
+        print(f"Browser test skipped: {test}")
+    return int(result or bool(gate.missing or gate.skipped))
 
 
 if __name__ == "__main__":

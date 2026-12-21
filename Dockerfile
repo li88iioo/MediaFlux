@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 AS static-builder
+FROM --platform=$BUILDPLATFORM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS static-builder
 
 # 固定镜像仍需更新同发行版安全补丁（CA bundle、zlib），再执行 npm。
 RUN apk upgrade --no-cache
@@ -13,7 +13,7 @@ COPY packaging/scripts/minify_static.mjs /src/packaging/scripts/minify_static.mj
 COPY app/static /src/app/static
 RUN npm run build:static -- --input /src/app/static --output /out
 
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

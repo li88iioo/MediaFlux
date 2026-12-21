@@ -318,7 +318,7 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.assertNotIn("mediaflux.py backup list", deploy)
         self.assertIn("ls -lah /app/db/backups", deploy)
         self.assertIn("Pull Request、`main` 推送与 `v<SemVer>` 标签", development)
-        self.assertIn("Playwright 1.66.0", development)
+        self.assertIn("Playwright 1.66.1", development)
         self.assertIn("二者通过后执行 amd64 容器运行", development)
         self.assertIn("仅 `v<SemVer>` 标签继续构建", development)
         self.assertNotIn("支持定时扫描或下载完成自动触发", readme)
@@ -332,8 +332,8 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.assertNotIn("needs", browser)
         self.assertIn('python -m pip install "pytest==9.2.0"', browser_runs)
         self.assertIn('version("pytest") == "9.2.0"', browser_runs)
-        self.assertIn('python -m pip install "playwright==1.66.0"', browser_runs)
-        self.assertIn('version("playwright") == "1.66.0"', browser_runs)
+        self.assertIn('python -m pip install "playwright==1.66.1"', browser_runs)
+        self.assertIn('version("playwright") == "1.66.1"', browser_runs)
         for executable in (
             "google-chrome",
             "google-chrome-stable",
@@ -377,25 +377,37 @@ class DockerRuntimeContractTests(unittest.TestCase):
             (directory / "test_unrelated.py").write_text(
                 'raise AssertionError("浏览器门禁不应导入普通测试")\n', encoding="utf-8"
             )
-            for skip in (0, 1):
-                with self.subTest(skip=skip):
+            (directory / "test_batch_browser.py").write_text(dedent("""\
+                import pytest
+
+                @pytest.mark.parametrize("size", [1, 2])
+                def test_batch(size):
+                    assert size > 0
+                """), encoding="utf-8")
+            for mode in ("normal", "skip", "empty"):
+                with self.subTest(mode=mode):
+                    if mode == "empty":
+                        (directory / "test_empty_browser.py").touch()
                     completed = subprocess.run(
                         ["bash", "-e", "-c", step["run"]], cwd=temporary, text=True,
                         capture_output=True, timeout=10, env={
                             **os.environ,
                             "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
-                            "BROWSER_CI_SKIP_FIXTURE": str(skip),
+                            "BROWSER_CI_SKIP_FIXTURE": "1" if mode == "skip" else "0",
                         },
                     )
                     output = completed.stdout + completed.stderr
-                    self.assertEqual(completed.returncode, skip, output)
-                    self.assertIn("tests.test_review_ui.ReviewTests.test_can_open", output)
-                    self.assertIn("Ran 1 test", output)
-                    if skip:
+                    self.assertEqual(completed.returncode, int(mode != "normal"), output)
+                    self.assertIn("test_review_ui.py::ReviewTests::test_can_open", output)
+                    for size in (1, 2):
+                        self.assertIn(f"test_batch_browser.py::test_batch[{size}]", output)
+                    if mode == "skip":
                         self.assertIn("Browser test skipped:", output)
                         self.assertIn("浏览器夹具不可用", output)
+                    elif mode == "empty":
+                        self.assertIn("No browser regression tests collected: test_empty_browser.py", output)
                     else:
-                        self.assertIn("\nOK\n", output)
+                        self.assertIn("3 passed", output)
 
     def test_v014_upgrade_smoke_retires_legacy_organize_outbox_safely(self) -> None:
         for value in (
@@ -446,7 +458,7 @@ class DockerRuntimeContractTests(unittest.TestCase):
 
     def test_dockerfile_pins_multiarch_base_and_hashed_runtime_lock(self) -> None:
         self.assertIn(
-            "FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7",
+            "FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534",
             self.dockerfile,
         )
         self.assertIn("COPY requirements-release-runtime.lock", self.dockerfile)

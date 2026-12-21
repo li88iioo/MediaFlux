@@ -3,7 +3,7 @@ fastapi>=0.116
 uvicorn[standard]>=0.35
 jinja2>=3.1
 itsdangerous>=2.2
-python-multipart>=0.0.20
+python-multipart>=0.0.37
 httpx>=0.29.0
 httpx2>=2.0.0
 requests>=2.32
@@ -41,4 +41,4 @@ curl-cffi
 pip>=26.2.2
 certifi>=2026.10.19
 multidict>=6.9.1
-urllib3>=2.8.0
+urllib3>=2.8.1
