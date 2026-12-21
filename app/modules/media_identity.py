@@ -164,6 +164,20 @@ def normalize_audit_date(value: object = None, *, reference_date: date | None = 
     return parsed.isoformat()
 
 
+def episode_audit_library(data: Mapping[str, Any]) -> str:
+    """指定库的审计以实际命中的库名为准。全库核验不绑定单个来源。"""
+    requested = data.get("library_name") or ""
+    if not requested:
+        return ""
+    for source in data.get("sources") or []:
+        if not isinstance(source, dict) or source.get("status") not in {"ready", "unmapped"}:
+            continue
+        name = source.get("library_name")
+        if isinstance(name, str) and name.strip():
+            return " ".join(unicodedata.normalize("NFKC", name).split())
+    return requested
+
+
 def normalize_episode_verification(value: Any) -> dict[str, Any] | None:
     """解析服务端冻结的最小复核目标；格式合法不代表已经审计确认缺集。"""
     required = {"title", "tmdb_id", "season", "episode", "as_of"}

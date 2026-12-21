@@ -12,7 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import combinations, groupby
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 from app import database as db
@@ -406,7 +406,10 @@ def _media_source_payload(
         }
 
 
-def _run_media_source_jobs(jobs: list[Callable[[], dict]]) -> list[dict]:
+_Result = TypeVar("_Result")
+
+
+def _run_media_source_jobs(jobs: list[Callable[[], _Result]]) -> list[_Result]:
     if len(jobs) <= 1:
         return [job() for job in jobs]
     with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="media-content") as pool:
@@ -437,7 +440,7 @@ def get_library_counts(server: str = "all", library_id: str = "") -> dict[str, A
         raise ValueError("指定 library_id 时必须明确 jellyfin 或 emby")
     fields = ("total_items", "movie_count", "series_count", "episode_count")
 
-    def read(profile):
+    def read(profile) -> dict[str, Any]:
         row = {"server_type": profile.server_type, "server_name": profile.label,
                "user_selection": "configured" if profile.user_id else "server_default",
                "status": "not_configured", "counts": dict.fromkeys(fields)}
@@ -836,7 +839,9 @@ def _media_identity_inventory_source_payload(
             "inventories": inventories, "error": error}
 
 
-SERIES_ABSENT_SOURCE_STATUSES = frozenset({"not_found", "excluded"})
+def series_absent_statuses(library_name: str) -> set[str]:
+    """只有指定库时，另一台服务器明确无此库才属于正常未命中。"""
+    return {"not_found", "excluded", "library_not_found"} if library_name else {"not_found", "excluded"}
 
 
 def _series_search_truncated(search: SeriesSearchResult) -> bool:
@@ -881,38 +886,36 @@ def _public_series_candidates(*searches) -> list[dict]:
 
 def _normalize_library_scope(value: object) -> str:
     normalized = unicodedata.normalize("NFKC", str(value or "")).casefold()
-    return "".join(char for char in normalized if char.isalnum())
+    return "".join(char for char in normalized if char.isalnum()) or normalized.strip()
 
 
-def _resolve_series_library_scope(
-    client: MediaServerClient,
-    library_name: str,
-) -> tuple[str, str, str]:
-    """将用户可见媒体库名称解析为内部 ParentId；绝不向调用方泄露内部 ID。"""
-    requested = (library_name or "").strip()
-    if not requested:
-        return "", "", ""
+@dataclass(frozen=True)
+class _LibraryScope:
+    name: str = ""
+    parent_id: str = ""
+    status: str = ""
+
+
+def _resolve_series_library_scope(client: MediaServerClient, requested: str) -> _LibraryScope:
+    """仅解析库名，在各服务器共同确定范围之后才读取作品。"""
     target = _normalize_library_scope(requested)
-    folders = client.list_virtual_folders()
-    matches = [
-        folder for folder in folders
-        if _normalize_library_scope(folder.get("name")) == target
-    ]
-    if not matches:
-        matches = [
-            folder for folder in folders
-            if target
-            and (
-                target in _normalize_library_scope(folder.get("name"))
-                or _normalize_library_scope(folder.get("name")) in target
-            )
-        ]
-    if not matches:
-        return "library_not_found", requested, ""
+    try:
+        folders = client.list_virtual_folders()
+    except Exception as exc:
+        logger.warning("媒体库列表读取失败 type=%s", type(exc).__name__)
+        return _LibraryScope(requested, status="unavailable")
+    exact, similar = [], []
+    for folder in folders:
+        name = _normalize_library_scope(folder.get("name"))
+        if name == target:
+            exact.append(folder)
+        elif name.isalnum() and target.isalnum() and (target in name or name in target):
+            similar.append(folder)
+    matches = exact or similar
     if len(matches) != 1:
-        return "library_ambiguous", requested, ""
+        return _LibraryScope(requested, status="library_ambiguous" if matches else "library_not_found")
     selected = matches[0]
-    return "", str(selected.get("name") or requested).strip(), str(selected.get("id") or "").strip()
+    return _LibraryScope(str(selected["name"]).strip(), str(selected["id"]).strip())
 
 
 def _series_inventory_source_result(
@@ -991,7 +994,7 @@ def _empty_series_source_result(
         "truncated": truncated,
         "ignored_specials": 0,
         "ignored_unknown": 0,
-        "error": "",
+        "error": "媒体服务器暂时不可用" if status == "unavailable" else "",
     }
 
 
@@ -1003,22 +1006,17 @@ def _series_source_payload(
     explicit_tmdb_id: str,
     max_episodes: int,
     include_specials: bool = False,
-    library_name: str = "",
+    scope: _LibraryScope = _LibraryScope(),
     identity_batch: MediaIdentityBatch | None = None,
 ) -> dict:
     """先读取本地 Series 与集清单；Provider ID 仅用于确认身份。"""
-    try:
-        scope_status, resolved_library_name, parent_id = _resolve_series_library_scope(
-            client, library_name
+    if scope.status:
+        return _empty_series_source_result(
+            server_type=server_type, server_name=server_name, status=scope.status,
+            candidates=[], library_name=scope.name,
         )
-        if scope_status:
-            return _empty_series_source_result(
-                server_type=server_type,
-                server_name=server_name,
-                status=scope_status,
-                candidates=[],
-                library_name=resolved_library_name,
-            )
+    parent_id = scope.parent_id
+    try:
         provider_search = None
         if explicit_tmdb_id:
             provider_search = client.find_series_candidates_by_tmdb(
@@ -1039,7 +1037,7 @@ def _series_source_payload(
                     mapping_status="provider_id",
                     max_episodes=max_episodes,
                     include_specials=include_specials,
-                    library_name=resolved_library_name,
+                    library_name=scope.name,
                     search_truncated=_series_search_truncated(provider_search),
                 )
 
@@ -1083,7 +1081,7 @@ def _series_source_payload(
                 status=empty_status,
                 candidates=candidates,
                 truncated=search_truncated,
-                library_name=resolved_library_name,
+                library_name=scope.name,
             )
         status = "ready" if mapped_ids else "unmapped"
         mapping_status = "provider_id" if mapped_ids else "unmapped"
@@ -1097,7 +1095,7 @@ def _series_source_payload(
             mapping_status=mapping_status,
             max_episodes=max_episodes,
             include_specials=include_specials,
-            library_name=resolved_library_name,
+            library_name=scope.name,
             search_truncated=search_truncated,
         )
     except Exception as exc:
@@ -1106,15 +1104,14 @@ def _series_source_payload(
             server_type,
             type(exc).__name__,
         )
-        result = _empty_series_source_result(
+        return _empty_series_source_result(
             server_type=server_type,
             server_name=server_name,
             status="unavailable",
             candidates=[],
-            library_name=(library_name or "").strip(),
+            library_name=scope.name,
         )
-        result["error"] = "媒体服务器暂时不可用"
-        return result
+
 
 def inspect_library_series_sources(
     *,
@@ -1336,21 +1333,35 @@ def inspect_series_episode_sources(
     identity_batch: MediaIdentityBatch | None = None,
     settings: Mapping[str, str] | None = None,
 ) -> list[dict]:
-    """并发核对各媒体服务器的剧集候选和本地季集集合。"""
-    jobs: list[Callable[[], dict]] = []
-    for server_type, server_name, _web_url, client in _configured_media_sources(**({"settings": settings} if settings is not None else {})):
-        jobs.append(
-            lambda server_type=server_type, server_name=server_name, client=client: _run_owned_media_source_job(
-                client,
-                lambda: _series_source_payload(
-                    server_type, server_name, client, query, tmdb_id, max_episodes,
-                    include_specials,
-                    library_name,
-                    identity_batch,
-                ),
+    """并发核对各媒体服务器的库存；指定库名时精确命中优先。"""
+    instances = _configured_media_sources(**({"settings": settings} if settings is not None else {}))
+    requested = (library_name or "").strip()
+    try:
+        scopes = [_LibraryScope()] * len(instances)
+        if requested:
+            scopes = _run_media_source_jobs([
+                lambda client=client: _resolve_series_library_scope(client, requested)
+                for *_, client in instances
+            ])
+        target = _normalize_library_scope(requested)
+        names = {_normalize_library_scope(scope.name) for scope in scopes if not scope.status}
+        ambiguous = len(names) > 1 or any(scope.status == "library_ambiguous" for scope in scopes)
+        jobs: list[Callable[[], dict]] = []
+        for (kind, label, _, client), scope in zip(instances, scopes, strict=True):
+            if not scope.status:
+                if target in names and _normalize_library_scope(scope.name) != target:
+                    continue
+                if target not in names and ambiguous:
+                    scope = _LibraryScope(requested, status="library_ambiguous")
+            jobs.append(
+                lambda kind=kind, label=label, client=client, scope=scope: _series_source_payload(
+                    kind, label, client, query, tmdb_id, max_episodes, include_specials, scope, identity_batch,
+                )
             )
-        )
-    return _run_media_source_jobs(jobs)
+        return _run_media_source_jobs(jobs)
+    finally:
+        for *_, client in instances:
+            close_media_server_client(client)
 
 
 def _series_episode_candidates(sources: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -1457,6 +1468,7 @@ def count_series_episodes(
         if any(ord(char) < 32 or ord(char) == 127 for char in library_name):
             raise ValueError("library_name 包含不允许的控制字符")
     found_statuses = {"ready", "unmapped"}
+    absent_statuses = series_absent_statuses(library_name)
     inspect_kwargs: dict[str, Any] = {
         "tmdb_id": tmdb_id,
         "max_episodes": 2000,
@@ -1510,10 +1522,12 @@ def count_series_episodes(
             summary = f"有多个媒体库与「{library_name}」相似，暂时无法确定范围"
             status = "library_ambiguous"
             suggestions = ["请使用媒体服务器中显示的完整媒体库名称重试。"]
-        elif statuses <= SERIES_ABSENT_SOURCE_STATUSES:
+        elif statuses <= absent_statuses:
             scope_label = (
                 f"「{library_name}」媒体库" if library_name else "已配置的媒体库"
             )
+            if any(source["truncated"] for source in safe_sources):
+                scope_label += "已读取的部分结果"
             summary = f"没有在{scope_label}中找到《{query or 'TMDB ' + tmdb_id}》"
             status = "not_found"
             suggestions = ["请尝试官方名称、原始名称，或提供 TMDB ID。"]
@@ -1559,9 +1573,10 @@ def count_series_episodes(
 
     seasons = _series_episode_seasons(episode_union)
     count = len(episode_union)
+    complete_statuses = found_statuses | absent_statuses
     incomplete = any(
         source["truncated"] or source["ignored_unknown"]
-        or source["status"] not in found_statuses | SERIES_ABSENT_SOURCE_STATUSES
+        or source["status"] not in complete_statuses
         for source in safe_sources
     )
     status = "partial" if incomplete else "success"

@@ -25,9 +25,13 @@ from app.agent.kernel.persistence import SQLiteKernelStore
 from app.agent.kernel.pipeline import ToolPipeline
 from app.agent.kernel.ports.mediaflux_effects import MediaFluxEffectLifecycle
 from app.agent.kernel.ports.sdk_effects import library_audit_job_tools
+from app.clients.emby import EmbyClient
+from app.clients.jellyfin import JellyfinClient
+from app.modules import episode_audit
 from app.modules import library_audit_jobs as service
 from app.modules.agent_jobs_scheduler import AgentJobsScheduler
 from app.modules.library_patrol import empty_patrol_projection
+from app.modules.media_server_profiles import MediaServerProfile
 from app.repositories import agent_jobs as repository
 from tests.support import isolated_test_database
 from tests.test_agent_durable_jobs import _result
@@ -425,6 +429,87 @@ def test_stored_bounded_projection_preserves_aggregate_counts_and_unknown_detail
             and data["findings"][0]["missing_sample_truncated"] is None
         )
         assert data["coverage_complete"] and not data["findings_complete"]
+
+
+@pytest.mark.parametrize("catalog_fault", ["unavailable", "truncated"])
+def test_direct_and_persisted_audits_do_not_confirm_missing_with_an_incomplete_catalog(
+    backend, monkeypatch, catalog_fault
+):
+    profiles = [
+        MediaServerProfile(
+            f"configured:{kind}", kind, kind, f"http://{kind}.invalid", "fixture", True, "viewer"
+        )
+        for kind in ("jellyfin", "emby")
+    ]
+    monkeypatch.setattr("app.services.list_configured_profiles", lambda: profiles)
+    emby_online = False
+    episode_reads = []
+
+    def request(client, path, *, params, **_kwargs):
+        assert path == "/Users/viewer/Items"
+        emby = isinstance(client, EmbyClient)
+        if params["IncludeItemTypes"] == "Series":
+            if emby and not emby_online:
+                if catalog_fault == "unavailable":
+                    raise ConnectionError("fixture Emby catalog offline")
+                return {"Items": [], "TotalRecordCount": 1}
+            rows = [{
+                "Id": "series-1", "Name": "同名剧", "ProductionYear": 2025, "ProviderIds": {"Tmdb": "123"}
+            }]
+        else:
+            assert params["IncludeItemTypes"] == "Episode"
+            assert params["ParentId"] == "series-1"
+            episode = 2 if emby else 1
+            episode_reads.append(episode)
+            rows = [{"Id": f"episode-{episode}", "ParentIndexNumber": 1, "IndexNumber": episode}]
+        return {"Items": rows, "TotalRecordCount": len(rows)}
+
+    for client_type in (JellyfinClient, EmbyClient):
+        monkeypatch.setattr(client_type, "_request", request)
+    tmdb = Mock()
+    tmdb.detail.return_value = {"name": "同名剧", "seasons": [{"season_number": 1, "episode_count": 2}]}
+    tmdb.tv_season_detail.return_value = {
+        "season_number": 1,
+        "episodes": [{"episode_number": episode, "air_date": "2025-01-01"} for episode in (1, 2)],
+    }
+    monkeypatch.setattr("app.modules.episode_audit.TMDBClient", lambda: tmdb)
+    backend._audit_executor = backend._default_audit_executor
+
+    def audit():
+        _, snapshot = service.prepare_start_audit(owner=OWNER, **ARGS)
+        job_id = service.start_audit(owner=OWNER, expected_snapshot=snapshot, **ARGS)["data"]["job_id"]
+        assert backend.run_once() == 1
+        with sdk.call_owner(OWNER):
+            return sdk.library.audit_job(job_id)
+
+    offline = audit()
+    assert episode_reads == [1]
+    direct = episode_audit.audit_library_episodes(ARGS)
+    assert episode_reads == [1, 1]
+    emby_online = True
+    recovered = audit()
+    assert sorted(episode_reads[2:]) == [1, 2]
+    assert recovered["status"] == "up_to_date"
+    assert recovered["data"]["coverage_complete"] is True
+    assert recovered["data"]["missing_episode_count"] == 0
+
+    assert direct.status == "inconclusive" and not direct.ok
+    assert direct.data["checked_series_count"] == 1
+    assert direct.data["inconclusive_count"] == 1
+    assert direct.data["updates_available_count"] == direct.data["missing_episode_count"] == 0
+    [finding] = direct.data["findings"]
+    assert finding["tmdb_id"] == "123"
+    assert (finding["status"], finding["missing_count"], finding["missing_sample"]) == ("inconclusive", None, [])
+
+    assert offline["data"]["task_status"] == "succeeded"
+    assert offline["data"]["coverage_complete"] is False
+    assert offline["data"]["checked_series_count"] == 1
+    assert (
+        offline["status"],
+        offline["data"]["updates_available_count"],
+        offline["data"]["missing_episode_count"],
+        offline["data"]["findings"],
+    ) == ("inconclusive", 0, 0, []), offline["summary"]
 
 
 @pytest.mark.parametrize("language", ["python", "shell"])

@@ -179,11 +179,14 @@ def _read_missing(groups, *, as_of, reference_date, library_name, season_reads, 
                 "local_episode_count", "local_inventory_complete", "expected_aired", "latest_aired", "latest_local",
                 "missing_count", "missing_sample", "missing_sample_truncated", "unknown_air_date_count", "sources",
             )}
-            if not audit["ok"]:
-                fields.update(missing_count=None, missing_sample=[])
+            source_unavailable = any(source["status"] == "unavailable" for source in fields["sources"] or ())
+            if not audit["ok"] or not fields["local_inventory_complete"]:
+                fields.update(missing_count=None, missing_sample=[], missing_sample_truncated=False)
             for row in groups[audit["requested_tmdb_id"]]:
                 row.update(fields, status=status)
-                if status == "partial":
+                if source_unavailable and status in {"unavailable", "inconclusive", "partial"}:
+                    row.update(retryable=True, error="部分媒体服务器暂不可用，尚未完整核实目标库库存")
+                elif status == "partial":
                     row["error"] = "播出日期、有效集号或目标库库存尚未完整核实"
                 elif status not in _COVERED:
                     row["error"] = audit["summary"]

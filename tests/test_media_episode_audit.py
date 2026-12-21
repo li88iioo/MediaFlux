@@ -29,7 +29,7 @@ from app.modules.episode_audit import (
     missing_episode_verification,
     reset_episode_audit_cache_for_tests,
 )
-from app.services import _series_source_payload
+from app.services import _series_source_payload, count_series_episodes, inspect_series_episode_sources
 
 
 class EpisodeVerificationProjectionTests(unittest.TestCase):
@@ -196,10 +196,8 @@ class SeriesSourcePayloadTests(unittest.TestCase):
             ],
         )
 
-        result = _series_source_payload(
-            "jellyfin", "Jellyfin", cast(MediaServerClient, client), "The Show", "", 2000,
-            library_name="美女库",
-        )
+        with patch("app.services._configured_media_sources", return_value=[("jellyfin", "Jellyfin", "", client)]):
+            result, = inspect_series_episode_sources("The Show", library_name="美女库")
 
         self.assertEqual(result["status"], "unmapped")
         self.assertEqual(result["library_name"], "美女库")
@@ -209,22 +207,32 @@ class SeriesSourcePayloadTests(unittest.TestCase):
     def test_named_library_scope_fails_closed_without_searching_series(self):
         for folders, requested, expected in (
             ([], "动漫", "library_not_found"),
+            ([{"id": "library-1", "name": "🎬"}], "动漫", "library_not_found"),
+            ([{"id": "library-1", "name": "🎬"}], "🎞", "library_not_found"),
             ([
                 {"id": "library-1", "name": "动画电影"},
                 {"id": "library-2", "name": "动画剧集"},
             ], "动画", "library_ambiguous"),
         ):
             client = _FakeMediaClient(SeriesSearchResult(), folders=folders)
-            with self.subTest(expected=expected):
-                result = _series_source_payload(
-                    "jellyfin", "Jellyfin", cast(MediaServerClient, client), "The Show", "", 2000,
-                    library_name=requested,
-                )
-            self.assertEqual(result["status"], expected)
-            self.assertEqual(result["library_name"], requested)
-            self.assertEqual(client.parent_ids, [])
-            self.assertNotIn("library-1", repr(result))
-            self.assertNotIn("library-2", repr(result))
+            with self.subTest(requested=requested, folders=folders), patch(
+                "app.services._configured_media_sources", return_value=[("jellyfin", "Jellyfin", "", client)]
+            ):
+                result, = inspect_series_episode_sources("The Show", library_name=requested)
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["library_name"], requested)
+                self.assertEqual(client.parent_ids, [])
+                self.assertNotIn("library-1", repr(result))
+                self.assertNotIn("library-2", repr(result))
+
+    def test_one_server_with_multiple_matches_blocks_a_fuzzy_guess_elsewhere(self):
+        clients = [(server, server, "", _FakeMediaClient(
+            SeriesSearchResult(), folders=[{"name": name, "id": name} for name in names]
+        )) for server, names in (("jellyfin", ["动漫新番", "动漫完结"]), ("emby", ["动漫归档"]))]
+        with patch("app.services._configured_media_sources", return_value=clients):
+            sources = inspect_series_episode_sources("The Show", library_name="动漫")
+        self.assertEqual([source["status"] for source in sources], ["library_ambiguous"] * 2)
+        self.assertFalse(any(client.parent_ids for *_, client in clients))
 
     def test_provider_mapped_duplicates_are_merged(self):
         first = SeriesCandidate(
@@ -326,6 +334,42 @@ class EpisodeAuditTests(unittest.TestCase):
                 self.assertEqual(result.data["sources"][1]["local_episode_count"], 0)
                 self.assertEqual(result.data["missing_sample"], [{"season": 1, "episode": 2}])
                 self.assertIsNotNone(missing_episode_verification(result, season=1, episode=2))
+
+    def test_named_library_can_exist_without_the_requested_show(self):
+        clients = [(server, server, "", _FakeMediaClient(
+            SeriesSearchResult(), folders=[{"name": name, "id": "library-1"}]
+        )) for server, name in (("jellyfin", "动漫库"), ("emby", "电影库"))]
+        with patch("app.services._configured_media_sources", return_value=clients):
+            inventory = count_series_episodes("The Show", library_name="动漫库")
+            audit = audit_series_episodes({**self.arguments, "library_name": "动漫库"})
+        self.assertEqual(inventory["status"], "not_found")
+        self.assertEqual(audit.status, "not_found")
+        self.assertIn("剧集", audit.summary)
+
+    def test_named_library_requires_consistent_scope_before_confirming_a_gap(self):
+        self.arguments.update(library_name="动漫库", season=1, target_episode=2)
+        absent = {"server_type": "emby", "status": "library_not_found"}
+        ready = _ready([(1, 1)])
+        for sources, expected in (
+            ([absent, {"status": "unavailable"}], "unavailable"),
+            ([ready, {"server_type": "emby", "status": "unavailable"}], "inconclusive"),
+            ([ready, {"status": "library_ambiguous"}], "inconclusive"),
+            ([ready, absent], "updates_available"),
+        ):
+            with self.subTest(expected=expected):
+                reset_episode_audit_cache_for_tests()
+                result = self._run(sources)
+                self.assertEqual(result.status, expected)
+                verified = expected == "updates_available"
+                self.assertEqual(result.data["local_inventory_complete"], verified)
+                self.assertEqual(missing_episode_verification(result, season=1, episode=2) is not None, verified)
+                if expected == "inconclusive":
+                    self.assertIs(result.data["target_aired"], True)
+                    self.assertIsNone(result.data["target_local"])
+                    self.assertIsNone(result.data["target_missing"])
+                    observed = {row["episode"]: row["local"] for row in result.data["episodes"]}
+                    self.assertIs(observed[1], True)
+                    self.assertIsNone(observed[2])
 
     def test_other_version_does_not_prove_absence_when_either_lookup_is_incomplete(self):
         other = SeriesCandidate("other-item", "The Show", "2018", "54321")

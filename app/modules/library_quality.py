@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+from app.clients.base import media_item_missing
+
 
 class LibraryQualityError(ValueError):
     """质量检查参数或分页响应无效；调用方可根据 code 区分失败。"""
@@ -104,11 +106,7 @@ def inspect_quality_item(
         issues.append("缺少目标字幕")
     if version_count is not None and version_count > 1:
         issues.append("多个媒体版本")
-    availability = (
-        "missing"
-        if item.get("IsMissing") is True or item.get("LocationType") == "Virtual"
-        else "unknown"
-    )
+    availability = "missing" if media_item_missing(item) else "unknown"
     if availability == "missing":
         issues.append("服务器报告缺失")
     return {

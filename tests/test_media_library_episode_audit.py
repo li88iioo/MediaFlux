@@ -1086,6 +1086,9 @@ class MediaLibraryEpisodeAuditTests(unittest.TestCase):
         self.assertEqual(result.data["checked_series_count"], 1)
         self.assertEqual(result.data["last_processed_tmdb_id"], "12345")
         self.assertEqual(result.data["stalled_tmdb_id"], "67890")
+        self.assertEqual(result.data["updates_available_count"], 1)
+        self.assertEqual(result.data["missing_episode_count"], 1)
+        self.assertEqual(result.data["findings"][0]["missing_sample"], [{"season": 1, "episode": 3}])
         client.detail.assert_called_once()
         self.assertEqual(client.detail.call_args.args[0], "12345")
 

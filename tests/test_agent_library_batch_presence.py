@@ -345,6 +345,20 @@ def test_presence_accepts_exact_id_without_title_and_keeps_unmapped_uncertainty(
     client.list_media_identity_inventory.assert_called_once()
 
 
+@pytest.mark.parametrize("client_type", [EmbyClient, JellyfinClient])
+def test_untitled_library_entries_keep_exact_ids_and_cannot_prove_absence(client_type):
+    client = client_type("http://synthetic.invalid", "synthetic")
+    client._cached_user_id = "viewer"
+    rows = [{"Id": "a", "ProviderIds": {"Tmdb": "77"}}, {"Id": "b", "Name": " "}]
+    with (
+        patch.object(client, "_request", return_value={"Items": rows, "TotalRecordCount": 2}),
+        patch("app.services._configured_media_sources", return_value=[("synthetic", "Synthetic", "", client)]),
+    ):
+        result = library.presence(_ITEMS[:2])
+    assert [row["library_status"] for row in result["data"]["items"]] == ["present", "indeterminate"]
+    assert result["status"] == "partial"
+
+
 def test_shared_batch_presence_keeps_exact_ids_and_media_types_distinct():
     items = [
         {"tmdb_id": str(number), "media_type": kind, "title": "同名", "year": "2026"}

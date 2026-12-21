@@ -450,6 +450,54 @@ class MediaInventoryCompletenessTests(unittest.TestCase):
             self.assertEqual(result.episodes, [])
             self.assertEqual(result.ignored_unknown, 1)
 
+    def test_missing_placeholders_do_not_suppress_rss_or_inflate_agent_inventory(self):
+        from app.modules.rss import RSSEngine
+        from app.sdk import library
+
+        rows = [
+            {**self.item(1), "Type": "Episode", "IsMissing": True},
+            {**self.item(2), "Type": "Episode", "LocationType": "Virtual", "IndexNumberEnd": 4},
+            {**self.item(3), "Type": "Episode", "LocationType": "FileSystem", "IndexNumberEnd": 4},
+            {**self.item(5), "Type": "Episode"},
+        ]
+        def page(path, *, params, **kwargs):
+            values = [self.item(1)] if params["IncludeItemTypes"] == "Series" else rows
+            start = params["StartIndex"]
+            return {"Items": values[start:start + params["Limit"]], "TotalRecordCount": len(values)}
+
+        for provider, cls in (("jellyfin", JellyfinClient), ("emby", EmbyClient)):
+            with self.subTest(provider=provider), patch.object(cls, "_request", side_effect=page), patch(
+                "app.services._configured_media_sources",
+                side_effect=lambda: [(provider, provider, "", self.client(cls))],
+            ):
+                inventory = self.client(cls).list_series_episode_inventory("1", page_size=2)
+                self.assertEqual(inventory.total, 4)
+                self.assertFalse(inventory.truncated)
+                self.assertEqual(inventory.episodes, [(1, 3), (1, 4), (1, 5)])
+                positions, stats = RSSEngine._existing_library_episodes("1")
+                self.assertEqual(positions, set(inventory.episodes))
+                self.assertEqual(stats["ready"], 1)
+                data = library.episodes(tmdb_id="1")["data"]
+                self.assertTrue(data["inventory_complete"])
+                self.assertEqual(data["seasons"][0]["episode_ranges"], [[3, 5]])
+
+    def test_unusable_series_row_leaves_patrol_incomplete(self):
+        client = self.client(JellyfinClient)
+        rows = [self.item(1), {**self.item(2), "Name": ""}]
+        with patch.object(client, "_request", return_value={"Items": rows, "TotalRecordCount": 2}):
+            result = client.list_library_series()
+            self.assertEqual([item.id for item in result.candidates], ["1"])
+            self.assertTrue(result.truncated)
+
+    def test_virtual_movie_is_not_an_existing_copy_or_a_recent_addition(self):
+        client = self.client(JellyfinClient)
+        rows = [{**self.item(1), "Type": "Movie", "LocationType": "Virtual"},
+                {**self.item(2), "Type": "Movie", "LocationType": "Remote"}]
+        with patch.object(client, "_request", return_value={"Items": rows, "TotalRecordCount": 2}):
+            self.assertFalse(client.has_tmdb_media("1", "movie"))
+            self.assertTrue(client.has_tmdb_media("2", "movie"))
+            self.assertEqual([v.id for v in client.recent_media(limit=1, media_type="movie")], ["2"])
+
     def test_episode_range_reaches_native_count_and_subscription_completeness(self):
         from app.sdk import library
         from app.clients.base import SeriesCandidate

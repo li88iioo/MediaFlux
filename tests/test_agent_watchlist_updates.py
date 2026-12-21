@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
+import requests
 
 from app.agent import rate_limit
 from app.agent.kernel import sandbox
@@ -25,6 +26,7 @@ from app.discovery.calendar.service import calendar_dates
 from app.discovery.providers.tmdb import TMDBProvider
 from app.discovery.registry import ProviderRegistry
 from app.discovery.service import DiscoveryService
+from app.modules.media_server_profiles import MediaServerProfile
 from app.repositories import discovery as repo
 from app.sdk import watchlist
 from tests.support import FakeJsonResponse, isolated_test_database
@@ -593,3 +595,85 @@ def test_inventory_disconnect_retries_only_unresolved_collection_ids(replay, mon
     intermittent.interrupted = False
     resumed = watchlist.updates(**data["retry"])["data"]
     assert resumed["complete"] and [row["status"] for row in resumed["items"]] == ["present"]
+
+
+@pytest.mark.parametrize("reachable_library, emby_state", [(False, "offline"), (True, "offline"), (True, "ambiguous")],
+                         ids=["library_only_on_offline_server", "partial_episode_inventory", "duplicate_library_names"])
+def test_named_library_missing_check_keeps_uncertain_inventory_unconfirmed(replay, monkeypatch, reachable_library, emby_state):
+    tmdb_id = _id(0)
+    title = _CASE[0][0]
+    replay.responses[tmdb_id]["seasons"][0]["episode_count"] = 3
+    replay.seasons[tmdb_id] = {"season_number": 1, "episodes": [
+        _episode(1, 22, "11-28"), replay.responses[tmdb_id]["last_episode_to_air"],
+        replay.responses[tmdb_id]["next_episode_to_air"],
+    ]}
+    profiles = [MediaServerProfile(f"configured:{server}", server, server, f"http://{server}.invalid",
+                                   "fixture", True, "viewer") for server in ("jellyfin", "emby")]
+    monkeypatch.setattr("app.services.list_configured_profiles", lambda **_kwargs: profiles)
+    episode_reads = []
+
+    def get(_session, url, **kwargs):
+        parsed = urlsplit(url)
+        server = parsed.netloc.removesuffix(".invalid")
+        assert server in {"jellyfin", "emby"}
+        if server == "emby" and emby_state == "offline":
+            return FakeJsonResponse({}, status_code=503)
+        if parsed.path == "/System/Info/Public":
+            return FakeJsonResponse({"ProductName": "Emby", "Version": "4.9"})
+        if parsed.path.startswith("/Library/VirtualFolders"):
+            folders = [{"ItemId": f"{server}-library", "Name": "动漫库", "CollectionType": "tvshows"}]
+            if server == "jellyfin" and not reachable_library:
+                folders[0]["Name"] = "其他媒体"
+            if server == "emby" and emby_state == "ambiguous":
+                folders.append({**folders[0], "ItemId": "emby-second-library"})
+            return FakeJsonResponse({"Items": folders} if server == "emby" else folders)
+        assert parsed.path == "/Users/viewer/Items"
+        params = kwargs["params"]
+        if params["IncludeItemTypes"] == "Series":
+            assert params["ParentId"] == f"{server}-library"
+            rows = [{"Id": f"{server}-series", "Name": title, "ProductionYear": 2020,
+                     "ProviderIds": {"Tmdb": tmdb_id}}]
+        else:
+            assert params["IncludeItemTypes"] == "Episode" and params["ParentId"] == f"{server}-series"
+            episode_reads.append(server)
+            numbers = [22, 23] if server == "emby" else [22]
+            rows = [{"Id": f"{server}-episode-{number}", "ParentIndexNumber": 1, "IndexNumber": number}
+                    for number in numbers]
+        return FakeJsonResponse({"Items": rows, "TotalRecordCount": len(rows)})
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    first = watchlist.updates(mode="missing", limit=1, library_name="动漫库")["data"]
+    row, = first["items"]
+    assert row["title"] == title
+    assert {source["server_type"]: source["status"] for source in row["sources"]} == {
+        "jellyfin": "ready" if reachable_library else "library_not_found",
+        "emby": "unavailable" if emby_state == "offline" else "library_ambiguous",
+    }
+    assert row["local_episode_count"] == (1 if reachable_library else None)
+    assert row["local_inventory_complete"] is False
+    assert row["missing_count"] is None and row["missing_sample"] == []
+    retry = {"mode": "missing", "as_of": _WINDOW["end"], "library_name": "动漫库", "watchlist_ids": [row["id"]]}
+    if emby_state == "offline":
+        assert row["status"] == ("inconclusive" if reachable_library else "unavailable")
+        if reachable_library:
+            assert first["retry"]["resume_token"]
+            retry["resume_token"] = first["retry"]["resume_token"]
+        assert first["retry"] == retry and "暂不可用" in row["error"]
+    else:
+        assert row["status"] == "inconclusive" and first["retry"] is None
+
+    episode_reads.clear()
+    emby_state = "ready"
+    resumed = (watchlist.updates(**first["retry"]) if first["retry"] else watchlist.updates(
+        mode="missing", as_of=_WINDOW["end"], library_name="动漫库", watchlist_ids=[row["id"]],
+    ))["data"]
+    result, = resumed["items"]
+    assert result["id"] == row["id"] and result["status"] == "up_to_date"
+    assert result["local_inventory_complete"] is True and result["local_episode_count"] == 2
+    assert result["expected_aired"] == 2 and result["missing_count"] == 0
+    assert "error" not in result and resumed["complete"] is True and resumed["retry"] is None
+    assert sorted(episode_reads) == (["emby", "jellyfin"] if reachable_library else ["emby"])
+
+    absent = watchlist.updates(mode="missing", as_of=_WINDOW["end"], library_name="从未建立的库",
+                               watchlist_ids=[row["id"]])["data"]
+    assert absent["items"][0]["status"] == "not_found" and absent["retry"] is None

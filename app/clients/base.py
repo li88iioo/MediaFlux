@@ -57,6 +57,11 @@ def _item_type(item: Mapping[str, Any]) -> str:
     return str(item.get("Type") or "").strip().casefold()
 
 
+def media_item_missing(item: Mapping[str, Any]) -> bool:
+    """只排除服务器明确标记的缺失项，保留远程媒体及未提供位置的记录。"""
+    return item.get("IsMissing") is True or item.get("LocationType") == "Virtual"
+
+
 # 只认字幕与 nfo 为附属文件；其他同名文件可能是新视频，必须交给父目录扫描发现。
 _SIDECAR_SUFFIXES = frozenset({"srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi", "nfo"})
 
@@ -823,6 +828,7 @@ class MediaServerClient:
         rows: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         reported_total = 0
+        truncated = True
         while len(rows) < cap:
             if cancelled and cancelled():
                 raise InterruptedError("媒体库存读取已停止")
@@ -852,8 +858,10 @@ class MediaServerClient:
             if len(items) != len(raw_items) or len(items) > limit:
                 break  # 丢弃了无效条目或超额页，不能据此证明库存缺失。
             if len(items) < limit or (total is not None and len(rows) >= reported_total):
-                return rows, max(reported_total, len(rows)), reported_total > len(rows)
-        return rows, max(reported_total, len(rows)), True
+                truncated = reported_total > len(rows)
+                break
+        # 占位记录也消耗服务端分页偏移和读取预算，读完再从实际库存中排除。
+        return [row for row in rows if not media_item_missing(row)], max(reported_total, len(rows)), truncated
 
     def _tmdb_identity_items(
         self, tmdb_id: str, media_type: str, parent_id: str,
@@ -936,7 +944,7 @@ class MediaServerClient:
                 tmdb_id=self._provider_tmdb_id(item.get("ProviderIds")),
             )
             for item in items[:normalized_limit]
-            if str(item.get("Id") or "").strip() and str(item.get("Name") or "").strip()
+            if not media_item_missing(item) and str(item.get("Id") or "").strip() and str(item.get("Name") or "").strip()
         ]
         return SeriesSearchResult(
             candidates=candidates,
@@ -971,6 +979,7 @@ class MediaServerClient:
             item_id = str(item.get("Id") or "").strip()
             name = str(item.get("Name") or "").strip()
             if not item_id or not name:
+                truncated = True
                 continue
             candidates.append(SeriesCandidate(
                 id=item_id,
@@ -1014,9 +1023,10 @@ class MediaServerClient:
         )
         for item in items:
             name = str(item.get("Name") or "").strip()
-            if not name:
-                continue
             tmdb_id = self._provider_tmdb_id(item.get("ProviderIds"))
+            if not name and not tmdb_id:
+                truncated = True
+                continue
             if not tmdb_id:
                 unmapped += 1
             candidates.append(
@@ -1264,6 +1274,8 @@ class MediaServerClient:
         merged = heapq.merge(*(newest(item_type) for item_type in item_types[media_type]), key=created, reverse=True)
         recent: dict[str, dict[str, Any]] = {}
         for raw in islice(merged, 2000):
+            if media_item_missing(raw):
+                continue
             key = (str(raw['SeriesId'])
                    if media_type != "episode" and str(raw.get("Type") or "").casefold() == "episode" and raw.get("SeriesId")
                    else str(raw.get("Id") or ""))

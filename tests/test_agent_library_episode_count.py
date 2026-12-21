@@ -83,6 +83,7 @@ def test_tmdb_only_inventory_without_match_preserves_lookup_completeness(truncat
         result = library.episodes(tmdb_id="123")
     assert result["status"] == "not_found"
     assert result["data"]["sources"][0]["truncated"] is truncated
+    assert ("部分结果" in result["summary"]) is truncated
     assert "123" in result["summary"]
     client.search_series_candidates.assert_not_called()
     client.list_series_episode_inventory.assert_not_called()

@@ -1,14 +1,18 @@
 """下载完成后自动媒体库复核的持久化状态机测试。"""
 from __future__ import annotations
 
+import json
 import os
 import threading
 import unittest
 from copy import deepcopy
 from datetime import datetime
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 
-from app import database as db
+import requests
+
+from app import database as db, sdk
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import agent_download_verification as agent_download_verification_repo
 from app.agent.domains.downloads.recent_submissions import (
@@ -24,7 +28,7 @@ from app.modules.agent_download_verification_scheduler import (
 from app.indexers.downloads import enqueue_download_verification, prepare_download_verifications
 from app.modules.episode_audit import EpisodeAuditResult
 from app.notifier import TelegramSendResult
-from tests.support import IsolatedDatabaseTestCase
+from tests.support import IsolatedDatabaseTestCase, media_refresh_providers
 
 _CONTEXT = {
     "title": "The Show",
@@ -835,6 +839,7 @@ class DownloadLibraryVerificationSchedulerTests(IsolatedDatabaseTestCase):
         }
         source = {
             "server_type": "jellyfin", "server_name": "Jellyfin", "status": "ready",
+            "library_name": "动漫库",
             "selected": {"name": "The Show", "tmdb_id": "12345", "year": "2026"},
             "episodes": [(2, 3)], "truncated": False,
         }
@@ -857,6 +862,144 @@ class DownloadLibraryVerificationSchedulerTests(IsolatedDatabaseTestCase):
         self.assertIsNotNone(row)
         self.assertEqual((row["status"], row["result"], row["attempts"]), ("visible", "visible", 1))
         notifier.assert_called_once_with(owner=_TG_OWNER, chat_id=_TG_CHAT_ID, request_id=request_id)
+
+    def test_named_library_recovery_does_not_count_a_similarly_named_library_on_another_server(self):
+        from app.modules.episode_audit import (
+            audit_series_episodes,
+            missing_episode_verification,
+            reset_episode_audit_cache_for_tests,
+        )
+
+        reset_episode_audit_cache_for_tests()
+        self.addCleanup(reset_episode_audit_cache_for_tests)
+        folders = {"jellyfin.invalid": "动漫库", "emby.invalid": "动漫库归档"}
+        episodes = {host: [2] for host in folders}
+        offline = set()
+        queries = []
+
+        def get(url, *, params=None, **_kwargs):
+            location = urlsplit(url)
+            host, path = location.netloc, location.path
+            if host in offline:
+                raise requests.ConnectionError("synthetic offline")
+            if host == "tmdb.invalid":
+                data = {
+                    "/tv/12345": {"id": 12345, "name": "The Show", "seasons": [{"season_number": 2}]},
+                    "/tv/12345/season/2": {"episodes": [
+                        {"episode_number": number, "air_date": "2026-08-01"} for number in (2, 3)
+                    ]},
+                }[path]
+            elif path in {"/System/Info", "/System/Info/Public"}:
+                data = {"ProductName": "Emby Server", "ServerName": "Fixture", "Version": "4.9.0"}
+            elif path in {"/Library/VirtualFolders", "/Library/VirtualFolders/Query"}:
+                data = [{"ItemId": "anime", "Name": folders[host]}]
+            else:
+                assert path == "/Users/viewer/Items" and params is not None
+                item_type = params["IncludeItemTypes"]
+                queries.append((host, item_type, params["ParentId"]))
+                if item_type == "Series":
+                    items = [{"Id": "same-series-id", "Name": "The Show", "Type": "Series",
+                              "ProviderIds": {"Tmdb": "12345"}}]
+                else:
+                    assert item_type == "Episode"
+                    items = [{"Id": f"episode-{number}", "Type": "Episode", "ParentIndexNumber": 2,
+                              "IndexNumber": number} for number in episodes[host]]
+                data = {"Items": items, "TotalRecordCount": len(items)}
+            response = requests.Response()
+            response.status_code = 200
+            response._content = json.dumps(data).encode()
+            return response
+
+        notifier = Mock(return_value=True)
+        scheduler = DownloadLibraryVerificationScheduler(clock=self.clock, terminal_notifier=notifier)
+        arguments = {"query": "The Show", "tmdb_id": "12345", "season": 2, "target_episode": 3,
+                     "as_of": _CONTEXT["as_of"], "library_name": "动漫库"}
+        with (
+            media_refresh_providers("jellyfin", "emby"),
+            patch.dict(os.environ, {"JELLYFIN_USER_ID": "viewer", "EMBY_USER_ID": "viewer",
+                                    "TMDB_API_KEY": "fixture", "TMDB_API_URL": "http://tmdb.invalid"}),
+            patch.object(requests.Session, "get", side_effect=get),
+        ):
+            for jellyfin, emby, status in (
+                ("动漫库新番", "动漫库归档", "library_ambiguous"),
+                ("动漫库", "电影", "success"),
+                ("动漫库", "动漫库归档", "success"),
+            ):
+                with self.subTest(jellyfin=jellyfin, emby=emby):
+                    folders.update({"jellyfin.invalid": jellyfin, "emby.invalid": emby})
+                    queries.clear()
+                    counted = sdk.library.episodes("The Show", tmdb_id="12345", library_name="动漫库")
+                    checked = audit_series_episodes(arguments, refresh=True)
+                    self.assertEqual(counted["status"], status)
+                    self.assertEqual(counted["data"]["inventory_complete"], status == "success")
+                    if status == "library_ambiguous":
+                        self.assertEqual(checked.status, "ambiguous")
+                        self.assertIsNone(missing_episode_verification(checked, season=2, episode=3))
+                        self.assertEqual(queries, [])
+                    else:
+                        self.assertEqual({host for host, *_ in queries}, {"jellyfin.invalid"})
+                        self.assertEqual(missing_episode_verification(checked, season=2, episode=3), _CONTEXT)
+
+            audit = audit_series_episodes(arguments, refresh=True)
+            proof = missing_episode_verification(audit, season=2, episode=3)
+            self.assertEqual(proof, _CONTEXT)
+            short = audit_series_episodes({**arguments, "library_name": "归档"}, refresh=True)
+            with self.subTest(stage="short scope"):
+                self.assertEqual(missing_episode_verification(short, season=2, episode=3),
+                                 {**_CONTEXT, "library_name": "动漫库归档"})
+
+            request_id = self._request("exact-library-offline-recovery", owner=_TG_OWNER)
+            self.assertEqual(scheduler.run_once(), 1)
+
+            episodes["emby.invalid"].append(3)
+            offline.add("jellyfin.invalid")
+            self.clock.value = datetime(2026, 8, 3, 12, 0, 31)
+            self.assertEqual(scheduler.run_once(), 1)
+            row = agent_download_verification_repo.get_agent_download_verification(request_id)
+            assert row is not None
+            self.assertEqual((row["status"], row["result"]), ("retry_wait", "inconclusive"))
+
+            offline.clear()
+            inventory = sdk.library.episodes("The Show", tmdb_id="12345", library_name="动漫库")
+            self.assertEqual(inventory["status"], "success")
+            self.assertEqual(inventory["data"]["local_episode_count"], 1)
+            self.assertEqual(inventory["data"]["seasons"][0]["episode_ranges"], [[2, 2]])
+            self.clock.value = datetime(2026, 8, 3, 12, 1, 32)
+            self.assertEqual(scheduler.run_once(), 1)
+            row = agent_download_verification_repo.get_agent_download_verification(request_id)
+            assert row is not None
+            self.assertEqual((row["status"], row["result"]), ("retry_wait", "missing"))
+            self.assertEqual(agent_download_verification_repo.list_agent_download_verification_notifications(), [])
+            notifier.assert_not_called()
+
+            fuzzy_only = audit_series_episodes({**arguments, "library_name": "归档"}, refresh=True)
+            self.assertTrue(fuzzy_only.ok)
+            self.assertIs(fuzzy_only.data["target_local"], True)
+            self.assertIn("动漫库归档", [source["library_name"] for source in fuzzy_only.data["sources"]])
+            fuzzy_inventory = sdk.library.episodes("The Show", tmdb_id="12345", library_name="归档")
+            self.assertEqual(fuzzy_inventory["data"]["seasons"][0]["episode_ranges"], [[2, 3]])
+
+            episodes["jellyfin.invalid"].append(3)
+            self.clock.value = datetime(2026, 8, 3, 12, 4, 33)
+            self.assertEqual(scheduler.run_once(), 1)
+            row = agent_download_verification_repo.get_agent_download_verification(request_id)
+            assert row is not None
+            self.assertEqual((row["status"], row["result"], row["attempts"]), ("visible", "visible", 3))
+            notifier.assert_called_once_with(owner=_TG_OWNER, chat_id=_TG_CHAT_ID, request_id=request_id)
+
+            # 原指定库已移除，另一台的近似库已有该集，不能据此通知入库成功。
+            shifted = self._request("library-renamed-between-download-and-verification", owner=_TG_OWNER)
+            self.assertEqual(scheduler.run_once(), 1)
+            folders["jellyfin.invalid"] = "电影"
+            self.clock.value = datetime(2026, 8, 3, 12, 5, 4)
+            self.assertEqual(scheduler.run_once(), 1)
+            changed = agent_download_verification_repo.get_agent_download_verification(shifted)
+            assert changed is not None
+            self.assertEqual((changed["status"], changed["result"]), ("retry_wait", "inconclusive"))
+            notifier.assert_called_once()
+
+        self.assertIn(("jellyfin.invalid", "Series", "anime"), queries)
+        self.assertIn(("emby.invalid", "Episode", "same-series-id"), queries)
 
     def test_runtime_invalidation_stops_remaining_verification_batch(self):
         first_id = self._request("generation-batch-first")

@@ -23,10 +23,10 @@ from app.clients.tmdb import (
 )
 from app.discovery.models import ProviderError, ProviderInvalidResponse, ProviderNotConfigured, ProviderRateLimited
 from app.logger import get_logger
-from app.modules.media_identity import normalize_audit_date, normalize_episode_verification
+from app.modules.media_identity import episode_audit_library, normalize_audit_date, normalize_episode_verification
 from app.modules.media_server_profiles import MEDIA_SERVER_CONFIG_KEYS
 from app.services import (
-    SERIES_ABSENT_SOURCE_STATUSES,
+    series_absent_statuses,
     inspect_library_series_sources, inspect_series_episode_sources, media_server_config_key, search_media_servers,
 )
 from app.discovery.models import normalize_search_query
@@ -138,10 +138,13 @@ def missing_episode_verification(
         )
     if not missing:
         return None
+    library = episode_audit_library(data)
+    if not isinstance(library, str) or len(library) > 80:
+        return None
     return normalize_episode_verification({
         "title": data.get("title"), "tmdb_id": data.get("tmdb_id"),
         "season": season, "episode": episode, "as_of": data.get("as_of"),
-        "library_name": data.get("library_name", ""),
+        "library_name": library,
     })
 
 
@@ -170,6 +173,7 @@ def _base_data(arguments: dict[str, Any], sources: list[dict] | None = None) -> 
     requested_id = str(arguments.get("tmdb_id") or "")
     verified = bool(ready) and len(mapped_ids) <= 1 and (not requested_id or not mapped_ids or mapped_ids == {requested_id})
     local = _local_episodes(arguments, ready) if verified else set()
+    complete_statuses = {"ready"} | series_absent_statuses(arguments.get("library_name", ""))
     selected = (ready[0].get("selected") or {}) if verified else {}
     return {
         "query": arguments["query"],
@@ -182,7 +186,7 @@ def _base_data(arguments: dict[str, Any], sources: list[dict] | None = None) -> 
         "local_episode_count": len(local) if verified else None,
         "latest_local": dict(zip(("season", "episode"), max(local))) if local else None,
         "local_inventory_complete": verified and all(
-            (source.get("status") == "ready" or source.get("status") in SERIES_ABSENT_SOURCE_STATUSES)
+            source.get("status") in complete_statuses
             and not source.get("truncated") and not source.get("ignored_unknown")
             for source in (sources or [])
         ),
@@ -417,15 +421,6 @@ def _audit_steps(
             data=data,
             suggestions=["请使用媒体服务器中显示的完整媒体库名称后重试。"],
         )
-    if not ready and not unmapped and "library_not_found" in statuses:
-        library_name = str(arguments.get("library_name") or "指定媒体库")
-        return EpisodeAuditResult(
-            ok=False,
-            status="not_found",
-            summary=f"没有找到名为「{library_name}」的媒体库",
-            data=data,
-            suggestions=["请核对媒体库名称，或不指定媒体库以检查全部已配置服务器。"],
-        )
     if not ready and not unmapped and (
         "unavailable" in statuses or any(source.get("truncated") for source in sources)
     ):
@@ -436,6 +431,15 @@ def _audit_steps(
             data=data,
             suggestions=["请检查不可用的媒体服务器后重试。"],
             error="媒体服务器库存未完整读取。",
+        )
+    if statuses == {"library_not_found"}:
+        library_name = str(arguments.get("library_name") or "指定媒体库")
+        return EpisodeAuditResult(
+            ok=False,
+            status="not_found",
+            summary=f"没有找到名为「{library_name}」的媒体库",
+            data=data,
+            suggestions=["请核对媒体库名称，或不指定媒体库以检查全部已配置服务器。"],
         )
     if not ready and not unmapped:
         return EpisodeAuditResult(
@@ -648,6 +652,7 @@ def _audit_steps(
     local = _local_episodes(arguments, ready)
     missing = sorted(expected - local)
     sample = [{"season": season, "episode": episode} for season, episode in missing]
+    local_if_unseen = False if data["local_inventory_complete"] else None
     latest_aired = max(expected) if expected else None
     data.update({
         "latest_aired": dict(zip(("season", "episode"), latest_aired)) if latest_aired else None,
@@ -659,7 +664,8 @@ def _audit_steps(
         "missing_sample_truncated": False,
         "episodes": [
             {"season": season, "episode": episode,
-             "aired": episode_airing.get((season, episode)), "local": (season, episode) in local}
+             "aired": episode_airing.get((season, episode)),
+             "local": True if (season, episode) in local else local_if_unseen}
             for season, episode in sorted(episode_airing.keys() | local)
         ],
         "future_episode_count": future_count,
@@ -672,12 +678,15 @@ def _audit_steps(
     if isinstance(target_season, int) and isinstance(target_episode, int):
         target = (target_season, target_episode)
         target_aired = episode_airing.get(target)
-        target_local = target in local
+        target_local = True if target in local else local_if_unseen
+        target_missing = target_aired if target_local is False else None
+        if target_local is True or target_aired is False:
+            target_missing = False
         data.update({
             "target_episode": target_episode,
             "target_aired": target_aired,
             "target_local": target_local,
-            "target_missing": False if target_local else target_aired,
+            "target_missing": target_missing,
         })
 
     statuses = {str(source.get("status") or "unavailable") for source in sources}
@@ -686,8 +695,7 @@ def _audit_steps(
         or bool(missing and data["ignored_unknown_local"])
         or remote_truncated
         or any(source.get("truncated") for source in sources)
-        or "unavailable" in statuses
-        or "unmapped" in statuses
+        or bool(statuses & {"unavailable", "unmapped", "library_ambiguous"})
     )
     if incomplete:
         return _with_episode_mapping_context(
@@ -1234,29 +1242,26 @@ def _audit_library_episodes_with_client(
         sources, safe_sources
     )
     unmapped_count = sum(item["unmapped_count"] for item in safe_sources)
-    source_incomplete = any(
+    cursor_value = int(after_tmdb_id or 0)
+    source_batch_remaining = any(item["batch_remaining"] for item in safe_sources)
+    source_resume_blocked = False
+    source_boundaries: list[int] = []
+    for source in safe_sources:
+        next_id = source["next_tmdb_id"]
+        boundary = int(next_id) if (
+            resumable and source["batch_remaining"] and next_id.isascii() and next_id.isdigit()
+        ) else 0
+        if source["catalog_truncated"] or source["status"] == "unavailable":
+            source_resume_blocked = True
+        elif boundary > cursor_value:
+            source_boundaries.append(boundary)
+        elif source["status"] != "ready" or source["batch_remaining"]:
+            source_resume_blocked = True
+    earliest_source_boundary = min(source_boundaries, default=None)
+    cross_source_gap_unknown = len(safe_sources) > 1 and source_resume_blocked
+    source_incomplete = source_resume_blocked or any(
         item["status"] != "ready" or item["truncated"] or item["deadline_exhausted"]
         for item in safe_sources
-    )
-    source_resume_blocked = any(
-        item["catalog_truncated"]
-        or item["status"] == "unavailable"
-        or (item["status"] != "ready" and not item["batch_remaining"])
-        for item in safe_sources
-    )
-    source_batch_remaining = any(item["batch_remaining"] for item in safe_sources)
-    source_boundary_tmdb_ids = sorted(
-        {
-            int(item["next_tmdb_id"])
-            for item in safe_sources
-            if item["batch_remaining"]
-            and item["next_tmdb_id"].isascii()
-            and item["next_tmdb_id"].isdigit()
-            and int(item["next_tmdb_id"]) > int(after_tmdb_id or 0)
-        }
-    )
-    earliest_source_boundary = (
-        source_boundary_tmdb_ids[0] if source_boundary_tmdb_ids else None
     )
     deadline_exhausted = any(item["deadline_exhausted"] for item in safe_sources)
     data: dict[str, Any] = {
@@ -1355,7 +1360,6 @@ def _audit_library_episodes_with_client(
     findings: list[dict[str, Any]] = []
     incomplete = source_incomplete or unmapped_count > 0 or request_budget["remaining"] <= 0
     all_tmdb_ids = sorted(groups, key=lambda value: int(value))
-    cursor_value = int(after_tmdb_id) if after_tmdb_id else 0
     selected_tmdb_ids = [
         tmdb_id
         for tmdb_id in all_tmdb_ids
@@ -1417,11 +1421,16 @@ def _audit_library_episodes_with_client(
         data["checked_series_count"] += 1
         data["last_processed_tmdb_id"] = tmdb_id
         local = set(group["episodes"])
-        missing = sorted(remote["expected"] - local)
+        unobserved = remote["expected"] - local
+        # 缺少完整目录或游标边界时，未读来源可能有同一作品的其他副本。
+        unverifiable_gap = bool(unobserved) and (
+            cross_source_gap_unknown or group["local_truncated"] or group["ignored_unknown"] > 0
+        )
+        missing = [] if unverifiable_gap else sorted(unobserved)
         data["unknown_air_date_count"] += remote["unknown_air_date_count"]
         group_incomplete = bool(
             group["local_truncated"]
-            or bool(missing and group["ignored_unknown"])
+            or unverifiable_gap
             or remote["truncated"]
             or remote["unknown_air_date_count"]
         )
@@ -1446,7 +1455,7 @@ def _audit_library_episodes_with_client(
                 "expected_aired": len(remote["expected"]),
                 "local_episode_count": len(local),
                 "ignored_unknown_local": group["ignored_unknown"],
-                "missing_count": len(missing),
+                "missing_count": None if unverifiable_gap else len(missing),
                 "missing_sample": [
                     {"season": season, "episode": episode}
                     for season, episode in missing[:_MAX_MISSING_SAMPLE]

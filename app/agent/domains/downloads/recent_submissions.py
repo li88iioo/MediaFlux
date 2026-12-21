@@ -14,7 +14,7 @@ from app.repositories import download_requests as download_requests_repo
 from app.repositories import agent_download_verification as agent_download_verification_repo
 from app.agent.models import Evidence, ToolResult
 from app.agent.session_context import AgentSessionContextRepository
-from app.modules.media_identity import normalize_episode_verification
+from app.modules.media_identity import episode_audit_library, normalize_episode_verification
 from app.repositories.download_requests import DOWNLOAD_TARGETS
 
 _ALLOWED_DISPATCH_STATUSES = {"submitted", "partial", "failed", "duplicate", "manual_review"}
@@ -545,6 +545,13 @@ def build_recent_download_library_verification(
     }
     if verification.library_name:
         data["library_name"] = verification.library_name
+        resolved = episode_audit_library(audit_data)
+        if resolved and resolved != verification.library_name:
+            return ToolResult(
+                False, "inconclusive", "本次命中的媒体库与下载前不同，无法确认目标集是否入库",
+                data={**data, "verification": "inconclusive"}, evidence=list(audit.evidence),
+                suggestions=["请核对原媒体库名称及连接状态。"],
+            )
     missing_count = _bounded_nonnegative_int(audit_data.get("missing_count"), maximum=100_000)
     if missing_count is not None:
         data["missing_count"] = missing_count
