@@ -163,6 +163,7 @@ from app.modules.organize_scan import (
     TraversalBudget,
     TraversalLimitExceeded,
     is_release_promo_file,
+    release_promo_snapshot,
     validate_source_snapshot,
 )
 from app.modules.recognition.resolver import (
@@ -364,9 +365,9 @@ class _PlanPosition:
     validation: dict[str, Any] | None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _DirectoryCandidate:
-    """本轮目录位置和已回收成员。复查只允许判空，不重放文件回收。"""
+    """只有首次分页未完成时保留归档回执。取得完整清单后，复查只允许判空。"""
 
     parent_id: str
     name: str
@@ -375,6 +376,7 @@ class _DirectoryCandidate:
     source_id: str
     release: bool
     trigger: str
+    unread_targets: Mapping[str, str | None] | None = None
 
 
 def archived_file_targets(stats: Mapping[str, Any]) -> dict[str, str | None]:
@@ -395,7 +397,12 @@ class Organizer:
         before_plan_write: Callable[..., None] | None = None,
         before_execute: Callable[[], None] | None = None,
         verify_scanned_source: Callable[[OrganizeScanResult], None] | None = None,
+        release_promos: tuple[GuangYaFile, ...] | None = None,
     ):
+        # 普通整理按实时目录判定，手动刮削最多回收预览时已核实的版本。
+        self._preview_promos = (
+            frozenset(map(release_promo_snapshot, release_promos)) if release_promos is not None else None
+        )
         self._before_plan_write = before_plan_write
         self._before_execute = before_execute
         self._verify_scanned_source = verify_scanned_source
@@ -2793,8 +2800,10 @@ class Organizer:
                     cancel_check=context.cancelled,
                     source_dir_id=source_dir_id,
                     release_source_id=(
-                        source_dir_id if rules.clean_empty and context.source_member_ids is None
-                        and context.source_snapshots is None else ""
+                        source_dir_id if rules.clean_empty and (
+                            self._preview_promos is not None
+                            or (context.source_member_ids is None and context.source_snapshots is None)
+                        ) else ""
                     ),
                 )
             except Exception as exc:
@@ -7746,17 +7755,74 @@ class Organizer:
             setattr(exc, "provider_write_not_started", True)
             raise
 
+    def _release_promos(
+        self, dir_id: str, files: list[GuangYaFile], source_id: str,
+        departed: Mapping[str, str | None], pending: Mapping[str, _DirectoryCandidate],
+    ) -> list[GuangYaFile] | Literal["not_empty", "missing_receipt"]:
+        """返回可回收推广文件或保留原因。空列表表示无残留或仅列出已移出成员。"""
+        promos, stale = [], []
+        for item in files:
+            if item.parent_id == dir_id and (item.file_id in departed or item.file_id in pending):
+                stale.append(item)
+                continue
+            if (not source_id or source_id == "0" or self._before_plan_write is not None
+                    or not item.file_id or item.parent_id != dir_id or not (item.etag or item.updated_at)
+                    or not is_release_promo_file(item)):
+                return "not_empty"
+            if self._preview_promos is not None and release_promo_snapshot(item) not in self._preview_promos:
+                return "not_empty"
+            promos.append(item)
+        if promos:
+            if not has_settled_release_video(dir_id, source_id):
+                return "missing_receipt"
+            # 列表仍含已移动文件时，必须用文件详情逐个核对本次写入目标。
+            if any(f.file_id not in departed or not self._confirm_cleanup_departure(f, departed[f.file_id])
+                   for f in stale):
+                return "not_empty"
+        return promos
+
+    @staticmethod
+    def _record_retained_directories(report: dict) -> None:
+        if count := report.get("not_empty"):
+            Organizer._append_reason(report, "reasons", f"{count} 个目录仍含待确认、跳过、伴随或其他文件")
+        if missing := report.pop("missing_receipt", 0):
+            report["not_empty"] += missing
+            Organizer._append_reason(report, "reasons", f"{missing} 个目录仅含推广文件，缺少正片入库或同版本回收记录，已保留")
+
+    def _recycle_promos(
+        self, dir_id: str, candidate: _DirectoryCandidate, promos: list[GuangYaFile],
+        cancel_check: Callable[[], bool] | None, report: dict,
+    ) -> None:
+        def recycle_promo(promo: GuangYaFile):
+            self._verify_cleanup_scope(
+                dir_id, candidate.source_id, candidate.protected, release_cleanup=True, promo=promo,
+            )
+            if cancel_check is not None and cancel_check():
+                raise OrganizeOperationCancelled("任务已停止，已保留剩余推广文件")
+            return self.client.delete([promo.file_id])
+
+        for promo in promos:
+            if cancel_check is not None and cancel_check():
+                raise OrganizeOperationCancelled("任务已停止，已保留剩余推广文件")
+            execute_recycle_bin_delete(
+                self.client, trigger="organize_release_promo_cleanup",
+                reason="原目录正片已入库或已按同版本策略回收，仅剩发布推广文件",
+                candidate=DeleteCandidate(promo.file_id, promo.name, dir_id, promo.size, promo.etag),
+                delete_operation=lambda promo=promo: recycle_promo(promo),
+            )
+            report["promo_files_recycled"] += 1
+
     def _settle_empty_directory(
         self, dir_id: str, candidate: _DirectoryCandidate, cancel_check: Callable[[], bool] | None,
-        *, current: GuangYaFile | None = None, compensating: bool = False,
-    ) -> Literal["retry", "cleaned", "not_empty", "unavailable"]:
+        report: dict, *, current: GuangYaFile | None = None, compensating: bool = False,
+    ) -> Literal["retry", "cleaned", "not_empty", "unavailable", "missing_receipt"]:
         """回收推广文件后和批末都从首页重新判空；只对未发起写入的旧读返回 retry。"""
-        if current is None:
+        while current is None:
             try:
                 files = self.client.list_dir(dir_id)
             except DirectorySnapshotChangedError:
                 return "retry"
-            if files:
+            if files and candidate.unread_targets is None:
                 if all(f.file_id in candidate.removed and f.parent_id == dir_id for f in files):
                     return "retry"
                 return "not_empty"
@@ -7764,6 +7830,17 @@ class Organizer:
             if (not current or not current.is_dir or current.file_id != dir_id
                     or (current.parent_id, current.name) != (candidate.parent_id, candidate.name)):
                 return "unavailable"
+            targets, candidate.unread_targets = candidate.unread_targets, None
+            if files and targets is not None:
+                promos = self._release_promos(dir_id, files, candidate.source_id, targets, {})
+                if isinstance(promos, str):
+                    return promos
+                candidate.removed = frozenset(f.file_id for f in files)
+                if not promos:
+                    return "retry"
+                candidate.release = True
+                self._recycle_promos(dir_id, candidate, promos, cancel_check, report)
+                current = None  # 文件回收后必须用新的目录版本判空。
 
         expected_etag = str(getattr(current, "etag", "") or "")
         try:
@@ -7834,7 +7911,7 @@ class Organizer:
                     with _optional_execution_lock(execution_lock):
                         if cancel_check and cancel_check():
                             raise OrganizeOperationCancelled("任务已停止")
-                        outcome = self._settle_empty_directory(fid, item, cancel_check)
+                        outcome = self._settle_empty_directory(fid, item, cancel_check, report)
                     if outcome == "retry":
                         retry.append((key, fid, item))
                     else:
@@ -7862,8 +7939,7 @@ class Organizer:
                 self._append_reason(report, "reasons", "光鸭目录分页或回收结果仍未同步，已保留目录")
             retained.add(fid)
         for report in reports.values():
-            if report.get("not_empty"):
-                self._append_reason(report, "reasons", "复核发现目录仍有其他内容，已保留")
+            self._record_retained_directories(report)
             if report.get("unavailable"):
                 self._append_reason(report, "reasons", "复核时目录位置或状态已变化，已保留")
             if report.get("stopped"):
@@ -7896,7 +7972,6 @@ class Organizer:
     ) -> dict:
         """安全清理空目录，并返回不泄露目录标识的结构化保留原因。"""
         counts = Counter(cleaned=0, delete_failures=0, protected=0, not_empty=0, unavailable=0, unsupported=0)
-        missing_release_receipt: int = 0
         protected = {item for item in (protected_source_ids or set()) if item}
         cleanup_source_id = source_dir_id or release_source_id
         delete_empty = getattr(self.client, "delete_empty_directory", None)
@@ -7951,31 +8026,11 @@ class Organizer:
                     if not cleanup_source_id or expected_locations is not None:
                         raise
                     files = None
-                possible_old = []
-                remaining = []
-                for file in files or ():
-                    if (cleanup_source_id and file.parent_id == dir_id
-                            and (file.file_id in pending or file.file_id in departed)):
-                        possible_old.append(file)
-                    else:
-                        remaining.append(file)
-                waiting = files is None or bool(possible_old and not remaining)
-                if remaining and not (
-                    release_source_id and release_source_id != "0" and self._before_plan_write is None
-                    and all(is_release_promo_file(f) and f.file_id and f.parent_id == dir_id
-                            and (f.etag or f.updated_at) for f in remaining)
-                ):
-                    counts["not_empty"] += 1
-                    continue
-                if remaining and not has_settled_release_video(dir_id, release_source_id):
-                    missing_release_receipt += 1
-                    continue
-                # 目录仍列出已处理成员时，只有详情吻合本轮写入回执才可继续推广清理。
-                if remaining and any(
-                    f.file_id not in departed or not self._confirm_cleanup_departure(f, departed[f.file_id])
-                    for f in possible_old
-                ):
-                    counts["not_empty"] += 1
+                promos = self._release_promos(
+                    dir_id, files or [], release_source_id, departed, pending,
+                )
+                if isinstance(promos, str):
+                    counts[promos] += 1
                     continue
                 # 移动/改名会更新目录版本；删除前必须刷新快照，不能继续使用
                 # 扫描阶段的旧 etag/updated_at，否则空目录会被安全校验保留。
@@ -7992,33 +8047,16 @@ class Organizer:
                     continue
                 candidate = _DirectoryCandidate(
                     current.parent_id, current.name, frozenset(f.file_id for f in (files or ())),
-                    protected, cleanup_source_id, bool(remaining), trigger,
+                    protected, cleanup_source_id, bool(promos), trigger,
+                    unread_targets=departed if files is None and release_source_id else None,
                 )
-                if waiting:
+                if files is None or (files and not promos):
                     pending[dir_id] = candidate
                     continue
-                if remaining:
-                    for promo in remaining:
-                        if cancel_check is not None and cancel_check():
-                            raise OrganizeOperationCancelled("任务已停止，已保留剩余推广文件")
-
-                        def recycle_promo(promo: GuangYaFile = promo):
-                            self._verify_cleanup_scope(
-                                dir_id, release_source_id, protected, release_cleanup=True, promo=promo,
-                            )
-                            if cancel_check is not None and cancel_check():
-                                raise OrganizeOperationCancelled("任务已停止，已保留剩余推广文件")
-                            return self.client.delete([promo.file_id])
-
-                        execute_recycle_bin_delete(
-                            self.client, trigger="organize_release_promo_cleanup",
-                            reason="原目录正片已入库或已按同版本策略回收，仅剩发布推广文件",
-                            candidate=DeleteCandidate(promo.file_id, promo.name, dir_id, promo.size, promo.etag),
-                            delete_operation=recycle_promo,
-                        )
-                        counts["promo_files_recycled"] += 1
+                if promos:
+                    self._recycle_promos(dir_id, candidate, promos, cancel_check, counts)
                 outcome = self._settle_empty_directory(
-                    dir_id, candidate, cancel_check, current=None if files else current,
+                    dir_id, candidate, cancel_check, counts, current=None if files else current,
                     compensating=expected_locations is not None,
                 )
                 if outcome == "retry":
@@ -8038,11 +8076,6 @@ class Organizer:
         reasons = []
         if counts["protected"]:
             reasons.append(f"{counts['protected']} 个来源、归档或下载目录按安全策略保留")
-        if counts["not_empty"]:
-            reasons.append(f"{counts['not_empty']} 个目录仍含待确认、跳过、伴随或其他文件")
-        if missing_release_receipt:
-            counts["not_empty"] += missing_release_receipt
-            reasons.append(f"{missing_release_receipt} 个目录仅含推广文件，缺少正片入库或同版本回收记录，已保留")
         if counts["unavailable"]:
             reasons.append(f"{counts['unavailable']} 个目录状态已变化，已安全保留")
         if counts["stopped"]:
@@ -8052,6 +8085,7 @@ class Organizer:
             logger.warning("空目录清理部分失败：共 %s 个；%s", counts["delete_failures"], "；".join(messages))
             reasons.extend(messages)
         report = {**counts, "reasons": reasons}
+        self._record_retained_directories(report)
         if pending and rechecks is None and not counts["stopped"]:
             merge_group_stats(report, self._recheck_empty_directories({"": pending}, cancel_check, None)[""])
         return report

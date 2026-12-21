@@ -189,6 +189,97 @@ class NsfwIdentifierTests(unittest.TestCase):
                 assert (identifier) is not None
                 self.assertEqual(identifier.code, expected)
 
+    def test_dv_prefixed_identifier_survives_dolby_vision_noise_cleanup(self):
+        for value, expected in (
+            ("489155.com@DV-436-LTX.mp4", "DV-436"),
+            ("489155.com@dv-436c-CD2-LTX.mp4", "DV-436"),
+            ("DV-1234-LTX.mp4", "DV-1234"),
+        ):
+            with self.subTest(value=value):
+                identifier = assert_present(extract_nsfw_identifier(value))
+                self.assertEqual(identifier.code, expected)
+                self.assertEqual(clean_nsfw_archive_title(value), expected)
+                candidate = assert_present(build_clean_title_candidate(value))
+                self.assertEqual(candidate["provider"], "clean_title")
+                self.assertEqual(candidate["external_id"], expected)
+
+    def test_dv_catalog_number_requires_a_complete_token(self):
+        for value in (
+            "Feature.DV.2024.mkv", "Feature.DV-2024.mkv", "Feature.DV.1080p60.mkv",
+            "Feature.DV.1920x1080.mkv", "DV-1080p60.mp4", "DV-1920x1080.mp4",
+            "Title.4K.DV-1080.HEVC.mkv", "DV-720.mkv", "DV-2160.mkv",
+            "DV-436C2.mp4", "DV-436X.mp4", "DV-43600000.mp4",
+            "DV.436.mp4", "DV_436.mp4", "DV436.mp4",
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(extract_nsfw_identifier(value))
+                self.assertIsNone(build_clean_title_candidate(value))
+                self.assertIsNone(extract_nsfw_multipart(value))
+
+    def test_dv_catalog_number_does_not_take_precedence_over_other_identifiers(self):
+        for value, expected in (
+            ("DV-436.SSNI596C.mp4", "SSNI-596"),
+            ("SSNI-596.DV-436.mp4", "SSNI-596"),
+            ("DV-436.091926-001-carib.mp4", "CARIB-091926-001"),
+            ("DV-436.LTX-123.mp4", "LTX-123"),
+        ):
+            with self.subTest(value=value):
+                candidate = assert_present(build_clean_title_candidate(value))
+                self.assertEqual(candidate["external_id"], expected)
+
+    def test_clean_title_removes_dv_resolution_tags(self):
+        for value in (
+            "ABP-123.DV.2160p.mkv",
+            "ABP-123_DV_1920x1080.mkv",
+            "ABP-123.DV-1080p60.mkv",
+        ):
+            with self.subTest(value=value):
+                candidate = assert_present(build_clean_title_candidate(value))
+                self.assertEqual(candidate["title"], "ABP-123")
+
+    def test_ltx_release_suffix_keeps_ltx_identifiers_and_title_words(self):
+        for value, title in (
+            ("LTX-123-LTX.mp4", "LTX-123"),
+            ("DV-436_LTX.mkv", "DV-436"),
+            ("DV-436.LTX", "DV-436"),
+            ("DV-436 [LTX].mp4", "DV-436"),
+            ("LTX-123 Notes from LTX Set-LTX.mp4", "LTX-123 Notes from LTX Set"),
+            ("LTX-123 Notes from LTX.mp4", "LTX-123 Notes from LTX"),
+            ("Notes from LTX.mp4", "Notes from LTX"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(clean_nsfw_archive_title(value), title)
+
+    def test_existing_clean_title_candidates_are_validated_against_original_number(self):
+        from app.modules.organize_confirmations import (
+            _resolve_guangya_confirmation_candidate,
+        )
+
+        rules = OrganizeRules(nsfw_enabled=True, nsfw_exclusive=True)
+        candidate = {
+            "provider": "clean_title", "external_id": "DV-436",
+            "media_type": "movie", "title": "旧标题",
+        }
+        payload = {"directory": "incoming", "files": [{"name": "489155.com@dv-436-LTX.mp4"}]}
+        scraper, match, detail, provider = _resolve_guangya_confirmation_candidate(
+            payload, candidate, rules,
+        )
+        self.addCleanup(scraper.close)
+        self.assertEqual(provider, "clean_title")
+        self.assertEqual((match.external_id, match.title, detail["number"]), ("DV-436",) * 3)
+
+        for value, saved_number in (
+            ("DV-436C2.mp4", "DV-436"),
+            ("Feature.DV.1080p60.mkv", "DV-1080"),
+            ("DV-436.LTX-123.mp4", "DV-436"),
+        ):
+            with self.subTest(value=value):
+                payload["files"] = [{"name": value}]
+                with self.assertRaisesRegex(ValueError, "有效番号|番号与待确认文件不一致"):
+                    _resolve_guangya_confirmation_candidate(
+                        payload, {**candidate, "external_id": saved_number}, rules,
+                    )
+
     def test_attached_c_suffix_is_consistent_across_identifier_cleaning_and_parts(self):
         for name in ("SSNI596C", "ssni596c", "SSNI-596C", "SSNI.596c", "SSNI 596C"):
             with self.subTest(name=name):
@@ -269,6 +360,7 @@ class NsfwIdentifierTests(unittest.TestCase):
     def test_codec_and_episode_tokens_are_not_treated_as_identifiers(self):
         for filename in (
             "Movie.2026.2160p.H265.DDP5.1.HDR10.mkv",
+            "Movie.2026.DV.1080p.mkv",
             "Dune.2021.2160p.BluRay.mkv",
             "Alien-1979-Remux.mkv",
             "Anime.S01E03.1080p.HEVC.AAC.mkv",

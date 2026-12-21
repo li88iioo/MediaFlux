@@ -28,6 +28,47 @@ def no_network():
         yield
 
 
+@pytest.mark.parametrize(("name", "dynamic_range", "dovi"), [
+    ("DV-436-LTX.mp4", "", None),
+    ("DV-436C2.mp4", "", None),
+    ("DV-1234C-LTX.mp4", "", None),
+    ("incoming/DV-436-LTX/clip.HDR10.mkv", "HDR10", False),
+    ("DV-436.DV.1080p60.mkv", "DoVi", True),
+    ("DV-436-LTX/clip.DV.1920x1080.mkv", "DoVi", True),
+    ("DV-436-LTX/clip.DoVi.mkv", "DoVi", True),
+    ("DV-436-LTX/clip.DV-1080p60.mkv", "DoVi", True),
+    ("Feature.DoViP7.mkv", "DoVi", True),
+    ("DV-436-LTX/clip.DoVi.P8.mkv", "DoVi", True),
+])
+def test_catalog_number_is_excluded_from_dolby_vision_release_evidence(
+    name, dynamic_range, dovi,
+):
+    from app.modules.media_variant import classify_variant
+
+    profile = probe.infer_media_profile(name)
+    assert profile.dynamic_range == dynamic_range
+    assert profile.dolby_vision is (True if dovi else None)
+    assert classify_variant(name).dolby_vision is dovi
+    claims = probe.release_dynamic_range_evidence(name)
+    assert claims["dynamic_range"] == (dynamic_range or None)
+    assert claims["stream_verified"] is False
+
+
+def test_ffprobe_dolby_vision_stream_evidence_survives_catalog_number_disambiguation():
+    video: dict[str, object] = {
+        "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080,
+    }
+    source_hint = "DV-436-LTX/DV-436.mp4"
+    profile = probe.parse_ffprobe_payload({"streams": [video]}, source_hint=source_hint)
+    assert profile.dolby_vision is None
+    assert profile.render() == "1080p.H.265"
+
+    video["side_data_list"] = [{"side_data_type": "DOVI configuration record", "dv_profile": 8}]
+    profile = probe.parse_ffprobe_payload({"streams": [video]}, source_hint=source_hint)
+    assert profile.dolby_vision is True
+    assert profile.render() == "1080p.DoVi P8.H.265"
+
+
 @pytest.mark.parametrize("remaining_at_timeout", [0.0, 0.001])
 def test_local_budget_timeout_does_not_suppress_next_task(
     tmp_path, remaining_at_timeout

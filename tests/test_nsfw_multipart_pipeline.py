@@ -82,6 +82,33 @@ def test_parts_survive_planning_probe_and_batch_conflicts(pipeline, provider, pr
     assert len({p.new_name for p in plans}) == 3
 
 
+@pytest.mark.parametrize('filename,parent,part,dovi', [
+    ('489155.com@DV-436-CD2-LTX.mp4', 'incoming', 2, False),
+    ('DV-436C_2-LTX.mp4', 'incoming/DV-436-LTX', 2, False),
+    ('clip.1080p.mp4', 'incoming/DV-436-LTX', None, False),
+    ('DV-436.CD2.DV.1080p.mp4', 'incoming/DV-436-LTX', 2, True),
+])
+def test_dv_catalog_archive_plan_preserves_parts_and_only_real_dolby_vision(
+    pipeline, filename, parent, part, dovi,
+):
+    organizer, rules = pipeline
+    match = MatchResult(
+        title='DV-436', media_type='movie', provider='clean_title', external_id='DV-436',
+        confidence=1.0, status='matched', locked=True,
+    )
+    file = GuangYaFile('video', filename, False, 1000, 'etag', 'source')
+    plan = organizer._plan_one(
+        file, parent, replace(rules, keep_multi_versions=True), match_override=match,
+        media_probe_cache_only=True, media_probe_cache_prefetched=True,
+    )
+
+    assert plan.action == 'move'
+    assert plan.target_path == 'NSFW/DV-436'
+    assert plan.multipart_index == part
+    assert movie_part_position(plan.new_name)[0] == part
+    assert ('DoVi' in plan.new_name) is dovi
+
+
 def test_existing_part_only_competes_with_the_same_part(pipeline):
     organizer, rules = pipeline
     _, plans = make_plans(organizer, rules, 'metatube')

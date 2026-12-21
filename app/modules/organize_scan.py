@@ -49,6 +49,7 @@ _RELEASE_PROMO_MP4_SIGNATURES = {
     "8e1134121a4febac76ff1460d9e23c10c65710d5c97d407c6fe84edf4812933e",
     "995994680f66f821a06b63d98c28666316651f6884fe03f2442dc84925b55f7c",
     "a641a188d77caa56dfc0312e07cc1ba3cb5081ce125f8ebebaf43584b30ef9ed",
+    "e215e64362b4a47473df0e42eb0426919727a93e808d282aa208eae292c5c8ec",
     "e29a9bcf7eb2a045ecd153da3c11ed94717a4f572226e2ce9d3c45ca4c122855",
 }
 
@@ -64,6 +65,11 @@ def is_release_promo_file(item: GuangYaFile) -> bool:
         return False
     signature = hashlib.sha256(f"{content_id.upper()}:{item.size}".encode()).hexdigest()
     return signature in _RELEASE_PROMO_MP4_SIGNATURES
+
+
+def release_promo_snapshot(item: GuangYaFile) -> tuple[str, str, str, int, str, int]:
+    """目录刮削从检查到回收都按同一版本核验推广文件。"""
+    return (item.file_id, item.parent_id, item.name, item.size, item.etag, item.updated_at if not item.etag else 0)
 
 
 def filter_source_entries(

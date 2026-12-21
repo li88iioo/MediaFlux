@@ -27,6 +27,9 @@ class CancelSignal(Protocol):
 
 logger = get_logger(__name__)
 
+# 成人厂牌与杜比视界都使用 DV；有连字符的数字序号共享同一词干。
+DV_NUMBERED_RELEASE = r"dv-(?P<number>[0-9]{3,7})"
+
 
 def _sanitize_probe_error(value: object, *, limit: int = 320) -> str:
     """保留可诊断信息，但移除 signedURL、查询参数和凭据。"""
@@ -259,7 +262,10 @@ def infer_dynamic_ranges(value: object) -> tuple[str, ...]:
         return re.search(rf"(?<![a-z0-9])(?:{pattern})(?![a-z0-9])", lowered)
 
     ranges = []
-    if tagged(r"dolby[ ._-]*vision|do[ ._-]*vi|dv|杜比视界"):
+    # 数字番号和无效的 C+数字变体都不提供动态范围证据。
+    numbered_dv = rf"{DV_NUMBERED_RELEASE}(?:c[0-9]*)?(?![a-z0-9])"
+    dolby_vision = rf"dolby[ ._-]*vision|do[ ._-]*vi|(?!{numbered_dv})dv"
+    if tagged(rf"(?:{dolby_vision})(?:[ ._-]*p[ ._-]?[0-9]{{1,2}})?|杜比视界"):
         ranges.append("DoVi")
     if tagged(r"hdr[ ._-]*10[ ._-]*(?:\+|plus)"):
         ranges.append("HDR10+")

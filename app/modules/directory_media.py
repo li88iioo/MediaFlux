@@ -17,6 +17,7 @@ from app.modules.directory_scrape_errors import (
 )
 from app.modules.organize import Organizer, OrganizeRules, organize_rules_snapshot
 from app.modules.organize_postprocess import media_extension, media_role, normalized_stem
+from app.modules.organize_scan import is_release_promo_file, release_promo_snapshot
 from app.modules.scraper import TMDBScraper, strip_staging_directory_prefix
 from app.modules.special_media import (
     is_sample_media_path,
@@ -88,12 +89,15 @@ class DirectoryInspection:
     manual_match_reason: str = ""
     # 内容校验包含未被主媒体选中的元数据；持久签名也复用同一份扫描快照。
     fingerprint_companions: tuple[MediaSnapshot, ...] = ()
+    # 推广文件不进入媒体计划，但回收前仍需核对预览版本。
+    release_promos: tuple[GuangYaFile, ...] = ()
 
     def fingerprint_for_rules(self, rules: OrganizeRules) -> str:
         """保留已受理任务的含规则签名协议，内容比较本身不包含配置。"""
         return DirectoryMediaInspector._fingerprint(
             self.videos, self.fingerprint_companions, rules,
             pending_videos=self.pending_videos, directories=self.directories,
+            release_promos=self.release_promos,
         )
 
     @property
@@ -140,6 +144,7 @@ class DirectoryMediaInspector:
         discovered_videos: list[MediaSnapshot] = []
         video_identities: list[_VideoIdentity] = []
         companions: list[MediaSnapshot] = []
+        release_promos: list[GuangYaFile] = []
         directories: list[DirectorySnapshot] = [
             self._directory_snapshot(source, "")
         ]
@@ -187,13 +192,22 @@ class DirectoryMediaInspector:
                         child_season if child_season is not None else inherited_season,
                     )
                     continue
+                if rules.clean_empty and is_release_promo_file(item):
+                    release_promos.append(replace(item))
+                    continue
                 ext = media_extension(item.name)
+                if ext not in video_exts and ext not in metadata_exts:
+                    continue
+                if ext in video_exts and (
+                    is_sample_media_path(f"{relative_dir}/{item.name}")
+                    or 0 < item.size < rules.small_file_mb * 1024 * 1024
+                ):
+                    continue
+                resolved = self._enrich_identity(item)
+                if rules.clean_empty and not item.etag and is_release_promo_file(resolved):
+                    release_promos.append(replace(resolved))
+                    continue
                 if ext in video_exts:
-                    if is_sample_media_path(f"{relative_dir}/{item.name}") or (
-                        0 < item.size < rules.small_file_mb * 1024 * 1024
-                    ):
-                        continue
-                    resolved = self._enrich_identity(item)
                     parsed = self._parse_for_rules(
                         resolved.name,
                         rules,
@@ -237,14 +251,12 @@ class DirectoryMediaInspector:
                         tmdb_id=str(parsed.get("tmdb_id") or "").strip(),
                     ))
                     continue
-                if ext in metadata_exts:
-                    resolved = self._enrich_identity(item)
-                    companions.append(self._snapshot(
-                        resolved,
-                        media_role(resolved.name),
-                        relative_dir,
-                        {},
-                    ))
+                companions.append(self._snapshot(
+                    resolved,
+                    media_role(resolved.name),
+                    relative_dir,
+                    {},
+                ))
 
         scan(source_id, "")
         discovered_videos = self._assign_special_episodes(discovered_videos)
@@ -304,6 +316,7 @@ class DirectoryMediaInspector:
             fingerprint_companions,
             pending_videos=pending_videos,
             directories=directories,
+            release_promos=release_promos,
         )
         if (
             parsed_dir.get("type") == "tv"
@@ -402,6 +415,7 @@ class DirectoryMediaInspector:
             requires_manual_match=requires_manual_match,
             manual_match_reason=manual_match_reason,
             fingerprint_companions=tuple(fingerprint_companions),
+            release_promos=tuple(release_promos),
         )
 
     def inspect_file(
@@ -1097,6 +1111,7 @@ class DirectoryMediaInspector:
         *,
         pending_videos: list[PendingMedia] | tuple[PendingMedia, ...] = (),
         directories: list[DirectorySnapshot] | tuple[DirectorySnapshot, ...] = (),
+        release_promos: Sequence[GuangYaFile] = (),
     ) -> str:
         payload: dict[str, object] = {
             "files": [
@@ -1128,6 +1143,11 @@ class DirectoryMediaInspector:
                 )
             ],
         }
+        if release_promos:
+            payload["release_promos"] = [
+                release_promo_snapshot(item)
+                for item in sorted(release_promos, key=lambda row: (row.file_id, row.parent_id, row.name))
+            ]
         if rules is not None:
             payload["rules"] = organize_rules_snapshot(rules)
         encoded = json.dumps(

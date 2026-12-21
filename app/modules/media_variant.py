@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from app.modules.media_probe import infer_dynamic_ranges
+
 
 @dataclass(frozen=True)
 class MediaVariant:
@@ -49,7 +51,6 @@ def _profile_text(profile: Any) -> str:
 def classify_variant(name: str, profile: Any = None) -> MediaVariant:
     """只依据明确文件名/探测信息分类，不把缺失信息猜成标准版本。"""
     text = " ".join(((name or ""), _profile_text(profile)))
-    compact = re.sub(r"[^a-z0-9+]", "", text.lower())
     if isinstance(profile, dict):
         probed_dolby_vision = profile.get("dolby_vision")
         probed_atmos = profile.get("atmos")
@@ -59,7 +60,7 @@ def classify_variant(name: str, profile: Any = None) -> MediaVariant:
 
     if probed_dolby_vision is not None:
         dolby_vision: bool | None = bool(probed_dolby_vision)
-    elif "dolbyvision" in compact or "dovi" in compact:
+    elif "DoVi" in infer_dynamic_ranges(text):
         dolby_vision = True
     elif re.search(r"(?:^|[._\s-])(?:standard|sdr|hdr|hdr10\+?|hdr10plus|hlg)(?:[._\s-]|$)", text, re.I):
         dolby_vision = False

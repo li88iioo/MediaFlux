@@ -1,5 +1,6 @@
 """已归档发行目录的推广残留收尾；使用临时 SQLite 与内存云盘。"""
 
+import hashlib
 import json
 import socket
 from dataclasses import replace
@@ -203,6 +204,69 @@ def test_large_release_ads_require_exact_content_and_preserve_mixed_directories(
     _, again = organizer.organize("source", rules, dry_run=False, post_actions=False)
     assert again.get("promo_files_recycled", 0) == again["empty_dirs_cleaned"] == 0
     assert drive.recycled == ["settled-clip", "settled"]
+
+
+def test_known_996gg_release_promo_requires_content_and_settled_video(drive, organizer, monkeypatch):
+    from app.modules.organize_scan import _RELEASE_PROMO_MP4_SIGNATURES
+
+    name = "18+游戏大全(996gg.cc)-七龍珠H版-三國志H版-三國群淫傳等.mp4"
+    size = 2_001_226
+    # 不在仓库中保存真实网盘内容 ID，用合成 ID 回放同名异内容和改名场景。
+    gcid = "a" * 40
+    signature = hashlib.sha256(f"{gcid.upper()}:{size}".encode()).hexdigest()
+    monkeypatch.setattr("app.modules.organize_scan._RELEASE_PROMO_MP4_SIGNATURES",
+                        _RELEASE_PROMO_MP4_SIGNATURES | {signature})
+    for n, (key, title, length, content) in enumerate((
+        ("promo", name, size, gcid),
+        ("copy", name.replace(".mp4", " (1).MP4"), size, gcid),
+        ("different", name, size, "b" * 40),
+        ("unknown", name, size, ""),
+        ("large", name, 3_404_349_297, gcid),
+        ("unverified", name, size, gcid),
+    )):
+        drive.add(key, "source", key, is_dir=True)
+        drive.add(key + "-file", key, title, length)
+        drive.live[key + "-file"].etag = content
+        if key != "unverified":
+            record_episode(drive, key, n + 1)
+
+    report = clean(organizer, [item.file_id for item in drive.list_dir("source")])
+    assert report["promo_files_recycled"] == report["cleaned"] == 2
+    assert drive.recycled == ["promo-file", "promo", "copy-file", "copy"]
+    assert report["not_empty"] == 4
+
+
+@pytest.mark.parametrize("change", ["none", "mixed", "unverified", "relocated"])
+def test_initial_unstable_page_rechecks_release_before_writing(drive, organizer, monkeypatch, change):
+    from app.clients.guangya import DirectorySnapshotChangedError
+
+    drive.release("release")
+    if change != "unverified":
+        record_episode(drive, "release", 1)
+    listing = drive.list_dir
+    reads = 0
+
+    def read(key):
+        nonlocal reads
+        if key == "release":
+            reads += 1
+            if reads == 1:
+                raise DirectorySnapshotChangedError("首次分页不完整")
+            if reads == 2:
+                if change == "relocated":
+                    drive.live[key].parent_id = "other"
+                elif change == "mixed":
+                    drive.add("keep", key, "poster.jpg", 200)
+        return listing(key)
+
+    monkeypatch.setattr(drive, "list_dir", read)
+    monkeypatch.setattr("app.modules.organize.time.sleep", lambda _: None)
+    report = clean(organizer, ["release"])
+    assert report["cleaned"] == int(change == "none")
+    assert report.get("promo_files_recycled", 0) == (3 if change == "none" else 0)
+    assert len(drive.recycled) == len(set(drive.recycled)) == (4 if change == "none" else 0)
+    if change == "unverified":
+        assert "缺少正片" in "".join(report["reasons"])
 
 
 @pytest.mark.parametrize("clean_empty,stale", [(True, False), (True, True), (False, False)],

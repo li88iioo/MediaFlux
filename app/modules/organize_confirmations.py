@@ -3019,8 +3019,11 @@ def _finalize_confirmed_downloads(payload: dict, client, stats: dict, rules: Org
     return request_ids
 
 
-def _cleanup_confirmed_source(payload: dict, organizer: Organizer, rules: OrganizeRules, stats: dict) -> None:
-    """仅沿成功移动或明确回收的原父链收尾，不接管下载隔离目录。"""
+def _cleanup_confirmed_source(
+    payload: dict, organizer: Organizer, rules: OrganizeRules, stats: dict, *,
+    departed_targets: dict[str, str | None] | None = None,
+) -> None:
+    """候选确认和日志纠偏只收尾成功移动或回收的原父链，不接管下载隔离目录。"""
     recycled = stats.get("duplicate_recycled", 0)
     duplicate_cleanup = type(recycled) is int and recycled > 0
     if (not rules.clean_empty and not duplicate_cleanup) or not (stats.get("moved") or duplicate_cleanup) or any(
@@ -3061,6 +3064,7 @@ def _cleanup_confirmed_source(payload: dict, organizer: Organizer, rules: Organi
                 source_scope_id=source_id,
                 release_source_id=source_id if rules.clean_empty else "",
                 cleaned_child_id=cleaned_child_id,
+                departed_targets=departed_targets,
             )
             if int(stats.get("empty_dirs_cleaned", 0) or 0) == cleaned:
                 break  # 非空、受保护或清理失败时，不再向上尝试。

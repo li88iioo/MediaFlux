@@ -255,6 +255,35 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
                          [("leaf", "Season 1", "source", "success"),
                           ("source", "Synthetic source", "incoming", "success")])
 
+    def test_log_correction_recycles_known_ads_only_in_the_vacated_release(self):
+        from tests.test_release_promo_cleanup import PROMO_STEM
+
+        self.cloud.add("ad", "leaf", PROMO_STEM + ".mp4")
+        self.cloud.add("sibling", "source", "Unrelated", is_dir=True)
+        self.cloud.add("other-ad", "sibling", PROMO_STEM + ".mp4")
+        self.cloud.add("unrelated-empty", "source", "Unrelated empty", is_dir=True)
+
+        def recycle(file_ids):
+            self.assertEqual(file_ids, ["ad"])
+            self.assertNotEqual(self.cloud.nodes["video"].parent_id, "leaf")
+            self.cloud.nodes.pop("ad")
+            self.cloud._touch("leaf")
+            self.cloud.deleted.append("ad")
+            return True
+
+        with patch.object(self.cloud, "delete", side_effect=recycle):
+            result = self._reorganize()
+        self.assertTrue(result["success"])
+        self.assertEqual(self.cloud.deleted, ["ad", "leaf"])
+        self.assertIn("other-ad", self.cloud.nodes)
+        self.assertIn("unrelated-empty", self.cloud.nodes)
+        self.assertEqual(result["empty_dirs_cleaned"], 1)
+        self.assertTrue(self.service.return_to_source(
+            self.log_id, "restore-after-ads", self.service.detail(self.log_id)["version"],
+        )["success"])
+        restored = self.cloud.nodes[self.cloud.nodes["video"].parent_id]
+        self.assertEqual((restored.parent_id, restored.name), ("source", "Season 1"))
+
     def test_cleaned_source_is_recreated_for_return_with_companions(self):
         from app.modules.directory_scrape_errors import DirectoryScrapeConflictError
 

@@ -17,6 +17,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from app.logger import get_logger
+from app.modules.media_probe import DV_NUMBERED_RELEASE
 from app.modules.scraper import Candidate, MatchResult
 
 logger = get_logger(__name__)
@@ -55,15 +56,28 @@ _GENERIC_CODE_RE = re.compile(
 _COMPACT_CODE_RE = re.compile(
     r"(?i)(?<![A-Z0-9])([A-Z]{2,7})(\d{3,5})" + _CODE_SUFFIX + r"(?![A-Z0-9])"
 )
+# DV 须为完整的连字符番号，可带独立 C 发布尾缀。
+_DV_CODE_RE = re.compile(
+    rf"(?i)(?<![A-Z0-9]){DV_NUMBERED_RELEASE}" + _CODE_SUFFIX + r"(?![A-Z0-9])"
+)
 _CODE_PREFIX_BLOCKLIST = {
     "AAC", "AC3", "AV1", "AVC", "BDMV", "CBR", "CD", "DDP", "DISC", "DISK", "DTS", "DV", "DVD",
     "EP", "EPISODE", "FILM", "FLAC", "H264", "H265", "HDR", "HEVC", "MOVIE",
     "MP3", "MP4", "MPEG", "PART", "PT", "REMUX", "SAMPLE", "SDR", "SEASON", "TRACK", "TRUEHD", "UHD",
     "VBR", "VIDEO", "WEB", "WEBRIP", "X264", "X265",
 }
+_RESOLUTION_HEIGHTS = ("480", "576", "720", "1080", "1440", "2160", "4320")
+_RESOLUTION_HEIGHT_PATTERN = rf"(?:{'|'.join(_RESOLUTION_HEIGHTS)})"
 _RELEASE_NOISE_RE = re.compile(
-    r"(?i)(?:\b(?:1080p|2160p|720p|4k|8k|fhd|bluray|blu-ray|webrip|web-dl|h\.?26[45]|"
-    r"hevc|avc|x26[45]|aac|flac|dts(?:-?hd)?|ddp?\d(?:\.\d)?|hdr10\+?|dv)\b)"
+    rf"\b(?:(?:dv[\s._-]+)?(?:{_RESOLUTION_HEIGHT_PATTERN}p[0-9]{{0,3}}|[0-9]{{3,4}}x[0-9]{{3,4}})|"
+    rf"dv[\s._-]+{_RESOLUTION_HEIGHT_PATTERN}|4k|8k|fhd|bluray|blu-ray|webrip|web-dl|h\.?26[45]|"
+    r"hevc|avc|x26[45]|aac|flac|dts(?:-?hd)?|ddp?\d(?:\.\d)?|hdr10\+?|dv(?![\s._-]*\d))\b",
+    re.IGNORECASE,
+)
+_MEDIA_EXTENSION = r"\.(?:mkv|mp4|avi|mov|wmv|flv|m2ts|ts|iso|rmvb|webm|strm)"
+_MEDIA_EXTENSION_RE = re.compile(rf"{_MEDIA_EXTENSION}$", re.IGNORECASE)
+_LTX_RELEASE_SUFFIX_RE = re.compile(
+    rf"(?:[._-]LTX|[ \t]*\[LTX\])(?=(?:{_MEDIA_EXTENSION})?\s*$)", re.IGNORECASE,
 )
 _SAFE_CATEGORY_RE = re.compile(r"^[^\\/:*?\"<>|\x00-\x1f]{1,40}$")
 
@@ -272,6 +286,7 @@ def clean_nsfw_release_text(value: str, strip_domains: str = "") -> str:
             rf"(?:[/\\][^\s\[\]【】()]*)?",
             " ", text,
         )
+    text = _LTX_RELEASE_SUFFIX_RE.sub("", text)
     text = _RELEASE_NOISE_RE.sub(" ", text.replace("_", " "))
     return re.sub(r"\s+", " ", text).strip()
 
@@ -317,12 +332,18 @@ def _extract_nsfw_identifier(text: str) -> NsfwIdentifier | None:
             ):
                 continue
             return NsfwIdentifier(f"{prefix}-{number}", match.group(0), source)
+    # DV 也是杜比视界缩写，优先采用其他厂牌，排除易混淆的年份和裸规格号。
+    for match in _DV_CODE_RE.finditer(text):
+        number = match["number"]
+        token = match.group(0)
+        if len(number) == 4 and 1900 <= int(number) <= 2099:
+            continue
+        if number in _RESOLUTION_HEIGHTS and not token.upper().endswith("C"):
+            continue
+        return NsfwIdentifier(f"DV-{number}", token, "dv")
     return None
 
 
-_MEDIA_EXTENSION_RE = re.compile(
-    r"(?i)\.(?:mkv|mp4|avi|mov|wmv|flv|m2ts|ts|iso|rmvb|webm|strm)$"
-)
 _MULTIPART_LABEL_RE = re.compile(
     r"(?i)^[\s._\-]*(?:CD|DISC|DISK|PART|PT)[\s._\-]*(\d{1,2})(?=$|[\s._\-])"
 )

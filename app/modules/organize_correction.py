@@ -1699,28 +1699,25 @@ class OrganizeCorrectionService:
 
     def _finalize_reorganized_source(
         self, source_dir_id: str, rules: OrganizeRules, *, request_snapshot: dict | None = None,
-        cleanup_source: bool = True, file_ids: list[str], correction_confirmation_id: str,
+        cleanup_source: bool, transitions: list[AppliedTransition], stats: dict,
+        correction_confirmation_id: str,
     ) -> list[str]:
         """成功提交后闭环旧确认，并复用现有来源/下载隔离目录收尾。"""
         from app.modules.download_staging_cleanup import _RetainDirectory, source_inside_protected_staging
-        from app.modules.organize_confirmations import _finalize_confirmed_downloads
-        from app.modules.organize_tasks import (
-            OrganizeTaskManager,
-            _cleanup_manual_source_root,
-            _protected_organize_root_ids,
-        )
+        from app.modules.organize_confirmations import _cleanup_confirmed_source, _finalize_confirmed_downloads
+        from app.modules.organize_tasks import OrganizeTaskManager
         from app.repositories.download_staging import list_staging_cleanup_requests
         from app.repositories.organize_history import reconcile_reorganized_confirmations
 
         source_dir_id = (source_dir_id or "").strip()
         if not source_dir_id:
             return []
-        stats: dict = {}
         warnings: list[str] = []
         try:
+            video = next(step for step in transitions if step.item.role == "video")
             recovery = self._verified_download_recovery(request_snapshot)
             tokens = reconcile_reorganized_confirmations(
-                [source_dir_id], file_ids=file_ids, recovery=recovery,
+                [source_dir_id], file_ids=[video.item.file_id], recovery=recovery,
                 correction_confirmation_id=correction_confirmation_id,
             )
             # 已入库作品纠正的是当前归档位置，不应重读早已清理的下载根。
@@ -1755,26 +1752,19 @@ class OrganizeCorrectionService:
                     )
                     for reason in report.get("reasons", []):
                         Organizer._append_reason(stats, "empty_dir_cleanup_reasons", reason, limit=8)
-            if rules.clean_empty and not staging_source:
+            if (cleanup_source and rules.clean_empty and not staging_source
+                    and video.before_parent_id != video.after_parent_id):
                 cleanup_source_id = self._restore_directory_targets(
                     0, "", [source_dir_id], recreate=False,
                 )[source_dir_id]
-                protected, error = _protected_organize_root_ids(rules)
-                if error:
-                    raise RuntimeError(error)
-                report = self.organizer.clean_empty_dirs(
-                    cleanup_source_id, with_report=True, with_diagnostics=True,
-                    protected_source_ids=protected,
+                # 退回后原目录可能已用新 ID 重建。以本次提交的移动步骤为准，
+                # 不递归扫描来源的兄弟目录，也不依赖是否启用 STRM。
+                stats["moved"] = 1
+                _cleanup_confirmed_source(
+                    {"source_dir_id": cleanup_source_id, "source_parent_id": video.before_parent_id},
+                    self.organizer, rules, stats,
+                    departed_targets={step.item.file_id: step.after_parent_id for step in transitions},
                 )
-                for reason in report.get("reasons", []):
-                    Organizer._append_reason(stats, "empty_dir_cleanup_reasons", reason, limit=8)
-                # 子树扫描或删除失败时保留源根，不破坏已提交业务或补偿现场。
-                if not any(report.get(key) for key in (
-                    "scan_failures", "delete_failures", "unsupported", "unavailable",
-                )):
-                    _cleanup_manual_source_root(
-                        self.organizer, cleanup_source_id, "", rules, stats, trigger_type="manual",
-                    )
         except _RetainDirectory as exc:
             warnings.append(str(exc))
         except Exception as exc:  # noqa: BLE001 - 收尾失败不能回滚已持久化的整理结果。
@@ -1997,10 +1987,11 @@ class OrganizeCorrectionService:
             trigger="reorganize_empty_dir_cleanup",
         )
         warnings = [*cleanup_warnings, *directory_warnings, *post_warnings]
+        source_stats: dict = {}
         finalize = partial(
             self._finalize_reorganized_source, source_dir_id, rules,
             request_snapshot=request_snapshot, cleanup_source=not already_archived,
-            file_ids=[item.file_id for item in items if item.role == 'video'],
+            transitions=completed, stats=source_stats,
             correction_confirmation_id=correction_confirmation_id,
         )
         if request_snapshot is not None and deferred_download_finalizers is not None:
@@ -2008,6 +1999,7 @@ class OrganizeCorrectionService:
             deferred_download_finalizers.setdefault(source_dir_id, finalize)
         else:
             warnings.extend(finalize())
+            empty_dirs_cleaned += int(source_stats.get("empty_dirs_cleaned") or 0)
         warnings.extend(self._notify_reorganize_result(preview, items, rules))
         return {
             "success": True, "log_id": log_id, "target_dir_id": target_id,

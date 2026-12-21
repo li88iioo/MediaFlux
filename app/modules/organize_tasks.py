@@ -388,6 +388,7 @@ def _cleanup_manual_source_root(
     source_scope_id: str = "",
     release_source_id: str = "",
     cleaned_child_id: str = "",
+    departed_targets: dict[str, str | None] | None = None,
 ) -> None:
     """安全清理手动选择的临时空源根，永久配置根和归档根永不删除。"""
     stats.setdefault("source_dir_cleaned", 0)
@@ -466,7 +467,7 @@ def _cleanup_manual_source_root(
     cleanup = getattr(organizer, "_clean_empty_dirs_report", None)
     if not callable(cleanup):
         return
-    departed = archived_file_targets(stats)
+    departed = archived_file_targets(stats) if departed_targets is None else dict(departed_targets)
     if cleaned_child_id:
         departed[cleaned_child_id] = None
     report = cleanup(

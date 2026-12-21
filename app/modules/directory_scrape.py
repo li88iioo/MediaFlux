@@ -1749,6 +1749,10 @@ class DirectoryScrapeService:
                 for item in record.inspection.directories
             })
             source_member_ids = frozenset(source_snapshots)
+            directory_scope = record.scope_type == "directory"
+            release_promos = None
+            if directory_scope:
+                release_promos = () if record.inspection.pending_videos else record.inspection.release_promos
             organizer = Organizer(
                 client=self.client,
                 scraper=FixedMatchScraper(
@@ -1757,9 +1761,10 @@ class DirectoryScrapeService:
                     record.detail,
                     season_override=record.season_override,
                     episode_override=record.episode_override,
-                    preserve_specials=record.scope_type == "directory",
+                    preserve_specials=directory_scope,
                     position_overrides=record.position_overrides,
                 ),
+                release_promos=release_promos,
             )
 
             def validate_plan(plans: list[OrganizePlan]) -> list[OrganizeGroupTask]:
@@ -1771,7 +1776,7 @@ class DirectoryScrapeService:
                 preview_order = {plan.file_id: index for index, plan in enumerate(record.plans)}
                 plans.sort(key=lambda plan: preview_order[plan.file_id])
                 check_cancel()
-                if record.scope_type != "directory" or current.pending_videos:
+                if not directory_scope or current.pending_videos:
                     return []
                 return enumerate_group_tasks(
                     PreviewSnapshotGuangYaClient(organizer.client, current),
@@ -1821,8 +1826,9 @@ class DirectoryScrapeService:
         for finish in (
             lambda: _cleanup_manual_source_root(
                 organizer, record.scope_id, current.directory_name, current_rules, stats,
-                trigger_type="manual" if record.scope_type == "directory" else "file",
+                trigger_type="manual" if directory_scope else "file",
                 cancel_check=cancellation_requested,
+                release_source_id=record.scope_id if directory_scope else "",
             ),
             lambda: Organizer.notify_directory_results(
                 stats, current_rules, source_name=record.inspection.directory_name),

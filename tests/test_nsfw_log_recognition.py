@@ -336,6 +336,7 @@ def test_unidentified_and_ordinary_logs_keep_source_rules(log_case, provider, so
 
 @pytest.mark.parametrize('filename,number', [
     ('SODAH-003.mp4', 'SODAH-003'),
+    ('489155.com@DV-436-LTX.mp4', 'DV-436'),
     ('4k688.com@T38-073.mp4', 'T38-073'),
     ('hhd800.com@SPSE-91.mp4', 'SPSE-91'),
     ('hhd800.com@C-2962.mp4', 'C-2962'),
@@ -363,6 +364,8 @@ def test_execution_uses_same_effective_rules_and_persists_nsfw(log_case, filenam
     assert (candidates[0]['provider'], candidates[0]['external_id']) == ('clean_title', number)
     preview = service.preview_reorganize(log_id, '', 'movie', provider='clean_title', external_id=number)
     assert preview['target_path'] == 'NSFW/' + number
+    assert preview['match']['title'] == number
+    assert 'DoVi' not in preview['file_name']
     service.client.move.assert_not_called()
     service.client.rename.assert_not_called()
     with patch.object(service, '_notify_reorganize_result', return_value=[]):
@@ -374,6 +377,7 @@ def test_execution_uses_same_effective_rules_and_persists_nsfw(log_case, filenam
     assert get_organize_log_result is not None
     saved = dict(get_organize_log_result)
     assert (saved['status'], saved['provider'], saved['external_id']) == ('success', 'clean_title', number)
+    assert saved['current_name'] == preview['file_name']
     assert service.detail(log_id)['recognition']['nsfw_only'] is True
 
 
