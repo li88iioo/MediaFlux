@@ -125,16 +125,17 @@ class ClientResourceLifecycleTests(unittest.TestCase):
     def test_guangya_successful_login_closes_replaced_client_and_owns_new_one(self) -> None:
         temp_dir, client = self._guangya_client()
         self.addCleanup(temp_dir.cleanup)
+        generation = client.credential_generation
         previous = Mock()
         client._raw = previous
         with patch("app.clients.guangya._load_raw", return_value=_LoginRaw), patch.object(
             client, "_install_refresh_hook"
-        ), patch.object(client, "_write_token_locked"), patch.object(
-            client, "_advance_credentials_after_rotation"
         ):
             self.assertTrue(client.login("13800138000", "123456"))
 
         current = _LoginRaw.instances[0]
+        self.assertGreater(client.credential_generation, generation)
+        self.assertEqual(json.loads(client.token_file.read_text(encoding="utf-8"))["access_token"], current.token)
         previous.close.assert_called_once_with()
         self.assertIs(client._raw, current)
         self.assertEqual(current.close_calls, 0)

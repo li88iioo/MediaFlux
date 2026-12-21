@@ -1,7 +1,8 @@
-"""光鸭云盘 API 路由：登录态、短信两步登录、目录浏览。"""
+"""光鸭云盘 API 路由：登录态、扫码与短信登录、目录浏览。"""
 from __future__ import annotations
 
 import json
+from base64 import b64encode
 from collections.abc import Callable
 
 from fastapi import APIRouter, Body, Query, Request
@@ -18,6 +19,7 @@ from app.clients.guangya import (
     read_guangya_credential_generation,
 )
 from app.logger import get_logger
+from app.modules import guangya_login
 from app.modules.directory_scrape_errors import (
     DirectoryScrapeConflictError,
     DirectoryScrapePublicError,
@@ -30,7 +32,7 @@ from app.modules.guangya_workspace import (
     search_files_page,
 )
 from app.modules.scheduler import get_scheduler
-from app.web import api_error, require_api_login
+from app.web import api_error, csrf_token, is_web_authenticated, require_api_login
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api/guangya")
@@ -77,13 +79,6 @@ def _capability_status() -> dict:
         "strm_configured": not bool(strm_error),
         "strm_error": strm_error,
     }
-
-
-def _clear_signed_url_caches() -> None:
-    """凭证清除或短信登录更换账号后废弃进程内光鸭签名直链。"""
-    from app.modules.media_proxy import clear_signed_url_cache
-
-    clear_signed_url_cache()
 
 
 @router.get("/capabilities")
@@ -145,10 +140,49 @@ def clear_token(request: Request):
     client = GuangYaClient()
     try:
         status = _safe_token_status(client.clear_tokens())
-        _clear_signed_url_caches()
+        guangya_login.clear_signed_url_caches()
         return status
     finally:
         close_guangya_client(client)
+
+
+def _qr_owner(request: Request) -> str:
+    require_api_login(request)
+    return guangya_login.web_owner(csrf_token(request))
+
+
+def _clear_sms(request: Request) -> None:
+    for key in ("gy_phone", "gy_captcha_token", "gy_verification_id"):
+        request.session.pop(key, None)
+
+
+@router.post("/qr/start")
+def start_qr(request: Request):
+    owner = _qr_owner(request)
+    try:
+        qr = guangya_login.start(owner)
+    except Exception as exc:
+        logger.warning("申请光鸭登录码失败 type=%s", type(exc).__name__)
+        return JSONResponse({"error": "二维码生成失败，请重试或使用短信登录"}, status_code=502)
+    return {
+        "status": "waiting", "login_id": qr.login_id, "expires_in": qr.expires_in,
+        "interval": qr.interval, "image": "data:image/png;base64," + b64encode(qr.png).decode("ascii"),
+    }
+
+
+@router.post("/qr/poll")
+def poll_qr(request: Request, login_id: str = Body(embed=True, min_length=1, max_length=64)):
+    result = guangya_login.poll(
+        _qr_owner(request), login_id, authorized=lambda: is_web_authenticated(request),
+    )
+    if result["status"] == "completed":
+        _clear_sms(request)
+    return result
+
+
+@router.post("/qr/cancel")
+def cancel_qr(request: Request, login_id: str = Body(embed=True, min_length=1, max_length=64)):
+    return guangya_login.cancel(_qr_owner(request), login_id)
 
 
 @router.post("/send_sms")
@@ -205,9 +239,8 @@ def login(request: Request, data: dict | None = Body(default=None)):
     try:
         ok = c.login(phone, code, verification_id=verification_id, captcha_token=captcha_token)
         if ok:
-            _clear_signed_url_caches()
-        for key in ("gy_phone", "gy_captcha_token", "gy_verification_id"):
-            request.session.pop(key, None)
+            guangya_login.clear_signed_url_caches()
+        _clear_sms(request)
         return {"success": ok, "logged_in": ok}
     except Exception as e:
         logger.error("光鸭登录失败 type=%s", type(e).__name__)

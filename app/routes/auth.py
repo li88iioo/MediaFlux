@@ -9,7 +9,7 @@ from fastapi.responses import RedirectResponse
 
 from app.config import web_credentials
 from app.logger import get_logger
-from app.modules import first_run
+from app.modules import first_run, guangya_login
 from app.modules.login_wallpaper import get_login_wallpaper
 from app.security import (
     clear_login_failures,
@@ -175,5 +175,7 @@ async def setup_submit(
 
 @router.post("/logout", name="auth.logout")
 def logout(request: Request):
+    if token := request.session.get("csrf_token"):
+        guangya_login.forget_web_session(token)
     request.session.clear()
     return RedirectResponse("/login", status_code=302)

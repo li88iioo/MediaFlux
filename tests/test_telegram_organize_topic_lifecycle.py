@@ -677,6 +677,7 @@ def test_login_check_only_probes_original_user_chat_topic_and_message(organize_c
     original = buttons["光鸭云盘"]
     click(original)
     assert GuangYaLoginRequired.public_message in bot.edits[-1][2]
+    assert "在 Web 的光鸭云盘页面登录" in bot.edits[-1][2]
     checks = _login_buttons(bot)
     assert set(checks) == {"重新检查", "取消"}
     assert manager.start.call_args.kwargs["delivery_route"] == {"chat_id": "-100", "message_thread_id": 500}

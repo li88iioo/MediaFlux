@@ -1462,8 +1462,7 @@ class GuangYaTokenUiTests(unittest.TestCase):
         self.assertIn("setGyTokenControlsBusy(false", template)
         for logged_out_id in (
             "gyStatusLoggedOut",
-            "gyStepPhone",
-            "gyStepCode",
+            "gySmsPanel",
             "gyPhone",
             "gySendBtn",
             "gyCodeRow",

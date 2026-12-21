@@ -3352,6 +3352,7 @@ class TelegramBotTests(unittest.TestCase):
                 "help",
                 "status",
                 "sync_gy",
+                "gylogin",
                 "organize",
                 "media_search",
                 "rss",

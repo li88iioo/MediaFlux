@@ -7,7 +7,6 @@
 
 {% block content %}
 <style>
-.gy-status-card { min-height: 286px; }
 .gy-token-header { display:flex; align-items:flex-start; justify-content:space-between; flex-wrap:wrap; gap:16px; }
 .gy-token-heading { display:flex; align-items:center; gap:12px; min-height:38px; }
 #gyTokenBadgeText { min-inline-size:7em; }
@@ -17,302 +16,154 @@
 .gy-token-feedback { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; column-gap:8px; min-height:34px; margin-top:8px; }
 .gy-token-operation-status { margin:0; color:var(--text-muted); font-size:13px; line-height:20px; overflow-wrap:anywhere; }
 .gy-token-recovery-actions:not([hidden]) { display:flex; gap:8px; }
-.gy-token-loading { min-height:220px; display:flex; align-items:center; justify-content:center; }
+.gy-token-loading { min-height:360px; display:flex; align-items:center; justify-content:center; }
 
-/* 未登录态双栏认证工作台（仅作用于 #gyStatusLoggedOut） */
 .gy-auth-card {
-    padding: 0;
-    overflow: hidden;
+    max-inline-size: 826px;
+    margin: clamp(12px, calc(32svh - 146px), 212px) auto 24px;
+    --gy-ink:var(--text-primary);
+    --gy-detail:var(--text-secondary);
 }
 .gy-auth-grid {
-    display: grid;
-    grid-template-columns: minmax(340px, 1.05fr) minmax(320px, 0.95fr);
-    min-height: 360px;
-}
-.gy-auth-main {
-    padding: 24px 28px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 18px;
-    border-right: 1px solid var(--border-soft, rgba(148, 163, 184, 0.16));
-}
-.gy-auth-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-}
-.gy-auth-Brand {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-}
-.gy-auth-icon {
-    width: 40px;
-    height: 40px;
-    border-radius: 10px;
-    background: rgba(16, 185, 129, 0.12);
-    border: 1px solid rgba(16, 185, 129, 0.24);
-    color: var(--accent, #10b981);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-}
-.gy-auth-icon svg {
-    width: 20px;
-    height: 20px;
-}
-.gy-auth-title {
-    margin: 0;
-    font-size: 16px;
-    font-weight: 600;
-    color: var(--text-primary);
-    line-height: 1.35;
-}
-.gy-auth-sub {
-    margin: 3px 0 0;
-    font-size: 12.5px;
-    color: var(--text-muted);
-    line-height: 1.45;
-}
-.gy-auth-reason {
-    margin:0;
-    padding:10px 12px;
+    display:grid;
+    grid-template-columns: 46% minmax(0,1fr);
+    min-height:382px;
+    border-radius:20px;
+    overflow:hidden;
+    background:var(--bg-card);
     border:1px solid var(--border-soft);
-    border-radius:8px;
-    background:var(--bg-elevated);
-    color:var(--text-primary);
-    font-size:13px;
-    line-height:1.5;
+    box-shadow:0 18px 56px -22px rgba(19,52,66,.19),0 2px 5px #103c5510;
 }
-.gy-auth-steps {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
+.gy-qr-frame {
+    position:relative;
+    display:grid;
+    place-items:center;
+    isolation:isolate;
+    overflow:hidden;
+    background:radial-gradient(ellipse at 80% 14%,#ffffffa8,transparent 60%),
+        linear-gradient(145deg,#d2f6e8,#e6f9f6 58%,#bcefe2);
 }
-.gy-auth-step {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
-    border-radius: 8px;
-    background: var(--bg-elevated, rgba(148, 163, 184, 0.06));
-    border: 1px solid var(--border-soft, rgba(148, 163, 184, 0.14));
-    font-size: 12.5px;
-    font-weight: 500;
-    color: var(--text-muted);
-    transition: border-color .16s ease, background-color .16s ease, color .16s ease;
+:root[data-theme="dark"] .gy-qr-frame {
+    background:radial-gradient(ellipse at 45% 60%,#17584e,transparent 70%),linear-gradient(150deg,#102f34,#0e242e);
 }
-.gy-auth-step b {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 20px;
-    height: 20px;
-    border-radius: 6px;
-    font-size: 11px;
-    font-family: var(--font-mono, monospace);
-    background: rgba(148, 163, 184, 0.14);
-    color: var(--text-secondary);
+.gy-qr-frame::before,.gy-qr-frame::after {
+    content:"";
+    position:absolute;
+    z-index:-1;
+    inline-size:132%;
+    aspect-ratio:1;
+    border-radius:50%;
+    border:1px solid #ffffff78;
+    box-shadow:0 0 0 36px #ffffff18,0 0 0 37px #ffffff4d;
+    inset:63% auto auto -49%;
 }
-.gy-auth-step.is-active {
-    background: rgba(16, 185, 129, 0.08);
-    border-color: rgba(16, 185, 129, 0.3);
-    color: var(--text-primary);
+.gy-qr-frame::after { inset:auto -66% 70% auto; }
+:root[data-theme="dark"] .gy-qr-frame::before,:root[data-theme="dark"] .gy-qr-frame::after { opacity:.17; }
+.gy-auth-art { position:absolute; width:99%; height:96%; object-fit:contain; }
+.gy-qr-code {
+    display:block;
+    width:232px;
+    height:232px;
+    background:white;
+    image-rendering:pixelated;
+    border-radius:12px;
+    box-shadow:0 10px 30px #00382313,0 0 0 1px #0963430c;
 }
-.gy-auth-step.is-active b {
-    background: var(--accent, #10b981);
-    color: #fff;
+.gy-auth-card [hidden] { display:none!important; }
+.gy-auth-main {
+    min-width:0;
+    display:flex;
+    flex-direction:column;
+    justify-content:center;
+    padding:36px clamp(30px,4vw,54px);
+    color:var(--gy-ink);
 }
-.gy-auth-form {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-}
-.gy-auth-field {
-    margin-bottom: 0;
-}
-.gy-auth-label-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 6px;
-}
-.gy-auth-label-row .form-label {
-    margin-bottom: 0;
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-primary);
-}
-.gy-auth-hint {
-    font-size: 11.5px;
-    color: var(--text-muted);
-}
-.gy-auth-input-group {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 10px;
-    align-items: stretch;
-}
-.gy-auth-input-group .form-input,
-.gy-auth-code-row .form-input {
-    width: 100%;
-    max-width: none;
-    height: 40px;
-    font-size: 13.5px;
-}
-.gy-auth-btn {
-    min-width: 128px;
-    height: 40px;
-    padding: 0 16px;
-    justify-content: center;
-    white-space: nowrap;
-    font-weight: 600;
-}
-.gy-auth-code-row {
-    padding-top: 14px;
-    border-top: 1px dashed var(--border-soft, rgba(148, 163, 184, 0.2));
-}
+.gy-auth-title { margin:0; font-size:26px; line-height:36px; font-weight:700; letter-spacing:-.025em; }
+.gy-auth-reason { color:var(--warning); font-size:13px; margin:6px 0; line-height:20px; }
+.gy-auth-panels { margin-top:9px; min-block-size:190px; }
 .gy-auth-msg {
-    min-height: 20px;
-    font-size: 12.5px;
-    line-height: 1.5;
+    font-size:14px;
+    color:var(--gy-detail);
+    line-height:22px;
+    margin:0;
+    overflow-wrap:anywhere;
 }
-.gy-auth-footnote {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 9px 12px;
-    border-radius: 8px;
-    background: var(--bg-elevated, rgba(148, 163, 184, 0.06));
-    border: 1px solid var(--border-soft, rgba(148, 163, 184, 0.12));
-    font-size: 12px;
-    color: var(--text-muted);
-    line-height: 1.45;
+.gy-qr-panel .gy-auth-msg { min-height:48px; }
+.gy-auth-methods { display:grid; gap:12px; margin-top:16px; }
+.gy-auth-methods button,.gy-auth-btn {
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    height:46px;
+    font-size:15px;
+    font-weight:600;
+    gap:9px;
+    border-radius:10px;
+    margin:0;
+    cursor:pointer;
 }
-.gy-auth-footnote svg {
-    width: 15px;
-    height: 15px;
-    color: var(--accent, #10b981);
-    flex-shrink: 0;
+.gy-auth-card .gy-auth-methods button { width:100%; }
+.gy-auth-methods svg { width:18px; height:18px; }
+.gy-auth-methods .btn-primary { background:var(--accent); color:var(--on-accent); border-color:transparent; box-shadow:none; }
+.gy-auth-methods .btn-primary:hover:enabled { background:var(--accent); filter:brightness(.95); }
+.gy-auth-methods .btn-secondary { color:var(--gy-ink); background:transparent; border:1px solid var(--border); }
+.gy-auth-card :is(button,input,summary):focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+.gy-auth-card button:hover { transform:none; }
+.gy-auth-card button:disabled { cursor:default; opacity:.65; }
+.gy-auth-bottom { margin-top:5px; min-height:40px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.gy-auth-note,.gy-qr-timing {
+    display:flex; gap:6px; align-items:center;
+    color:var(--gy-detail); font-size:12px; min-height:36px; line-height:18px;
 }
-.gy-auth-side {
-    padding: 24px 26px;
-    background: var(--bg-elevated, rgba(148, 163, 184, 0.04));
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 16px;
+.gy-auth-note svg { width:15px; height:15px; color:var(--accent); flex:none; }
+.gy-qr-timing { flex:1; justify-content:space-between; font-size:13px; }
+.gy-qr-timing [role="timer"] { font-variant-numeric:tabular-nums; }
+.gy-auth-link {
+    padding:0; background:transparent; border:0; color:var(--accent);
+    font-size:13px; cursor:pointer; font-weight:550;
+    display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:36px; white-space:nowrap;
 }
-.gy-auth-side-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
+.gy-auth-link svg { width:15px; height:15px; }
+.gy-auth-link:hover { text-decoration:underline; }
+#gyClearLoginTokenBtn { color:var(--gy-detail); font-size:12px; }
+.gy-auth-field { margin:0; }
+.gy-auth-form .form-label { color:var(--gy-detail); font-size:13px; margin:0 0 4px; line-height:20px; }
+.gy-auth-input-group { display:grid; grid-template-columns:minmax(0,1fr) 104px; gap:8px; }
+.gy-auth-input-group .form-input { min-width:0; max-width:none; height:44px; font-size:16px; border-radius:9px; }
+.gy-auth-btn { height:44px; font-size:13px; padding:0 6px; }
+.gy-auth-code-row { padding-top:10px; }
+.gy-auth-form .gy-auth-msg { font-size:12px; margin-top:8px; line-height:18px; }
+.gy-auth-info { max-width:575px; margin:14px auto 0; font-size:13px; color:var(--gy-detail); line-height:1.7; }
+.gy-auth-info summary {
+    margin:auto; width:fit-content; cursor:pointer; padding:9px 12px;
+    display:flex; align-items:center; gap:7px; list-style:none;
 }
-.gy-auth-side-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-primary);
-    letter-spacing: 0.01em;
-}
-.gy-auth-side-kicker {
-    font-size: 11px;
-    font-family: var(--font-mono, monospace);
-    color: var(--text-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-}
-.gy-auth-cap-strip {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-}
-.gy-auth-cap-pill {
-    padding: 8px 10px;
-    border-radius: 8px;
-    background: var(--bg-card);
-    border: 1px solid var(--border-soft, rgba(148, 163, 184, 0.15));
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-}
-.gy-auth-cap-pill span {
-    font-size: 11px;
-    color: var(--text-muted);
-}
-.gy-auth-cap-pill strong {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-primary);
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-}
-.gy-auth-cap-pill strong::before {
-    content: "";
-    width: 6px;
-    height: 6px;
-    border-radius: 999px;
-    background: var(--text-muted);
-}
-.gy-auth-cap-pill.is-ready strong::before {
-    background: var(--success, #10b981);
-}
-.gy-auth-cap-pill.is-warn strong::before {
-    background: var(--warning, #f59e0b);
-}
-.gy-auth-features {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-}
-.gy-auth-feature {
-    padding: 11px 12px;
-    border-radius: 10px;
-    background: var(--bg-card);
-    border: 1px solid var(--border-soft, rgba(148, 163, 184, 0.14));
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-.gy-auth-feature-head {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--text-primary);
-}
-.gy-auth-feature-head svg {
-    width: 15px;
-    height: 15px;
-    color: var(--accent, #10b981);
-    flex-shrink: 0;
-}
-.gy-auth-feature p {
-    margin: 0;
-    font-size: 11.5px;
-    color: var(--text-muted);
-    line-height: 1.45;
+.gy-auth-info summary::-webkit-details-marker { display:none; }
+.gy-auth-info summary:hover { color:var(--accent); }
+.gy-auth-info summary svg { width:15px; height:15px; }
+.gy-auth-info[open] summary svg { transform:rotate(180deg); }
+.gy-auth-info p { margin:6px auto 0; text-align:center; }
+.gy-auth-info code { color:var(--accent); }
+.gy-auth-cap-strip { display:flex; flex-wrap:wrap; gap:8px 20px; justify-content:center; }
+.gy-auth-cap-pill { display:flex; align-items:center; gap:5px; font-size:12px; }
+.gy-auth-cap-pill strong { color:var(--gy-ink); font-weight:550; }
+.gy-auth-cap-pill::before { content:""; width:6px; height:6px; border-radius:50%; background:var(--text-muted); }
+.gy-auth-cap-pill.is-ready::before { background:var(--success); }
+.gy-auth-cap-pill.is-warn::before { background:var(--warning); }
+@media (max-width:940px) {
+    .gy-auth-card { max-inline-size:408px; margin-top:clamp(0px, calc(35svh - 272px), 100px); }
+    .gy-auth-grid { grid-template-columns:minmax(0,1fr); border-radius:18px; }
+    .gy-qr-frame { height:256px; }
+    .gy-auth-main { padding:24px clamp(18px,6vw,32px) 18px; }
+    .gy-auth-title { font-size:22px; line-height:30px; }
+    .gy-auth-panels { margin-top:7px; min-block-size:190px; }
+    .gy-auth-methods { margin-top:8px; }
+    .gy-auth-bottom { margin-top:4px; min-height:40px; }
+    .gy-auth-link { min-height:40px; }
+    .gy-auth-msg { font-size:13px; line-height:21px; }
+    .gy-auth-info { margin-top:6px; }
 }
 
-@media (max-width: 900px) {
-    .gy-auth-grid {
-        grid-template-columns: 1fr;
-    }
-    .gy-auth-main {
-        border-right: none;
-        border-bottom: 1px solid var(--border-soft, rgba(148, 163, 184, 0.16));
-        padding: 20px;
-    }
-    .gy-auth-side {
-        padding: 20px;
-    }
-}
 @media (max-width:760px) {
     .gy-token-header { align-items:stretch; }
     .gy-token-heading { min-width:0; }
@@ -321,12 +172,7 @@
     .gy-token-actions { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); width:100%; }
     .gy-token-action { min-width:0; width:100%; height:44px; }
     .gy-token-feedback { min-height:44px; }
-    .gy-token-recovery-actions .jump-btn, #gyClearLoginTokenBtn { min-height:44px; }
-    .gy-auth-input-group { grid-template-columns: 1fr; }
-    .gy-auth-btn { width:100%; height:44px; }
-    .gy-auth-input-group .form-input { height:44px; font-size:16px; }
-    .gy-auth-cap-strip,
-    .gy-auth-features { grid-template-columns: 1fr; }
+    .gy-token-recovery-actions .jump-btn { min-height:44px; }
 }
 </style>
 
@@ -355,7 +201,7 @@
                 <p id="gyTokenOperationStatus" class="gy-token-operation-status" role="status"></p>
                 <div id="gyTokenRecoveryActions" class="gy-token-recovery-actions" hidden>
                     <button type="button" class="jump-btn" id="gyRetryTokenBtn">重试</button>
-                    <button type="button" class="jump-btn" id="gyManualLoginBtn" onclick="gyShowLogin('请通过短信验证码重新登录光鸭。')">短信重新登录</button>
+                    <button type="button" class="jump-btn" id="gyManualLoginBtn" onclick="gyShowLogin('请通过短信验证码重新登录光鸭。', 'sms')">短信重新登录</button>
                 </div>
             </div>
         </div>
@@ -416,127 +262,73 @@
         </div>
     </div>
     
-    <div class="card gy-status-card gy-auth-card" id="gyStatusLoggedOut" style="display:none; margin-bottom:18px;">
+    <section class="gy-auth-card" id="gyStatusLoggedOut" aria-labelledby="gyAuthTitle" style="display:none">
         <div class="gy-auth-grid">
+            <div class="gy-qr-frame">
+                <img class="gy-auth-art" id="gyQrPlaceholder" alt="" src="{{ static_url('img/guangya-connect.svg') }}">
+                <img class="gy-qr-code" id="gyQrImage" alt="光鸭登录二维码" width="232" height="232" hidden>
+            </div>
             <div class="gy-auth-main">
-                <div class="gy-auth-head">
-                    <div class="gy-auth-Brand">
-                        <div class="gy-auth-icon" aria-hidden="true">
-                            <i data-lucide="shield-check"></i>
-                        </div>
-                        <div>
-                            <h3 class="gy-auth-title">光鸭云盘账号授权</h3>
-                            <p class="gy-auth-sub">短信验证码两步认证，自动签发并原子托管本机访问凭证</p>
-                        </div>
-                    </div>
-                    <span class="badge offline"><span class="dot"></span>未登录</span>
-                </div>
-
+                <h2 class="gy-auth-title" id="gyAuthTitle">登录光鸭云盘</h2>
                 <p id="gyLoginReason" class="gy-auth-reason" role="status" tabindex="-1" hidden></p>
-
-                <div class="gy-auth-steps" aria-label="登录步骤">
-                    <div class="gy-auth-step is-active" id="gyStepPhone"><b>01</b><span>验证手机号</span></div>
-                    <div class="gy-auth-step" id="gyStepCode"><b>02</b><span>短信码登录</span></div>
-                </div>
-
-                <div class="gy-auth-form">
-                    <div class="form-group gy-auth-field">
-                        <div class="gy-auth-label-row">
-                            <label class="form-label" for="gyPhone">手机号</label>
-                            <span class="gy-auth-hint">支持 11 位光鸭注册手机号</span>
-                        </div>
-                        <div class="gy-auth-input-group">
-                            <input type="tel" inputmode="numeric" autocomplete="tel" class="form-input" id="gyPhone" placeholder="请输入手机号" onkeydown="if(event.key==='Enter')gySendSms()">
-                            <button type="button" class="btn btn-primary gy-auth-btn" id="gySendBtn" onclick="gySendSms()">发送验证码</button>
+                <div class="gy-auth-panels">
+                    <div class="gy-qr-panel" id="gyQrPanel">
+                        <p id="gyQrStatus" class="gy-auth-msg" role="status">连接后即可浏览、转存和整理云盘文件。</p>
+                        <div class="gy-auth-methods">
+                            <button type="button" class="btn btn-primary" id="gyQrStartBtn">
+                                <i data-lucide="qr-code" aria-hidden="true"></i><span>扫码登录</span>
+                            </button>
+                            <button type="button" class="btn btn-secondary" data-gy-login="sms" aria-controls="gySmsPanel">
+                                <i data-lucide="message-square" aria-hidden="true"></i>短信登录
+                            </button>
                         </div>
                     </div>
-
-                    <div id="gyCodeRow" class="gy-auth-code-row" style="display:none;">
+                    <div class="gy-auth-form" id="gySmsPanel" hidden>
                         <div class="form-group gy-auth-field">
-                            <div class="gy-auth-label-row">
-                                <label class="form-label" for="gyCode">验证码</label>
-                                <span class="gy-auth-hint">输入收到的短信验证码完成绑定</span>
-                            </div>
+                            <label class="form-label" for="gyPhone">手机号</label>
                             <div class="gy-auth-input-group">
-                                <input type="text" inputmode="numeric" autocomplete="one-time-code" class="form-input" id="gyCode" placeholder="收到的短信验证码" onkeydown="if(event.key==='Enter')gyLogin()">
+                                <input type="tel" inputmode="numeric" autocomplete="tel" class="form-input" id="gyPhone" placeholder="请输入手机号" onkeydown="if(event.key==='Enter')gySendSms()">
+                                <button type="button" class="btn btn-primary gy-auth-btn" id="gySendBtn" onclick="gySendSms()">发送验证码</button>
+                            </div>
+                        </div>
+
+                        <div class="gy-auth-code-row" id="gyCodeRow" hidden>
+                            <label class="form-label" for="gyCode">验证码</label>
+                            <div class="gy-auth-input-group">
+                                <input type="text" inputmode="numeric" autocomplete="one-time-code" class="form-input" id="gyCode" placeholder="短信验证码" onkeydown="if(event.key==='Enter')gyLogin()">
                                 <button type="button" class="btn btn-primary gy-auth-btn" id="gyLoginBtn" onclick="gyLogin()">登录</button>
                             </div>
                         </div>
+                        <p id="gyMsg" class="gy-auth-msg" role="status">请输入光鸭账号绑定的手机号。</p>
+                        <p id="gySmsQrNotice" class="gy-auth-msg" role="status" hidden></p>
                     </div>
-
-                    <div id="gyMsg" class="gy-auth-msg" role="status"></div>
                 </div>
-
-                <div class="gy-auth-footnote">
-                    <i data-lucide="lock"></i>
-                    <span>Access / Refresh Token 仅以 0600 权限原子存储于本机，不经过任何第三方中转。</span>
-                </div>
-                <div id="gyLoginTokenActions" hidden>
-                    <button type="button" class="jump-btn" id="gyClearLoginTokenBtn" onclick="gyClearToken(this)">清除 Token</button>
+                <div class="gy-auth-bottom">
+                    <span class="gy-auth-note" id="gyLoginNote"><i data-lucide="shield-check" aria-hidden="true"></i>凭据保存在当前实例</span>
+                    <div class="gy-qr-timing" id="gyQrTiming" hidden>
+                        <span id="gyQrCountdown" role="timer" hidden>剩余 <span id="gyQrTime"></span></span>
+                        <button type="button" class="gy-auth-link" id="gyQrCancelBtn" disabled>取消扫码</button>
+                    </div>
+                    <button type="button" class="gy-auth-link" data-gy-login="qr" aria-controls="gyQrPanel" hidden>
+                        <i data-lucide="arrow-left" aria-hidden="true"></i>返回登录方式
+                    </button>
+                    <span id="gyLoginTokenActions" hidden>
+                        <button type="button" class="gy-auth-link" id="gyClearLoginTokenBtn" onclick="gyClearToken(this)">清除 Token</button>
+                    </span>
                 </div>
             </div>
-
-            <aside class="gy-auth-side" aria-label="光鸭云盘接入能力">
-                <div>
-                    <div class="gy-auth-side-head" style="margin-bottom:10px;">
-                        <span class="gy-auth-side-title">运行环境预检</span>
-                        <span class="gy-auth-side-kicker">RUNTIME READINESS</span>
-                    </div>
-                    <div class="gy-auth-cap-strip">
-                        <div class="gy-auth-cap-pill" id="gyAuthCapSdk">
-                            <span>客户端 SDK</span>
-                            <strong>检测中</strong>
-                        </div>
-                        <div class="gy-auth-cap-pill" id="gyAuthCapProxy">
-                            <span>302 直链反代</span>
-                            <strong>检测中</strong>
-                        </div>
-                        <div class="gy-auth-cap-pill" id="gyAuthCapStrm">
-                            <span>STRM 媒体库</span>
-                            <strong>检测中</strong>
-                        </div>
-                    </div>
-                </div>
-
-                <div>
-                    <div class="gy-auth-side-head" style="margin-bottom:10px;">
-                        <span class="gy-auth-side-title">授权后解锁工作台能力</span>
-                        <span class="gy-auth-side-kicker">CAPABILITIES</span>
-                    </div>
-                    <div class="gy-auth-features">
-                        <div class="gy-auth-feature">
-                            <div class="gy-auth-feature-head">
-                                <i data-lucide="folder-search"></i>
-                                <span>目录浏览与在线刮削</span>
-                            </div>
-                            <p>直连云盘目录树，支持人工核对与自动匹配归档。</p>
-                        </div>
-                        <div class="gy-auth-feature">
-                            <div class="gy-auth-feature-head">
-                                <i data-lucide="refresh-cw"></i>
-                                <span>双凭证静默保活</span>
-                            </div>
-                            <p>自动轮换 Access 与 Refresh Token，保持长效在线。</p>
-                        </div>
-                        <div class="gy-auth-feature">
-                            <div class="gy-auth-feature-head">
-                                <i data-lucide="zap"></i>
-                                <span>302 直链流媒体反代</span>
-                            </div>
-                            <p>毫秒级签发云盘直链，供播放器与媒体库无感直放。</p>
-                        </div>
-                        <div class="gy-auth-feature">
-                            <div class="gy-auth-feature-head">
-                                <i data-lucide="cloud-upload"></i>
-                                <span>分享转存与 GCID 秒传</span>
-                            </div>
-                            <p>联动分享链接批量转存与 v2 清单秒传导入工作台。</p>
-                        </div>
-                    </div>
-                </div>
-            </aside>
         </div>
-    </div>
+        <details class="gy-auth-info">
+            <summary id="gyAuthSideTitle">连接详情<i data-lucide="chevron-down" aria-hidden="true"></i></summary>
+            <div class="gy-auth-cap-strip">
+                <div class="gy-auth-cap-pill" id="gyAuthCapSdk"><span>客户端 SDK</span><strong>检测中</strong></div>
+                <div class="gy-auth-cap-pill" id="gyAuthCapProxy"><span>302 直链反代</span><strong>检测中</strong></div>
+                <div class="gy-auth-cap-pill" id="gyAuthCapStrm"><span>STRM 媒体库</span><strong>检测中</strong></div>
+            </div>
+            <p>重新登录会更换当前实例的凭据，无需先清除 Token。请在手机上核对账号。</p>
+            <p>已配置 Telegram 管理员私聊时，可发送 <code>/gylogin</code> 扫码登录。</p>
+        </details>
+    </section>
 </div>
 
 <template id="gyDirectoryActionTemplate">
@@ -644,7 +436,7 @@ const gyTokenLabels = {
     unknown:'访问令牌待确认',
 };
 const GY_LOGIN_REQUIRED = 'guangya_login_required';
-const GY_RELOGIN_REASON = '光鸭登录已失效，请通过短信验证码重新登录。';
+const GY_RELOGIN_REASON = '光鸭登录已失效，请重新登录。';
 const GY_TOKEN_UNCERTAIN = '暂时无法确认光鸭登录状态。';
 const gyTokenStatus = document.getElementById('gyTokenOperationStatus');
 const gyRetryTokenBtn = document.getElementById('gyRetryTokenBtn');
@@ -668,6 +460,7 @@ function renderGyTokenBadge(status, hasAccess=true){
 }
 
 function gySetAuthView(view){
+    if(gyAuthView==='login' && view!=='login') gyStopQr('leave');
     gyAuthView=view;
     document.getElementById('gyStatusLoading').style.display=view==='loading'?'block':'none';
     document.getElementById('gyStatusLoggedIn').style.display=view==='drive'?'block':'none';
@@ -694,11 +487,12 @@ function gyCancelStatus(){
     setGyTokenButtonLoading(document.getElementById('gyValidateTokenBtn'),false);
 }
 
-function gyShowLogin(reason){
+function gyShowLogin(reason, method='qr'){
     const fromDrive=gyAuthView==='drive';
     gyCancelStatus();
     gyNavigator.cancel();
     gySetAuthView('login');
+    gySetLoginMethod(method);
     gySetTokenFeedback();
     gySetFolderForm(false);
     const notice=document.getElementById('gyLoginReason');
@@ -709,7 +503,7 @@ function gyShowLogin(reason){
         window.GuangYaDirectoryScrapeUI?.closeMenu();
         document.getElementById('gyScrapeCloseBtn')?.click();
         document.querySelector('#gyTransferTarget [data-dir-close]')?.click();
-        if(reason) notice.focus();
+        if(reason) notice.focus({preventScroll:true});
     }
 }
 
@@ -728,12 +522,13 @@ function setGyTokenControlsBusy(loading, activeButton=null, pendingLabel=''){
             button===activeButton?pendingLabel:'',
         );
     });
-    [gyRetryTokenBtn,gyManualLoginBtn,document.getElementById('gyClearLoginTokenBtn')]
+    [gyRetryTokenBtn,gyManualLoginBtn]
         .forEach(button=>{ button.disabled=loading; });
+    gySyncLoginControls();
 }
 
 function gyBeginTokenOperation(button, pendingLabel){
-    if(gyTokenOperationPending) return false;
+    if(gyTokenOperationPending||gyQrAttempt||gyQrState==='completed') return false;
     gyTokenOperationPending=true;
     gyCancelStatus();
     setGyTokenControlsBusy(true,button,pendingLabel);
@@ -780,12 +575,14 @@ function gyValidateToken(){
 async function gyClearToken(button=document.getElementById('gyClearTokenBtn')){
     if(!gyBeginTokenOperation(button,'清除中...')) return;
     try{
-        const confirmed=await appConfirm({title:'清除光鸭 Token',message:'将删除本机保存的 Access Token 与 Refresh Token，需要重新短信登录才能继续访问。',confirmText:'清除 Token',danger:true});
+        const confirmed=await appConfirm({title:'清除光鸭 Token',message:'将删除本机保存的 Access Token 与 Refresh Token，需要重新登录才能继续访问。',confirmText:'清除 Token',danger:true});
         if(!confirmed) return;
         gyPauseDirectory();
         await gyApi('/token/clear',{method:'POST'});
         gyHasToken=false;
-        gyShowLogin('已清除光鸭 Token，请使用短信验证码登录。');
+        gyResetSms();
+        gyRenderQr('idle');
+        gyShowLogin('已清除光鸭 Token，请重新登录。');
     }catch(error){
         await window.appAlert?.({type:'error', title:'操作失败', message:error.message||'未知错误', trigger:button});
     }finally{
@@ -799,7 +596,7 @@ function gyApplyValidation(data){
     if(status==='expired'||status==='invalid'){
         if(!data.has_refresh_token){
             const reason=status==='expired'
-                ? '光鸭访问令牌已过期，请通过短信验证码重新登录。' : GY_RELOGIN_REASON;
+                ? '光鸭访问令牌已过期，请重新登录。' : GY_RELOGIN_REASON;
             gyShowLogin(data.has_access_token?reason:'');
         }else if(gyRefreshAttempted){
             gyShowUncertain(()=>gyRefreshToken(true));
@@ -845,25 +642,281 @@ async function gyLoadStatus(manual=false){
     }
 }
 
+const gyQrPanel = document.getElementById('gyQrPanel');
+const gySmsPanel = document.getElementById('gySmsPanel');
+const gyLoginMethods = document.querySelectorAll('[data-gy-login]');
+const gyQrStartBtn = document.getElementById('gyQrStartBtn');
+const gyQrCancelBtn = document.getElementById('gyQrCancelBtn');
+const gyQrImage = document.getElementById('gyQrImage');
+const gyQrPlaceholder = document.getElementById('gyQrPlaceholder');
+const gyQrStatus = document.getElementById('gyQrStatus');
+const gyQrCountdown = document.getElementById('gyQrCountdown');
+const gyQrTime = document.getElementById('gyQrTime');
+const gySmsSendBtn = document.getElementById('gySendBtn');
+const gySmsLoginBtn = document.getElementById('gyLoginBtn');
+const gySmsMessage = document.getElementById('gyMsg');
+const gySmsQrNotice = document.getElementById('gySmsQrNotice');
+const gyQrTerminalMessages = {
+    completed:'登录成功，正在打开云盘…',
+    expired:'二维码已过期，请重新生成。',
+    cancelled:'本次扫码已停止，可以重新生成。',
+    denied:'光鸭拒绝了本次登录，可以重新扫码或使用短信登录。',
+    stale:'本次登录已失效，请重新生成二维码。',
+    failed:'扫码登录失败，请重试或使用短信登录。',
+};
+const gyQrMessages = {
+    ...gyQrTerminalMessages,
+    idle:gyQrStatus.textContent,
+    starting:'正在生成登录二维码…',
+    waiting:'用光鸭 App 扫码，核对账号后确认登录。',
+    settling:'正在核对扫码结果…',
+    settleError:'扫码结果暂未确认，请重新核对。',
+    startError:'二维码生成失败，请重试或使用短信登录。',
+};
+const gyQrButtonLabels = {
+    idle:'扫码登录',
+    starting:'生成中…',
+    waiting:'刷新二维码',
+    settling:'核对中…',
+    settleError:'核对登录结果',
+    completed:'登录成功',
+};
+let gyLoginMethod='qr';
+let gyQrState='idle';
+let gyQrAttempt=null;
+let gyQrPageActive=true;
+
+function gySyncLoginControls(){
+    const busy=gyTokenOperationPending||gyQrState==='completed';
+    gyLoginMethods.forEach(button=>{
+        button.disabled=busy;
+        button.hidden=button.dataset.gyLogin===gyLoginMethod;
+    });
+    const inQr=gyLoginMethod==='qr'&&Boolean(gyQrAttempt);
+    document.getElementById('gyLoginNote').hidden=inQr||gyLoginMethod==='sms';
+    document.getElementById('gyQrTiming').hidden=!inQr;
+    gyQrStartBtn.disabled=busy||gyQrState==='starting'||gyQrState==='settling';
+    gyQrCancelBtn.disabled=busy||!gyQrAttempt||Boolean(gyQrAttempt.stopReason);
+    const writeBlocked=busy||Boolean(gyQrAttempt);
+    gySmsSendBtn.disabled=writeBlocked;
+    gySmsLoginBtn.disabled=writeBlocked;
+    document.getElementById('gyClearLoginTokenBtn').disabled=writeBlocked;
+}
+
+function gySetLoginMethod(method){
+    if(method===gyLoginMethod) return;
+    if(method==='sms') gyStopQr('switch');
+    gyLoginMethod=method;
+    gyQrPanel.hidden=method!=='qr';
+    gySmsPanel.hidden=method!=='sms';
+    document.getElementById('gyAuthTitle').textContent=method==='sms'?'短信登录':'登录光鸭云盘';
+    gySyncLoginControls();
+}
+
+function gyRenderQr(state){
+    gyQrState=state;
+    const waiting=state==='waiting';
+    const showSmsNotice=['settling','settleError','completed'].includes(state);
+    gyQrStatus.textContent=gyQrMessages[state];
+    gySmsMessage.hidden=showSmsNotice;
+    gySmsQrNotice.hidden=!showSmsNotice;
+    gySmsQrNotice.textContent=state==='settleError'
+        ? '扫码结果暂未确认，请切回扫码登录继续核对。'
+        : showSmsNotice?gyQrMessages[state]:'';
+    gyQrStartBtn.querySelector('span').textContent=gyQrButtonLabels[state]||'重新生成二维码';
+    gyQrStartBtn.setAttribute('aria-busy',String(state==='starting'||state==='settling'));
+    gyQrImage.hidden=!waiting;
+    gyQrPlaceholder.hidden=waiting;
+    gyQrCountdown.hidden=!waiting;
+    if(!waiting){
+        gyQrImage.removeAttribute('src');
+        gyQrTime.textContent='';
+    }
+    gySyncLoginControls();
+}
+
+function gyQrRequest(action, body, options={}){
+    return gyApi('/qr/'+action,{
+        method:'POST',
+        credentials:'same-origin',
+        cache:'no-store',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(body),
+        ...options,
+    });
+}
+
+function gyQrTerminalStatus(data){
+    return data && Object.hasOwn(gyQrTerminalMessages,data.status)?data.status:'';
+}
+
+function gyFinishQr(attempt, state){
+    clearTimeout(attempt.pollTimer);
+    clearTimeout(attempt.countdownTimer);
+    attempt.controller.abort();
+    gyQrAttempt=null;
+    gyRenderQr(state==='cancelled'&&attempt.stopReason==='expired'?'expired':state);
+    if(!gyQrPageActive) return;
+    if(state==='completed') gyCompleteLogin();
+    else if(attempt.stopReason==='replace' && gyLoginMethod==='qr') void gyStartQr();
+}
+
+async function gySettleQr(attempt){
+    if(!attempt.loginId){
+        gyFinishQr(attempt,attempt.stopReason==='cancelled'?'cancelled':'idle');
+        return;
+    }
+    attempt.cancelPending=true;
+    gyRenderQr('settling');
+    // 取消也会返回已提交的授权结果。离页时由浏览器继续发送已知票据。
+    const data=await gyQrRequest('cancel',{login_id:attempt.loginId},{
+        keepalive:true,
+        signal:AbortSignal.timeout(10000),
+    }).catch(()=>null);
+    attempt.cancelPending=false;
+    const state=attempt.pollStatus==='completed'?'completed':gyQrTerminalStatus(data)||attempt.pollStatus;
+    if(state) gyFinishQr(attempt,state);
+    else gyRenderQr('settleError');
+}
+
+function gyStopQr(reason){
+    const attempt=gyQrAttempt;
+    if(!attempt) return;
+    if(attempt.stopReason){
+        if(attempt.stopReason==='replace' && (reason==='switch'||reason==='leave')) attempt.stopReason=reason;
+        return;
+    }
+    attempt.stopReason=reason;
+    clearTimeout(attempt.pollTimer);
+    clearTimeout(attempt.countdownTimer);
+    if(attempt.starting) gyRenderQr('settling');
+    else void gySettleQr(attempt);
+}
+
+function gyTickQr(attempt){
+    clearTimeout(attempt.countdownTimer);
+    if(gyQrAttempt!==attempt||attempt.stopReason) return false;
+    const remaining=attempt.deadline-Date.now();
+    if(remaining<=0){
+        gyStopQr('expired');
+        return false;
+    }
+    const seconds=Math.ceil(remaining/1000);
+    gyQrTime.textContent=[Math.floor(seconds/60),seconds%60]
+        .map(value=>String(value).padStart(2,'0')).join(':');
+    attempt.countdownTimer=setTimeout(()=>gyTickQr(attempt),remaining-(seconds-1)*1000);
+    return true;
+}
+
+function gyScheduleQrPoll(attempt, data){
+    if(!Number.isFinite(data.expires_in) || data.expires_in<0 ||
+       !Number.isFinite(data.interval) || data.interval<=0){
+        gyStopQr('uncertain');
+        return;
+    }
+    // 等待回包可以缩短剩余时间，不能替原票延长有效期。
+    attempt.deadline=Math.min(attempt.deadline,Date.now()+data.expires_in*1000);
+    if(gyTickQr(attempt)){
+        attempt.pollTimer=setTimeout(()=>gyPollQr(attempt),data.interval*1000);
+    }
+}
+
+async function gyPollQr(attempt){
+    if(gyQrAttempt!==attempt||attempt.stopReason) return;
+    if(Date.now()>=attempt.deadline){
+        gyStopQr('expired');
+        return;
+    }
+    const data=await gyQrRequest('poll',{login_id:attempt.loginId},{
+        signal:attempt.controller.signal,
+    }).catch(()=>null);
+    if(gyQrAttempt!==attempt) return;
+    const state=gyQrTerminalStatus(data);
+    if(state){
+        // 倒计时归零后，已经在途的轮询仍可能确认授权成功。
+        attempt.pollStatus=state;
+        if(!attempt.cancelPending) gyFinishQr(attempt,state);
+        else if(state==='completed') gyRenderQr('completed');
+        return;
+    }
+    if(attempt.stopReason) return;
+    if(Date.now()>=attempt.deadline){
+        gyStopQr('expired');
+    }else if(data?.status==='waiting'){
+        gyScheduleQrPoll(attempt,data);
+    }else{
+        gyStopQr('uncertain');
+    }
+}
+
+async function gyStartQr(){
+    if(gyAuthView!=='login'||gyLoginMethod!=='qr'||gyQrStartBtn.disabled) return;
+    const attempt={
+        starting:true, loginId:'', controller:new AbortController(), deadline:Infinity,
+        pollTimer:null, countdownTimer:null, stopReason:'', cancelPending:false, pollStatus:'',
+    };
+    gyQrAttempt=attempt;
+    gyRenderQr('starting');
+    // 生成请求返回后才知道票据 ID。即使用户已经离开扫码面板，也要用它取消旧票。
+    const data=await gyQrRequest('start',{}).catch(()=>null);
+    attempt.starting=false;
+    if(typeof data?.login_id==='string') attempt.loginId=data.login_id;
+    if(attempt.stopReason){
+        void gySettleQr(attempt);
+        return;
+    }
+    if(data?.status!=='waiting'||!attempt.loginId||
+       typeof data.image!=='string'||!/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(data.image)){
+        if(attempt.loginId) gyStopQr('uncertain');
+        else gyFinishQr(attempt,'startError');
+        return;
+    }
+    gyQrImage.src=data.image;
+    gyRenderQr('waiting');
+    gyScheduleQrPoll(attempt,data);
+}
+
+gyLoginMethods.forEach(button=>{
+    button.addEventListener('click',()=>gySetLoginMethod(button.dataset.gyLogin));
+});
+gyQrStartBtn.addEventListener('click',event=>{
+    if(event.detail>1||gyQrStartBtn.disabled) return;
+    if(gyQrState==='waiting') gyStopQr('replace');
+    else if(gyQrState==='settleError') void gySettleQr(gyQrAttempt);
+    else void gyStartQr();
+});
+gyQrCancelBtn.addEventListener('click',()=>gyStopQr('cancelled'));
+
+function gyResetSms(){
+    document.getElementById('gyPhone').value='';
+    document.getElementById('gyCode').value='';
+    document.getElementById('gyCodeRow').hidden=true;
+    gySmsMessage.textContent='';
+    gySmsSendBtn.textContent='发送验证码';
+}
+
+function gyCompleteLogin(){
+    // 授权可能切换账号，重载页面后从根目录开始。
+    location.reload();
+}
+
 async function gySendSms(){
     const phone=document.getElementById('gyPhone').value.trim();
-    const button=document.getElementById('gySendBtn');
-    const message=document.getElementById('gyMsg');
-    if(gyAuthView!=='login'||gyTokenOperationPending) return;
+    const button=gySmsSendBtn;
+    const message=gySmsMessage;
+    if(gyAuthView!=='login'||gyLoginMethod!=='sms'||button.disabled) return;
     message.style.color='var(--danger)';
     if(!phone){ message.textContent='请输入手机号'; return; }
-    gyBeginTokenOperation();
-    button.disabled=true;
+    if(!gyBeginTokenOperation()) return;
     button.textContent='发送中…';
     message.textContent='';
     try{
         const data=await gyApi('/send_sms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone})});
         if(!data.success) throw new Error(data.error||'发送验证码失败');
-        document.getElementById('gyCodeRow').style.display='block';
-        document.getElementById('gyStepCode').classList.add('is-active');
+        document.getElementById('gyCodeRow').hidden=false;
         const code=document.getElementById('gyCode');
         code.value='';
-        code.focus();
+        code.focus({preventScroll:true});
         message.style.color='var(--success)';
         message.textContent='验证码已发送（'+(data.is_user?'账号已注册':'新账号')+'，'+data.expires_in+'秒有效）';
         button.textContent='重新发送验证码';
@@ -871,7 +924,6 @@ async function gySendSms(){
         button.textContent='发送验证码';
         message.textContent=error.message||'发送验证码失败，请重试';
     }finally{
-        button.disabled=false;
         gyEndTokenOperation();
     }
 }
@@ -879,26 +931,22 @@ async function gySendSms(){
 async function gyLogin(){
     const phone = document.getElementById('gyPhone').value.trim();
     const code = document.getElementById('gyCode').value.trim();
-    if(gyAuthView!=='login'||gyTokenOperationPending||document.getElementById('gySendBtn').disabled) return;
-    const button=document.getElementById('gyLoginBtn');
-    const message=document.getElementById('gyMsg');
+    if(gyAuthView!=='login'||gyLoginMethod!=='sms'||gySmsLoginBtn.disabled) return;
+    const message=gySmsMessage;
     message.style.color='var(--danger)';
     if(!code){ message.textContent='请输入验证码'; return; }
     message.style.color='';
-    gyBeginTokenOperation();
-    button.disabled=true;
+    if(!gyBeginTokenOperation()) return;
     message.textContent='登录中…';
     try{
         const data=await gyApi('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,code})});
         if(!data.success) throw new Error(data.error||'登录失败');
-        // 短信登录可能切换账号，新页面从根目录开始。
-        location.reload();
+        gyCompleteLogin();
         return;
     }catch(error){
         message.style.color='var(--danger)';
         message.textContent=error.message||'登录失败，请重试';
     }
-    button.disabled=false;
     gyEndTokenOperation();
 }
 
@@ -1421,7 +1469,16 @@ document.addEventListener('visibilitychange',()=>{
     if(!document.hidden) gyLoadStatus();
 });
 window.addEventListener('pageshow',event=>{
-    if(event.persisted) gyLoadStatus();
+    gyQrPageActive=true;
+    if(!event.persisted) return;
+    if(gyQrState==='completed'&&!gyQrAttempt) gyCompleteLogin();
+    else gyLoadStatus();
+});
+window.addEventListener('pagehide',()=>{
+    gyQrPageActive=false;
+    gyStopQr('leave');
+    gyQrAttempt?.controller.abort();
+    gyResetSms();
 });
 </script>
 {% endblock %}

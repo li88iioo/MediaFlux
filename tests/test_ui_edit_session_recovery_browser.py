@@ -1235,12 +1235,15 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
         self.assertEqual(self.guangya_posts()[-2:], [(GY_VALIDATE, ""), (GY_REFRESH, "automatic=true")])
         self.assertTrue(page.get_by_role("button", name="短信重新登录").is_hidden())
 
-    def test_guangya_invalid_without_refresh_opens_sms_and_retains_explicit_clear(self):
+    def test_guangya_invalid_without_refresh_offers_both_methods_and_explicit_clear(self):
         self.replies[("POST", GY_VALIDATE)] = [(200, {
             "has_access_token": True, "has_refresh_token": False, "valid": False, "validation_status": "invalid",
         })]
         page = self.make_page("guangya", 390, ready="#gyLoginReason")
         self.assertIn("已失效", page.locator("#gyLoginReason").inner_text())
+        self.assertTrue(page.get_by_role("button", name="扫码登录").is_enabled())
+        self.assertTrue(page.get_by_label("手机号", exact=True).is_hidden())
+        page.get_by_role("button", name="短信登录", exact=True).tap()
         self.assertTrue(page.get_by_label("手机号", exact=True).is_visible())
         self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, "")])
         self.assertFalse(any(request["path"] == GY_DIRS for request in self.requests))
@@ -1252,16 +1255,17 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
         page.locator("#gyClearLoginTokenBtn").tap()
         self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, "")])
         page.locator("#appConfirmSubmit").tap()
-        page.get_by_text("已清除光鸭 Token，请使用短信验证码登录。", exact=True).wait_for()
+        page.get_by_text("已清除光鸭 Token，请重新登录。", exact=True).wait_for()
+        self.assertTrue(page.get_by_role("button", name="扫码登录").is_visible())
         self.assertTrue(page.locator("#gyClearLoginTokenBtn").is_hidden())
         self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, ""), (GY_CLEAR, "")])
 
-    def test_guangya_definitive_automatic_refresh_rejection_opens_sms(self):
+    def test_guangya_definitive_automatic_refresh_rejection_offers_explicit_scan(self):
         self.replies[("POST", GY_VALIDATE)] = [(200, GY_EXPIRED)]
         self.replies[("POST", GY_REFRESH)] = [(409, GY_REQUIRED)]
         page = self.make_page("guangya", ready="#gyLoginReason")
         self.assertIn("已失效", page.locator("#gyLoginReason").inner_text())
-        self.assertTrue(page.get_by_role("button", name="发送验证码").is_visible())
+        self.assertTrue(page.get_by_role("button", name="扫码登录").is_visible())
         self.assertTrue(page.locator("#gyStatusLoggedIn").is_hidden())
         page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
         self.settle()

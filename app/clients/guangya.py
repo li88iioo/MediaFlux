@@ -1,7 +1,7 @@
 """光鸭云盘客户端（基于 guangyaclient 库实现）。
 
 依赖：pip install guangyaclient  (DDSRem-Dev/guangyaclient, MIT, PyPI 0.0.2)
-覆盖能力：短信登录/刷新、文件管理、下载直链、秒传、云下载(离线)、分享转存。
+覆盖能力：扫码和短信登录、凭据续签、文件管理、下载直链、秒传、云下载(离线)、分享转存。
 
 对外保持 GuangYaClient 接口稳定，上层 routes 无需改动。
 token 持久化于运行数据目录的 guangya_token.json。
@@ -610,11 +610,28 @@ def _load_raw():
     return _RawClient
 
 
+@dataclass(frozen=True, repr=False)
+class GuangYaDeviceCode:
+    device_id: str
+    device_code: str
+    uri: str
+    expires_in: int
+    interval: int
+
+
+@dataclass(frozen=True, repr=False)
+class GuangYaDeviceGrant:
+    device_id: str
+    access: str
+    refresh: str
+    expires_at: float
+
+
 class GuangYaLoginRequired(RuntimeError):
     """没有可用登录，或续签已被明确拒绝。网络错误不属于此类。"""
 
     code = "guangya_login_required"
-    public_message = "光鸭登录已失效，请在 Web 的光鸭云盘页面重新登录后重试"
+    public_message = "光鸭登录已失效，请重新登录后重试"
 
     def __init__(self, reason: str = "") -> None:
         super().__init__(reason or self.public_message)
@@ -1592,7 +1609,7 @@ class GuangYaClient:
             "refresh_token_masked": self._mask_token(refresh),
         }
 
-    def _write_token_locked(self) -> None:
+    def _write_token_locked(self, *, new_login: bool = False) -> None:
         """在进程内锁和跨进程凭据锁均已持有时原子写入 token。"""
         if not self._raw:
             return
@@ -1614,6 +1631,9 @@ class GuangYaClient:
                 os.fsync(handle.fileno())
             if not protect_private_file(temp_file):
                 raise PermissionError("无法收紧光鸭 token 临时文件权限")
+            if new_login:
+                # 临时凭据已完整落盘才撤销旧世代。普通续签只轮换文件指纹。
+                self._token_generation = _advance_token_generation(self.token_file)
             temp_file.replace(self.token_file)
         finally:
             try:
@@ -1628,10 +1648,6 @@ class GuangYaClient:
         with self._token_lock:
             with _acquire_process_lock(self._token_process_lock):
                 self._write_token_locked()
-
-    def _advance_credentials_after_rotation(self) -> None:
-        """在跨进程凭据锁内持久递增世代，使旧客户端立即失效。"""
-        self._token_generation = _advance_token_generation(self.token_file)
 
     def _install_refresh_hook(self) -> None:
         """让 SDK 的到期刷新和 401 重试在成功后同步持久化。"""
@@ -1915,7 +1931,7 @@ class GuangYaClient:
         if self._invalidate_if_stale():
             raise RuntimeError("光鸭登录凭证已撤销，请重新登录")
         if self._raw is None:
-            raise GuangYaLoginRequired("光鸭未登录，请先完成短信登录")
+            raise GuangYaLoginRequired("光鸭未登录，请先扫码或使用短信登录")
         self._ensure_fresh_token()
         return self._raw
 
@@ -1955,6 +1971,99 @@ class GuangYaClient:
             return self._credentials_current()
 
     # ===== 登录凭证 =====
+    @staticmethod
+    def request_device_code() -> GuangYaDeviceCode:
+        """使用与短信登录、续签相同的 SDK 客户端身份，申请一次性设备授权。"""
+        Raw = _load_raw()
+        with Raw() as raw:
+            headers = raw._account_headers()
+            result = httpx.post(
+                "https://account.guangyapan.com/v1/auth/device/code",
+                headers=headers, timeout=10,
+                json={"client_id": headers["x-client-id"], "scope": "user", "meta": {"device": "MediaFlux"}},
+            ).raise_for_status().json()
+            uri = result["verification_uri_complete"]
+            address = urlsplit(uri)
+            code = result["device_code"]
+            ttl = int(result["expires_in"])
+            if (address.scheme != "https" or address.netloc != "www.guangyapan.com"
+                    or not isinstance(code, str) or not code.strip() or ttl <= 0):
+                raise ValueError("光鸭设备授权响应无效")
+            return GuangYaDeviceCode(raw.device_id, code, uri, min(ttl, 300), max(2, int(result.get("interval", 5))))
+
+    @classmethod
+    def poll_device_code(cls, code: GuangYaDeviceCode) -> str | GuangYaDeviceGrant:
+        """只交换本次授权，用新访问凭据单独探测根目录，不触碰已登录会话。"""
+        Raw = _load_raw()
+        with Raw(device_id=code.device_id) as raw:
+            headers = raw._account_headers()
+            response = httpx.post(
+                "https://account.guangyapan.com/v1/auth/token",
+                headers=headers, timeout=10,
+                json={"client_id": headers["x-client-id"], "device_code": code.device_code,
+                      "grant_type": "urn:ietf:params:oauth:grant-type:device_code"},
+            )
+            if response.status_code == 429:
+                return "slow_down"
+            if response.status_code >= 500:
+                return "waiting"
+            data = response.json()
+            if error := data.get("error"):
+                return {
+                    "authorization_pending": "waiting", "slow_down": "slow_down",
+                    "access_denied": "denied", "authorization_declined": "denied",
+                    "expired_token": "expired", "device_code_expired": "expired",
+                }.get(error, "failed")
+            response.raise_for_status()
+            if not all(isinstance(data.get(k), str) and data[k].strip() for k in ("access_token", "refresh_token")):
+                return "failed"
+            cls._apply_refresh_payload(raw, data, "")
+            access, refresh, expiry = cls._credential_snapshot(raw)
+            if not expiry or expiry <= time():
+                return "failed"
+            # 401 必须拒绝本次授权，不能触发 SDK 隐式续签后再保存已失效的旧凭据。
+            raw.refresh_token_value = None
+            try:
+                cls._extract_list(raw.fs_files(parent_id=None, page=0, page_size=1))
+            except httpx.TransportError:
+                # 此时设备码已兑换，不能再次用它换取凭据。
+                return "failed"
+            return GuangYaDeviceGrant(code.device_id, access, refresh, expiry)
+
+    def install_device_login(self, grant: GuangYaDeviceGrant, generation: int, authorized: Callable[[], bool]) -> bool:
+        Raw = _load_raw()
+        tmp = Raw(access_token=grant.access, refresh_token=grant.refresh, device_id=grant.device_id)
+        tmp.token_expires_at = grant.expires_at
+        return self._install_login(tmp, generation, authorized)
+
+    def _install_login(self, tmp, generation: int | None = None, authorized: Callable[[], bool] | None = None) -> bool:
+        """接管临时客户端。设备授权须在持久化锁内重验发码时的登录世代。"""
+        try:
+            with self._token_lock, _acquire_process_lock(self._token_process_lock):
+                current = read_guangya_credential_generation(self.token_file)
+                if generation is not None and (current != generation or not authorized or not authorized()):
+                    return False
+                previous_generation = self._token_generation
+                previous_fingerprint = self._credential_fingerprint
+                self._token_generation = current
+                self._credential_fingerprint = _token_file_fingerprint(self.token_file)
+                previous = self._raw
+                self._raw = tmp
+                try:
+                    self._install_refresh_hook()
+                    self._write_token_locked(new_login=True)
+                except Exception:
+                    self._raw = previous
+                    self._token_generation = previous_generation
+                    self._credential_fingerprint = previous_fingerprint
+                    raise
+                if previous is not None and previous is not tmp:
+                    self._close_or_retire_raw_locked(previous)
+                return True
+        finally:
+            if self._raw is not tmp:
+                _close_raw_client(tmp)
+
     def login_init(self, phone: str) -> dict:
         """初始化短信登录，返回可能需要的 captcha 信息。"""
         Raw = _load_raw()
@@ -1986,8 +2095,6 @@ class GuangYaClient:
         """
         Raw = _load_raw()
         tmp = Raw()
-        installed = False
-        previous = None
         try:
             username = phone if phone.startswith("+") else f"+86 {phone}"
             if verification_id:
@@ -2009,24 +2116,10 @@ class GuangYaClient:
                 tmp.login_sms(username, get_code=lambda: code)
             if not str(getattr(tmp, "token", "") or "").strip():
                 raise RuntimeError("光鸭登录未成功，请检查验证码后重试")
-            with self._token_lock:
-                with _acquire_process_lock(self._token_process_lock):
-                    # 登录是一次凭据替换：先同步当前持久世代与指纹，再原子写入并递增。
-                    self._token_generation = read_guangya_credential_generation(self.token_file)
-                    self._credential_fingerprint = _token_file_fingerprint(self.token_file)
-                    previous = self._raw
-                    self._raw = tmp
-                    installed = True
-                    self._install_refresh_hook()
-                    self._write_token_locked()
-                    self._advance_credentials_after_rotation()
-        finally:
-            if installed:
-                if previous is not None and previous is not tmp:
-                    with self._token_lock:
-                        self._close_or_retire_raw_locked(previous)
-            else:
-                _close_raw_client(tmp)
+        except Exception:
+            _close_raw_client(tmp)
+            raise
+        self._install_login(tmp)
         logger.info("光鸭登录成功 phone=%s****%s", phone[:3], phone[-4:])
         return True
 
@@ -2057,7 +2150,7 @@ class GuangYaClient:
 
             raw = self._raw
             if raw is None:
-                raise GuangYaLoginRequired("光鸭未登录，请先完成短信登录")
+                raise GuangYaLoginRequired("光鸭未登录，请先扫码或使用短信登录")
 
             # 多实例共享同一 token 文件。前一个实例可能已在等待锁期间
             # 完成 token 轮换；若磁盘 access token 已不同，直接加载最新
@@ -2604,7 +2697,7 @@ class GuangYaClient:
             self._ensure_fresh_token()
             raw = self._raw
             if raw is None:
-                raise RuntimeError("光鸭未登录，请先完成短信登录")
+                raise RuntimeError("光鸭未登录，请先扫码或使用短信登录")
             conditional_delete = getattr(raw, "fs_delete_empty", None)
             fallback_delete = getattr(raw, "fs_delete", None)
             if not callable(conditional_delete) and not callable(fallback_delete):

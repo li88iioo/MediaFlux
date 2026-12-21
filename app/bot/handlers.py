@@ -4,6 +4,7 @@
 - /start          开始/帮助
 - /sync_gy        完整扫描并校准光鸭云盘 STRM
 - /organize       选择整理光鸭云盘、本地下载或全部
+- /gylogin        管理员私聊扫码登录光鸭
 - /rss            列出 RSS 订阅项
 - /rss_refresh <id>  刷新指定订阅并返回新条目数
 - /rss_dl <entry_id>  下载指定条目
@@ -34,6 +35,7 @@ from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
 from app.repositories import rss as rss_repo
 from app.agent.owner_routes import normalize_delivery_route
+from app.bot import guangya_qr
 from app.bot.progress import TelegramProgress, send_typing
 from app.bot.telegram_compat import call_telegram_edit, telegram_error_summary
 from app.config import get, get_bool
@@ -445,30 +447,55 @@ def _show_organize_login_check(bot, telebot, source, user_id: str, detail: str) 
     from app.modules.telegram_write_confirmations import get_telegram_write_confirmation_store
 
     markup = None
+    generation = ""
     try:
-        check_id, cancel_id = get_telegram_write_confirmation_store().create_pair(
+        target = {"message_id": source.message_id}
+        choices = [("重新检查", "confirm", target), ("取消", "cancel", target)]
+        generation = guangya_qr.card_generation(bot, source.chat, user_id)
+        if generation:
+            choices.insert(0, ("扫码登录", "qr", {**target, "generation": generation}))
+        action_ids = get_telegram_write_confirmation_store().create_group(
             chat_id=source.chat.id,
             user_id=user_id,
             operation="organize_login_check",
-            value={"message_id": source.message_id},
+            actions=[(decision, value) for _label, decision, value in choices],
             message_thread_id=_telegram_thread_id(source),
             scope="organize_login_check",
         )
         markup = telebot.types.InlineKeyboardMarkup(row_width=2)
-        markup.add(
-            telebot.types.InlineKeyboardButton(
-                "重新检查", callback_data=f"{_ORGANIZE_LOGIN_CALLBACK_PREFIX}{check_id}",
-            ),
-            telebot.types.InlineKeyboardButton(
-                "取消", callback_data=f"{_ORGANIZE_LOGIN_CALLBACK_PREFIX}{cancel_id}",
-            ),
-        )
+        markup.add(*[
+            telebot.types.InlineKeyboardButton(label, callback_data=f"{_ORGANIZE_LOGIN_CALLBACK_PREFIX}{action_id}")
+            for (label, _decision, _value), action_id in zip(choices, action_ids)
+        ])
     except Exception as exc:
         logger.warning("生成 Telegram 光鸭登录检查按钮失败 type=%s", type(exc).__name__)
         detail += "\n登录恢复后，请重新发送 /organize。"
+    if generation:
+        detail += f"\n{guangya_qr.ACCOUNT_NOTICE} 也可发送 /gylogin。"
+    else:
+        detail += "\n请在 Web 的光鸭云盘页面登录。"
     _edit_write_confirmation_message(
         bot, source, "光鸭整理未启动", detail, reply_markup=markup, fallback_to_topic=True,
     )
+
+
+def _request_guangya_qr(bot, telebot, source, *, generation: str | None = None) -> None:
+    card = getattr(source, "message", None)
+
+    def receipt(title: str, detail: str) -> None:
+        if card is not None:
+            _edit_write_confirmation_message(bot, card, title, detail, fallback_to_topic=True)
+        else:
+            _reply_to_source(bot, source, f"<b>{html.escape(title)}</b>\n{html.escape(detail)}")
+
+    notice = guangya_qr.begin(
+        bot, telebot, source, thread_id=_telegram_thread_id(source), receipt=receipt,
+        expected_generation=generation,
+    )
+    if notice:
+        _send_rejection(bot, source, notice)
+    elif card is not None:
+        bot.answer_callback_query(source.id, "正在申请光鸭二维码")
 
 
 def _handle_organize_login_check(bot, telebot, call, user_id: str, decision: str) -> None:
@@ -1269,6 +1296,9 @@ def _command_menu_specs() -> list[tuple[str, str]]:
         ("rss_refresh", "刷新RSS订阅"),
         ("rss_dl", "下载RSS条目"),
     ]
+    chat_id = get("TG_CHAT_ID", "").strip()
+    if chat_id.isascii() and chat_id.isdecimal() and not chat_id.startswith("0"):
+        commands.insert(1, ("gylogin", "管理员私聊扫码登录光鸭"))
     commands.append(("agent", "管理 Media Agent"))
     if _telegram_agent_available():
         commands.extend(
@@ -1611,6 +1641,9 @@ def _register_commands(bot, telebot):
             "/rss_refresh ID — 刷新订阅\n"
             "/rss_dl ID — 下载条目",
         ]
+        _chat_id, user_id = _telegram_identity(msg)
+        if guangya_qr.card_generation(bot, msg.chat, user_id):
+            sections.append("<b>光鸭登录</b>\n/gylogin — 在管理员私聊扫码登录光鸭")
         agent_lines = [
             "<b>Media Agent</b>",
             "/agent — 查看状态并开启或关闭 Agent",
@@ -1772,6 +1805,13 @@ def _register_commands(bot, telebot):
             parse_mode="HTML",
             reply_markup=markup,
         )
+
+    @bot.message_handler(commands=["gylogin"])
+    def cmd_guangya_login(msg):
+        if len(str(getattr(msg, "text", "") or "").split(maxsplit=1)) > 1:
+            _reply_to_source(bot, msg, "请直接发送 /gylogin，扫码时无需在 Telegram 输入验证码。")
+            return
+        _request_guangya_qr(bot, telebot, msg)
 
     @bot.message_handler(commands=["organize"])
     @require_write_auth
@@ -2056,6 +2096,9 @@ def _register_commands(bot, telebot):
     )
     @require_auth
     def receive_link(msg):
+        if guangya_qr.is_login_reply(bot, msg, thread_id=_telegram_thread_id(msg)):
+            _reply_to_source(bot, msg, "请使用光鸭 App 扫码，无需在 Telegram 发送验证码或登录凭据。")
+            return
         from app.modules.download_dispatcher import (
             create_request,
             extract_download_url,
@@ -2123,6 +2166,16 @@ def _register_commands(bot, telebot):
         if _reject_unauthorized_group_write(bot, call):
             return
         _handle_write_confirmation_callback(bot, call, telebot)
+
+    @bot.callback_query_handler(
+        func=lambda call: str(getattr(call, "data", "")).startswith(guangya_qr.CANCEL_PREFIX)
+    )
+    def cancel_guangya_qr(call):
+        notice = guangya_qr.request_cancel(bot, call, thread_id=_telegram_thread_id(call))
+        if notice:
+            _send_rejection(bot, call, notice)
+        else:
+            bot.answer_callback_query(call.id, "已请求取消扫码")
 
     @bot.callback_query_handler(
         func=lambda call: str(getattr(call, "data", "")).startswith(("agk:", "agp:"))
@@ -2216,6 +2269,7 @@ def _register_commands(bot, telebot):
             "新的单次确认按钮已发送，请使用最新消息继续操作。",
         )
 
+    guangya_qr.activate(bot)
     _set_command_menu(bot, telebot)
 
 
@@ -2466,7 +2520,10 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
             if not login_check_button or value.get("message_id") != call.message.message_id:
                 bot.answer_callback_query(call.id, "该按钮不属于当前确认卡", show_alert=True)
                 return
-            _handle_organize_login_check(bot, telebot, call, user_id, action["decision"])
+            if action["decision"] == "qr":
+                _request_guangya_qr(bot, telebot, call, generation=str(value.get("generation") or ""))
+            else:
+                _handle_organize_login_check(bot, telebot, call, user_id, action["decision"])
             return
         if operation == "download_request":
             raw_request_id: Any = value.get("request_id")
@@ -4292,8 +4349,9 @@ def _stop_bot_locked(timeout: float = 5.0, *, cancel_operations: bool = True) ->
         thread_stop = _bot_thread_stop
         recovery_thread = _progress_recovery_thread
         recovery_stop = _progress_recovery_stop
-    if thread_stop is not None:
-        thread_stop.set()
+        if thread_stop is not None:
+            thread_stop.set()
+        qr_done = guangya_qr.invalidate()
     if recovery_stop is not None:
         recovery_stop.set()
     from app.bot.agent_adapter import AGENT_EXECUTOR
@@ -4352,7 +4410,8 @@ def _stop_bot_locked(timeout: float = 5.0, *, cancel_operations: bool = True) ->
     except Exception as exc:
         indexer_finished = False
         logger.warning("停止 Telegram 资源站服务失败 type=%s", type(exc).__name__)
-    return thread_finished and recovery_finished and agent_finished and indexer_finished
+    qr_finished = qr_done is None or qr_done.wait(timeout)
+    return thread_finished and recovery_finished and agent_finished and indexer_finished and qr_finished
 
 
 def stop_bot(timeout: float = 5.0) -> bool:

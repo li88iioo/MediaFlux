@@ -16,6 +16,7 @@ pyTelegramBotAPI>=4.15
 
 # ===== 网盘 SDK =====
 guangyaclient>=0.0.2     # 光鸭云盘第三方客户端 (DDSRem-Dev/guangyaclient)
+segno>=1.6.6            # 本地生成光鸭授权二维码
 tqdm>=4.66
 
 # ===== 解析与刮削 =====
