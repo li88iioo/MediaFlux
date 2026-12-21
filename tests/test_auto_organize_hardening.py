@@ -154,23 +154,27 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             gy_staging_cleanup_status="pending",
         )
 
+        self.assertIsNone(download_requests_repo.claim_download_request_staging_finalize(
+            request_id, staging_id="stage-finalize", parent_id="parent",
+            staging_name="MF-stage-finalize", settle_snapshot="replaced",
+        ))
         self.assertTrue(download_requests_repo.claim_download_request_staging_finalize(
             request_id,
             staging_id="stage-finalize",
             parent_id="parent",
-            staging_name="MF-stage-finalize",
+            staging_name="MF-stage-finalize", settle_snapshot="",
         ))
         self.assertFalse(download_requests_repo.claim_download_request_staging_finalize(
             request_id,
             staging_id="stage-finalize",
             parent_id="parent",
-            staging_name="MF-stage-finalize",
+            staging_name="MF-stage-finalize", settle_snapshot="",
         ))
         self.assertFalse(download_requests_repo.claim_download_request_staging_finalize(
             request_id,
             staging_id="wrong-stage",
             parent_id="parent",
-            staging_name="MF-stage-finalize",
+            staging_name="MF-stage-finalize", settle_snapshot="",
         ))
 
     def test_active_isolated_download_staging_is_globally_protected(self):
@@ -269,9 +273,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             {"id": "gy-1", "status": "completed", "progress": 1},
             {"id": "gy-2", "status": "completed", "progress": 1},
         ]
-        with patch.object(tracker, "_start_organize") as start, patch.object(
-            tracker, "_update_backend_log"
-        ), patch("app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}) as update, patch(
+        with patch.object(tracker, "_start_organize") as start, patch("app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}) as update, patch(
             "app.modules.download_tracker.DownloadTracker._publish_lifecycle"
         ):
             tracker._update_request(row, [], one_done)
@@ -308,7 +310,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
         )
         with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch.object(
             tracker, "_start_organize"
-        ) as start, patch.object(tracker, "_update_backend_log"), patch(
+        ) as start, patch(
             "app.modules.download_tracker.apply_download_tracker_update",
             side_effect=lambda snapshot, **fields: {**snapshot, **fields},
         ) as update, patch("app.modules.download_tracker.DownloadTracker._publish_lifecycle"):
@@ -350,7 +352,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
         )
         with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch.object(
             tracker, "_start_organize"
-        ) as start, patch.object(tracker, "_update_backend_log"), patch(
+        ) as start, patch(
             "app.modules.download_tracker.apply_download_tracker_update",
             side_effect=lambda snapshot, **fields: {**snapshot, **fields},
         ) as persist, patch("app.modules.download_tracker.DownloadTracker._publish_lifecycle"):
@@ -388,7 +390,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
         )
         with patch("app.modules.download_tracker.GuangYaClient", return_value=client), patch.object(
             tracker, "_start_organize"
-        ) as start, patch.object(tracker, "_update_backend_log"), patch(
+        ) as start, patch(
             "app.modules.download_tracker.apply_download_tracker_update",
             side_effect=lambda snapshot, **fields: {**snapshot, **fields},
         ) as update, patch("app.modules.download_tracker.DownloadTracker._publish_lifecycle"):
@@ -448,7 +450,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             "app.modules.download_tracker.get",
             side_effect=lambda key, default="": "" if key == "GY_ORGANIZE_TARGET_DIR" else default,
         ), patch("app.modules.download_tracker.get_organize_manager", return_value=manager), patch.object(
-            download_requests_repo, "claim_download_request_staging_finalize", return_value=True,
+            download_requests_repo, "claim_download_request_staging_finalize", return_value=row,
         ), patch.object(download_requests_repo, "get_download_request", return_value=row), patch(
             "app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda row, **fields: {**row, **fields}
         ) as update:
@@ -495,7 +497,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             "app.modules.download_tracker.get",
             side_effect=lambda key, default="": "" if key == "GY_ORGANIZE_TARGET_DIR" else default,
         ), patch("app.modules.download_tracker.get_organize_manager", return_value=manager), patch.object(
-            download_requests_repo, "claim_download_request_staging_finalize", return_value=True,
+            download_requests_repo, "claim_download_request_staging_finalize", return_value=row,
         ), patch.object(download_requests_repo, "get_download_request", return_value=row), patch(
             "app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda row, **fields: {**row, **fields}
         ) as update:
@@ -537,7 +539,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             "app.modules.download_tracker.get",
             side_effect=lambda key, default="": "" if key == "GY_ORGANIZE_TARGET_DIR" else default,
         ), patch("app.modules.download_tracker.get_organize_manager", return_value=manager), patch.object(
-            download_requests_repo, "claim_download_request_staging_finalize", return_value=True,
+            download_requests_repo, "claim_download_request_staging_finalize", return_value=row,
         ), patch.object(download_requests_repo, "get_download_request", return_value=row), patch(
             "app.modules.download_tracker.apply_download_tracker_update"
         ) as update:
@@ -563,9 +565,9 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             "app.modules.download_tracker.get",
             side_effect=lambda key, default="": "" if key == "GY_ORGANIZE_TARGET_DIR" else default,
         ), patch("app.modules.download_tracker.get_organize_manager", return_value=manager), patch.object(
-            download_requests_repo, "claim_download_request_staging_finalize", return_value=True,
-        ), patch("app.modules.download_tracker.GuangYaClient") as client_cls, patch.object(
-            download_requests_repo, "update_download_request"
+            download_requests_repo, "claim_download_request_staging_finalize", return_value=row,
+        ), patch("app.modules.download_tracker.GuangYaClient") as client_cls, patch(
+            "app.modules.download_tracker.apply_download_tracker_update"
         ) as update:
             tracker._start_organize(row)
 
@@ -769,10 +771,10 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             "app.modules.download_tracker.get",
             side_effect=lambda key, default="": "" if key == "GY_ORGANIZE_TARGET_DIR" else default,
         ), patch("app.modules.download_tracker.get_organize_manager", return_value=manager), patch.object(
-            download_requests_repo, "claim_download_request_staging_finalize", return_value=True,
+            download_requests_repo, "claim_download_request_staging_finalize", return_value=row,
         ), patch.object(download_requests_repo, "get_download_request", return_value=current), patch(
             "app.modules.download_tracker.GuangYaClient"
-        ) as client_cls, patch.object(download_requests_repo, "update_download_request") as update:
+        ) as client_cls, patch("app.modules.download_tracker.apply_download_tracker_update") as update:
             tracker._start_organize(row)
 
         client_cls.assert_not_called()
@@ -790,9 +792,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
                 datetime.now() + timedelta(minutes=5)
             ).strftime("%Y-%m-%d %H:%M:%S"),
         }
-        with patch.object(tracker, "_start_organize") as start, patch.object(
-            tracker, "_update_backend_log"
-        ), patch("app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}), patch(
+        with patch.object(tracker, "_start_organize") as start, patch("app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}), patch(
             "app.modules.download_tracker.DownloadTracker._publish_lifecycle"
         ):
             tracker._update_request(row, [], [])
@@ -825,7 +825,7 @@ class AutoOrganizeHardeningTests(IsolatedDatabaseTestCase):
             "qb_status": "submitted", "gy_status": "",
             "qb_task_id": "", "gy_task_id": "", "organize_started": 0,
         }
-        with patch.object(tracker, "_update_backend_log"), patch.object(
+        with patch.object(
             tracker, "_notify_completion"
         ), patch("app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}) as update:
             tracker._update_request(row, [], [], qb_available=True, gy_available=False)

@@ -12,12 +12,13 @@ from app import database as db
 from app.clients.qbittorrent import TorrentTask
 from app.modules import download_tracker as tracker_module
 from app.modules import local_media_scheduler
-from app.repositories import download_requests as download_requests_repo
-from app.repositories import local_media as local_media_repo
 from app.modules import telegram_notification_center as center
 from app.modules.download_tracker import DownloadTracker
 from app.modules.telegram_download_lifecycle import publish_download_lifecycle
 from app.notifier import TelegramSendResult
+from app.repositories import download_requests as download_requests_repo
+from app.repositories import local_media as local_media_repo
+from app.repositories.download_staging import get_staging_cleanup_request, update_staging_cleanup
 from app.repositories.telegram_notifications import get_notification
 from tests.support import isolated_test_database
 
@@ -98,6 +99,223 @@ class DownloadNotificationReconciliationTests(unittest.TestCase):
         self.assertEqual(dict(event.fields)['媒体库'], '未触发')
         db.init_db()
         self.assertNotIn(request_id, [r['id'] for r in download_requests_repo.list_active_download_requests()])
+        self.sender.assert_called_once()
+        self.editor.assert_called_once()
+
+    def test_staging_retained_after_processing_card_reprojects_once_across_restart(self):
+        from app.repositories.activity import timeline_snapshot
+
+        request_id, _ = download_requests_repo.create_download_request(
+            'staging-notice', 'magnet', title='隔离目录', chat_id='100',
+        )
+        download_requests_repo.update_download_request(
+            request_id, status='completed', targets='guangya', gy_status='completed',
+            gy_isolated=1, gy_target_dir='stage', organize_status='queued',
+            notification_event_status='completed', notification_delivery_status='sent',
+        )
+        published = publish_download_lifecycle(request_id)
+        self.assertEqual(self.sender.call_args.args[0].state, 'processing')
+        before = download_requests_repo.get_download_request(request_id)
+        assert before is not None
+        reason = '目标目录已有同名文件，暂存目录已保留'
+        DownloadTracker()._retain_staging_without_organize(before, reason)
+        db.init_db()
+        row = download_requests_repo.get_download_request(request_id)
+        assert row is not None
+        self.assertEqual(row['notification_delivery_status'], 'pending')
+        DownloadTracker()._update_request(row, [], [])
+        center.drain_telegram_notifications(event_key=published.event_key)
+        event = self.editor.call_args.args[0]
+        self.assertIn(reason, event.footer)
+        self.assertIn(('光鸭整理', '已跳过'), event.fields)
+        self.assertEqual(event.state, 'attention')
+        summary = timeline_snapshot('download', request_id)
+        self.assertEqual((summary['status'], summary['data']['terminal']), ('attention', True))
+        self.assertIn('目标目录已有同名文件,暂存目录已保留', summary['message'])
+        db.init_db()
+        self.assertNotIn(request_id, [r['id'] for r in download_requests_repo.list_active_download_requests()])
+        self.sender.assert_called_once()
+        self.editor.assert_called_once()
+
+    def _archive_notice(self, *, deliver_now=True):
+        request_id, _ = download_requests_repo.create_download_request(
+            'staging-after-archive', 'magnet', title='已归档', chat_id='100',
+        )
+        download_requests_repo.update_download_request(
+            request_id, status='completed', targets='guangya', gy_status='completed', gy_isolated=1,
+            gy_target_dir='stage', gy_staging_cleanup_status='pending',
+            organize_started=1, organize_status='completed', strm_status='completed',
+            notification_event_status='completed', notification_delivery_status='sent',
+        )
+        published = publish_download_lifecycle(request_id, deliver_now=deliver_now)
+        self.assertTrue(published.accepted)
+        return request_id, published
+
+    def test_staging_result_before_first_delivery_replaces_the_queued_card(self):
+        request_id, published = self._archive_notice(deliver_now=False)
+        staging = get_staging_cleanup_request(request_id)
+        assert staging is not None
+        self.assertTrue(update_staging_cleanup(staging, status='retained', error='仍有原始字幕'))
+        db.init_db()
+        center.drain_telegram_notifications(event_key=published.event_key)
+        self.sender.assert_not_called()
+        DownloadTracker()._update_request(download_requests_repo.get_download_request(request_id), [], [])
+        center.drain_telegram_notifications(event_key=published.event_key)
+        self.sender.assert_called_once()
+        self.assertIn('仍有原始字幕', self.sender.call_args.args[0].footer)
+        self.editor.assert_not_called()
+
+    def _finish_during_first_delivery(self, receipt):
+        request_id, published = self._archive_notice(deliver_now=False)
+
+        def on_first_send(*args, **kwargs):
+            staging = get_staging_cleanup_request(request_id)
+            assert staging is not None
+            self.assertTrue(update_staging_cleanup(staging, status='retained', error='仍有原始字幕'))
+            DownloadTracker()._update_request(download_requests_repo.get_download_request(request_id), [], [])
+            return receipt
+
+        self.sender.side_effect = on_first_send
+        center.drain_telegram_notifications(event_key=published.event_key)
+        db.init_db()
+        center.drain_telegram_notifications(event_key=published.event_key)
+        self.sender.assert_called_once()
+        return get_notification(published.event_key)
+
+    def test_staging_result_during_first_delivery_preserves_remote_receipt(self):
+        final = self._finish_during_first_delivery(TelegramSendResult(ok=True, message_id=81))
+        assert final is not None
+        self.assertEqual((final['status'], final['delivered_revision']), ('sent', final['revision']))
+        self.editor.assert_called_once()
+        self.assertEqual(self.editor.call_args.kwargs, {'chat_id': '100', 'message_id': 81})
+        self.assertIn('仍有原始字幕', self.editor.call_args.args[0].footer)
+
+    def test_staging_result_during_unknown_first_send_does_not_resend(self):
+        final = self._finish_during_first_delivery(TelegramSendResult(ok=False, error='ReadTimeout', status_code=408))
+        assert final is not None
+        self.assertEqual((final['status'], final['message_id']), ('outcome_unknown', None))
+        self.assertIn('仍有原始字幕', final['event_json'])
+        self.editor.assert_not_called()
+
+    def test_staging_refresh_cannot_take_over_recreated_queue_entry(self):
+        request_id, published = self._archive_notice()
+        staging = get_staging_cleanup_request(request_id)
+        assert staging is not None
+        self.assertTrue(update_staging_cleanup(staging, status='failed', error='收尾失败'))
+        before = get_notification(published.event_key)
+        assert before is not None
+        before.update(id=before['id'] + 100, message_id=82)
+        upsert = center.upsert_notification
+
+        def replace_before_commit(*args, **kwargs):
+            # 读取快照后同一个线程被重新创建，初始版本号相同。
+            with db.get_conn() as conn:
+                conn.execute('UPDATE telegram_notification_outbox SET id=?,message_id=? WHERE event_key=?',
+                             (before['id'], before['message_id'], published.event_key))
+            return upsert(*args, **kwargs)
+
+        with patch.object(center, 'upsert_notification', side_effect=replace_before_commit):
+            DownloadTracker()._update_request(download_requests_repo.get_download_request(request_id), [], [])
+        center.drain_telegram_notifications(event_key=published.event_key)
+        self.assertEqual(get_notification(published.event_key), before)
+        self.sender.assert_called_once()
+        self.editor.assert_not_called()
+
+    def test_late_staging_result_only_edits_the_completed_download_after_restart(self):
+        request_id, published = self._archive_notice()
+        self.assertEqual(self.sender.call_args.args[0].state, 'completed')
+
+        def settle(status, error='', *, restart=False):
+            staging = get_staging_cleanup_request(request_id)
+            assert staging is not None
+            self.assertTrue(update_staging_cleanup(staging, status=status, error=error))
+            if restart:
+                db.init_db()
+            row = download_requests_repo.get_download_request(request_id)
+            assert row is not None
+            DownloadTracker()._update_request(row, [], [])
+            center.drain_telegram_notifications(event_key=published.event_key)
+            self.assertTrue(self.editor.called)
+            self.assertEqual(self.editor.call_args.kwargs['message_id'], 81)
+            return self.editor.call_args.args[0]
+
+        reason = '暂存目录还有字幕'
+        alert = settle('retained', reason, restart=True)
+        self.assertEqual(alert.state, 'attention')
+        self.assertIn(reason, alert.footer)
+        self.assertIn(('光鸭整理', '完成'), alert.fields)
+        settle('retained', reason)
+        self.editor.assert_called_once()
+        staging = get_staging_cleanup_request(request_id)
+        assert staging is not None
+        self.assertTrue(update_staging_cleanup(staging, status='failed', checkpoint=True, error='正在回收'))
+        self.assertFalse(download_requests_repo.list_active_download_requests())
+        # 前一版已交给投递队列，但下载跟踪器尚未结算它的通知租约。
+        self.assertTrue(download_requests_repo.request_download_notification_refresh(request_id))
+        old = download_requests_repo.claim_download_request_notification(request_id)
+        assert old is not None
+        success = settle('completed')
+        self.assertFalse(download_requests_repo.finalize_download_request_notification(
+            request_id, old['token'], delivered=True,
+        ))
+        self.assertEqual(success.state, 'completed')
+        self.assertNotIn(reason, success.footer)
+        self.assertEqual(self.editor.call_count, 2)
+        self.sender.assert_called_once()
+
+    def test_failed_staging_refresh_never_starts_a_new_telegram_message(self):
+        for case in ('missing', 'purged', 'rejected'):
+            with self.subTest(case=case):
+                request_id, _ = download_requests_repo.create_download_request(
+                    'staging-' + case, 'magnet', title='隔离目录', chat_id='100',
+                )
+                download_requests_repo.update_download_request(
+                    request_id, status='completed', targets='guangya', gy_status='completed', gy_isolated=1,
+                    gy_target_dir='stage-' + case, organize_started=1, organize_status='completed',
+                    notification_event_status='completed', notification_delivery_status='sent',
+                )
+                key = publish_download_lifecycle(request_id).event_key if case != 'missing' else ''
+                staging = get_staging_cleanup_request(request_id)
+                assert staging is not None
+                self.assertTrue(update_staging_cleanup(staging, status='failed', error='清理结果未确认'))
+                if case == 'purged':
+                    with db.get_conn() as conn:
+                        conn.execute('DELETE FROM telegram_notification_outbox WHERE event_key=?', (key,))
+                self.editor.return_value = TelegramSendResult(ok=False, error='message to edit not found', status_code=400)
+                for row in download_requests_repo.list_active_download_requests():
+                    DownloadTracker()._update_request(row, [], [])
+                center.drain_telegram_notifications()
+                self.assertFalse(download_requests_repo.list_active_download_requests())
+        self.assertEqual(self.sender.call_count, 2)
+        self.editor.assert_called_once()
+        self.assertEqual(self.editor.call_args.args[0].state, 'attention')
+
+    def test_successful_staging_closeout_invalidates_older_notification_lease(self):
+        request_id, _ = download_requests_repo.create_download_request(
+            'staging-success', 'magnet', title='仅下载', chat_id='100',
+        )
+        download_requests_repo.update_download_request(
+            request_id, status='completed', targets='guangya', gy_status='completed',
+            organize_status='queued', notification_event_status='completed', notification_delivery_status='pending',
+        )
+        claim = download_requests_repo.claim_download_request_notification(request_id, lease_seconds=60)
+        assert claim
+        self.assertTrue(publish_download_lifecycle(request_id).accepted)
+        before = download_requests_repo.get_download_request(request_id)
+        assert before is not None
+        tracker = DownloadTracker()
+        self.assertTrue(tracker._finish_without_organize(before, gy_staging_cleanup_status='completed'))
+        download_requests_repo.finalize_download_request_notification(request_id, claim['token'], delivered=True)
+        db.init_db()
+        current = download_requests_repo.get_download_request(request_id)
+        assert current is not None
+        self.assertEqual(current['notification_delivery_status'], 'pending')
+        tracker._retain_staging_without_organize(before, '过时的收尾失败')
+        DownloadTracker()._update_request(current, [], [])
+        event = self.editor.call_args.args[0]
+        self.assertEqual(event.state, 'downloaded')
+        self.assertEqual(event.title, '✅ 下载完成（自动入库已跳过）')
+        self.assertNotIn('过时', event.footer)
         self.sender.assert_called_once()
         self.editor.assert_called_once()
 

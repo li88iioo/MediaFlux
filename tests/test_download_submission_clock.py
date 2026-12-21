@@ -221,7 +221,7 @@ class DownloadSubmissionClockTests(unittest.TestCase):
         self.assertEqual(self.row(request_id)["gy_submitting_at"], self.stamp())
         self.assertIsNone(self.row(request_id)["qb_submitting_at"])
         self.assertTrue(download_requests_repo.finish_share_transfer_request(
-            request_id, success=False, target_dir_id="parent", target_dir_name="Parent", title="Audit",
+            request_id, attempt=0, success=False, target_dir_id="parent", target_dir_name="Parent", title="Audit",
         ))
         self.advance(10)
         self.assertTrue(download_requests_repo.claim_failed_share_transfer_request(request_id))
@@ -234,7 +234,7 @@ class DownloadSubmissionClockTests(unittest.TestCase):
         self.assertEqual(download_requests_repo.recover_stale_submitting_download_requests(), 1)
         before = dict(self.row(request_id))
         self.assertFalse(download_requests_repo.finish_share_transfer_request(
-            request_id, success=True, target_dir_id="late", target_dir_name="Late", title="Audit",
+            request_id, attempt=1, success=True, target_dir_id="late", target_dir_name="Late", title="Audit",
         ))
         self.assertEqual(dict(self.row(request_id)), before)
         self.assertEqual(len(download_requests_repo.list_download_logs(source="guangya_share")), 1)

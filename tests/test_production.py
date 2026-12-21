@@ -6344,7 +6344,6 @@ class SecurityTests(InitializedWebTestCase):
                 "app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}
             ) as update,
             patch("app.repositories.download_requests.update_download_request"),
-            patch.object(tracker, "_update_backend_log"),
             patch("app.repositories.download_requests.claim_download_request_organize", return_value=True),
             patch(
                 "app.modules.download_tracker.get",
@@ -6414,7 +6413,7 @@ class SecurityTests(InitializedWebTestCase):
                 return_value=manager,
             ),
             patch("app.repositories.download_requests.claim_download_request_organize", return_value=True),
-            patch("app.repositories.download_requests.update_download_request") as update,
+            patch("app.repositories.download_requests.update_claimed_download_organize") as update,
             patch(
                 "app.modules.download_tracker.DownloadTracker._publish_lifecycle"
             ) as notify,
@@ -6422,7 +6421,7 @@ class SecurityTests(InitializedWebTestCase):
             tracker._start_organize(row)
 
         update.assert_called_once_with(
-            43,
+            43, staging=None, failed_task_id="",
             organize_started=0,
             organize_status="queued",
             organize_error="",

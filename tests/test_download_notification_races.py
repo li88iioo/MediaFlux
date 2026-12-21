@@ -12,6 +12,8 @@ from app import database as db
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import agent_download_verification as agent_download_verification_repo
 from app.modules.agent_download_verification_notifications import dump_download_verification_payload
+from app.modules import download_dispatcher as dispatcher
+from app.modules.download_tracker import DownloadTracker
 from app.modules import telegram_download_lifecycle as lifecycle
 from app.modules import telegram_notification_center as center
 from app.modules.telegram_notification_policy import NotificationTopic
@@ -54,6 +56,72 @@ def _snapshot(request_id):
     )
     assert snapshot is not None
     return snapshot
+
+
+def test_dual_download_updates_original_receipt_when_peer_finishes_after_batch_review(transport):
+    torrent_id = "a" * 40
+    item = dispatcher.normalize_download_url(f"magnet:?xt=urn:btih:{torrent_id}&dn=Race+Film")
+    request_id = dispatcher.create_request(item, "100", "1")["id"]
+    with (
+        patch.object(dispatcher, "_submit_qb", return_value={"ok": True, "task_id": torrent_id}),
+        patch.object(dispatcher, "_submit_guangya", return_value={
+            "ok": True, "task_ids": ["gy-1", "gy-2"], "batch_count": 2,
+        }),
+    ):
+        assert dispatcher.dispatch_request(request_id, "both")["ok"]
+
+    task = SimpleNamespace(
+        hash=torrent_id, progress=0.4, state="downloading", content_path="/fixture/Race Film.mkv", added_on=1,
+    )
+    gy_tasks = [
+        {"id": "gy-1", "status": "completed", "progress": 1.0},
+        {"id": "gy-2", "status": "failed", "progress": 0},
+    ]
+    with (
+        patch.object(DownloadTracker, "_qb_tasks", return_value=(True, [task])),
+        patch.object(DownloadTracker, "_gy_tasks", return_value=(True, gy_tasks)),
+        patch.object(DownloadTracker, "_run_staging_reconciliation_if_due", return_value=0),
+        patch.object(DownloadTracker, "_run_torrent_data_cleanup_if_due", return_value=0),
+        patch.object(DownloadTracker, "_start_local_import"),
+    ):
+        tracker = DownloadTracker()
+        assert tracker.run_once() == 1
+        review = _snapshot(request_id)
+        assert dict(review.event.fields)["下载"] == "qB 下载中 · 光鸭 需要人工核对"
+        assert review.current_revision_delivered
+
+        task.progress = 0.7
+        assert tracker.run_once() == 1
+        assert download_requests_repo.list_download_logs(source="qb")[0]["progress"] == 0.7
+        assert _snapshot(request_id).revision == review.revision
+
+        task.progress, task.state = 1.0, "uploading"
+        # 在写入双端进度后、交给原通知线程前模拟进程退出。
+        with (
+            patch.object(DownloadTracker, "_notify_completion", side_effect=KeyboardInterrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            tracker.run_once()
+        db.init_db()
+        restarted = DownloadTracker()
+        restarted.run_once()
+        assert restarted.run_once() == 0
+
+    row = download_requests_repo.get_download_request(request_id)
+    assert row is not None
+    detail = download_requests_repo.download_request_public_summary(row)
+    assert (detail["status"], detail["qb_status"], detail["guangya_status"]) == (
+        "manual_review", "completed", "manual_review",
+    )
+    assert {
+        log["source"]: (log["status"], log["progress"]) for log in download_requests_repo.list_download_logs()
+    } == {"qb": ("success", 1.0), "guangya": ("manual_review", 0.5)}
+    final = _snapshot(request_id)
+    assert dict(final.event.fields)["下载"] == "qB 完成 · 光鸭 需要人工核对"
+    assert final.current_revision_delivered and final.revision > review.revision
+    assert final.message_id == review.message_id == 72
+    transport.send.assert_called_once()
+    transport.edit.assert_called_once()
 
 
 def _race(request_id, *, boundary, advance, publish_kwargs=None):

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import database as db
+from app.modules import download_dispatcher
 from app.repositories import download_requests as download_requests_repo
 from app.modules.download_tracker import _TRACKER_CURSOR_KEY, DownloadTracker
 from tests.support import IsolatedDatabaseTestCase, isolated_test_database
@@ -116,6 +117,57 @@ class DownloadTrackerBatchIsolationTests(IsolatedDatabaseTestCase):
                 self.assertEqual(tasks.call_count, 2)
                 qb.assert_not_called()
                 organize.assert_not_called()
+
+    def test_guangya_mixed_batch_recovers_log_and_request_together_after_restart(self) -> None:
+        item = download_dispatcher.normalize_download_url("magnet:?xt=urn:btih:" + "d" * 40)
+        request_id = download_dispatcher.create_request(item, "", "gy-batch-restart")["id"]
+        submit = self.enterContext(patch.object(download_dispatcher, "_submit_guangya", return_value={
+            "ok": True, "task_id": "gy-1", "task_ids": ["gy-1", "gy-2"], "batch_count": 2,
+        }))
+        self.assertTrue(download_dispatcher.dispatch_request(request_id, "guangya")["ok"])
+
+        failed = {"id": "gy-1", "status": "failed", "progress": 0}
+        live = {"id": "gy-2", "status": "downloading", "progress": 0.4}
+        completed = {**live, "status": "completed", "progress": 1}
+        with (
+            patch.object(DownloadTracker, "_gy_tasks", side_effect=[
+                (True, [failed, live]), (True, [failed, completed]), (True, [failed, completed]),
+            ]) as tasks,
+            patch.object(DownloadTracker, "_start_organize") as organize,
+        ):
+            self.assertEqual(DownloadTracker().run_once(), 1)
+            with db.get_conn() as conn:
+                conn.execute(
+                    "CREATE TRIGGER reject_terminal_log BEFORE UPDATE OF status ON download_log "
+                    "WHEN NEW.source='guangya' AND NEW.status='manual_review' "
+                    "BEGIN SELECT RAISE(ABORT, 'isolated log write failure'); END"
+                )
+            self.assertEqual(DownloadTracker().run_once(), 1)
+            interrupted = download_requests_repo.get_download_request(request_id)
+            with db.get_conn() as conn:
+                conn.execute("DROP TRIGGER reject_terminal_log")
+            db.init_db()
+            DownloadTracker().run_once()
+
+        row = download_requests_repo.get_download_request(request_id)
+        assert row is not None and interrupted is not None
+        log = download_requests_repo.list_download_logs(source="guangya")[0]
+        self.assertEqual((row["status"], row["gy_status"], log["status"], log["progress"]), (
+            "manual_review", "manual_review", "manual_review", 0.5,
+        ))
+        self.assertEqual((interrupted["status"], interrupted["gy_status"]), ("downloading", "downloading"))
+        self.assertEqual(tasks.call_count, 3)
+        retry = download_dispatcher.resubmit_download_request(request_id, "guangya")
+        self.assertFalse(retry["ok"])
+        self.assertIn("重复下载", retry["error"])
+        with patch.object(download_dispatcher, "download_resubmit_capabilities", return_value={
+            "guangya": {"enabled": True},
+        }):
+            stale_retry = download_dispatcher.resubmit_download_request(request_id, "guangya")
+        self.assertTrue(stale_retry.get("retry_blocked"), stale_retry)
+        self.assertEqual(dict(download_requests_repo.get_download_request(request_id) or {}), dict(row))
+        submit.assert_called_once()
+        organize.assert_not_called()
 
     def test_process_interrupt_is_not_swallowed_or_marked_as_finished_batch(self) -> None:
         self._request("interrupted")

@@ -150,6 +150,23 @@ class ActivityMemberRollupAuditTests(IsolatedDatabaseTestCase):
         self.assertEqual((summary["total_count"], summary["attention_count"]), (21, 1))
         self.assertEqual(len(result["data"]["activities"]), 21)
 
+    def test_download_never_adopts_another_seed_after_linked_history_is_cleared(self):
+        target = self._linked_download("completed")
+        download_requests_repo.update_download_request(
+            target["id"], qb_completion_identity="original", local_import_status="completed",
+            local_import_target=f"local-media-task:{self.task}",
+        )
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM local_media_tasks WHERE id=?", (self.task,))
+            conn.execute("UPDATE local_media_tasks SET status='failed',qb_identity='other'")
+        db.init_db()
+        for binding in (f"local-media-task:{self.task}", ""):
+            with self.subTest(binding=binding):
+                download_requests_repo.update_download_request(target["id"], local_import_target=binding)
+                result = sdk.activity.timeline("download", target["id"])
+                self.assertEqual(result["data"]["activities"], [target])
+                self.assertEqual(result["status"], "completed")
+
     def test_download_does_not_complete_while_hidden_linked_task_is_pending(self):
         target = self._linked_download("waiting_stable")
         result = timeline_snapshot(target["kind"], target["id"])

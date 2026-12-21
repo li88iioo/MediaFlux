@@ -52,6 +52,10 @@ class ShareTransferAccountUnavailable(ValueError):
         super().__init__("无法核对光鸭账号，请检查登录并重新解析分享链接")
 
 
+class _ShareTransferClaimLost(RuntimeError):
+    """原提交已被恢复或替换，不能继续写入云端。"""
+
+
 def _share_generation(client: GuangYaClient) -> int | None:
     generation = client.credential_generation
     return generation if client.logged_in else None
@@ -729,10 +733,19 @@ def execute_share_request(
 ) -> dict[str, Any]:
     request_id, snapshot = submission.request_id, submission.snapshot
     title, retried = submission.title, submission.retried
+    attempt = int(retried)
     persisted_target_name = redact_sensitive_text(snapshot.target_name)
+    retry_notice = "重试次数已用完" if retried else "可重新确认后重试"
+
+    def owns_claim(row) -> bool:
+        return (
+            row is not None and row["kind"] == "guangya_share"
+            and row["status"] == row["gy_status"] == "submitting"
+            and row["share_retry_count"] == attempt
+        )
 
     def finish(**fields) -> dict[str, Any] | None:
-        if download_requests_repo.finish_share_transfer_request(request_id, **fields):
+        if download_requests_repo.finish_share_transfer_request(request_id, attempt=attempt, **fields):
             return None
         return get_share_request_result(request_id)
 
@@ -751,17 +764,29 @@ def execute_share_request(
             "status": "failed", "error": error,
         }
 
-    effective_target_id = snapshot.target_id
+    existing = download_requests_repo.get_download_request(request_id)
+    if existing is None or existing["kind"] != "guangya_share":
+        raise RuntimeError("分享转存请求状态丢失")
+    if not owns_claim(existing):
+        return _result_from_existing(existing)
+
+    isolated = bool(existing["gy_isolated"] and existing["gy_target_dir"])
+    effective_target_id = str(existing["gy_target_dir"]) if isolated else snapshot.target_id
     effective_target_name = persisted_target_name
-    staging_parent_id = ""
-    staging_name = ""
-    isolated = False
+    staging_parent_id = str(existing["gy_staging_parent_dir"] or "")
+    staging_name = str(existing["gy_staging_name"] or "")
+    if isolated:
+        staging_parent_id = staging_parent_id or snapshot.target_id
+        staging_name = staging_name or _share_staging_name(request_id)
+        effective_target_name = str(existing["gy_target_name"] or f"{persisted_target_name} / {staging_name}")
     creating_staging = False
     restore_started = False
 
     def check_write() -> None:
         if cancel_check is not None:
             cancel_check()
+        if not owns_claim(download_requests_repo.get_download_request(request_id)):
+            raise _ShareTransferClaimLost
         _require_share_generation(runtime_client, snapshot.credential_generation)
 
     def before_create() -> None:
@@ -781,44 +806,25 @@ def execute_share_request(
             except Exception as exc:
                 # 尚未尝试任何云写，明确失败允许既有的一次显式重试。
                 logger.warning("光鸭分享客户端初始化失败 (%s)", type(exc).__name__)
-                return preparation_failed("光鸭客户端初始化失败，请重新确认后重试")
+                return preparation_failed(f"光鸭客户端初始化失败，{retry_notice}")
             organize_target = (get("GY_ORGANIZE_TARGET_DIR", "") or "").strip()
-            auto_follow_up = (
+            use_staging = isolated or bool(staging_name) or (
                 organize_target not in {"", "0"}
                 and snapshot.target_id not in {"", "0"}
             )
             check_write()
-            if auto_follow_up:
-                existing = download_requests_repo.get_download_request(request_id)
-                existing_staging = str(existing["gy_target_dir"] or "") if existing else ""
-                if existing and int(existing["gy_isolated"] or 0) and existing_staging:
-                    effective_target_id = existing_staging
-                    staging_parent_id = str(existing["gy_staging_parent_dir"] or snapshot.target_id)
-                    staging_name = str(existing["gy_staging_name"] or _share_staging_name(request_id))
-                    effective_target_name = str(
-                        existing["gy_target_name"]
-                        or f"{persisted_target_name} / {staging_name}"
-                    )
-                    isolated = True
-                else:
-                    staging_parent_id = str(
-                        (existing["gy_staging_parent_dir"] if existing else "")
-                        or snapshot.target_id
-                    )
-                    staging_name = str(
-                        (existing["gy_staging_name"] if existing else "")
-                        or _share_staging_name(request_id)
-                    )
-                    if not existing or not str(existing["gy_staging_name"] or ""):
+            if use_staging:
+                if not isolated:
+                    staging_parent_id = staging_parent_id or snapshot.target_id
+                    if not staging_name:
+                        staging_name = _share_staging_name(request_id)
                         # 先持久化不可预测的隔离目录身份，再触发云端创建。这样即使
                         # Provider 已建目录而进程在 ID 落库前退出，重试也只会认领
                         # 这个请求预先分配的目录名。
-                        download_requests_repo.update_download_request(
-                            request_id, gy_staging_parent_dir=staging_parent_id,
-                            gy_staging_name=staging_name,
-                            gy_staging_cleanup_status="pending",
-                            gy_staging_cleanup_error="",
-                        )
+                        if not download_requests_repo.reserve_share_staging(
+                            request_id, attempt=attempt, parent_id=staging_parent_id, name=staging_name,
+                        ):
+                            return get_share_request_result(request_id)
                     try:
                         effective_target_id = _find_share_staging_dir(
                             runtime_client, staging_parent_id, staging_name
@@ -831,7 +837,7 @@ def execute_share_request(
                                     ) or ""
                                 )
                                 creating_staging = False
-                            except ShareTransferAccountChanged:
+                            except (ShareTransferAccountChanged, _ShareTransferClaimLost):
                                 raise
                             except Exception:
                                 # Provider 已成功建目录但进程在落库前中断时，重试应复用
@@ -842,7 +848,7 @@ def execute_share_request(
                                 if not effective_target_id:
                                     raise
                                 creating_staging = False
-                    except ShareTransferAccountChanged:
+                    except (ShareTransferAccountChanged, _ShareTransferClaimLost):
                         raise
                     except Exception as exc:
                         _require_share_generation(runtime_client, snapshot.credential_generation)
@@ -854,7 +860,7 @@ def execute_share_request(
                     effective_target_name = f"{persisted_target_name} / {staging_name}"
                     isolated = True
                 if not download_requests_repo.bind_download_request_guangya_staging(
-                    request_id, staging_id=effective_target_id,
+                    request_id, staging_id=effective_target_id, share_attempt=attempt,
                     parent_id=staging_parent_id, staging_name=staging_name,
                     target_name=effective_target_name,
                 ):
@@ -869,7 +875,7 @@ def execute_share_request(
                 )
                 success = bool(result.get("success"))
                 retry_safe = bool(result.get("retry_safe", False))
-            except ShareTransferAccountChanged:
+            except (ShareTransferAccountChanged, _ShareTransferClaimLost):
                 raise
             except Exception as exc:
                 success = retry_safe = False
@@ -877,9 +883,15 @@ def execute_share_request(
 
             if not success and not restore_started:
                 _require_share_generation(runtime_client, snapshot.credential_generation)
+            # 整批或目录的错误回执无法证明所有内容都未写入。发送后保留原目录待核对。
+            if retry_safe and restore_started and (
+                len(snapshot.files) > 1 or any(file["is_dir"] for file in snapshot.files)
+            ):
+                retry_safe = False
             failure_status = "failed" if retry_safe else "manual_review"
+            cleanup_status = "pending" if success or retry_safe else "retained"
             error = "" if success else (
-                "光鸭分享转存失败，可重新确认后重试"
+                f"光鸭分享转存失败，{retry_notice}"
                 if retry_safe else "光鸭转存结果不确定，为避免重复转存已停止重试，请到目标目录核对"
             )
             stale = finish(
@@ -893,16 +905,18 @@ def execute_share_request(
                 isolated=isolated,
                 staging_parent_dir=staging_parent_id,
                 staging_name=staging_name,
-                staging_cleanup_status="pending" if isolated else "",
+                staging_cleanup_status=cleanup_status if isolated else "",
             )
             if stale is not None:
                 return stale
-            if success:
-                if auto_follow_up:
-                    # 不直接启动整理/STRM/刷新，只唤醒既有 tracker 按现有配置决策。
+            if success and isolated:
+                # 请求已落盘，常规轮询也会继续处理。
+                try:
                     from app.modules.download_tracker import get_download_tracker
 
                     get_download_tracker().reload()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("光鸭分享转存 #%s 后续跟踪唤醒失败 (%s)", request_id, type(exc).__name__)
             return {
                 "success": success,
                 "created": True,
@@ -914,6 +928,8 @@ def execute_share_request(
                 "status": "completed" if success else failure_status,
                 "error": redact_sensitive_text(error),
             }
+    except _ShareTransferClaimLost:
+        return get_share_request_result(request_id)
     except ShareTransferAccountChanged as exc:
         rejected = preparation_failed(str(exc))
         if not rejected["created"]:

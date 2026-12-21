@@ -24,7 +24,7 @@ from app.modules.local_media_outcomes import (
     local_media_refresh_status,
     local_media_task_outcome,
 )
-from app.modules.local_media_models import LocalMediaTask
+from app.modules.local_media_models import LocalMediaTask, linked_local_media_task_id
 from app.modules.organize_results import read_organize_result
 from app.modules.telegram_media_projection import (
     attach_bounded_media_details,
@@ -61,6 +61,7 @@ _STATUS_LABELS = {
     "succeeded": "完成",
     "running": "进行中",
     "queued": "已排队",
+    "starting": "启动中",
     "settling": "等待文件落稳",
     "planned": "已生成预览",
     "requires_manual": "需要确认",
@@ -73,7 +74,7 @@ _STATUS_LABELS = {
 }
 _ATTENTION_STATES = {"manual_review", "requires_manual"}
 _ERROR_STATES = {"failed", "partial", "stopped", "outcome_unknown"}
-_PROCESSING_STATES = {"pending", "submitting", "submitted", "downloading", "running", "queued", "settling", "planned"}
+_PROCESSING_STATES = {"pending", "submitting", "submitted", "downloading", "starting", "running", "queued", "settling", "planned"}
 logger = get_logger(__name__)
 
 
@@ -168,7 +169,8 @@ def _current_organize_source_stats(row) -> dict[str, Any]:
     return matches[0] if len(matches) == 1 and isinstance(matches[0], dict) else {}
 
 
-def _overall_state(row, *, archive_status: str, verification_status: str = "", local_issue: bool = False) -> str:
+def _overall_state(row, *, archive_status: str, verification_status: str = "", local_issue: bool = False,
+                   staging_issue: str = "") -> str:
     states = {
         _status(_value(row, key))
         for key in (
@@ -182,6 +184,8 @@ def _overall_state(row, *, archive_status: str, verification_status: str = "", l
         return "attention"
     if states.intersection(_ERROR_STATES) or local_issue:
         return "error"
+    if staging_issue:
+        return "attention"
     if states.intersection(_PROCESSING_STATES) or verification in {"pending", "running", "retry_wait"}:
         return "processing"
     archive_states = {
@@ -259,12 +263,8 @@ def _merge_probe_progress(
 
 
 def _local_archive_task(row) -> tuple[int, LocalMediaTask | None]:
-    reference = str(_value(row, "local_import_target"))
-    suffix = reference.removeprefix("local-media-task:")
-    if reference == suffix or len(suffix) > 19 or not suffix.isascii() or not suffix.isdigit():
-        return 0, None
-    task_id = int(suffix)
-    if not 0 < task_id < 2**63:
+    task_id = linked_local_media_task_id(_value(row, "local_import_target"))
+    if task_id is None:
         return 0, None
     return task_id, local_media_repo.get_local_media_task(task_id)
 
@@ -291,9 +291,16 @@ def build_download_lifecycle_event(
     archive_name, archive_status, archive_value = _archive_stage(row, task, downloads)
     refresh_status = local_media_refresh_status(task, stats, archive_status=archive_status) if task is not None else ""
     qb_warning = local_media_qb_cleanup_warning(task) if task is not None else ""
+    staging_issue = ""
+    if _value(row, "organize_status") in {"completed", "skipped"} and (
+        cleanup := download_requests_repo.download_staging_issue(row)
+    ):
+        staging_issue = safe_download_text(
+            cleanup["error"], limit=220, fallback="暂存目录需要人工核对，请查看下载记录。",
+        )
     state = "error" if downloads_failed else _overall_state(
         row, archive_status=archive_status, verification_status=verification_status,
-        local_issue=bool(qb_warning) or refresh_status == "failed",
+        local_issue=bool(qb_warning) or refresh_status == "failed", staging_issue=staging_issue,
     )
     strm_status = _status(_value(row, "strm_status"))
     strm_skip_reason = ""
@@ -335,6 +342,8 @@ def build_download_lifecycle_event(
     ]
     if qb_warning:
         fields.append(("qB 收尾", qb_warning))
+    if staging_issue and state == "error":
+        fields.append(("暂存清理", staging_issue))
     if strm_status:
         strm_label = _label(strm_status)
         if strm_skip_reason:
@@ -386,7 +395,9 @@ def build_download_lifecycle_event(
                 "organize_status", "strm_status",
             )
         }
-        if "requires_manual" in states:
+        if staging_issue:
+            footer = staging_issue
+        elif "requires_manual" in states:
             footer = "整理候选卡会单独发送；若未收到，可在 Web 待确认队列继续处理。"
         elif _status(verification_status) == "attention":
             footer = "请在 Agent 中查询最近下载状态，或前往 Web 查看入库复核详情。"
@@ -439,8 +450,9 @@ def _local_import_remains_failed(row) -> bool:
     )
 
 
-def download_notification_obsolescence(thread_key: str, event: NotificationEvent) -> str:
+def download_notification_obsolescence(item: Mapping[str, Any], event: NotificationEvent) -> str:
     """用请求台账核对待投递的生命周期卡，包括重启前已排队的旧卡。"""
+    thread_key = str(item.get("thread_key") or "")
     prefix = "download:"
     if not thread_key.startswith(prefix):
         return ""
@@ -452,6 +464,17 @@ def download_notification_obsolescence(thread_key: str, event: NotificationEvent
     row = download_requests_repo.get_download_request(int(raw_id))
     if event.lifecycle.get(download_requests_repo.LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY) is True:
         return "edit_only" if row is not None and _local_import_remains_failed(row) else "cancelled"
+    staging_key = download_requests_repo.STAGING_NOTIFICATION_EDIT_ONLY
+    if row is not None and row["notification_event_status"] == staging_key and row["notification_delivery_status"] != "sent":
+        payload = _notification_payload(row)
+        if (payload.get("staging_outbox_id"), payload.get("staging_revision")) == (item["id"], item["revision"]):
+            return "stale"
+    if event.lifecycle.get(staging_key) is True:
+        if row is None or row["status"] != "completed" or row["organize_status"] != "completed":
+            return "cancelled"
+        # 原队列可完成一次首发。已有回执或编辑被拒后只能编辑，不能降级为新发。
+        if item.get("message_id") or item.get("delivered_revision"):
+            return "edit_only"
     # 历史纯通知未必绑定请求，不凭记录缺失推断其业务已撤销。
     if row is None:
         return ""
@@ -490,6 +513,19 @@ def publish_download_lifecycle(
         )
         edit_only_key = download_requests_repo.LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY
         import_edit_only = _value(row, "notification_event_status") == edit_only_key
+        staging_key = download_requests_repo.STAGING_NOTIFICATION_EDIT_ONLY
+        staging_refresh = (
+            _value(row, "notification_event_status") == staging_key and _value(row, "notification_delivery_status") != "sent"
+        )
+        if staging_refresh:
+            original = _notification_payload(row).get("staging_outbox_id")
+            if (snapshot is None or row["status"] != "completed" or row["organize_status"] != "completed"
+                    or (original and original != snapshot.outbox_id)):
+                return NotificationPublishResult(True, status="OriginalMessageUnavailable")
+            if not (snapshot.message_id and snapshot.delivered_revision) and not (
+                original and not snapshot.delivered_revision and snapshot.status in {"pending", "retry_wait", "sending"}
+            ):
+                return NotificationPublishResult(True, status="OriginalMessageUnavailable")
         if import_edit_only:
             message_id = safe_int(_notification_payload(row).get("local_import_message_id"), 0)
             if (
@@ -536,10 +572,11 @@ def publish_download_lifecycle(
             local_task_snapshot=local_task_snapshot,
         )
         event_lifecycle = dict(snapshot.event.lifecycle) if snapshot is not None else {}
-        if import_edit_only:
-            event_lifecycle[edit_only_key] = True
-        else:
-            event_lifecycle.pop(edit_only_key, None)
+        for key, active in ((edit_only_key, import_edit_only), (staging_key, staging_refresh)):
+            if active:
+                event_lifecycle[key] = True
+            else:
+                event_lifecycle.pop(key, None)
         event = replace(event, lifecycle=event_lifecycle)
         importance = {
             "attention": NotificationImportance.ACTION,
@@ -558,10 +595,13 @@ def publish_download_lifecycle(
             chat_id=chat_id,
             topic_enabled=topic_enabled,
             deliver_now=deliver_now,
-            update_existing_only=import_edit_only,
+            update_existing_only=import_edit_only or staging_refresh,
             expected_revision=snapshot.revision if snapshot is not None else 0,
             # 同内容发布不递增 revision；业务快照也必须在原 outbox 写事务内匹配。
-            expected_download_state=(dict(row), dict(verification) if verification is not None else None),
+            expected_download_state=(
+                snapshot.outbox_id if snapshot is not None else 0, dict(row),
+                dict(verification) if verification is not None else None,
+            ),
             expected_local_media_task=(task_id, task.version if task is not None else None) if task_id else None,
         )
         if result or result.status != "invalid":

@@ -16,7 +16,13 @@ import pytest
 from app import database as db
 from app.repositories import download_requests as download_requests_repo
 from app.clients.guangya import GuangYaClient
-from app.modules.share_transfer import ShareTransferAccountChanged, ShareTransferPreviewStore, create_share_request
+from app.modules.share_transfer import (
+    ShareTransferAccountChanged,
+    ShareTransferPreviewStore,
+    accept_share_request,
+    create_share_request,
+    execute_share_request,
+)
 from tests.support import isolated_test_database
 from tests.test_telegram_guangya_share import FakeShareClient
 
@@ -372,6 +378,105 @@ class ShareTransferSubmissionLifecycleTests(unittest.TestCase):
             self.assertTrue(self.submit()["duplicate"])
             raw.share_restore.assert_called_once()
 
+    def test_retry_reuses_bound_staging_after_auto_organize_is_disabled(self):
+        raw = Mock()
+        raw.share_restore.return_value = {"code": 0}
+        self.client.restore_share = GuangYaClient.__new__(GuangYaClient).restore_share
+        with patch.object(GuangYaClient, "raw", new_callable=PropertyMock,
+                          side_effect=[TimeoutError("credential refresh timed out"), raw]):
+            first = self.submit()
+            self.assertEqual(first["status"], "failed")
+            with patch("app.modules.share_transfer.get", return_value=""):
+                second = self.submit()
+
+        self.assertTrue(second["success"] and second["retried"])
+        self.assertEqual(first["request_id"], second["request_id"])
+        raw.share_restore.assert_called_once()
+        self.assertEqual(raw.share_restore.call_args.kwargs["parent_id"], "staging-target")
+        self.assertEqual(len(self.client.create_dir_calls), 1)
+        row = self.request()
+        self.assertEqual((row["gy_isolated"], row["gy_target_dir"], row["gy_staging_parent_dir"]),
+                         (1, "staging-target", "target"))
+        self.tracker.reload.assert_called_once()
+
+    def test_delayed_direct_dispatch_cannot_write_after_recovery(self):
+        accepted = accept_share_request(self.preview, "chat", user_id="user", selected_ids=["file-1"],
+                                        target_id="target", store=self.store)
+        assert not isinstance(accepted, dict)
+        db.init_db()
+        with patch("app.modules.share_transfer.get", return_value=""):
+            late = execute_share_request(accepted, client=self.client)
+        self.assertEqual(self.client.restore_calls, [])
+        self.assertEqual((late["status"], late["request_id"]), ("manual_review", accepted.request_id))
+        self.assertEqual(self.request()["status"], "manual_review")
+        self.assertEqual(download_requests_repo.list_download_logs(source="guangya_share"), [])
+
+    def test_late_staging_reservation_cannot_change_recovered_request(self):
+        recovered = {}
+
+        def recover(_request_id):
+            db.init_db()
+            recovered.update(self.request())
+            return "stale-stage"
+
+        with patch("app.modules.share_transfer._share_staging_name", side_effect=recover):
+            result = self.submit()
+        self.assertEqual(result["status"], "manual_review")
+        self.assertEqual(dict(self.request()), recovered)
+        self.assertFalse(self.client.create_dir_calls or self.client.restore_calls)
+
+    def test_late_directory_lookup_cannot_bind_staging_to_a_new_attempt(self):
+        claimed = {}
+
+        def retry(*_args):
+            row = self.request()
+            self.assertTrue(download_requests_repo.finish_share_transfer_request(
+                row["id"], attempt=0, success=False, target_dir_id="target",
+                target_dir_name="Target", title="Share",
+            ))
+            self.assertTrue(download_requests_repo.claim_failed_share_transfer_request(
+                row["id"], receipt_owner=row["user_id"],
+            ))
+            claimed.update(self.request())
+            return "stale-staging-id"
+
+        with patch("app.modules.share_transfer._find_share_staging_dir", side_effect=retry):
+            result = self.submit()
+        self.assertTrue(result["duplicate"] and result["accepted"])
+        self.assertEqual(dict(self.request()), claimed)
+        self.assertFalse(self.client.restore_calls)
+
+    def test_old_claim_cannot_write_or_finish_a_new_retry(self):
+        def accept():
+            return accept_share_request(self.preview, "chat", user_id="user", selected_ids=["file-1"],
+                                        target_id="target", store=self.store)
+
+        first = accept()
+        assert not isinstance(first, dict)
+        fields = {"target_dir_id": "target", "target_dir_name": "Target", "title": "Share"}
+        self.assertTrue(download_requests_repo.finish_share_transfer_request(
+            first.request_id, attempt=0, success=False, **fields,
+        ))
+        retry = accept()
+        assert not isinstance(retry, dict)
+        self.assertTrue(retry.retried)
+
+        with patch("app.modules.share_transfer.get", return_value=""):
+            late = execute_share_request(first, client=self.client)
+            self.assertTrue(late["duplicate"] and late["accepted"])
+            self.assertEqual(self.client.restore_calls, [])
+            self.assertFalse(download_requests_repo.finish_share_transfer_request(
+                first.request_id, success=True, attempt=0, **fields,
+            ))
+            result = execute_share_request(retry, client=self.client)
+        self.assertTrue(result["success"] and result["retried"])
+        self.assertEqual(result["request_id"], first.request_id)
+        self.assertEqual(len(self.client.restore_calls), 1)
+        logs = download_requests_repo.list_download_logs(source="guangya_share")
+        self.assertEqual([(log["request_id"], log["status"]) for log in logs], [
+            (first.request_id, "success"), (first.request_id, "failed"),
+        ])
+
     def test_first_submission_is_visible_to_live_timeout_recovery(self):
         recovered_counts = []
 
@@ -474,7 +579,7 @@ class ShareTransferSubmissionLifecycleTests(unittest.TestCase):
             conn.execute(
                 "CREATE TRIGGER reject_share_log BEFORE INSERT ON download_log BEGIN SELECT RAISE(ABORT,'injected log failure'); END"
             )
-        self.assertTrue(download_requests_repo.finish_share_transfer_request(request_id, **fields))
+        self.assertTrue(download_requests_repo.finish_share_transfer_request(request_id, attempt=0, **fields))
         get_download_request_result = download_requests_repo.get_download_request(request_id)
         assert get_download_request_result is not None
         self.assertEqual(get_download_request_result["status"], "completed")
@@ -482,7 +587,7 @@ class ShareTransferSubmissionLifecycleTests(unittest.TestCase):
         self.assertEqual(get_download_request_result["gy_target_dir"], "target")
         with db.get_conn() as conn:
             conn.execute("DROP TRIGGER reject_share_log")
-        self.assertFalse(download_requests_repo.finish_share_transfer_request(request_id, **fields))
+        self.assertFalse(download_requests_repo.finish_share_transfer_request(request_id, attempt=0, **fields))
         self.assertEqual(download_requests_repo.list_download_logs(source="guangya_share"), [])
 
     def test_legacy_pending_duplicate_and_boot_recovery_do_not_replay(self):
@@ -520,12 +625,12 @@ class ShareTransferSubmissionLifecycleTests(unittest.TestCase):
             "retry-race", title="Share", receipt_owner="originating-session",
         )
 
-        def finish():
+        def finish(attempt):
             return download_requests_repo.finish_share_transfer_request(
-                request_id, success=False, target_dir_id="target", target_dir_name="Target", title="Share",
+                request_id, attempt=attempt, success=False, target_dir_id="target", target_dir_name="Target", title="Share",
             )
 
-        self.assertTrue(finish())
+        self.assertTrue(finish(0))
         self.assertEqual(self.request()["share_retry_count"], 0)
         self.assertFalse(download_requests_repo.claim_failed_share_transfer_request(
             request_id, receipt_owner="different-session",
@@ -543,7 +648,7 @@ class ShareTransferSubmissionLifecycleTests(unittest.TestCase):
         self.assertEqual(sum(claimed), 1)
         self.assertEqual(self.request()["share_retry_count"], 1)
         self.assertEqual((self.request()["status"], self.request()["gy_status"]), ("submitting", "submitting"))
-        self.assertTrue(finish())
+        self.assertTrue(finish(1))
         logs = [row["id"] for row in download_requests_repo.list_download_logs(source="guangya_share")]
         download_requests_repo.delete_download_logs(logs)
         db.init_db()
@@ -696,7 +801,7 @@ raise AssertionError("provider window not reached")
             ))
             self.assertFalse(
                 download_requests_repo.finish_share_transfer_request(
-                    request_id,
+                    request_id, attempt=0,
                     success=True,
                     target_dir_id="target",
                     target_dir_name="target",

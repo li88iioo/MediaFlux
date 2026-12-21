@@ -287,6 +287,103 @@ class DownloadOrganizeHandoffRecoveryTests(unittest.TestCase):
         self.assertTrue(download_requests_repo.claim_download_request_organize(request_id))
         return request_id
 
+    def waiting_request(self, **fields):
+        request_id = self.completed_request()
+        download_requests_repo.update_download_request(
+            request_id, organize_started=0, organize_status="queued",
+            gy_settle_stable_count=2, gy_settle_snapshot="settled", **fields,
+        )
+        return request_id
+
+    def start_organize(self, request_id, manager):
+        with (
+            patch("app.modules.download_tracker.get", return_value="dest"),
+            patch("app.modules.download_tracker.get_organize_manager", return_value=manager),
+            patch.object(OrganizeRules, "from_config", return_value=OrganizeRules(target_dir_id="dest")),
+            patch.object(DownloadTracker, "_publish_lifecycle") as publish,
+        ):
+            DownloadTracker()._start_organize(download_requests_repo.get_download_request(request_id))
+        return publish
+
+    def test_restart_does_not_fail_strm_while_organizer_is_waiting_to_start(self):
+        manager = SimpleNamespace(start=Mock())
+        waiting = []
+        for error in ("网盘整理任务正在运行", "无法检查网盘整理任务状态"):
+            request_id = self.waiting_request()
+            manager.start.return_value = {"ok": False, "error": error}
+            self.start_organize(request_id, manager)
+            row = assert_present(download_requests_repo.get_download_request(request_id))
+            self.assertEqual((row["organize_started"], row["organize_status"], row["strm_status"]), (0, "queued", "pending"))
+            waiting.append((request_id, row["organize_next_retry_at"]))
+        self.assertEqual(manager.start.call_count, 2)
+        running = self.completed_request()
+        download_requests_repo.update_download_request(
+            running, organize_started=0, organize_status="queued", strm_status="pending", strm_run_id=99,
+        )
+        for _ in range(2):
+            db.init_db()
+            for request_id, deadline in waiting:
+                row = assert_present(download_requests_repo.get_download_request(request_id))
+                self.assertEqual((row["strm_status"], row["strm_error"], row["strm_finished_at"]), ("pending", "", None))
+                self.assertEqual(row["organize_next_retry_at"], deadline)
+                self.assertEqual(download_requests_repo.count_download_requests_requiring_attention(request_id), 0)
+            self.assertEqual(assert_present(download_requests_repo.get_download_request(running))["strm_status"], "failed")
+
+    def test_organizer_rejection_must_not_replace_a_new_owner_or_strand_a_claim(self):
+        for cause in ("busy", "retryable", "permanent", "exception"):
+            with self.subTest(cause=cause):
+                request_id = self.waiting_request()
+
+                def reject(*args, **kwargs):
+                    if cause == "exception":
+                        raise OSError("admission interrupted")
+                    download_requests_repo.update_download_request(
+                        request_id, organize_started=1, organize_status="running",
+                        organize_task_id="new", strm_status="running", strm_run_id=123,
+                    )
+                    return {"ok": False, "error": {"busy": "网盘整理任务正在运行",
+                            "retryable": "入口暂不可用", "permanent": "无法校验光鸭整理目录"}[cause]}
+
+                publish = self.start_organize(request_id, SimpleNamespace(start=reject))
+                row = assert_present(download_requests_repo.get_download_request(request_id))
+                if cause == "exception":
+                    self.assertEqual((row["organize_started"], row["organize_status"], row["organize_attempts"]), (0, "queued", 1))
+                    self.assertTrue(row["organize_next_retry_at"])
+                else:
+                    self.assertEqual((row["organize_started"], row["organize_status"], row["organize_task_id"]), (1, "running", "new"))
+                    self.assertEqual((row["strm_status"], row["strm_run_id"]), ("running", 123))
+                    publish.assert_not_called()
+
+    def test_thread_start_failure_returns_only_its_own_running_request(self):
+        from app.modules.organize_tasks import OrganizeTaskManager
+
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                manager = OrganizeTaskManager()
+                request_id = self.waiting_request(organize_attempts=2)
+                observed = []
+
+                def fail_start():
+                    running = assert_present(download_requests_repo.get_download_request(request_id))
+                    observed.append((running["organize_status"], running["organize_task_id"]))
+                    if replaced:
+                        download_requests_repo.update_download_request(request_id, organize_task_id="replacement")
+                    raise RuntimeError("thread start rejected")
+
+                with (
+                    patch("app.modules.organize_tasks._publish_download_lifecycles"),
+                    patch("app.modules.organize_tasks.Organizer"),
+                    patch("app.modules.organize_tasks.threading.Thread.start", side_effect=fail_start),
+                ):
+                    self.start_organize(request_id, manager)
+                self.assertEqual(observed, [("running", manager.task_status()["id"])])
+                row = assert_present(download_requests_repo.get_download_request(request_id))
+                if replaced:
+                    self.assertEqual((row["organize_started"], row["organize_status"], row["organize_task_id"]), (1, "running", "replacement"))
+                else:
+                    self.assertEqual((row["organize_started"], row["organize_status"], row["organize_attempts"]), (0, "queued", 3))
+                    self.assertTrue(row["organize_next_retry_at"])
+
     def test_boot_requeues_claimed_handoff_and_tracker_starts_once(self):
         request_id = download_dispatcher.create_request(
             download_dispatcher.DownloadInput(

@@ -860,7 +860,10 @@ def download_resubmit_capabilities(
 
     gy_enabled = False
     gy_reason = "此请求无法重新提交到光鸭"
-    if retryable and source_value:
+    gy_batch_reason = download_requests_repo.guangya_batch_retry_block_reason(row)
+    if gy_batch_reason:
+        gy_reason = gy_batch_reason
+    elif retryable and source_value:
         decision = analyze_offline_url(
             source_value, title=str(row["title"] or ""), content_type=_request_content_type(row),
         )
@@ -906,7 +909,9 @@ def download_resubmit_capabilities(
     if gy_enabled and "guangya" in chain_blocked:
         gy_enabled, gy_reason = False, chain_reason
     both_enabled = qb_enabled and gy_enabled
-    if selected_offline:
+    if gy_batch_reason:
+        both_reason = gy_batch_reason
+    elif selected_offline:
         both_reason = qb_reason
     elif both_enabled:
         both_reason = ""

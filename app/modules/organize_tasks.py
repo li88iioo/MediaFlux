@@ -712,12 +712,12 @@ class OrganizeTaskManager:
                     organize_error="", organize_finished_at=None,
                     strm_status="pending", strm_error="", strm_finished_at=None,
                 )
-                if settled_download_source is None:
+                if trigger_type != "download":
                     download_requests_repo.update_download_request(request_id, **fields)
-                else:
-                    download_requests_repo.bind_claimed_staging_organize_run(
-                        request_id, staging=settled_download_source.binding, **fields,
-                    )
+                elif not download_requests_repo.update_claimed_download_organize(
+                    request_id, staging=settled_download_source.binding if settled_download_source else None, **fields,
+                ):
+                    raise RuntimeError("下载整理认领已经变化，停止启动")
             _publish_download_lifecycles(request_ids)
             worker = threading.Thread(
                 target=self._run,
@@ -757,7 +757,9 @@ class OrganizeTaskManager:
                         "finished_at": finished_at,
                     })
             try:
-                for request_id in request_ids:
+                # 下载跟踪器根据本次启动回执统一决定退避或终止，避免双方重复退回队列。
+                rollback_ids = request_ids if trigger_type != "download" else []
+                for request_id in rollback_ids:
                     try:
                         download_requests_repo.update_download_request(
                             request_id, organize_started=0, organize_status="queued",
@@ -767,7 +769,7 @@ class OrganizeTaskManager:
                         )
                     except Exception:
                         logger.exception("记录整理任务启动失败请求状态异常 request=%s", request_id)
-                _publish_download_lifecycles(request_ids)
+                _publish_download_lifecycles(rollback_ids)
                 if run_id:
                     try:
                         failed_result = build_organize_result(
@@ -792,7 +794,10 @@ class OrganizeTaskManager:
                     self._lock.release()
                 finally:
                     self._admission_lock.release()
-            return {"ok": False, "error": "整理任务启动失败", "retryable": True, "error_code": "thread_start_failed"}
+            failure = {"ok": False, "error": "整理任务启动失败", "retryable": True, "error_code": "thread_start_failed"}
+            if trigger_type == "download":
+                failure["failed_task_id"] = task_id
+            return failure
         self._admission_lock.release()
         return {
             "ok": True, "task_id": task_id, "run_id": run_id,

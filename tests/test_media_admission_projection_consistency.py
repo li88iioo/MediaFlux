@@ -40,12 +40,17 @@ class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
             ("strm", "partial", "STRM 同步部分完成，请查看运行记录"),
             ("strm", "partial", "STRM 已完成，媒体库刷新等待后台重试"),
             ("organize", "partial", "整理部分完成，仍有文件需要处理"),
+            ("organize", "stopped", "整理已停止，可能已经移动部分文件"),
+            ("strm", "stopped", "STRM 已停止，请核对同步结果"),
         )
         for episode, (stage, state, reason) in enumerate(cases, 200):
             with self.subTest(stage=stage, state=state, reason=reason):
-                fields = dict(status="completed", targets="both", qb_status="completed", gy_status="completed",
-                              organize_status="completed", local_import_status="completed", strm_status="completed")
-                fields.update({f"{stage}_status": state, f"{stage}_error": reason})
+                fields = {
+                    "status": "completed", "targets": "both", "qb_status": "completed", "gy_status": "completed",
+                    "organize_status": "completed", "local_import_status": "completed", "strm_status": "completed",
+                    "organize_started": -1 if stage == "organize" and state == "stopped" else 1,
+                    f"{stage}_status": state, f"{stage}_error": reason,
+                }
                 request, admission, key = self.seed(episode, admission_target="both", **fields)
                 media_subscriptions_repo.sync_media_download_admission_for_request(request)
                 expected = self.view(admission)
@@ -64,6 +69,7 @@ class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
                 summary = download_request_public_summary(row)
                 self.assertEqual(summary["status"], "completed")
                 self.assertEqual(summary["local_import_status"], fields["local_import_status"])
+                self.assertEqual(summary[f"{stage}_status"], state)
                 self.assertIn(reason, summary["error"])
                 self.assertTrue(str(build_download_lifecycle_event(row).title).startswith("⚠️"))
                 workflow = media_subscriptions_repo.list_media_subscription_workflows([self.subscription])[self.subscription]
@@ -74,7 +80,9 @@ class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
                     candidates=[{"result_id": f"alternative-{episode}", "title": key}], expires_at="2099-01-01 00:00:00")[0]
                 self.assertIsNone(media_subscriptions_repo.claim_media_download_admission(media_key=key, tmdb_id="1", media_type="tv",
                     subscription_id=self.subscription, candidate_id=alternative, season=1, episode=episode, subscription_revision=1))
-                download_requests_repo.update_download_request(request, **{f"{stage}_status": "completed", f"{stage}_error": ""})
+                download_requests_repo.update_download_request(
+                    request, organize_started=1, **{f"{stage}_status": "completed", f"{stage}_error": ""},
+                )
                 media_subscriptions_repo.reconcile_media_download_admissions(self.subscription, {key}, expected_revision=1)
                 self.assertEqual(self.view(admission)[:2], ("completed", ""))
                 self.assertEqual(download_requests_repo.count_download_requests_requiring_attention(request), 0)

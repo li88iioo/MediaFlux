@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import time
 from typing import Any, Callable, Literal
 
 from app.clients.guangya import GuangYaReadRejected
@@ -15,6 +16,7 @@ from app.modules.organize_delete_audit import (
     execute_recycle_bin_delete,
 )
 from app.repositories.download_staging import (
+    get_staging_cleanup_request,
     is_current_staging_confirmation,
     list_staging_cleanup_requests,
     same_staging_identity,
@@ -48,14 +50,7 @@ def _reason(report: dict, kind: str, message: str) -> None:
 
 
 def _eligible(row: dict, *, allow_running: bool = False, owned: bool = False) -> bool:
-    if (
-        int(row.get('gy_isolated') or 0) != 1
-        or row.get('gy_status') != 'completed'
-        or row.get('status') not in ('completed', 'submitted', 'downloading', 'manual_review')
-        or row.get('targets') not in ('guangya', 'both')
-        or str(row.get('organize_status') or '') in ('resubmitted', 'cleared', 'failed', 'stopped')
-        or row.get('attention_cleared_at')
-    ):
+    if int(row.get('gy_isolated') or 0) != 1 or not row.get('guangya_followup_allowed'):
         return False
     phases = ('completed', 'requires_manual', 'running', 'starting', 'queued') if allow_running else ('completed',)
     if row.get('organize_status') not in phases or int(row.get('organize_started') or 0) < 0:
@@ -168,7 +163,14 @@ def _current_permanent_roots(snapshot: frozenset[str]) -> set[str]:
         raise _RetainDirectory('protected', '当前永久来源或归档配置无法读取，已停止清理') from exc
     if error or not isinstance(target, (str, int)) or isinstance(target, bool):
         raise _RetainDirectory('protected', '当前永久来源或归档配置无效，已停止清理')
-    return set(snapshot) | {'0', (target or '0').strip()} | {item['id'] for item in sources}
+    return set(snapshot) | {'0', f'{target or 0}'.strip()} | {item['id'] for item in sources}
+
+
+def require_disposable_staging(root_id: str, members: dict[str, tuple] | None = None) -> None:
+    """仅下载时会整体改名或移出唯一成员，不能改变新配置的永久目录及其路径。"""
+    protected = _current_permanent_roots(frozenset())
+    if root_id in protected or (members and not protected.isdisjoint(members)):
+        raise _RetainDirectory('protected', '暂存目录或其成员已成为永久来源或归档根，已停止自动收尾')
 
 
 def cleanup_download_staging(
@@ -183,10 +185,9 @@ def cleanup_download_staging(
     original_protected = frozenset(value for value in protected_ids)
     selected_scope = frozenset(value for value in scope_ids) if scope_ids is not None else None
     for request_id in dict.fromkeys(value for value in request_ids):
-        stored = download_requests_repo.get_download_request(request_id)
-        if stored is None:
+        row = get_staging_cleanup_request(request_id)
+        if row is None:
             continue
-        row = dict(stored)
         root_id = str(row.get('gy_target_dir') or '').strip()
         if not root_id or root_id not in source_ids or row.get('gy_staging_cleanup_status') == 'completed':
             continue
@@ -241,18 +242,18 @@ def cleanup_download_staging(
             # 同一目录可能先由整理日志清理；任一入口的未知删除都不能在收尾时重放。
             if organize_history_repo.has_unresolved_delete_audits([node[0] for node in nodes]):
                 raise _RetainDirectory('protected', '存在结果未知的目录删除审计，停止自动收尾')
-            latest = download_requests_repo.get_download_request(request_id)
+            latest = get_staging_cleanup_request(request_id)
             if (
-                latest is None or not same_staging_identity(dict(latest), row)
-                or not _eligible(dict(latest), allow_running=allow_running)
+                latest is None or not same_staging_identity(latest, row)
+                or not _eligible(latest, allow_running=allow_running)
                 or unresolved_staging_confirmations(root_id)
             ):
                 raise _RetainDirectory('unavailable', '下载请求或待确认状态已变化，未执行清理')
             directory_chain = {id_: (parent, name) for id_, parent, name in nodes}
-            recycled_child_parents: set[str] = set()
+            recycled_children: dict[str, set[str]] = {}
 
-            def validate_write(current_id, *, chain=directory_chain,
-                               expected_row=row, current_request_id=request_id, current_root=root_id):
+            def checked_version(current_id, *, chain=directory_chain,
+                                expected_row=row, current_request_id=request_id, current_root=root_id):
                 if cancel_check is not None and cancel_check():
                     raise _RetainDirectory('protected', '任务已停止，已保留剩余下载目录')
                 if expected_row.get('_confirmation_id') and not is_current_staging_confirmation(
@@ -272,10 +273,10 @@ def cleanup_download_staging(
                 owners = list_staging_cleanup_requests(source_id=current_root)
                 if len(owners) != 1 or int(owners[0]['id']) != current_request_id:
                     raise _RetainDirectory('protected', '隔离目录归属在清理准备时变为不唯一，已停止')
-                latest = download_requests_repo.get_download_request(current_request_id)
+                latest = get_staging_cleanup_request(current_request_id)
                 if (
-                    latest is None or not same_staging_identity(dict(latest), expected_row)
-                    or not _eligible(dict(latest), allow_running=allow_running,
+                    latest is None or not same_staging_identity(latest, expected_row)
+                    or not _eligible(latest, allow_running=allow_running,
                                      owned=expected_row.get('gy_staging_cleanup_status') == 'failed')
                     or unresolved_staging_confirmations(current_root)
                     or current_id in (set(download_requests_repo.list_protected_guangya_staging_ids()) - {current_root})
@@ -283,7 +284,14 @@ def cleanup_download_staging(
                     raise _RetainDirectory('unavailable', '下载请求或待确认状态已变化，已停止后续清理')
                 parent, name = chain[current_id]
                 current = _identity(client, current_id, parent, name)
-                if client.list_dir(current_id):
+                remaining = client.list_dir(current_id)
+                if remaining:
+                    removed = recycled_children.get(current_id)
+                    if removed and all(
+                        child.is_dir is True and child.file_id in removed
+                        and (child.parent_id, child.name) == chain[child.file_id] for child in remaining
+                    ):
+                        return None
                     raise _RetainDirectory('not_empty', '目录出现新文件，已停止后续清理')
                 # 这是最终 provider 前的配置检查；只检查本次自有树内祖先，
                 # 不能把树外的永久来源父目录误当成禁止删除其下载子目录。
@@ -295,15 +303,25 @@ def cleanup_download_staging(
                     ancestor = chain[ancestor][0]
                 return _version(current)
 
+            def validate_write(current_id):
+                # 只等待本轮已确认回收的子目录从父列表消失。每次重读完整核验，不补发删除。
+                for delay in (0, 0.35, 1.0):
+                    if delay:
+                        time.sleep(delay)
+                    version = checked_version(current_id)
+                    if version is not None:
+                        return version
+                raise _RetainDirectory('not_empty', '已回收的子目录仍在列表中，已保留父目录')
+
             for id_, parent, name in nodes:
                 version = validate_write(id_)
                 # 每个节点单独进入不可重放写边界；前序 success 审计不是当前节点未知写。
-                if not update_staging_cleanup(row, status='failed', error='清理写入已开始，结果未确认前禁止重复删除'):
+                if not update_staging_cleanup(row, status='failed', checkpoint=True, error='清理写入已开始，结果未确认前禁止重复删除'):
                     raise _RetainDirectory('unavailable', '下载目录状态已变化，未执行清理')
                 row['gy_staging_cleanup_status'] = 'failed'
 
                 def delete_current(current_id=id_, expected_version=version,
-                                   child_recycled=id_ in recycled_child_parents,
+                                   child_recycled=id_ in recycled_children,
                                    operation=delete_empty, validate=validate_write):
                     nonlocal write_in_flight
                     # 审计pending落盘也可能耗时；在真正provider调用前再次检查全部权限/状态。
@@ -341,11 +359,11 @@ def cleanup_download_staging(
                 report['cleaned'] += 1
                 if id_ != root_id:
                     checkpoint = '已核验回收部分空目录，剩余目录待继续复核'
-                    if not update_staging_cleanup(row, status='retained', error=checkpoint):
+                    if not update_staging_cleanup(row, status='retained', error=checkpoint, checkpoint=True):
                         raise _RetainDirectory('unavailable', '前序目录已回收但请求发生变化，已停止后续清理')
                     row['gy_staging_cleanup_status'] = 'retained'
                     row['gy_staging_cleanup_error'] = checkpoint
-                    recycled_child_parents.add(parent)
+                    recycled_children.setdefault(parent, set()).add(id_)
             if not update_staging_cleanup(row, status='completed'):
                 raise _RetainDirectory('unavailable', '目录已回收但请求记录发生变化，未覆盖新状态')
             report['_cleaned_roots'].append(root_id)

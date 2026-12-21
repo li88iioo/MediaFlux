@@ -244,7 +244,7 @@ class GuangYaSubmissionOutcomeTests(unittest.TestCase):
         task = {"id": "gy-accepted", "status": "completed", "progress": 1.0}
         with patch(
             "app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}
-        ) as update, patch.object(tracker, "_update_backend_log"), patch.object(
+        ) as update, patch.object(
             tracker, "_notify_completion"
         ):
             tracker._update_request(row, [], [task], qb_available=False, gy_available=True)
@@ -266,7 +266,7 @@ class GuangYaSubmissionOutcomeTests(unittest.TestCase):
         task = {"id": "gy-accepted", "status": "downloading", "progress": 0.5}
         with patch(
             "app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}
-        ) as update, patch.object(tracker, "_update_backend_log"), patch.object(
+        ) as update, patch.object(
             tracker, "_notify_completion"
         ):
             tracker._update_request(row, [], [task], qb_available=False, gy_available=True)

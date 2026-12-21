@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta
 
 from app import database as db
+from app.repositories.download_requests import _GUANGYA_FOLLOWUP_ALLOWED_SQL
 from app.repositories import organize_history as organize_history_repo
 from app.repositories.download_staging import (
     _unsafe_confirmation_stats,
@@ -40,14 +41,11 @@ def _success(encoded) -> bool:
 
 def _eligible(row: dict) -> bool:
     return (
-        row.get('gy_status') == 'completed'
-        and row.get('status') in ('completed', 'submitted', 'downloading', 'manual_review')
-        and row.get('targets') in ('guangya', 'both')
+        bool(row.get('guangya_followup_allowed'))
         and int(row.get('gy_isolated') or 0) == 1
         and int(row.get('organize_started') or 0) >= 0
         and row.get('organize_status') in ('completed', 'requires_manual')
         and row.get('gy_staging_cleanup_status') in ('', None, 'pending', 'retained', 'completed', 'skipped')
-        and not row.get('attention_cleared_at')
         and str(row.get('gy_target_dir') or '').strip() not in ('', '0')
         and bool(str(row.get('gy_staging_parent_dir') or '').strip())
         and bool(str(row.get('gy_staging_name') or '').strip())
@@ -206,10 +204,10 @@ def discover_legacy_confirmation_cleanup(*, limit: int = _MAX_BATCH) -> int:
             cursor = 0
         rows = conn.execute(
             "SELECT id,gy_target_dir FROM download_requests WHERE id>? AND gy_isolated=1 "
-            "AND gy_status='completed' AND status IN ('completed','submitted','downloading','manual_review') "
+            f"AND {_GUANGYA_FOLLOWUP_ALLOWED_SQL} "
             "AND organize_status IN ('completed','requires_manual') "
             "AND COALESCE(gy_staging_cleanup_status,'') IN ('','pending','retained') "
-            "AND COALESCE(attention_cleared_at,'')='' ORDER BY id LIMIT ?", (cursor, limit),
+            "ORDER BY id LIMIT ?", (cursor, limit),
         ).fetchall()
         created = 0
         timestamp = db.now()

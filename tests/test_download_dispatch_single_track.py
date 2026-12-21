@@ -479,7 +479,7 @@ class DownloadDispatchSingleTrackTests(unittest.TestCase):
             source_value='https://fixture.invalid/rotating.torrent', torrent_data=payload)
         download_requests_repo.update_download_request(request_id, targets='qb', status='submitted', qb_status='submitted')
         task = SimpleNamespace(hash=identity, name='Changed title', progress=0.5, state='downloading')
-        with patch.object(tracker, '_update_backend_log'), patch.object(tracker, '_notify_completion'):
+        with patch.object(tracker, '_notify_completion'):
             tracker._update_request(download_requests_repo.get_download_request(request_id), [task], [], gy_available=False)
         row = download_requests_repo.get_download_request(request_id)
         assert row is not None
@@ -506,7 +506,7 @@ class DownloadDispatchSingleTrackTests(unittest.TestCase):
         other = {'id': 'unrelated', 'name': row['title'], 'target_dir': 'unrelated-dir',
                  'raw': {'url': 'magnet:?xt=urn:btih:' + 'b' * 40}, 'status': 2, 'progress': 1}
         tracker = DownloadTracker()
-        with patch.object(tracker, '_notify_completion'), patch.object(tracker, '_update_backend_log'), patch.object(tracker, '_start_organize') as organize:
+        with patch.object(tracker, '_notify_completion'), patch.object(tracker, '_start_organize') as organize:
             tracker._update_request(row, [], [other], qb_available=False)
         row = download_requests_repo.get_download_request(request_id)
         assert row is not None

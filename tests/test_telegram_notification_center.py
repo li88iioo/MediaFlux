@@ -1648,6 +1648,7 @@ class TelegramNotificationCenterTests(IsolatedDatabaseTestCase):
 
         cases = (
             ({"status": "completed", "qb_status": "completed"}, "✅ 下载完成", "downloaded"),
+            ({"status": "completed", "gy_status": "completed", "organize_status": "starting"}, "⏳ 下载与入库处理中", "processing"),
             ({"status": "completed", "qb_status": "completed", "local_import_status": "planned"}, "⏳ 下载与入库处理中", "processing"),
             ({"status": "submitting", "qb_status": "completed", "gy_status": "submitting", "local_import_status": "completed"}, "⏳ 下载与入库处理中", "processing"),
         )
@@ -1658,6 +1659,8 @@ class TelegramNotificationCenterTests(IsolatedDatabaseTestCase):
                 event = build_download_lifecycle_event(download_requests_repo.get_download_request(request_id), probe_progress={})
                 self.assertEqual(event.title, title)
                 self.assertEqual(event.state, state)
+                if fields.get("organize_status") == "starting":
+                    self.assertIn(("光鸭整理", "启动中"), event.fields)
 
     def test_local_archive_reference_uses_exact_integer_identity(self) -> None:
         from app.modules.telegram_download_lifecycle import (

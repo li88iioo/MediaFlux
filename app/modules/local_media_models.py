@@ -69,6 +69,17 @@ LOCAL_ARCHIVED_QB_HASH_FIELD = "local_media_archived_qb_hash"
 LOCAL_MEDIA_ARCHIVE_RECEIPT_FIELD = "local_media_archive_receipt"
 
 
+def linked_local_media_task_id(target: object) -> int | None:
+    """解析下载单保存的本地任务引用，范围与 SQLite 主键一致。"""
+    if not isinstance(target, str) or not target.startswith("local-media-task:"):
+        return None
+    suffix = target.removeprefix("local-media-task:")
+    if len(suffix) > 19 or not suffix.isascii() or not suffix.isdigit() or suffix.startswith("0"):
+        return None
+    task_id = int(suffix)
+    return task_id if task_id < 2**63 else None
+
+
 def archived_qb_hash(rules_snapshot: str) -> str:
     if LOCAL_ARCHIVED_QB_HASH_FIELD in rules_snapshot:
         return str(json.loads(rules_snapshot).get(LOCAL_ARCHIVED_QB_HASH_FIELD) or "")

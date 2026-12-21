@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from starlette.middleware.sessions import SessionMiddleware
 
-from app import database as db
+from app import database as db, sdk
 from app.modules import local_media_scheduler, local_media_service, telegram_download_lifecycle as lifecycle
 from app.modules import telegram_notification_center as center
 from app.modules.local_media_models import qb_torrent_identity
@@ -109,6 +109,12 @@ def test_same_hash_redownload_keeps_original_receipt_and_cannot_retire_from_it(a
     new, = [task for task in media.list_local_media_tasks() if task.id != old.id]
     assert request_after["local_import_target"] == f"local-media-task:{new.id}"
     assert new.qb_hash == seed.hash and new.qb_identity == qb_torrent_identity(new_seed, writer.url)
+    for request_id, task in ((old_request_id, old), (new_request_id, new)):
+        timeline = sdk.activity.timeline("download", request_id)["data"]
+        assert timeline["activities"] == [
+            {"kind": "download", "id": request_id}, {"kind": "local_media", "id": task.id},
+        ]
+        assert [stage["status"] for stage in timeline["stages"] if stage["stage"] == "关联本地任务"] == [task.status]
     if manual_task is not None:
         assert (new.id, new.operation_token) == (manual_task.id, manual_task.operation_token)
 
@@ -136,6 +142,7 @@ def test_same_hash_redownload_keeps_original_receipt_and_cannot_retire_from_it(a
     candidate.write_bytes(b"another local file")
     assert web.post(detail + "/retry-qb-removal", headers=HEADERS).json()["qb_removed"]
     assert downloads.get_download_request(new_request_id) == new_done
+    assert sdk.activity.timeline("download", old_request_id)["data"]["activities"][-1]["id"] == old.id
     assert writer.delete_torrents.call_args_list == [call(seed.hash, delete_files=False)] * 2
     assert [dict(row) for row in media.list_local_media_operation_steps(old.id)] == steps
     assert target.read_bytes() == b"original video" and candidate.read_bytes() == b"another local file"

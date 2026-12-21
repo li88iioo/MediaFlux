@@ -6,6 +6,8 @@ import re
 from contextlib import nullcontext
 
 from app import database as db
+from app.repositories import download_requests
+from app.repositories.download_requests import _GUANGYA_FOLLOWUP_ALLOWED_SQL
 from app.repositories import organize_confirmations as organize_confirmations_repo
 from app.repositories import organize_history as organize_history_repo
 
@@ -18,7 +20,8 @@ _COLUMNS = (
     'id,status,targets,gy_status,gy_isolated,gy_target_dir,gy_target_name,'
     'gy_staging_parent_dir,gy_staging_name,gy_staging_cleanup_status,'
     'gy_staging_cleanup_error,organize_started,organize_status,organize_task_id,'
-    'gy_task_id,gy_task_ids,attention_cleared_at'
+    'gy_task_id,gy_task_ids,attention_cleared_at,'
+    f'({_GUANGYA_FOLLOWUP_ALLOWED_SQL}) AS guangya_followup_allowed'
 )
 
 # 仅由原子来源交接写入；取消/过期本身不意味着可以忽略未完成的文件。
@@ -26,6 +29,12 @@ _RELOCATED_CONFIRMATION_SQL = (
     "(c.status='expired' AND CASE WHEN json_valid(c.result_json) THEN "
     "COALESCE(json_extract(c.result_json,'$.resolution'),'')='source_relocated' ELSE 0 END)"
 )
+
+
+def get_staging_cleanup_request(request_id: int) -> dict | None:
+    with db.get_conn() as conn:
+        row = conn.execute(f'SELECT {_COLUMNS} FROM download_requests WHERE id=?', (request_id,)).fetchone()
+    return dict(row) if row is not None else None
 
 
 def list_staging_cleanup_requests(*, source_id: str = '', limit: int = 1000,
@@ -162,10 +171,12 @@ def policy_skip_has_evidence(expected: dict, *, conn) -> bool:
     return has_success and set(names) <= confirmed_names
 
 
-def update_staging_cleanup(expected: dict, *, status: str, error: str = '') -> bool:
+def update_staging_cleanup(expected: dict, *, status: str, error: str = '', checkpoint: bool = False) -> bool:
     """CAS保留原隔离身份/后端绑定与清理阶段，旧回调不能改写重绑定后的请求。"""
     if status not in ('retained', 'failed', 'completed', 'skipped'):
         raise ValueError('非法隔离目录清理状态')
+    error = (error or '')[:500]
+    timestamp = db.now()
     where = ' AND '.join(f"COALESCE({key},'')=?" for key in _IDENTITY_KEYS)
     with db.get_conn() as conn:
         if status == 'skipped':
@@ -197,16 +208,20 @@ def update_staging_cleanup(expected: dict, *, status: str, error: str = '') -> b
                 return False
         cur = conn.execute(
             'UPDATE download_requests SET gy_staging_cleanup_status=?,gy_staging_cleanup_error=?,updated_at=? '
-            "WHERE id=? AND gy_isolated=1 AND gy_status='completed' "
-            "AND status NOT IN ('cancelled','resubmitted','failed') "
-            "AND COALESCE(organize_status,'') NOT IN ('resubmitted','cleared','failed','stopped') "
-            "AND COALESCE(attention_cleared_at,'')='' "
+            f"WHERE id=? AND gy_isolated=1 AND {_GUANGYA_FOLLOWUP_ALLOWED_SQL} "
+            "AND COALESCE(organize_status,'') NOT IN ('failed','stopped') "
             "AND COALESCE(gy_staging_cleanup_status,'')=? AND " + where,
-            [status, (error or '')[:500], db.now(), int(expected['id']),
+            [status, error, timestamp, int(expected['id']),
              str(expected.get('gy_staging_cleanup_status') or ''),
              *(str(expected.get(key) or '') for key in _IDENTITY_KEYS)],
         )
-    return cur.rowcount == 1
+        if cur.rowcount != 1:
+            return False
+        # 删除前的未知写标记和子目录进度不触发通知。迟到的最终结果只刷新原卡。
+        previous = expected.get('gy_staging_cleanup_status'), expected.get('gy_staging_cleanup_error')
+        if not checkpoint and previous != (status, error) and expected.get('organize_status') == 'completed':
+            download_requests.refresh_staging_notification_conn(conn, expected['id'], timestamp)
+    return True
 
 
 def staging_confirmation_summary(source_id: str, *, conn=None) -> dict[str, int]:
@@ -247,8 +262,6 @@ def staging_confirmation_summary(source_id: str, *, conn=None) -> dict[str, int]
 
 def requeue_relocated_staging(expected: dict, *, parent_id: str, nsfw: bool) -> bool:
     """持有整理写锁时交接已移动来源；旧确认失效与重新落稳入队必须同事务。"""
-    from app.repositories.download_requests import _update_download_request_conn
-
     source_id = str(expected.get('gy_target_dir') or '')
     if not parent_id or parent_id in ('0', source_id, expected.get('gy_staging_parent_dir')):
         return False
@@ -258,9 +271,8 @@ def requeue_relocated_staging(expected: dict, *, parent_id: str, nsfw: bool) -> 
         if len(owners) != 1 or not same_staging_identity(owners[0], expected):
             return False
         row = owners[0]
-        if (row['gy_status'] != 'completed' or row['status'] not in ('completed', 'submitted', 'downloading', 'manual_review')
-                or row['targets'] not in ('guangya', 'both') or row['organize_status'] != 'requires_manual'
-                or int(row['organize_started'] or 0) < 0 or row['attention_cleared_at']
+        if (not row['guangya_followup_allowed'] or row['organize_status'] != 'requires_manual'
+                or int(row['organize_started'] or 0) < 0
                 or (row['gy_staging_cleanup_status'] or '') not in ('', 'pending', 'retained')):
             return False
         if organize_history_repo.has_unresolved_delete_audits([source_id], parent_ids=[source_id], conn=conn):
@@ -308,7 +320,7 @@ def requeue_relocated_staging(expected: dict, *, parent_id: str, nsfw: bool) -> 
             "WHERE request_id=? AND status IN ('pending','retry','blocked')",
             ('下载隔离目录已换绑，原来源收尾已终止', timestamp, row['id']),
         )
-        _update_download_request_conn(
+        download_requests._update_download_request_conn(
             conn, int(row['id']), dict(
                 gy_staging_parent_dir=parent_id, gy_requested_target_dir=parent_id, gy_requested_nsfw=int(nsfw),
                 # 已完成下载的重新整理只处理剩余文件，原整包数量不再是剩余目录门槛。
@@ -365,10 +377,8 @@ def complete_staging_confirmation_phase(expected: dict) -> bool:
             return False
         cur = conn.execute(
             "UPDATE download_requests SET organize_status='completed',organize_error='',"
-            "organize_finished_at=?,updated_at=? WHERE id=? AND gy_isolated=1 AND gy_status='completed' "
-            "AND status NOT IN ('cancelled','resubmitted','failed') "
-            "AND organize_status IN ('completed','requires_manual') "
-            "AND COALESCE(attention_cleared_at,'')='' AND " + where,
+            f"organize_finished_at=?,updated_at=? WHERE id=? AND gy_isolated=1 AND {_GUANGYA_FOLLOWUP_ALLOWED_SQL} "
+            "AND organize_status IN ('completed','requires_manual') AND " + where,
             [db.now(), db.now(), int(expected['id']),
              *(str(expected.get(key) or '') for key in _IDENTITY_KEYS)],
         )

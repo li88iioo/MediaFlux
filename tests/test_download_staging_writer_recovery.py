@@ -12,6 +12,7 @@ import pytest
 
 from app import database as db
 from app.clients.guangya import GuangYaClient, GuangYaFile
+from app.modules import download_dispatcher as dispatcher
 from app.modules import download_staging_reconcile as staging_worker
 from app.modules import download_tracker as tracker_module
 from app.modules import organize as organize_module
@@ -24,6 +25,7 @@ from app.modules.organize_tasks import OrganizeTaskManager
 from app.modules.process_lock import CrossProcessLock
 from app.modules.scraper import MatchResult, TMDBScraper
 from app.notifier import NotificationEvent, TelegramSendResult
+from app.repositories.activity import timeline_snapshot
 from app.repositories import download_requests as downloads
 from app.repositories import organize_confirmations as claims
 from app.repositories.download_staging import staging_confirmation_summary
@@ -34,6 +36,7 @@ from tests.test_organize_confirmation_ownership import _offline_drive, _tmdb_det
 
 @pytest.mark.parametrize(("change", "expected_count"), [
     ("unchanged", 2), ("notification", 2), ("remove", 2), ("replace", 2), ("reparent", 2),
+    ("relocated_after_qb_retry", 2),
     ("during_planning", 2), ("late_group", 0), ("late_group", 2), ("completion_read_error", 2),
     ("late_version", 3), ("later_scan_failure", 3),
     ("parallel_late_version", 3), ("parallel_scan_failure", 3),
@@ -42,6 +45,7 @@ from tests.test_organize_confirmation_ownership import _offline_drive, _tmdb_det
 def test_auto_writer_rechecks_settled_members_before_write_and_completion(tmp_path, change, expected_count):
     with isolated_test_database(), ExitStack() as stack:
         cloud = _offline_drive(tmp_path)
+        relocated = change == "relocated_after_qb_retry"
         cloud.add_directory("inbox", parent_id="0")
         cloud.add_directory("stage", parent_id="inbox", name="MF-release")
         interrupted = change in {
@@ -59,7 +63,8 @@ def test_auto_writer_rechecks_settled_members_before_write_and_completion(tmp_pa
             cloud.files[file_id]["size"] = 800_000_000
         if change == "unchanged":
             cloud.add_file("readme", "readme.txt", parent_id="stage")
-        request_id, _ = downloads.create_download_request("settled-auto-download", "magnet", title="Fixture")
+        item = dispatcher.DownloadInput("magnet", "Fixture", f"magnet:?xt=urn:btih:{'a' * 40}")
+        request_id = int(dispatcher.create_request(item, "", "", origin="web")["id"])
         tracker = tracker_module.DownloadTracker()
         observed_count, digest, _ = read_staging_snapshot(cast(GuangYaClient, cloud), "stage")
         downloads.update_download_request(
@@ -69,6 +74,32 @@ def test_auto_writer_rechecks_settled_members_before_write_and_completion(tmp_pa
             gy_staging_cleanup_status="pending", gy_settle_stable_count=1,
             gy_settle_snapshot=digest, gy_expected_file_count=expected_count,
         )
+        if relocated:
+            downloads.update_download_request(
+                request_id, targets="both", status="manual_review", qb_status="manual_review",
+                organize_status="requires_manual",
+                organize_started=1, gy_staging_cleanup_status="retained",
+            )
+            with (
+                patch.object(dispatcher, "_submit_qb", return_value={"ok": True, "task_id": "a" * 40}) as qb,
+                patch.object(dispatcher, "_submit_guangya") as gy,
+            ):
+                retry = dispatcher.resubmit_download_request(request_id, "qb", qb_runtime_config={"url": "http://qb.invalid"})
+                assert retry["ok"] and retry["created"]
+                qb.assert_called_once()
+                gy.assert_not_called()
+            original = downloads.get_download_request(request_id)
+            assert original is not None
+            assert (original["status"], original["qb_status"], original["gy_status"]) == (
+                "resubmitted", "resubmitted", "completed",
+            )
+            db.init_db()
+            cloud.directory_parents["stage"] = "source"
+            stats = {"protected_staging_dirs": [{"source_dir_id": "source", "file_id": "stage",
+                                                "path": "source/MF-release", "reason": "受保护"}]}
+            assert tracker_module.resume_relocated_staging(
+                cloud, stats, source_ids={"source"}, nsfw_source_ids=set(),
+            ) == [request_id]
         manager = OrganizeTaskManager()
         rules = OrganizeRules(target_dir_id="archive", clean_empty=False, link_strm=interrupted,
                               notify_enabled=False, small_file_mb=0)
@@ -158,8 +189,8 @@ def test_auto_writer_rechecks_settled_members_before_write_and_completion(tmp_pa
                     "SELECT file_id FROM organize_log WHERE source='guangya' AND status='success' ORDER BY id",
                 )]
 
-        def tick():
-            assert tracker.run_once() == 1
+        def tick(expected_requests=1):
+            assert tracker.run_once() == expected_requests
             worker = manager._worker
             if worker:
                 worker.join(8)
@@ -170,7 +201,7 @@ def test_auto_writer_rechecks_settled_members_before_write_and_completion(tmp_pa
                 raise OSError("fixture: final snapshot unavailable")
             return read_staging_snapshot(client, root_id)
 
-        if change not in {"late_group", "completion_read_error"} and not interrupted:
+        if change not in {"late_group", "completion_read_error"} and not interrupted and not relocated:
             stack.enter_context(patch.object(tracker, "_staging_ready_for_organize", side_effect=settle_then_change))
         stack.enter_context(patch.object(tracker, "_notify_completion"))
         snapshot = stack.enter_context(patch("app.modules.organize_tasks.read_staging_snapshot", side_effect=verify_snapshot))
@@ -202,16 +233,31 @@ def test_auto_writer_rechecks_settled_members_before_write_and_completion(tmp_pa
         stack.enter_context(patch("app.modules.scheduler.get_scheduler", return_value=strm_scheduler))
         if change == "notification":
             stack.enter_context(patch.object(downloads, "get_download_request", side_effect=advance_notification_after_read))
-        tick()
+        if relocated:
+            stack.enter_context(patch.object(tracker, "_qb_tasks", return_value=(False, [])))
+            tick(2)
+            assert request()["gy_settle_stable_count"] == 1
+            assert archived() == []
+            downloads.update_download_request(request_id, organize_next_retry_at=None)
+            tick(2)
+        else:
+            tick()
 
         actual = request()
-        if change in {"unchanged", "notification"}:
+        if change in {"unchanged", "notification", "relocated_after_qb_retry"}:
             assert snapshot.call_count == 2
             moved = [item[1] for item in cloud.write_calls if item[0] == "move"]
             assert sorted(moved) == ["v1", "v2"]
             assert actual["organize_status"] == "completed"
             if change == "notification":
                 assert actual["notification_attempts"] == 1
+            if relocated:
+                assert actual["status"] == actual["qb_status"] == "resubmitted"
+                assert tracker.run_once() == 1  # 只有独立重试的 qB 请求还在轮询。
+                evidence = timeline_snapshot("download", request_id)["data"]["organize_evidence"]
+                assert evidence["status"] == "recorded" and not evidence["historical"]
+                assert {file["file_id"] for file in evidence["files"]} == {"v1", "v2"}
+                assert sorted(item[1] for item in cloud.write_calls if item[0] == "move") == ["v1", "v2"]
         elif interrupted:
             assert archived() == ["v1"]
             assert [item[1] for item in cloud.write_calls if item[0] == "move"] == ["v1"]
@@ -348,6 +394,77 @@ def test_only_covered_superseded_members_stop_blocking_download_cleanup(replacem
                 "completed", "completed", "completed",
             )
             assert cloud.deleted == ["stage"]
+
+
+@pytest.mark.parametrize("change", ["new_writer", "late_busy", "notification", "source_move", "source_rename", "target_recycle"])
+def test_download_only_writer_respects_current_owner_and_permanent_roots(change):
+    with isolated_test_database():
+        request_id, _ = downloads.create_download_request("staging-handoff", "magnet", title="Release")
+        stage = GuangYaFile("stage", "MF-stage", True, parent_id="inbox", etag="v1")
+        video = GuangYaFile("video", "Episode.mkv", False, size=41, parent_id="stage")
+        objects = {stage.file_id: stage, video.file_id: video}
+        if change == "source_rename":
+            objects["extra"] = replace(video, file_id="extra", name="Episode2.mkv")
+        config = {}
+        previous = {}
+
+        def move(ids, parent):
+            objects[ids[0]] = replace(video, parent_id=parent)
+            if change == "target_recycle":
+                config["GY_ORGANIZE_TARGET_DIR"] = "stage"
+
+        cloud = SimpleNamespace(
+            logged_in=True, file_info=objects.get, close=lambda: None,
+            list_dir=lambda parent: [item for item in objects.values() if item.parent_id == parent],
+            move=Mock(side_effect=move), rename=Mock(), delete_empty_directory=Mock(return_value=True),
+            supports_guarded_empty_directory_delete=True,
+        )
+        _, digest, _ = read_staging_snapshot(cast(GuangYaClient, cloud), "stage")
+        downloads.update_download_request(
+            request_id, targets="guangya", status="completed", gy_status="completed",
+            organize_status="queued", gy_isolated=1, gy_target_dir="stage", gy_staging_parent_dir="inbox",
+            gy_staging_name=stage.name, gy_staging_cleanup_status="pending", gy_settle_stable_count=2,
+            gy_settle_snapshot=digest,
+        )
+
+        def request():
+            row = downloads.get_download_request(request_id)
+            assert row is not None
+            return dict(row)
+
+        def run_writer(_name, _reference, callback, **_):
+            if change in {"new_writer", "late_busy"}:
+                downloads.update_download_request(request_id, organize_started=1, organize_status="running",
+                                                  organize_task_id="takeover", organize_next_retry_at=None)
+                previous.update(request())
+                if change == "late_busy":
+                    return {"ok": False, "error": "网盘整理任务正在运行"}
+            elif change.startswith("source_"):
+                config["GY_ORGANIZE_SOURCE_DIRS"] = '[{"id":"stage","name":"Permanent"}]'
+            elif change == "notification":
+                downloads.update_download_request(request_id, notification_delivery_status="sent")
+            return callback()
+
+        with (
+            patch.object(tracker_module, "get_organize_manager", return_value=SimpleNamespace(start_operation=run_writer)),
+            patch.object(tracker_module, "GuangYaClient", return_value=cloud),
+            patch.object(tracker_module, "get", side_effect=config.get),
+            patch("app.config.get", side_effect=config.get),
+        ):
+            DownloadTracker()._start_organize(request())
+        if previous:
+            assert request() == previous
+        elif change == "notification":
+            assert request()["gy_staging_cleanup_status"] == "completed"
+            assert request()["notification_delivery_status"] == "pending"  # 原消息等待更新收尾结果
+            cloud.move.assert_called_once()
+            cloud.delete_empty_directory.assert_called_once()
+            return
+        else:
+            assert request()["gy_staging_cleanup_status"] == "retained"
+        assert cloud.move.call_count == int(change == "target_recycle")
+        cloud.rename.assert_not_called()
+        cloud.delete_empty_directory.assert_not_called()
 
 
 @pytest.mark.parametrize("interrupt", ["no", "success", "unbound", "failed_audit", "restored"])

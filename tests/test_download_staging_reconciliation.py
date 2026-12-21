@@ -179,6 +179,25 @@ class DownloadStagingReconciliationTests(IsolatedDatabaseTestCase):
         self.drain()
         self.assertEqual(self.cloud.deleted, ['stage'])
 
+    def test_cold_confirmation_cleanup_still_owns_original_cloud_after_qb_retry(self):
+        download_requests_repo.update_download_request(
+            self.request_id, targets='both', status='resubmitted', qb_status='completed',
+            organize_status='requires_manual',
+        )
+        db.init_db()
+        self.assertEqual(queue.discover_legacy_confirmation_cleanup(), 0)
+        self.assertEqual(self.cloud.deleted, [])
+        download_requests_repo.update_download_request(self.request_id, qb_status='resubmitted')
+        db.init_db()
+        self.assertEqual(queue.discover_legacy_confirmation_cleanup(), 1)
+        self.assertEqual(self.drain()['cleaned'], 1)
+        self.assertEqual(self.drain()['processed'], 0)
+        row = assert_present(download_requests_repo.get_download_request(self.request_id))
+        self.assertEqual((row['status'], row['qb_status'], row['gy_status']), ('resubmitted', 'resubmitted', 'completed'))
+        self.assertEqual((row['organize_status'], row['gy_staging_cleanup_status']), ('completed', 'completed'))
+        self.assertEqual(self.job()['status'], 'completed')
+        self.assertEqual(self.cloud.deleted, ['stage'])
+
     def test_atomic_enqueue_failure_rolls_back_terminal_confirmation(self):
         organize_confirmations_repo.update_organize_confirmation('done', status='running')
         with patch.object(queue, 'enqueue_confirmation_cleanup', side_effect=RuntimeError('db unavailable')), self.assertRaises(RuntimeError):
@@ -333,6 +352,41 @@ class DownloadStagingReconciliationTests(IsolatedDatabaseTestCase):
         self.assertNotIn('未识别', row['gy_staging_cleanup_error'])
         self.assertEqual(self.cloud.reads, [])
         self.assertEqual(self.job()['status'], 'retained')
+
+    def test_parent_listing_briefly_contains_child_recycled_by_this_cleanup(self):
+        self.enqueue()
+        self.cloud.add_dir("season", "stage")
+        list_dir = self.cloud.list_dir
+        old_listing = list_dir("stage")
+
+        def list_with_lag(directory):
+            if directory == "stage" and self.cloud.deleted and old_listing:
+                return [old_listing.pop()]
+            return list_dir(directory)
+
+        with patch.object(self.cloud, "list_dir", side_effect=list_with_lag):
+            self.drain()
+        self.assertFalse(old_listing)
+        self.assertEqual(self.job()["status"], "completed")
+        self.assertEqual(self.cloud.deleted, ["season", "stage"])
+        self.assertEqual(self.drain()["processed"], 0)
+
+    def test_restored_child_is_never_recycled_again_during_parent_recheck(self):
+        self.enqueue()
+        self.cloud.add_dir("season", "stage")
+        list_dir = self.cloud.list_dir
+
+        def restore_child(directory):
+            if directory == "stage" and self.cloud.deleted and not self.cloud.children["stage"]:
+                self.cloud.add_dir("season", "stage")
+            return list_dir(directory)
+
+        with patch.object(self.cloud, "list_dir", side_effect=restore_child):
+            self.drain()
+        self.assertEqual(self.job()["status"], "retained")
+        self.assertEqual(self.cloud.deleted, ["season"])
+        self.assertEqual(self.cloud.children["stage"], ["season"])
+        self.assertEqual(self.drain()["processed"], 0)
 
     def test_nonempty_tree_is_retained_not_completed_and_old_alarm_is_replaced(self):
         self.enqueue()

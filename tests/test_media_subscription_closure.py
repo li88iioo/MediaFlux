@@ -624,7 +624,7 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
         row = download_requests_repo.get_download_request(request_id)
         task = {"id":"gy-1","name":"闭环资源","target_dir":"stage-1","status":0,"progress":0.4,"raw":{}}
         tracker = DownloadTracker()
-        with patch.object(tracker, "_update_backend_log"), patch.object(tracker, "_notify_completion"):
+        with patch.object(tracker, "_notify_completion"):
             tracker._update_request(row, [], [task], qb_available=False, gy_available=True)
         updated = download_requests_repo.get_download_request(request_id)
         assert updated is not None

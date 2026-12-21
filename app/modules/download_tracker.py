@@ -33,7 +33,8 @@ from app.defaults import (
     MAX_DOWNLOAD_TORRENT_RETENTION_DAYS,
 )
 from app.logger import get_logger, log_throttled
-from app.modules.local_media_models import qb_torrent_identity
+from app.modules.local_media_models import linked_local_media_task_id, qb_torrent_identity
+from app.modules.download_staging_cleanup import require_disposable_staging
 from app.modules.download_staging_snapshot import (
     STAGING_SETTLE_MAX_ATTEMPTS,
     SettledDownloadSource,
@@ -378,7 +379,6 @@ class DownloadTracker:
     ) -> None:
         qb_tasks = qb_tasks if isinstance(qb_tasks, _QBTaskIndex) else _QBTaskIndex(qb_tasks)
         gy_tasks = gy_tasks if isinstance(gy_tasks, _GYTaskIndex) else _GYTaskIndex(gy_tasks)
-        request_id = int(row["id"])
         updates: dict[str, Any] = {}
         qb_status = str(row["qb_status"] or "")
         gy_status = str(row["gy_status"] or "")
@@ -530,9 +530,12 @@ class DownloadTracker:
                     or row_value(row, "created_at")
                 )
             updates["completed_at"] = previous_end or db.now()
-        if (
-            next_root_status in {"completed", "failed", "manual_review"}
-            and root_status not in {"completed", "failed", "manual_review"}
+        notification_states = {"completed", "failed", "manual_review"}
+        # 一端先待核对时，整单状态不会随另一端完成而变化，原回执仍需更新。
+        if next_root_status in notification_states and (
+            root_status not in notification_states
+            or (effective_qb != qb_status and effective_qb in notification_states)
+            or (effective_gy != gy_status and effective_gy in notification_states)
         ):
             notification_payload = {
                 "title": updates.get("display_title") or download_display_title(row),
@@ -542,36 +545,22 @@ class DownloadTracker:
                 "chat_id": str(row_value(row, "chat_id", "") or ""),
                 "error": str(updates.get("error", row_value(row, "error", "")) or ""),
             }
-            updates.update({
-                "notification_event_status": next_root_status,
-                "notification_delivery_status": "pending",
-                "notification_attempts": 0,
-                "notification_next_retry_at": db.now(),
-                "notification_sent_at": None,
-                "notification_payload_json": json.dumps(
-                    notification_payload,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            })
-        persisted = self._persist_request_update(row, **updates)
+            updates.update(download_requests_repo._download_notification_refresh_fields(next_root_status, db.now()))
+            updates["notification_payload_json"] = json.dumps(
+                notification_payload, ensure_ascii=False, separators=(",", ":"),
+            )
+        logs: dict[str, tuple[float | None, str | None, str | None]] = {}
+        if "qb_status" in updates:
+            logs["qb"] = (qb_progress, None, qb_error)
+        if "gy_status" in updates or gy_progress is not None:
+            logs["guangya"] = (gy_progress, gy_log_task_id, gy_error)
+        persisted = self._persist_request_update(row, backend_logs=logs, **updates)
         if persisted is None:
             return
-        # 日志、整理与通知只能消费本轮成功持久化的状态，不能消费旧快照。
+        # 日志和请求已经一起提交，整理与通知只消费本轮成功持久化的状态。
         row = persisted
         effective_qb = str(row["qb_status"] or "")
         effective_gy = str(row["gy_status"] or "")
-        if "qb_status" in updates:
-            self._update_backend_log(
-                request_id, "qb", effective_qb, qb_progress,
-                row_value(row, "qb_task_id", "") or None, error=qb_error,
-            )
-        if "gy_status" in updates or gy_progress is not None:
-            self._update_backend_log(
-                request_id, "guangya", effective_gy, gy_progress,
-                gy_log_task_id or row_value(row, "gy_task_id", "") or None, error=gy_error,
-            )
-
         if effective_qb == "completed" and local_import_ready:
             self._start_local_import(row, matched_qb_task, qb_url=qb_tasks.downloader_url)
         if (
@@ -586,23 +575,27 @@ class DownloadTracker:
         self._notify_completion(row, effective_qb, effective_gy, {})
 
     def _persist_request_update(self, row, **updates):
-        refresh = (
+        import_failed = (
             updates.get("local_import_status") == "failed"
             and row_value(row, "local_import_status") != "failed"
+        )
+        refresh = (
+            (import_failed or updates.get("organize_status") == "skipped")
             and "notification_delivery_status" not in updates
             and row_value(row, "notification_delivery_status") in {"pending", "retry_wait", "sending", "sent"}
         )
         if refresh:
-            # 失败与通知交接意图一起提交，旧通知租约不能覆盖新交接。
-            updates.update(download_requests_repo._download_notification_refresh_fields("failed", db.now()))
+            # 与后处理结果一起撤销旧通知租约，沿用原卡的事件归属。
+            event = "failed" if import_failed else row_value(row, "notification_event_status") or "completed"
+            updates.update(download_requests_repo._download_notification_refresh_fields(event, db.now()))
         persisted = apply_download_tracker_update(row, **updates)
         if persisted is not None and refresh:
             self.reload()
         return persisted
 
-    @classmethod
+    @staticmethod
     def _prepare_completed_qb_import(
-        cls, row, updates: dict[str, Any], task: TorrentTask | None, qb_url: str, *,
+        row, updates: dict[str, Any], task: TorrentTask | None, qb_url: str, *,
         qb_available: bool, local_import_enabled: bool, local_import_pending: bool,
     ) -> bool:
         observed_identity = qb_torrent_identity(task, qb_url) if task is not None and qb_url else ""
@@ -614,7 +607,7 @@ class DownloadTracker:
             updates["qb_content_path"] = (task.content_path or "").strip()
         if not local_import_pending:
             return False
-        if cls._linked_local_media_task_id(row) is not None:
+        if linked_local_media_task_id(row_value(row, "local_import_target")) is not None:
             return True
         if not qb_available:
             return False
@@ -638,18 +631,6 @@ class DownloadTracker:
             )
         return False
 
-    @staticmethod
-    def _linked_local_media_task_id(row) -> int | None:
-        target = str(row_value(row, "local_import_target", "") or "")
-        prefix = "local-media-task:"
-        if not target.startswith(prefix):
-            return None
-        try:
-            task_id = int(target.removeprefix(prefix))
-        except (TypeError, ValueError):
-            return None
-        return task_id if task_id > 0 else None
-
     def _start_local_import(self, row, task: TorrentTask | None, *, qb_url: str = "") -> None:
         # 新来源配置优先走持久化调度器；此处只上报完成事件，不执行文件写入。
         from app.modules.local_media_scheduler import (
@@ -660,7 +641,7 @@ class DownloadTracker:
         )
 
         scheduler = get_local_media_scheduler()
-        linked_task_id = self._linked_local_media_task_id(row)
+        linked_task_id = linked_local_media_task_id(row_value(row, "local_import_target"))
         if linked_task_id is not None:
             linked_task = local_media_repo.get_local_media_task(linked_task_id, owner="admin")
             if linked_task is None:
@@ -866,17 +847,24 @@ class DownloadTracker:
         logger.warning("光鸭下载落稳检查失败 request=%s detail=%s", request_id, message)
         DownloadTracker._publish_lifecycle(request_id)
 
+    def _finish_without_organize(self, row, *, reason: str = "", **fields) -> bool:
+        """仅下载的收尾与原通知更新一起提交，避免目录处理晚于首条消息。"""
+        stamp = db.now()
+        if row_value(row, "qb_status") not in {"failed", "manual_review", "outcome_unknown"}:
+            fields["error"] = reason
+        return self._persist_request_update(
+            row, organize_started=-1, organize_status="skipped", organize_error=reason,
+            organize_finished_at=stamp, organize_next_retry_at=None,
+            strm_status="skipped", strm_error=reason, strm_finished_at=stamp, **fields,
+        ) is not None
+
     def _retain_staging_without_organize(self, row, reason: str) -> None:
-        """保留无法安全收口的隔离目录，并让待处理页给出明确原因。"""
+        """保留无法安全收口的隔离目录，并记录需要人工核对的原因。"""
         message = (reason or "下载目录需要人工核验")[:500]
-        if apply_download_tracker_update(
+        if self._finish_without_organize(
             row,
-            organize_started=-1, organize_status="skipped", organize_error="",
-            organize_finished_at=db.now(), organize_next_retry_at=None,
-            strm_status="skipped", strm_error="",
-            strm_finished_at=db.now(), error="",
             gy_staging_cleanup_status="retained", gy_staging_cleanup_error=message,
-        ) is not None:
+        ):
             logger.warning("光鸭下载暂存目录已保留 request=%s reason=%s", int(row["id"]), message)
 
     def _finalize_staging_without_organize(self, row) -> bool:
@@ -894,30 +882,31 @@ class DownloadTracker:
             )
             return True
 
-        if not download_requests_repo.claim_download_request_staging_finalize(
+        claimed = download_requests_repo.claim_download_request_staging_finalize(
             request_id,
             staging_id=staging_id,
             parent_id=parent_id,
             staging_name=expected_name,
-        ):
+            settle_snapshot=str(row_value(row, "gy_settle_snapshot", "") or ""),
+        )
+        if claimed is None:
             logger.info(
                 "跳过已失效、未到重试时间或已被认领的暂存目录收口 request=%s",
                 request_id,
             )
             return True
 
+        # 领取后通知可以独立投递。收尾只接受原下载及本次租约，后续写入再按最新完整行提交。
+        lease = {
+            key: claimed[key] for key in claimed.keys()
+            if key.startswith(("gy_", "organize_")) or key in ("status", "targets", "title", "attention_cleared_at")
+        }
+
         def finalize() -> dict:
             current = download_requests_repo.get_download_request(request_id)
-            if current is None:
-                return {"ok": True, "stats": {"skipped": 1}}
-            if (
-                not int(row_value(current, "gy_isolated", 0) or 0)
-                or str(row_value(current, "gy_target_dir", "") or "") != staging_id
-                or str(row_value(current, "gy_staging_parent_dir", "") or "0") != parent_id
-                or str(row_value(current, "gy_staging_name", "") or "") != expected_name
-            ):
+            if current is None or any(current[key] != value for key, value in lease.items()):
                 logger.info(
-                    "光鸭下载暂存目录已由其他任务收口 request=%s",
+                    "光鸭下载收尾领取快照已变化，跳过本轮 request=%s",
                     request_id,
                 )
                 return {"ok": True, "stats": {"skipped": 1}}
@@ -949,8 +938,8 @@ class DownloadTracker:
             retry_at = (datetime.now() + timedelta(seconds=5)).strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
-            download_requests_repo.update_download_request(
-                request_id,
+            apply_download_tracker_update(
+                claimed,
                 organize_started=0,
                 organize_status="queued",
                 organize_error=str(result.get("error") or "等待网盘 Writer")[:500],
@@ -1014,8 +1003,9 @@ class DownloadTracker:
                 self._retain_staging_without_organize(row, "暂存目录身份已变化，未自动移动")
                 return None
             children = client.list_dir(staging_id)
+            members = None
             if not self._finalize_receipt(row):
-                count, digest, _members = read_staging_snapshot(client, staging_id, children)
+                count, digest, members = read_staging_snapshot(client, staging_id, children)
                 if not count or digest != row_value(row, "gy_settle_snapshot", ""):
                     self._schedule_settle(row, observed=count, snapshot=digest, stable_count=int(bool(count)),
                                           error="收口前暂存目录内容变化，等待重新落稳")
@@ -1025,8 +1015,14 @@ class DownloadTracker:
             self._staging_read_failed(row, exc)
             return None
 
-        members = [item for item in parent_entries if item.file_id == staging_id]
-        if len(members) != 1 or not members[0].is_dir or members[0].name != check_name:
+        if members is not None:
+            try:
+                require_disposable_staging(staging_id, members)
+            except RuntimeError as exc:
+                self._retain_staging_without_organize(row, str(exc))
+                return None
+        matches = [item for item in parent_entries if item.file_id == staging_id]
+        if len(matches) != 1 or not matches[0].is_dir or matches[0].name != check_name:
             self._retain_staging_without_organize(row, "无法确认暂存目录仍在原父目录，未自动移动")
             return None
 
@@ -1098,16 +1094,12 @@ class DownloadTracker:
                 or self._rename_snapshot(row, final_name, children) != row["gy_settle_snapshot"]):
             self._retain_staging_without_organize(row, "改名后目录同名冲突或内容已变化，请人工核对")
             return True
-        if apply_download_tracker_update(
+        if not self._finish_without_organize(
             row, gy_settle_snapshot="",
             gy_target_dir=staging_id, gy_target_name=final_name,
             gy_isolated=0, gy_staging_name=final_name,
             gy_staging_cleanup_status="completed", gy_staging_cleanup_error="",
-            organize_started=-1, organize_status="skipped", organize_error="",
-            organize_finished_at=db.now(), organize_next_retry_at=None,
-            strm_status="skipped", strm_error="",
-            strm_finished_at=db.now(), error="",
-        ) is None:
+        ):
             return True
         logger.info(
             "光鸭多项下载目录已完成可读化收口 request=%s name=%s",
@@ -1154,7 +1146,7 @@ class DownloadTracker:
             if pending is None:
                 return True
             row = pending
-        if apply_download_tracker_update(
+        if self._finish_without_organize(
             row, gy_settle_snapshot="",
             gy_target_dir=parent_id, gy_target_name=str(
                 row_value(row, "gy_staging_parent_name", "")
@@ -1162,13 +1154,8 @@ class DownloadTracker:
             ),
             gy_isolated=0, gy_staging_cleanup_status="completed",
             gy_staging_cleanup_error="",
-            organize_started=-1, organize_status="skipped", organize_error="",
-            organize_finished_at=db.now(), organize_next_retry_at=None,
-            strm_status="skipped", strm_error="",
-            strm_finished_at=db.now(), error="",
-        ) is not None:
+        ):
             logger.info("光鸭单项下载已移入目标目录 request=%s item=%s", row["id"], child_id)
-            self._publish_lifecycle(int(row["id"]))
         return True
 
     def _recycle_empty_staging_after_move(
@@ -1181,6 +1168,12 @@ class DownloadTracker:
             if pending is None:
                 raise ValueError("下载收口身份已变化")
             row = pending
+
+        def recycle():
+            require_disposable_staging(latest.file_id)
+            return client.delete_empty_directory(
+                latest.file_id, expected_etag=latest.etag or "", expected_updated_at=latest.updated_at or 0,
+            )
 
         try:
             if not client.supports_guarded_empty_directory_delete:
@@ -1204,11 +1197,7 @@ class DownloadTracker:
                     gcid=(latest.etag or ""),
                 ),
                 safe_failure_message="隔离暂存目录清理失败，目录已保留",
-                delete_operation=lambda: client.delete_empty_directory(
-                    latest.file_id,
-                    expected_etag=(latest.etag or ""),
-                    expected_updated_at=(latest.updated_at or 0),
-                ),
+                delete_operation=recycle,
                 on_intent=bind_audit,
             )
         except Exception as exc:
@@ -1222,72 +1211,55 @@ class DownloadTracker:
         if not target_id and self._finalize_staging_without_organize(row):
             return
         if source_id in {"", "0"} or not target_id:
-            message = "下载完成，但未配置有效的光鸭整理源/目标目录"
-            download_requests_repo.update_download_request(
-                int(row["id"]), organize_started=-1,
-                organize_status="skipped", organize_error=message,
-                organize_finished_at=db.now(), strm_status="skipped",
-                strm_error=message, strm_finished_at=db.now(), error=message,
-            )
-            self._publish_lifecycle(int(row["id"]))
+            self._finish_without_organize(row, reason="下载完成，但未配置有效的光鸭整理源/目标目录")
             return
         settled = SettledDownloadSource.from_request(row) if row_value(row, "gy_isolated", 0) else None
         staging = settled.binding if settled is not None else None
-        if not download_requests_repo.claim_download_request_organize(int(row["id"]), staging=staging):
-            logger.info(
-                "跳过已失效或已被认领的下载整理请求 request=%s",
-                int(row["id"]),
-            )
+        request_id = int(row["id"])
+        if not download_requests_repo.claim_download_request_organize(request_id, staging=staging):
+            logger.info("跳过已失效或已被认领的下载整理请求 request=%s", request_id)
             return
-        result = get_organize_manager().start(
-            [{"id": source_id, "name": str(row["gy_target_name"] or "Telegram 下载目录")}],
-            OrganizeRules.from_config(target_id),
-            trigger_type="download",
-            download_request_ids=[int(row["id"])],
-            settled_download_source=settled,
-        )
+        try:
+            result = get_organize_manager().start(
+                [{"id": source_id, "name": str(row["gy_target_name"] or "Telegram 下载目录")}],
+                OrganizeRules.from_config(target_id),
+                trigger_type="download",
+                download_request_ids=[request_id],
+                settled_download_source=settled,
+            )
+        except Exception as exc:
+            # 只退回尚在 starting 的认领，不能把已经开写的任务重新排队。
+            logger.warning("整理入口异常 request=%s type=%s", request_id, type(exc).__name__)
+            result = {"ok": False, "error": "整理任务启动失败"}
         if result.get("ok"):
-            self._publish_lifecycle(int(row["id"]))
-        else:
-            error = str(result.get("error") or "整理任务启动失败")
-            if "正在运行" in error:
-                # 保持 organize_started=0，让下载跟踪器按 request id 顺序继续消费；
-                # queued 状态用于抑制重复通知，并明确这是串行等待而非失败。
-                already_queued = str(row["organize_status"] or "") == "queued"
-                download_requests_repo.update_download_request(
-                    int(row["id"]), organize_started=0,
-                    organize_status="queued", organize_error="",
-                    strm_status="pending", strm_error="",
+            self._publish_lifecycle(request_id)
+            return
+
+        error = str(result.get("error") or "整理任务启动失败")
+        busy = "正在运行" in error
+        fields: dict[str, Any] = dict(
+            organize_started=0, organize_status="queued", organize_error="", strm_status="pending", strm_error="",
+        )
+        if not busy:
+            attempts = int(row_value(row, "organize_attempts", 0) or 0) + 1
+            permanent = any(marker in error for marker in (
+                "目标目录不能", "无法校验光鸭整理目录", "至少选择一个源目录", "未配置", "无效的光鸭整理",
+            ))
+            fields.update(organize_attempts=attempts, organize_error=error, error=error)
+            if permanent or attempts > len(_ORGANIZE_RETRY_DELAYS):
+                stamp = db.now()
+                fields.update(
+                    organize_started=-1, organize_status="failed", organize_next_retry_at=None,
+                    organize_finished_at=stamp, strm_status="skipped", strm_error=error, strm_finished_at=stamp,
                 )
-                if not already_queued:
-                    self._publish_lifecycle(int(row["id"]))
             else:
-                attempts = int(row_value(row, "organize_attempts", 0) or 0) + 1
-                permanent = any(marker in error for marker in (
-                    "目标目录不能", "无法校验光鸭整理目录", "至少选择一个源目录",
-                    "未配置", "无效的光鸭整理",
-                ))
-                if not permanent and attempts <= len(_ORGANIZE_RETRY_DELAYS):
-                    delay = _ORGANIZE_RETRY_DELAYS[attempts - 1]
-                    next_retry = (datetime.now() + timedelta(seconds=delay)).strftime("%Y-%m-%d %H:%M:%S")
-                    download_requests_repo.update_download_request(
-                        int(row["id"]), organize_started=0, organize_status="queued",
-                        organize_attempts=attempts, organize_next_retry_at=next_retry,
-                        organize_error=error, strm_status="pending", strm_error="", error=error,
-                    )
-                    logger.warning(
-                        "下载自动整理启动失败，将重试 request=%s attempt=%s delay=%ss error=%s",
-                        int(row["id"]), attempts, delay, error,
-                    )
-                else:
-                    download_requests_repo.update_download_request(
-                        int(row["id"]), organize_started=-1, organize_status="failed",
-                        organize_attempts=attempts, organize_next_retry_at=None,
-                        organize_error=error, organize_finished_at=db.now(),
-                        strm_status="skipped", strm_error=error,
-                        strm_finished_at=db.now(), error=error,
-                    )
-                self._publish_lifecycle(int(row["id"]))
+                delay = timedelta(seconds=_ORGANIZE_RETRY_DELAYS[attempts - 1])
+                fields["organize_next_retry_at"] = (datetime.now() + delay).strftime("%Y-%m-%d %H:%M:%S")
+        saved = download_requests_repo.update_claimed_download_organize(
+            request_id, staging=staging, failed_task_id=str(result.get("failed_task_id") or ""), **fields,
+        )
+        if saved and (not busy or row["organize_status"] != "queued"):
+            self._publish_lifecycle(request_id)
 
     @staticmethod
     def _organize_retry_due(row) -> bool:
@@ -1339,6 +1311,7 @@ class DownloadTracker:
             or event_status not in {
                 "completed", "failed", "manual_review", "submitting", "submitted", "downloading",
                 download_requests_repo.LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY,
+                download_requests_repo.STAGING_NOTIFICATION_EDIT_ONLY,
             }
             or request_id <= 0
         ):
@@ -1376,24 +1349,6 @@ class DownloadTracker:
             "completed": "已完成", "failed": "失败",
             "manual_review": "待人工核对", "outcome_unknown": "结果未知",
         }.get(status, status)
-
-    @staticmethod
-    def _update_backend_log(request_id: int, source: str, status: str,
-                            progress: float | None, task_id: str | None, *, error: str | None = None) -> None:
-        now = db.now()
-        with db.get_conn() as conn:
-            conn.execute(
-                "UPDATE download_log SET status=?,progress=COALESCE(?,progress),"
-                "backend_task_id=COALESCE(?,backend_task_id),error=COALESCE(?,error),"
-                "completed_at=?,updated_at=? WHERE id=("
-                "SELECT log.id FROM download_log AS log JOIN download_requests AS req ON req.id=log.request_id "
-                "WHERE log.request_id=? AND log.source=? "
-                "AND CASE log.source WHEN 'qb' THEN req.qb_status WHEN 'guangya' THEN req.gy_status END=? "
-                "ORDER BY log.id DESC LIMIT 1) "
-                "AND COALESCE(status,'') NOT IN ('failed','cancelled','success','completed','manual_review','resubmitted')",
-                ("success" if status == "completed" else status, progress, task_id, error,
-                 now if status in {"completed", "failed"} else None, now, request_id, source, status),
-            )
 
     @staticmethod
     def _qb_tasks(qb_url: str) -> tuple[bool, list]:

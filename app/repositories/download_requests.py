@@ -40,6 +40,12 @@ def download_target_backends(target: str) -> tuple[str, ...]:
     return (target,) if target in DOWNLOAD_TARGETS else ()
 
 
+def guangya_batch_retry_block_reason(row) -> str:
+    if db.row_value(row, "gy_status") == "manual_review" and int(db.row_value(row, "gy_batch_count", 0) or 0) > 1:
+        return "光鸭批次有部分结果待核对，重新提交整批可能重复下载，请先核对云端任务和文件"
+    return ""
+
+
 def _download_retry_chain_conn(
     conn: sqlite3.Connection, request_id: int, target: str,
 ) -> list[sqlite3.Row]:
@@ -300,10 +306,11 @@ def delete_download_logs(log_ids: list[int]) -> list[int]:
 
 
 # 后处理异常保留在请求详情与历史，不作为重新下载的待处理依据。
+POSTPROCESS_REVIEW_STATES = frozenset({"requires_manual", "partial", "stopped"})
 _POSTPROCESS_ISSUE_STAGES = (
     ("local_import", "本地入库", ("failed", "requires_manual")),
-    ("organize", "自动整理", ("failed", "requires_manual", "partial")),
-    ("strm", "STRM 同步", ("failed", "partial")),
+    ("organize", "自动整理", POSTPROCESS_REVIEW_STATES | {"failed"}),
+    ("strm", "STRM 同步", ("failed", "partial", "stopped")),
 )
 
 
@@ -326,13 +333,20 @@ def download_postprocess_failure(key: str, detail: str) -> str:
     return f"下载后处理失败（{label}）：{detail or '请在下载记录中重试'}"[:500]
 
 
+def download_staging_issue(row) -> dict[str, str] | None:
+    keys = row.keys()
+    cleanup_status = str(row["gy_staging_cleanup_status"] or "") if "gy_staging_cleanup_status" in keys else ""
+    if cleanup_status not in {"retained", "failed"}:
+        return None
+    error = row["gy_staging_cleanup_error"] if "gy_staging_cleanup_error" in keys else ""
+    return {"key": "staging_cleanup", "label": "暂存清理", "status": cleanup_status, "error": str(error or "")}
+
+
 def _public_postprocess_issues(row) -> list[dict[str, str]]:
     """请求详情与下载日志共用的后处理摘要，不载入下载地址或种子内容。"""
     issues = download_postprocess_issues(row)
-    cleanup_status = str(row["gy_staging_cleanup_status"] or "") if "gy_staging_cleanup_status" in row.keys() else ""
-    if cleanup_status in {"retained", "failed"}:
-        issues.append({"key": "staging_cleanup", "label": "暂存清理", "status": cleanup_status,
-                       "error": str(row["gy_staging_cleanup_error"] or "")})
+    if staging := download_staging_issue(row):
+        issues.append(staging)
     return [{**item, "error": safe_download_text(item["error"], limit=500, fallback="需要处理，请查看原任务；无需重复下载")}
             for item in issues]
 
@@ -502,20 +516,20 @@ def _safe_request_status(value: Any) -> str:
             "submitted",
             "accepted",
             "queued",
+            "settling",
+            "starting",
             "running",
             "downloading",
             "completed",
             "success",
             "failed",
-            "partial",
             "manual_review",
-            "requires_manual",
             "skipped",
             "cancelled",
             "resubmitted",
             "outcome_unknown",
             "not_started",
-        } | LOCAL_TASK_STATUSES
+        } | LOCAL_TASK_STATUSES | POSTPROCESS_REVIEW_STATES
         else "unknown"
     )
 
@@ -914,7 +928,8 @@ def create_download_request(request_key: str, kind: str, title: str = "",
         conn.execute("BEGIN IMMEDIATE")
         if retry_source_request_id is not None:
             source = conn.execute(
-                "SELECT id,origin,status,qb_status,gy_status,organize_status,qb_save_path FROM download_requests WHERE id=?",
+                "SELECT id,origin,status,qb_status,gy_status,gy_batch_count,organize_status,qb_save_path "
+                "FROM download_requests WHERE id=?",
                 (retry_source_request_id,),
             ).fetchone()
             if source is None or str(source["status"] or "") != retry_source_status:
@@ -930,6 +945,8 @@ def create_download_request(request_key: str, kind: str, title: str = "",
                     )
             selected = {target: source[_DOWNLOAD_BACKEND_STATUS_FIELDS[target]]
                         for target in download_target_backends(initial_targets)}
+            if "guangya" in selected and (reason := guangya_batch_retry_block_reason(source)):
+                raise DownloadRequestRetryFenceError(reason)
             guarded_statuses = (source["qb_status"], source["gy_status"]) if source["status"] in terminal_statuses else selected.values()
             if (any(status in {"submitting", "submitted", "downloading", "outcome_unknown"} for status in guarded_statuses)
                     or "resubmitted" in selected.values()
@@ -1096,6 +1113,23 @@ def claim_failed_share_transfer_request(request_id: int, *, receipt_owner: str =
         return cur.rowcount == 1
 
 
+_ACTIVE_SHARE_ATTEMPT = (
+    "WHERE id=? AND kind='guangya_share' AND status='submitting' "
+    "AND gy_status='submitting' AND share_retry_count=?"
+)
+
+
+def reserve_share_staging(request_id: int, *, attempt: int, parent_id: str, name: str) -> bool:
+    """仅当前提交能预留目录名。重试复用已预留的名称，不得替换。"""
+    with db.get_conn() as conn:
+        return conn.execute(
+            "UPDATE download_requests SET gy_staging_parent_dir=?,gy_staging_name=?,"
+            "gy_staging_cleanup_status='pending',gy_staging_cleanup_error='',updated_at=? "
+            f"{_ACTIVE_SHARE_ATTEMPT} AND COALESCE(gy_staging_name,'')=''",
+            (parent_id, name, db.now(), request_id, attempt),
+        ).rowcount == 1
+
+
 def finish_share_transfer_request(
     request_id: int,
     *,
@@ -1111,6 +1145,7 @@ def finish_share_transfer_request(
     staging_name: str = "",
     staging_cleanup_status: str = "",
     staging_cleanup_error: str = "",
+    attempt: int,
 ) -> bool:
     """原子落盘分享转存结果，并接入既有 tracker 所读取的请求状态。"""
     timestamp = db.now()
@@ -1120,37 +1155,47 @@ def finish_share_transfer_request(
     log_status = {"completed": "success", "manual_review": "outcome_unknown"}.get(gy_status, "failed")
     safe_error = (error or "")
     with db.get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        if not conn.execute(
-            "SELECT 1 FROM download_requests WHERE id=? AND kind='guangya_share'",
-            (request_id,),
-        ).fetchone():
-            return False
-        status = _finalize_download_request_submission_conn(
-            conn, request_id, ("guangya",),
-            targets="guangya", gy_status=gy_status,
-            gy_target_dir=(target_dir_id or "0"),
-            gy_target_name=(target_dir_name or "根目录"),
-            gy_isolated=1 if isolated else 0,
-            gy_staging_parent_dir=(staging_parent_dir or ""),
-            gy_staging_name=(staging_name or ""),
-            gy_staging_cleanup_status=(staging_cleanup_status or ""),
-            gy_staging_cleanup_error=(staging_cleanup_error or ""),
-            error=safe_error,
-        )
-        if status is None:
-            return False
-        with _submission_log_savepoint(conn, request_id, "guangya_share"):
-            conn.execute(
-                "INSERT INTO download_log(source,title,path,status,request_id,progress,error,"
-                "created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (
-                    "guangya_share", (title or f"分享转存 {max(0, count)} 项"),
-                    (target_dir_name or "根目录"), log_status, request_id,
-                    1.0 if success else 0.0, safe_error, timestamp, timestamp, timestamp,
-                ),
-            )
+        def finalize_receipt() -> bool:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute(
+                f"SELECT 1 FROM download_requests {_ACTIVE_SHARE_ATTEMPT}",
+                (request_id, attempt),
+            ).fetchone():
+                return False
+            return _finalize_download_request_submission_conn(
+                conn, request_id, ("guangya",),
+                targets="guangya", gy_status=gy_status,
+                gy_target_dir=(target_dir_id or "0"),
+                gy_target_name=(target_dir_name or "根目录"),
+                gy_isolated=1 if isolated else 0,
+                gy_staging_parent_dir=(staging_parent_dir or ""),
+                gy_staging_name=(staging_name or ""),
+                gy_staging_cleanup_status=(staging_cleanup_status or ""),
+                gy_staging_cleanup_error=(staging_cleanup_error or ""),
+                error=safe_error,
+            ) is not None
 
+        if not finalize_receipt():
+            return False
+        try:
+            with _submission_log_savepoint(conn, request_id, "guangya_share"):
+                conn.execute(
+                    "INSERT INTO download_log(source,title,path,status,request_id,progress,error,"
+                    "created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "guangya_share", (title or f"分享转存 {max(0, count)} 项"),
+                        (target_dir_name or "根目录"), log_status, request_id,
+                        1.0 if success else 0.0, safe_error, timestamp, timestamp, timestamp,
+                    ),
+                )
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                raise
+            # 日志故障撤销了外层事务。重新核验同次认领，只补写原转存回执。
+            logger.warning(
+                "分享转存日志回滚，重新保存回执 request=%s type=%s", request_id, type(exc).__name__,
+            )
+            return finalize_receipt()
         return True
 
 
@@ -1500,6 +1545,7 @@ def bind_download_request_guangya_staging(
     parent_id: str,
     staging_name: str,
     target_name: str,
+    share_attempt: int | None = None,
 ) -> bool:
     """在离线 Provider 接收任务前原子绑定隔离目录身份。"""
     safe_staging_id = (staging_id or "").strip()
@@ -1514,6 +1560,7 @@ def bind_download_request_guangya_staging(
             "gy_staging_parent_dir=?,gy_staging_name=?,"
             "gy_staging_cleanup_status='pending',gy_staging_cleanup_error='',updated_at=? "
             "WHERE id=? AND gy_status='submitting' "
+            "AND (kind<>'guangya_share' OR (status='submitting' AND share_retry_count=?)) "
             "AND status NOT IN ('completed','failed','cancelled','resubmitted')",
             (
                 safe_staging_id,
@@ -1522,6 +1569,7 @@ def bind_download_request_guangya_staging(
                 safe_staging_name,
                 db.now(),
                 request_id,
+                share_attempt,
             ),
         )
         return cur.rowcount == 1
@@ -1616,14 +1664,18 @@ def claim_download_request_organize(
         return cur.rowcount == 1
 
 
-def bind_claimed_staging_organize_run(request_id: int, *, staging: tuple[str, str, str, str], **fields) -> bool:
-    """在同一写事务内只按光鸭认领与落稳身份挂接运行，允许另一后端或通知独立推进。"""
+def update_claimed_download_organize(
+    request_id: int, *, staging: tuple[str, str, str, str] | None, failed_task_id: str = "", **fields,
+) -> bool:
+    """启动和退回共用原认领。线程启动失败时只能撤回刚挂接的那次运行。"""
+    binding = _SETTLED_STAGING_MATCH_SQL if staging else " AND COALESCE(gy_isolated,0)=0"
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         claimed = conn.execute(
-            "SELECT 1 FROM download_requests WHERE id=? AND organize_started=1 AND organize_status='starting' "
-            f"AND {_GUANGYA_FOLLOWUP_ALLOWED_SQL}" + _SETTLED_STAGING_MATCH_SQL,
-            (request_id, *staging),
+            "SELECT 1 FROM download_requests WHERE id=? AND organize_started=1 "
+            "AND (organize_status='starting' OR (?<>'' AND organize_status='running' AND organize_task_id=?)) "
+            f"AND {_GUANGYA_FOLLOWUP_ALLOWED_SQL}" + binding,
+            (request_id, failed_task_id, failed_task_id, *(staging or ())),
         ).fetchone()
         return claimed is not None and _update_download_request_conn(conn, request_id, fields, db.now())
 
@@ -1634,19 +1686,21 @@ def claim_download_request_staging_finalize(
     staging_id: str,
     parent_id: str,
     staging_name: str,
+    settle_snapshot: str,
     lease_seconds: int = 30,
-) -> bool:
+) -> sqlite3.Row | None:
     """原子领取未配置自动整理时的隔离目录收口。
 
     该阶段仍由下载跟踪器负责重试，因此不把 ``organize_started`` 置为 1；
     使用 ``organize_next_retry_at`` 作为短租约，既阻止并发 Worker 重复提交，
-    又允许进程在启动 Writer 后异常退出时自动恢复。
+    又允许进程在启动 Writer 后异常退出时自动恢复。返回本次领取后的快照，
+    只有该快照仍然有效才能执行写入或退回队列。
     """
     safe_staging_id = (staging_id or "").strip()
     safe_parent_id = (parent_id or "0").strip() or "0"
     safe_staging_name = (staging_name or "").strip()
     if not safe_staging_id or not safe_staging_name:
-        return False
+        return None
     ttl = max(5, min((lease_seconds or 30), 300))
     timestamp = db.now()
     retry_at = (
@@ -1654,14 +1708,14 @@ def claim_download_request_staging_finalize(
     ).strftime("%Y-%m-%d %H:%M:%S")
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        cur = conn.execute(
+        return conn.execute(
             "UPDATE download_requests SET organize_status='queued',organize_error='',"
             "organize_next_retry_at=?,updated_at=? WHERE id=? "
             f"AND {_GUANGYA_FOLLOWUP_READY_SQL} AND gy_isolated=1 "
             "AND gy_target_dir=? AND COALESCE(NULLIF(gy_staging_parent_dir,''),'0')=? "
-            "AND gy_staging_name=? "
+            "AND gy_staging_name=? AND gy_settle_snapshot=? "
             "AND (organize_next_retry_at IS NULL OR organize_next_retry_at='' "
-            "OR organize_next_retry_at<=datetime('now','localtime'))",
+            "OR organize_next_retry_at<=datetime('now','localtime')) RETURNING *",
             (
                 retry_at,
                 timestamp,
@@ -1669,9 +1723,9 @@ def claim_download_request_staging_finalize(
                 safe_staging_id,
                 safe_parent_id,
                 safe_staging_name,
+                settle_snapshot,
             ),
-        )
-        return cur.rowcount == 1
+        ).fetchone()
 
 
 def get_guangya_staging_parent(source_id: str) -> str:
@@ -1795,20 +1849,7 @@ def claim_download_request_notification(
     ).strftime("%Y-%m-%d %H:%M:%S")
     token = uuid.uuid4().hex
     with db.get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT notification_attempts FROM download_requests WHERE id=? AND ("
-            "(notification_delivery_status IN ('pending','retry_wait') AND "
-            "(notification_next_retry_at IS NULL OR notification_next_retry_at='' "
-            "OR notification_next_retry_at<=datetime('now','localtime'))) OR "
-            "(notification_delivery_status='sending' AND "
-            "(notification_lease_expires_at IS NULL OR notification_lease_expires_at='' "
-            "OR notification_lease_expires_at<=datetime('now','localtime'))))",
-            (request_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        cur = conn.execute(
             "UPDATE download_requests SET notification_delivery_status='sending',"
             "notification_lease_token=?,notification_lease_expires_at=?,updated_at=? "
             "WHERE id=? AND ("
@@ -1817,10 +1858,10 @@ def claim_download_request_notification(
             "OR notification_next_retry_at<=datetime('now','localtime'))) OR "
             "(notification_delivery_status='sending' AND "
             "(notification_lease_expires_at IS NULL OR notification_lease_expires_at='' "
-            "OR notification_lease_expires_at<=datetime('now','localtime'))))",
+            "OR notification_lease_expires_at<=datetime('now','localtime')))) RETURNING notification_attempts",
             (token, lease_until, timestamp, request_id),
-        )
-        if cur.rowcount != 1:
+        ).fetchone()
+        if row is None:
             return None
         return {
             "token": token,
@@ -1891,6 +1932,33 @@ def _download_notification_refresh_fields(status: str, timestamp: str) -> dict:
         "notification_sent_at": None, "notification_lease_token": "",
         "notification_lease_expires_at": None,
     }
+
+
+def refresh_staging_notification_conn(conn: sqlite3.Connection, request_id: int, timestamp: str) -> None:
+    """只更新已受理的原卡，包括尚未取得首次投递回执的版本。"""
+    cards = conn.execute(
+        """
+        SELECT d.gy_staging_cleanup_status,
+               json_extract(CASE WHEN json_valid(n.event_json) THEN n.event_json END, '$.state') AS state,
+               json_set(CASE WHEN json_valid(d.notification_payload_json) THEN d.notification_payload_json ELSE '{}' END,
+                        '$.staging_outbox_id', n.id, '$.staging_revision', n.revision) AS payload
+        FROM download_requests d JOIN telegram_notification_outbox n
+          ON n.topic='download' AND n.thread_key='download:'||d.id
+          AND n.chat_id=COALESCE(NULLIF(json_extract(CASE WHEN json_valid(d.notification_payload_json)
+              THEN d.notification_payload_json END, '$.chat_id'), ''), NULLIF(d.chat_id, ''), n.chat_id)
+        WHERE d.id=? AND d.organize_status='completed' AND d.status='completed'
+          AND d.notification_delivery_status IN ('sending','sent')
+          AND ((n.message_id>0 AND n.delivered_revision>0) OR
+               (COALESCE(n.message_id,0)=0 AND n.delivered_revision=0 AND n.status IN ('pending','retry_wait','sending')))
+        LIMIT 2
+        """,
+        (request_id,),
+    ).fetchall()
+    if len(cards) == 1 and (download_staging_issue(cards[0]) or cards[0]["state"] in {"attention", "error"}):
+        # 同事务撤销尚未结算的旧领取，迟到回执不能把新结果标成已投递。
+        fields = _download_notification_refresh_fields(STAGING_NOTIFICATION_EDIT_ONLY, timestamp)
+        fields["notification_payload_json"] = cards[0]["payload"]
+        _update_download_request_conn(conn, request_id, fields, timestamp)
 
 
 def request_download_notification_refresh(request_id: int) -> bool:
@@ -2021,6 +2089,24 @@ def cancel_qb_download_tracking(
     return changed
 
 
+def _update_backend_logs_conn(
+    conn: sqlite3.Connection, request: sqlite3.Row, timestamp: str,
+    logs: Mapping[str, tuple[float | None, str | None, str | None]],
+) -> None:
+    for source, (progress, task_id, error) in logs.items():
+        status = request[_DOWNLOAD_BACKEND_STATUS_FIELDS[source]]
+        task_id = task_id or request["qb_task_id" if source == "qb" else "gy_task_id"] or None
+        conn.execute(
+            "UPDATE download_log SET status=?,progress=COALESCE(?,progress),"
+            "backend_task_id=COALESCE(?,backend_task_id),error=COALESCE(?,error),"
+            "completed_at=?,updated_at=? WHERE id=("
+            "SELECT id FROM download_log WHERE request_id=? AND source=? ORDER BY id DESC LIMIT 1) "
+            "AND COALESCE(status,'') NOT IN ('failed','cancelled','success','completed','manual_review','resubmitted')",
+            ("success" if status == "completed" else status, progress, task_id, error,
+             timestamp if status in {"completed", "failed"} else None, timestamp, request["id"], source),
+        )
+
+
 def apply_download_tracker_update(
     snapshot: sqlite3.Row | Mapping[str, Any],
     **fields,
@@ -2030,7 +2116,7 @@ def apply_download_tracker_update(
     Tracker 在读取快照后会访问下载器，期间用户可能重提、取消或后处理完成。
     不能只比较秒级 updated_at，也不能把事务外的重新读取当作并发保护。
     完整行比较无需 schema 版本列，并同时保护后端身份、通知及整理状态。
-    冲突时不写请求/准入、不产生副作用，由下一轮使用新快照继续处理。
+    两端下载日志的进度、任务 ID 和错误与请求同事务提交。冲突时由下一轮重新读取。
     """
     request_id = int(snapshot["id"])
     timestamp = db.now()
@@ -2043,6 +2129,7 @@ def apply_download_tracker_update(
             return None
         if dict(current) != dict(snapshot):
             return None
+        backend_logs = fields.pop("backend_logs", None)
         display_title = fields.pop("display_title", "")
         if display_title:
             _enrich_display_title_conn(conn, request_id, display_title)
@@ -2055,9 +2142,12 @@ def apply_download_tracker_update(
             )
 
             _sync_media_download_admissions_conn(conn, request_id, timestamp)
-        return conn.execute(
+        persisted = conn.execute(
             "SELECT * FROM download_requests WHERE id=?", (request_id,)
         ).fetchone()
+        if persisted is not None and backend_logs:
+            _update_backend_logs_conn(conn, persisted, timestamp, backend_logs)
+        return persisted
 
 
 def _finalize_download_request_submission_conn(
@@ -2371,6 +2461,7 @@ def list_active_download_requests(
 
 
 LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY = "local_import_edit_only"
+STAGING_NOTIFICATION_EDIT_ONLY = "staging_cleanup_edit_only"
 
 
 def _recover_after_restart(conn, timestamp: str, default_notification_chat_id: str) -> None:
@@ -2442,12 +2533,16 @@ def _recover_after_restart(conn, timestamp: str, default_notification_chat_id: s
         f"AND {_STRM_REQUEST_ACTIVE_SQL})",
         (_INTERRUPTION_PROOF,),
     )
+    # 整理锁忙或等待启动重试时，pending 只是上游占位。已有实际工作凭据的仍按中断恢复。
     conn.execute(
         "UPDATE download_requests SET strm_status='failed',"
         "strm_error=CASE WHEN COALESCE(strm_error,'')='' "
         "THEN ? ELSE strm_error END,"
         "strm_finished_at=COALESCE(strm_finished_at,?),updated_at=? "
-        "WHERE strm_status IN ('pending','queued','running')",
+        "WHERE strm_status IN ('pending','queued','running') AND ("
+        "strm_status='pending' AND organize_status='queued' AND strm_generation=0 AND strm_run_id IS NULL "
+        f"AND {_GUANGYA_FOLLOWUP_READY_SQL} "
+        "AND NOT EXISTS (SELECT 1 FROM strm_request_work w WHERE w.request_id=download_requests.id)) IS NOT TRUE",
         (INTERRUPTED_ERROR, timestamp, timestamp),
     )
     _recover_interrupted_download_submissions_conn(conn, timestamp)

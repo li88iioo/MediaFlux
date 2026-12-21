@@ -13,9 +13,11 @@ from unicodedata import normalize
 from app import database as db
 from app.agent.public_safety import sanitize_public_text
 from app.modules.media_automation_rules import notification_route_settings
+from app.modules.local_media_models import linked_local_media_task_id
 from app.repositories import media_automation_rules as rules
 from app.repositories.agent_jobs import agent_job_owner_digest
 from app.repositories.download_requests import (
+    POSTPROCESS_REVIEW_STATES,
     download_display_title,
     download_request_public_summary,
 )
@@ -227,13 +229,20 @@ def snapshot(kind: str, identifier: int, *, include_download_evidence: bool = Fa
                 (identifier,),
             ).fetchone()
             result["verification"] = dict(verification) if verification else None
-            # 本地任务归属按 tracker 写入的 qB 身份确定，绝不使用媒体标题猜测。
+            # 同一哈希再次下载会释放旧任务的哈希。已绑定的单据只认原任务，清理后不借用新任务。
+            target = row["local_import_target"] or ""
+            identity = row["qb_completion_identity"] or ""
+            if target.startswith("local-media-task:"):
+                scope = "id=? AND (?='' OR qb_identity=?)"
+                params = (linked_local_media_task_id(target), identity, identity)
+            else:
+                scope = "qb_hash=? AND qb_identity=?"
+                params = (str(row["qb_task_id"] or "").lower() or None, identity)
             result["local_tasks"] = [
                 dict(item)
                 for item in conn.execute(
                     "SELECT id,title,status,error,updated_at,completed_at FROM local_media_tasks "
-                    "WHERE qb_hash=? AND ?!='' ORDER BY id DESC LIMIT 20",
-                    (row["qb_task_id"], row["qb_task_id"] or ""),
+                    f"WHERE {scope} ORDER BY id DESC LIMIT 20", params,
                 )
             ]
             # 小列表已完整；达到展示上限才额外汇总，避免常见单任务路径多查一次。
@@ -242,8 +251,7 @@ def snapshot(kind: str, identifier: int, *, include_download_evidence: bool = Fa
                     str(item["status"] or ""): int(item["total"])
                     for item in conn.execute(
                         "SELECT status,COUNT(*) AS total FROM local_media_tasks "
-                        "WHERE qb_hash=? AND ?!='' GROUP BY status",
-                        (row["qb_task_id"], row["qb_task_id"] or ""),
+                        f"WHERE {scope} GROUP BY status", params,
                     )
                 }
                 if len(result["local_tasks"]) == 20
@@ -274,13 +282,12 @@ def snapshot(kind: str, identifier: int, *, include_download_evidence: bool = Fa
     return result
 
 
-_FAILED = {
+_FAILED = POSTPROCESS_REVIEW_STATES | {
     "failed",
     "partial_failed",
     "revert_failed",
     "attention",
     "manual_review",
-    "requires_manual",
     "manual",
     "interrupted",
     "rollback_failed",
@@ -572,7 +579,7 @@ def timeline_snapshot(kind: str, identifier: int) -> dict[str, Any]:
         latest = {}
         for log in stored["logs"]:
             latest.setdefault(log["source"], log)
-        targets = ("qb", "guangya") if row["targets"] == "both" else (row["targets"],)
+        targets = stored["request"]["targets"]
         for backend, field in (("qb", "qb_status"), ("guangya", "gy_status")):
             if backend not in targets:
                 continue
@@ -604,6 +611,10 @@ def timeline_snapshot(kind: str, identifier: int) -> dict[str, Any]:
                 )
         if "guangya" in targets and not (row.get("organize_status") or row.get("organize_run_id")):
             gaps.append("未记录本单的光鸭整理阶段，是否归档未知。")
+        if "guangya" in targets and row.get("organize_status") == "skipped":
+            for issue in stored["request"]["postprocess_issues"]:
+                if issue["key"] == "staging_cleanup":
+                    stages.append(_stage(issue["label"], "attention", stamp=row.get("organize_finished_at"), error=issue["error"]))
         if row.get("local_import_status"):
             stages.append(
                 _stage(
@@ -680,7 +691,8 @@ def timeline_snapshot(kind: str, identifier: int) -> dict[str, Any]:
                     stamp=run.get("finished_at") or run["started_at"],
                     error=run.get("error"),
                     historical=any(
-                        row.get(prefix + "_status") == "resubmitted"
+                        (row.get(prefix + "_status") == "resubmitted"
+                         or (run["status"] == "partial" and row.get(prefix + "_status") in {"completed", "skipped"}))
                         and row.get(prefix + "_run_id") == run["id"]
                         for prefix in ("organize", "strm")
                     ),

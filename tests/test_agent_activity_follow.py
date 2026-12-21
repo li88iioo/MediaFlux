@@ -5,7 +5,7 @@ from typing import Any
 from app import config
 from app import database as db
 from app.repositories import download_requests as download_requests_repo
-from app.repositories.activity import prepare_follow, follow, prepare_unfollow, unfollow, follows
+from app.repositories.activity import prepare_follow, follow, prepare_unfollow, unfollow, follows, timeline_snapshot
 from app.agent.models import ToolContext
 from app.agent.owner_routes import web_kernel_owner
 from app.modules.activity_follow_notifications import deliver_activity_follow
@@ -192,6 +192,37 @@ class ActivityFollowTests(IsolatedDatabaseTestCase):
             self.assertFalse(follows(owner=self.context.owner)['data']['items'][0]['enabled'])
             self.assertEqual(send.call_args.kwargs['chat_id'], '123')
         self.assertTrue(saved['ok'])
+
+    def test_follow_reports_finished_postprocess_issues_once_even_after_restart(self):
+        for stage, status, reason in (
+            ('organize', 'partial', '整理仍有部分未完成'),
+            ('organize', 'stopped', '整理已经停止'),
+            ('strm', 'partial', '同步仍有部分未完成'),
+            ('strm', 'stopped', '同步已经停止'),
+        ):
+            with self.subTest(stage=stage, status=status):
+                self.save()
+                run = db.add_task_run('guangya_organize' if stage == 'organize' else 'strm', 'download')
+                db.finish_task_run(run, 'skipped' if status == 'stopped' else 'partial')
+                fields = {
+                    'organize_status': 'completed', 'strm_status': 'skipped',
+                    'organize_run_id': None, 'strm_run_id': None, 'organize_error': '', 'strm_error': '',
+                    f'{stage}_status': status, f'{stage}_error': reason, f'{stage}_run_id': run,
+                }
+                download_requests_repo.update_download_request(
+                    self.identifier, targets='guangya', status='completed', gy_status='completed', **fields,
+                )
+                db.init_db()
+                result = timeline_snapshot('download', self.identifier)
+                self.assertEqual((result['status'], result['data']['terminal']), ('attention', True))
+                now = datetime.now().astimezone() + timedelta(seconds=1)
+                with patch('app.modules.media_automation_rules.publish_notification_event', return_value=Mock(status='queued')) as send:
+                    self.assertEqual(drain_automation_rules(now=now), 1)
+                    self.assertEqual(drain_automation_rules(now=now + timedelta(minutes=6)), 0)
+                    send.assert_called_once()
+                    event = send.call_args.args[1]
+                    self.assertEqual(event.title, '活动跟踪需要关注')
+                    self.assertIn(reason, str(event.fields))
 
     def test_resubmission_ends_follow_once_without_claiming_download_or_library_completion(self):
         self.save()

@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 from typing import Any
 from app import database as db
 
+DownloadNotificationState = tuple[int, dict[str, Any], dict[str, Any] | None]
+
 _MAX_ATTEMPTS = 7
 _LEASE_SECONDS = 120
 _STAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -138,7 +140,7 @@ def upsert_notification(
     replace: bool = False,
     expected_confirmation_delivery: tuple[int, int] | None = None,
     expected_revision: int | None = None,
-    expected_download_state: tuple[dict[str, Any], dict[str, Any] | None] | None = None,
+    expected_download_state: DownloadNotificationState | None = None,
     expected_local_media_task: tuple[int, int | None] | None = None,
 ) -> dict[str, Any] | None:
     """登记一次性事件或更新消息线程。
@@ -192,14 +194,17 @@ def upsert_notification(
                       or delivery["confirmation_chat_id"] not in ("", chat_id)):
                     return None
         row = conn.execute(
-            "SELECT status,revision,message_id,event_json,delivered_revision,sent_at,chat_id,thread_key,topic "
+            "SELECT id,status,revision,message_id,event_json,delivered_revision,sent_at,chat_id,thread_key,topic "
             "FROM telegram_notification_outbox WHERE event_key=?",
             (key,),
         ).fetchone()
         if expected_revision is not None and (row["revision"] if row is not None else 0) != expected_revision:
             return None
         if expected_download_state is not None:
-            request, verification = expected_download_state
+            outbox_id, request, verification = expected_download_state
+            # 旧卡被清理后，同线程的新卡会从相同的版本号开始。
+            if (row["id"] if row else 0) != outbox_id:
+                return None
             current = conn.execute(
                 "SELECT * FROM download_requests WHERE id=?", (request["id"],),
             ).fetchone()

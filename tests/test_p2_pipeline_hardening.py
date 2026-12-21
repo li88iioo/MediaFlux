@@ -668,7 +668,7 @@ class P2RecoveryAndRaceTests(IsolatedDatabaseTestCase):
         ), patch("app.modules.organize_tasks.Organizer"), patch(
             "app.modules.organize_tasks.db.add_task_run", return_value=77
         ), patch(
-            "app.repositories.download_requests.update_download_request"
+            "app.repositories.download_requests.update_claimed_download_organize"
         ) as update, patch(
             "app.modules.organize_tasks.threading.Thread", Thread
         ):

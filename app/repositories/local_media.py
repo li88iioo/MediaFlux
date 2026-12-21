@@ -18,6 +18,7 @@ from app.modules.local_media_models import (
     LOCAL_MEDIA_ARCHIVE_RECEIPT_FIELD,
     LocalMediaTask,
     archived_qb_hash,
+    linked_local_media_task_id,
 )
 from app.modules.local_media_outcomes import has_pending_qb_retirement
 from app.repositories import organize_history as organize_history_repo
@@ -887,9 +888,8 @@ def create_and_link_qb_local_media_task(
         current_target = str(request_row["local_import_target"] or "")
         if current_target:
             linked = conn.execute(
-                "SELECT * FROM local_media_tasks WHERE id=? AND source_id=? AND owner=? "
-                "AND 'local-media-task:' || id=?",
-                (current_target.removeprefix("local-media-task:"), source_id, safe_owner, current_target),
+                "SELECT * FROM local_media_tasks WHERE id=? AND source_id=? AND owner=?",
+                (linked_local_media_task_id(current_target), source_id, safe_owner),
             ).fetchone()
             if linked is not None:
                 task = LocalMediaTask.from_row(linked)
@@ -934,14 +934,14 @@ def retire_prewrite_qb_import_conn(
     conn: sqlite3.Connection, target: str, qb_hash: str, qb_identity: str, *, allow_missing: bool,
 ) -> bool:
     """在下载取消事务内停止尚无文件步骤的原任务，保留失败和待确认记录。"""
-    prefix = "local-media-task:"
-    if not target.startswith(prefix):
+    task_id = linked_local_media_task_id(target)
+    if task_id is None:
         return False
     task = conn.execute(
         "SELECT id,qb_hash,qb_identity,status,error,warning,rules_snapshot,"
         "EXISTS(SELECT 1 FROM local_media_operation_steps WHERE task_id=t.id) AS has_steps "
-        "FROM local_media_tasks t WHERE id=CAST(? AS INTEGER) AND 'local-media-task:' || id=?",
-        (target.removeprefix(prefix), target),
+        "FROM local_media_tasks t WHERE id=?",
+        (task_id,),
     ).fetchone()
     if task is None:
         return allow_missing

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Literal, TypedDict
 from app.logger import redact_sensitive_text
 from app.repositories.download_requests import (
     ACTIVE_MEDIA_ADMISSIONS_SQL as _ACTIVE_DOWNLOAD_ADMISSION_STATES,
+    POSTPROCESS_REVIEW_STATES,
     download_target_backends,
     download_target_unsettled_sql,
     download_postprocess_failure,
@@ -350,7 +351,7 @@ def _admission_workflow_phase(row, target: str) -> tuple[_DeliveryPhase, list[st
     target_error = completed_request_target_error(row)
     issues = download_postprocess_issues(row)
     review = download_request_review_stages(row, target=target)
-    needs_review = review or any(item["status"] in {"requires_manual", "partial"} for item in issues)
+    needs_review = review or any(item["status"] in POSTPROCESS_REVIEW_STATES for item in issues)
     if admission_status in {"released", "cancelled"} or request_status in {"cancelled", "resubmitted"} or (
         admission_status == "completed" and not target_error and not needs_review
     ):
@@ -1549,7 +1550,7 @@ def reconcile_media_download_admissions(
             error = ""
             completed_at = None
             receipt = media_admission_receipt(row)
-            pending_postprocess = any(item["status"] in {"partial", "requires_manual"}
+            pending_postprocess = any(item["status"] in POSTPROCESS_REVIEW_STATES
                                       for item in download_postprocess_issues(receipt))
             # 任一目标先入库只能证明媒体已可见，另一个目标继续独立跟踪交付。
             if (media_key in keys and not row["target_unsettled"] and not completed_request_target_error(receipt)

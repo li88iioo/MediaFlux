@@ -115,7 +115,7 @@ class TodaySummaryDeliveryAuditTests(IsolatedDatabaseTestCase):
     def test_uncertain_transfers_are_attention_not_failure_or_progress(self):
         request, _ = download_requests.create_share_transfer_request("today-share", title="转存")
         self.assertTrue(download_requests.finish_share_transfer_request(
-            request, success=False, target_dir_id="10", target_dir_name="归档", title="转存",
+            request, attempt=0, success=False, target_dir_id="10", target_dir_name="归档", title="转存",
             failure_status="manual_review",
         ))
         sid = rss.add_rss_subscription("测试", "https://example.invalid/feed")

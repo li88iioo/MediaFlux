@@ -1,4 +1,4 @@
-"""日志行失败时，已受理分享仍沿原请求完成交接。"""
+"""下载日志或跟踪器故障时，已受理分享仍沿原请求完成交接。"""
 from unittest.mock import Mock
 
 import pytest
@@ -16,12 +16,12 @@ from tests.support import authenticated_session, isolated_test_database
 from tests.test_telegram_guangya_share import SHARE_URL, FakeShareClient
 
 
-@pytest.mark.parametrize("reject_log", [False, True], ids=["control", "log-insert-fault"])
-def test_web_share_receipt_after_known_provider_acceptance(monkeypatch, reject_log):
+@pytest.mark.parametrize("fault", ["none", "log-insert", "log-rollback", "tracker-wake"])
+def test_web_share_receipt_after_known_provider_acceptance(monkeypatch, fault):
     cloud = FakeShareClient()
     store = share_transfer.ShareTransferPreviewStore()
     tracker = download_tracker.DownloadTracker()
-    wake = Mock()
+    wake = Mock(side_effect=OSError("isolated tracker wake failure") if fault == "tracker-wake" else None)
     manager = Mock()
     manager.start.return_value = {"ok": True}
     reads = []
@@ -73,11 +73,12 @@ def test_web_share_receipt_after_known_provider_acceptance(monkeypatch, reject_l
 
     with isolated_test_database("audit4-share.db"), TestClient(app) as web:
         assert web.post("/__fixture_login").status_code == 200
-        if reject_log:
+        if fault in {"log-insert", "log-rollback"}:
+            conflict = "ABORT" if fault == "log-insert" else "ROLLBACK"
             with db.get_conn() as conn:
                 conn.execute(
                     "CREATE TRIGGER reject_share_log BEFORE INSERT ON download_log "
-                    "WHEN NEW.source='guangya_share' BEGIN SELECT RAISE(ABORT,'audit log insert'); END"
+                    f"WHEN NEW.source='guangya_share' BEGIN SELECT RAISE({conflict},'audit log insert'); END"
                 )
         first = transfer(web)
         with db.get_conn() as conn:
@@ -90,7 +91,7 @@ def test_web_share_receipt_after_known_provider_acceptance(monkeypatch, reject_l
 
         assert first.status_code == 200 and first.json()["request_id"] == rid, first.text
         assert row["status"] == row["gy_status"] == "completed"
-        assert log_count == (0 if reject_log else 1)
+        assert log_count == (0 if fault in {"log-insert", "log-rollback"} else 1)
         assert first_poll.json()["success"] is True
         assert rid in {candidate["id"] for candidate in downloads.list_active_download_requests()}
         duplicate = transfer(web)

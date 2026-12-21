@@ -140,6 +140,32 @@ class ActivityClosureTests(IsolatedDatabaseTestCase):
                     self.assertEqual(bool(stage.get("historical")), prefix in transferred)
                     self.assertIn("原运行失败", stage["reason"])
 
+    def test_shared_partial_run_does_not_reopen_a_settled_download(self):
+        run = db.add_task_run("strm", "organize")
+        db.finish_task_run(run, "partial")
+        for key, state, expected in (("done", "completed", "completed"), ("open", "partial", "attention")):
+            identifier = self.make_request(key)
+            download_requests_repo.update_download_request(
+                identifier, status="completed", gy_status="completed", organize_status="completed",
+                strm_status=state, strm_run_id=run,
+            )
+            result = sdk.activity.timeline("download", identifier)
+            self.assertEqual((result["status"], result["data"]["terminal"]), (expected, True))
+            linked = next(stage for stage in result["data"]["stages"] if stage["stage"] == "关联运行 · strm")
+            self.assertEqual((linked["status"], linked["historical"]), ("partial", state == "completed"))
+
+    def test_unlabelled_request_keeps_recorded_backend_and_settling_phase(self):
+        identifier = self.make_request()
+        download_requests_repo.update_download_request(
+            identifier, targets="", status="completed", gy_status="completed", organize_status="settling",
+        )
+        result = sdk.activity.timeline("download", identifier)
+        self.assertEqual(result["status"], "in_progress")
+        self.assertEqual(result["data"]["request"]["organize_status"], "settling")
+        stages = {stage["stage"]: stage["status"] for stage in result["data"]["stages"]}
+        self.assertEqual(stages["光鸭下载"], "completed")
+        self.assertNotIn("qB 下载", stages)
+
     def test_linked_local_failures_and_overflow_follow_only_local_import_handoff(self):
         identifier = self.make_request()
         qb_hash = "a" * 40

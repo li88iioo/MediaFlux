@@ -37,6 +37,7 @@ from app.notifier import (
 )
 from app.repositories.telegram_notifications import (
     AGENT_CONTINUATION_EVENT_PREFIX,
+    DownloadNotificationState,
     bind_agent_continuation_group,
     bind_agent_effect_delivery,
     claim_due_notifications,
@@ -101,6 +102,7 @@ class NotificationThreadSnapshot:
     revision: int
     delivered_revision: int
     message_id: int
+    outbox_id: int
     last_error: str = ""
 
     @property
@@ -275,6 +277,7 @@ def get_notification_thread_snapshot(
         return None
     return NotificationThreadSnapshot(
         event=event,
+        outbox_id=int(row["id"]),
         status=str(row.get("status") or ""),
         revision=max(0, int(row.get("revision") or 0)),
         delivered_revision=max(0, int(row.get("delivered_revision") or 0)),
@@ -691,7 +694,7 @@ def _dispatch_item(item: dict) -> bool:
                 download_notification_obsolescence,
             )
 
-            stale = download_notification_obsolescence(str(item.get("thread_key") or ""), event)
+            stale = download_notification_obsolescence(item, event)
             edit_only = stale == "edit_only"
         except Exception as exc:
             retry_notification(
@@ -938,7 +941,7 @@ def _publish(
     agent_effect_delivery: Mapping[str, Any] | None = None,
     expected_confirmation_delivery: tuple[int, int] | None = None,
     expected_revision: int | None = None,
-    expected_download_state: tuple[dict[str, Any], dict[str, Any] | None] | None = None,
+    expected_download_state: DownloadNotificationState | None = None,
     expected_local_media_task: tuple[int, int | None] | None = None,
     update_existing_only: bool = False,
 ) -> NotificationPublishResult:
@@ -1268,7 +1271,7 @@ def publish_notification_thread(
     delivery_route: Mapping[str, Any] | None = None,
     expected_confirmation_delivery: tuple[int, int] | None = None,
     expected_revision: int | None = None,
-    expected_download_state: tuple[dict[str, Any], dict[str, Any] | None] | None = None,
+    expected_download_state: DownloadNotificationState | None = None,
     expected_local_media_task: tuple[int, int | None] | None = None,
     update_existing_only: bool = False,
 ) -> NotificationPublishResult:

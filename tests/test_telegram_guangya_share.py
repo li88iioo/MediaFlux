@@ -620,6 +620,47 @@ class ShareTransferRequestTests(IsolatedDatabaseTestCase):
         self.assertEqual(second["status"], "manual_review")
         self.assertEqual(self.client.restore_share.call_count, 1)
 
+    def test_batch_that_wrote_one_item_before_provider_rejection_cannot_be_replayed(self):
+        from app.modules.share_transfer import create_share_request
+
+        response = {"code": 0, "data": {"success": False, "msg": "空间不足"}}
+        normalizer = GuangYaRestoreResultTests._client_with_response(response)
+        written = []
+
+        def save_partially(*, file_ids, **_kwargs):
+            written.extend(file_ids[:1])
+            return response
+
+        raw = normalizer._raw
+        assert raw is not None
+        raw.share_restore = Mock(side_effect=save_partially)
+        self.client.restore_share = Mock(wraps=normalizer.restore_share)
+
+        def submit():
+            return create_share_request(
+                self.preview_id, ["file-1", "file-2"], "dir-partial", "chat-100",
+                user_id="user-200", client=cast(GuangYaClient, self.client), store=self.store,
+            )
+
+        with patch("app.modules.share_transfer.get", return_value="archive"):
+            first = submit()
+            db.init_db()
+            duplicate = submit()
+        row = download_requests_repo.get_download_request(first["request_id"])
+        assert row is not None
+        logs = download_requests_repo.list_download_logs(source="guangya_share")
+        self.assertEqual(written, ["file-1"])
+        self.assertEqual(first["status"], "manual_review")
+        self.assertIn("核对", first["error"])
+        self.assertEqual((duplicate["status"], duplicate["request_id"]), ("manual_review", row["id"]))
+        self.assertTrue(duplicate["duplicate"])
+        self.assertEqual((row["status"], row["gy_status"], row["share_retry_count"]),
+                         ("manual_review", "manual_review", 0))
+        self.assertEqual(row["gy_target_dir"], "staging-dir-partial")
+        self.assertEqual(row["gy_staging_cleanup_status"], "retained")
+        self.assertEqual([(log["request_id"], log["status"], log["error"]) for log in logs],
+                         [(row["id"], "outcome_unknown", first["error"])])
+
     def test_second_explicit_failure_cannot_be_retried_again(self):
         from app.modules.share_transfer import create_share_request
 
@@ -645,6 +686,14 @@ class ShareTransferRequestTests(IsolatedDatabaseTestCase):
         self.assertTrue(second["retried"])
         self.assertFalse(second["success"])
         self.assertTrue(third["duplicate"])
+        self.assertIn("可重新确认后重试", first["error"])
+        self.assertIn("重试次数已用完", second["error"])
+        self.assertIn(second["error"], third["error"])
+        logs = download_requests_repo.list_download_logs(source="guangya_share")
+        self.assertEqual([(log["request_id"], log["status"], log["error"]) for log in logs], [
+            (first["request_id"], "failed", second["error"]),
+            (first["request_id"], "failed", first["error"]),
+        ])
         self.assertEqual(self.client.restore_share.call_count, 2)
 
     def test_cleaning_logs_between_failures_does_not_change_single_retry_budget(self):

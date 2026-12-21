@@ -316,7 +316,7 @@ class QBittorrent523CompletionTests(unittest.TestCase):
             with self.subTest(state=state):
                 tracker = DownloadTracker()
                 task = self._task(state)
-                with patch.object(tracker, "_update_backend_log"), patch.object(
+                with patch.object(
                     tracker, "_start_local_import"
                 ) as start_import, patch.object(
                     tracker, "_notify_completion"
@@ -333,7 +333,7 @@ class QBittorrent523CompletionTests(unittest.TestCase):
     def test_completed_upload_state_starts_local_import(self):
         tracker = DownloadTracker()
         task = self._task("stalledUP")
-        with patch.object(tracker, "_update_backend_log"), patch.object(
+        with patch.object(
             tracker, "_start_local_import"
         ) as start_import, patch.object(
             tracker, "_notify_completion"
@@ -358,7 +358,7 @@ class QBittorrent523CompletionTests(unittest.TestCase):
             "local_import_status": "pending",
             "qb_completion_identity": qb_torrent_identity(task, qb_url),
         }
-        with patch.object(tracker, "_update_backend_log"), patch.object(
+        with patch.object(
             tracker, "_start_local_import"
         ) as start_import, patch.object(
             tracker, "_notify_completion"
@@ -382,7 +382,7 @@ class QBittorrent523CompletionTests(unittest.TestCase):
             "local_import_status": "pending",
             "qb_content_path": "/downloads/Demo/Demo.mkv",
         }
-        with patch.object(tracker, "_update_backend_log"), patch.object(
+        with patch.object(
             tracker, "_start_local_import"
         ) as start_import, patch.object(
             tracker, "_notify_completion"

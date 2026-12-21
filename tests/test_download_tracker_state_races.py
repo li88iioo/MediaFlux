@@ -6,6 +6,7 @@ from tests.support import seed_media_subscription_candidates
 
 import json
 import socket
+import sqlite3
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -550,7 +551,7 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
         get_download_request_result_2 = download_requests_repo.get_download_request(request_id)
         assert get_download_request_result_2 is not None
         self.assertEqual(get_download_request_result_2["status"], "resubmitted")
-        with patch.object(self.tracker, "_update_backend_log") as backend_log:
+        with patch.object(download_requests_repo, "_update_backend_logs_conn") as backend_log:
             self.tracker._update_request(
                 snapshot, [self._qb_task(0.5)], [], gy_available=False
             )
@@ -592,7 +593,7 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
         )
         cancelled_snapshot = download_requests_repo.get_download_request(request_id)
         done = GuangYaClient._to_offline_task({"taskId": "gy-1", "status": 2})
-        with patch.object(self.tracker, "_update_backend_log") as backend_log:
+        with patch.object(download_requests_repo, "_update_backend_logs_conn") as backend_log:
             for snapshot in (old_snapshot, cancelled_snapshot):
                 self.tracker._update_request(snapshot, [self._qb_task()], [done])
                 get_download_request_result_4 = download_requests_repo.get_download_request(request_id)
@@ -701,6 +702,34 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
         self.organize.assert_not_called()
         self.staging.assert_not_called()
         self.notify.assert_not_called()
+
+    def test_log_failure_keeps_both_backends_pollable_without_repeating_handoff(self):
+        request_id = self._request()
+        tasks = _QBTaskIndex([self._qb_task()], downloader_url="http://qb.invalid")
+        for source in ("qb", "guangya"):
+            download_requests_repo.add_download_log(source=source, request_id=request_id)
+        row = download_requests_repo.get_download_request(request_id)
+        done = GuangYaClient._to_offline_task({"taskId": "gy-1", "status": 2})
+        with db.get_conn() as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_log BEFORE UPDATE OF status ON download_log "
+                "WHEN NEW.source='qb' AND NEW.status='success' "
+                "BEGIN SELECT RAISE(ABORT, 'log unavailable'); END"
+            )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "log unavailable"):
+            self.tracker._update_request(row, tasks, [done])
+        self.assertEqual(download_requests_repo.get_download_request(request_id), row)
+        self.assertEqual([r["status"] for r in download_requests_repo.list_download_logs()], ["submitted"] * 2)
+        self.local_import.assert_not_called()
+        self.organize.assert_not_called()
+        self.notify.assert_not_called()
+        with db.get_conn() as conn:
+            conn.execute("DROP TRIGGER fail_log")
+        self.tracker._update_request(row, tasks, [done])
+        self.assertEqual([r["status"] for r in download_requests_repo.list_download_logs()], ["success"] * 2)
+        self.local_import.assert_called_once()
+        self.organize.assert_called_once()
+        self.notify.assert_called_once()
 
     def test_admission_projection_failure_rolls_back_before_logs_or_handoff(
         self,
@@ -868,6 +897,7 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
         )
         self.staging.side_effect = lambda row: DownloadTracker._staging_ready_for_organize(self.tracker, row)
         self.organize.side_effect = lambda row: download_requests_repo.claim_download_request_organize(int(row["id"]))
+        self.notify.side_effect = DownloadTracker._notify_completion
         with (
             patch.object(self.tracker, "_run_staging_reconciliation_if_due", return_value=0),
             patch.object(self.tracker, "_run_torrent_data_cleanup_if_due", return_value=0),
@@ -875,12 +905,13 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
             patch.object(self.tracker, "_qb_tasks") as qb_poll,
             patch("app.modules.download_tracker.GuangYaClient", return_value=cloud),
             patch("app.modules.download_tracker.close_guangya_client"),
-            patch.object(self.tracker, "_publish_lifecycle", return_value=True),
+            patch.object(DownloadTracker, "_publish_lifecycle", return_value=True),
         ):
             self.assertEqual(self.tracker.run_once(), 1)
             row = download_requests_repo.get_download_request(request_id)
             assert row is not None
             self.assertEqual((row["status"], row["gy_status"], row["organize_status"]), ("manual_review", "completed", "settling"))
+            self.assertEqual(row["notification_delivery_status"], "sent")
             self.organize.assert_not_called()
             self.assertNotIn(request_id, {r["id"] for r in download_requests_repo.list_active_download_requests()})
             download_requests_repo.update_download_request(request_id, organize_next_retry_at="2000-01-01 00:00:00")

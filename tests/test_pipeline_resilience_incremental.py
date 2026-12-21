@@ -232,7 +232,7 @@ class PipelineResilienceIncrementalTests(IsolatedDatabaseTestCase):
             f"share-retry-{uuid.uuid4().hex}", title="Share", origin="web",
         )
         download_requests_repo.finish_share_transfer_request(
-            request_id,
+            request_id, attempt=0,
             success=False,
             target_dir_id="target",
             target_dir_name="Target",
@@ -275,7 +275,7 @@ class PipelineResilienceIncrementalTests(IsolatedDatabaseTestCase):
             f"share-recent-{uuid.uuid4().hex}", title="Share", origin="web",
         )
         download_requests_repo.finish_share_transfer_request(
-            request_id,
+            request_id, attempt=0,
             success=False,
             target_dir_id="target",
             target_dir_name="Target",
@@ -465,17 +465,24 @@ class PipelineResilienceIncrementalTests(IsolatedDatabaseTestCase):
 
     def test_tracker_does_not_age_missing_task_while_backend_is_unavailable(self):
         tracker = DownloadTracker()
-        row = {
-            "id": 92, "status": "submitted", "title": "Task", "chat_id": "",
-            "qb_status": "submitted", "gy_status": "", "qb_task_id": "hash",
-            "gy_task_id": "", "source_value": "magnet:?xt=urn:btih:hash",
-            "organize_started": 0,
-        }
-        with patch("app.modules.download_tracker.apply_download_tracker_update", side_effect=lambda snapshot, **fields: {**snapshot, **fields}) as update, patch(
-            "app.modules.download_tracker.DownloadTracker._publish_lifecycle",
-        ):
-            tracker._update_request(row, [], [], qb_available=False)
-        update.assert_called_once_with(row)
+        request_id, _ = download_requests_repo.create_download_request("qb-offline", "magnet", title="Task")
+        download_requests_repo.update_download_request(
+            request_id, targets="qb", status="submitted", qb_status="submitted", qb_task_id="a" * 40,
+        )
+        download_requests_repo.add_download_log(source="qb", request_id=request_id)
+        row = download_requests_repo.get_download_request(request_id)
+        assert row is not None
+        logs = download_requests_repo.list_download_logs()
+        tracker._update_request(row, [], [], qb_available=False)
+        self.assertEqual(download_requests_repo.get_download_request(request_id), row)
+        self.assertEqual(download_requests_repo.list_download_logs(), logs)
+
+        # 只有成功读取空列表才开始计时。
+        tracker._update_request(row, [], [], qb_available=True)
+        current = download_requests_repo.get_download_request(request_id)
+        assert current is not None
+        self.assertTrue(current["qb_task_missing_since"])
+        self.assertEqual(current["qb_status"], "submitted")
 
     def test_gy_submitted_without_task_id_ages_into_manual_review(self):
         """提交时未拿到任务 ID 且云端匹配不到时，不得永远停在 submitted。"""
