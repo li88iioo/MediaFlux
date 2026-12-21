@@ -199,6 +199,17 @@ def test_logs_filter_by_level_and_keyword_and_keep_tracebacks(logs):
     assert search(date="2026-11-01")["data"]["records"] == ["2026-11-01 08:00:00.000 | ERROR   | app.x | 旧错误"]
 
 
+def test_timestamp_inside_multiline_messages_keeps_original_severity_and_day(logs):
+    low = "2026-11-01 23:59:51.000 | INFO    | app.worker | 等待刷新\n2026-11-02 00:10:00 下次重试"
+    high = "2026-11-01 23:59:55.000 | ERROR   | app.worker | 请求失败\n2026-11-02 00:00:01 上游超时"
+    (logs / "app.log.2026-11-01").write_bytes(f"{low}\n{high}\n".replace("\n", "\r\n").encode())
+    data = search(date="2026-11-01", level="ERROR", query="超时")["data"]
+    assert data["matched_in_scan"] == 1 and data["records"] == [high]
+    assert search(date="2026-11-01", level="ERROR", query="下次重试")["data"]["records"] == []
+    (logs / "app.log").write_text(low + "\n" + high)
+    assert search(level="ERROR")["data"]["records"] == [high]
+
+
 def test_logs_reject_bad_arguments_and_report_missing_days(logs):
     for arguments in ({"date": "2026/11/01"}, {"level": "FATAL"}, {"limit": 0}, {"query": "x" * 121}, {"path": "/etc"}):
         with pytest.raises((ValueError, TypeError)):

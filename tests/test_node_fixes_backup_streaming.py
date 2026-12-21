@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
+import threading
 import tracemalloc
 import unittest
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -113,6 +115,37 @@ class BackupStreamingTests(unittest.TestCase):
             self.assertFalse(paths.database_path.exists())
             self.assertEqual(archive.read_bytes(), original)
             verify_backup(archive)
+
+    def test_busy_database_releases_backup_slot_without_overwriting_previous_archive(self):
+        with tempfile.TemporaryDirectory() as raw:
+            paths = self.make_database(Path(raw), mib=1)
+            archive = create_backup(paths)
+            original = archive.read_bytes()
+            errors = []
+            finished = threading.Event()
+
+            def backup_during_write():
+                try:
+                    create_backup(paths, output=archive)
+                except BackupError as exc:
+                    errors.append(str(exc))
+                finally:
+                    finished.set()
+
+            with closing(sqlite3.connect(paths.database_path)) as writer, patch.object(
+                backup_module, "_BACKUP_BUSY_SECONDS", 0.05,
+            ):
+                writer.execute("BEGIN EXCLUSIVE")
+                worker = threading.Thread(target=backup_during_write)
+                worker.start()
+                returned_while_busy = finished.wait(2)
+            worker.join(timeout=5)
+            self.assertTrue(returned_while_busy)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("占用", errors[0])
+            self.assertEqual(archive.read_bytes(), original)
+            verify_backup(create_backup(paths, output=archive))
 
     def test_archive_write_failure_preserves_existing_backup_and_cleans_temporary(self):
         with tempfile.TemporaryDirectory() as raw:

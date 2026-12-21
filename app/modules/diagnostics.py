@@ -10,13 +10,14 @@ import re
 import sqlite3
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date as calendar_date, datetime
 from pathlib import Path
 from typing import Any
 
 from app import config, database as db
 from app.logger import LOG_DIR
+from app.modules.runtime_log import LOG_HEADER_RE
 from app.sensitive_data import is_sensitive_key, redact_sensitive_text
 
 READABLE_TABLES = frozenset({
@@ -47,7 +48,6 @@ _DENIED_TABLE_COLUMNS = {
 _SQL_CHARS, _QUERY_SECONDS = 4000, 3.0
 _LOG_SCAN_BYTES = 32 * 1024 * 1024
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
-_LOG_START_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
 
 
 def column_readable(table: str, column: str) -> bool:
@@ -189,19 +189,16 @@ def _log_file(day: str | None) -> Path:
     return active
 
 
-def _records(path: Path) -> tuple[list[str], bool]:
-    with path.open("rb") as handle:
-        size = handle.seek(0, 2)
-        handle.seek(max(0, size - _LOG_SCAN_BYTES))
-        text = handle.read(_LOG_SCAN_BYTES).decode("utf-8", errors="replace")
-    complete = size <= _LOG_SCAN_BYTES
-    records: list[list[str]] = []
-    for line in text.splitlines():
-        if _LOG_START_RE.match(line) or (complete and not records):
-            records.append([line])
-        elif records:
-            records[-1].append(line)
-    return ["\n".join(record) for record in records], complete
+def _records(text: str, complete: bool) -> Iterator[tuple[str, str]]:
+    """只有完整日志头才能切分记录。正文中的时间和堆栈继承首行级别。"""
+    start = 0 if complete else None
+    severity = ""
+    for header in LOG_HEADER_RE.finditer(text):
+        if start is not None and header.start() > start:
+            yield severity, text[start:header.start()].removesuffix("\n")
+        start, severity = header.start(), header["level"]
+    if start is not None and start < len(text):
+        yield severity, text[start:].removesuffix("\n")
 
 
 def search_logs(
@@ -232,14 +229,16 @@ def search_logs(
     minimum = _LOG_LEVELS.index(level) if level else 0
     needle = query.casefold()
     matches: deque[str] = deque(maxlen=limit)
-    records, complete = _records(path)
+    with path.open("rb") as handle:
+        size = handle.seek(0, 2)
+        handle.seek(max(0, size - _LOG_SCAN_BYTES))
+        text = handle.read(_LOG_SCAN_BYTES).decode("utf-8", errors="replace").replace("\r\n", "\n")
+    complete = size <= _LOG_SCAN_BYTES
     matched = 0
-    for record in records:
+    for severity, record in _records(text, complete):
         if raw_date and not record.startswith(f"{raw_date} "):
             continue
-        parts = record.split(" | ", 2)
-        level = parts[1].strip() if len(parts) > 2 else ""
-        if level in _LOG_LEVELS and _LOG_LEVELS.index(level) < minimum:
+        if level and (not severity or _LOG_LEVELS.index(severity) < minimum):
             continue
         if needle and needle not in record.casefold():
             continue

@@ -16,7 +16,7 @@ from app.logger import get_logger, log_throttled
 from app.modules.organize_correction import OrganizeCorrectionService, correction_preview_digest
 from app.modules.directory_scrape_errors import DirectoryScrapeConflictError, public_error_message
 from app.modules.organize_tasks import get_organize_manager
-from app.modules.runtime_log import clear_logs, log_snapshot, read_stream_chunk
+from app.modules.runtime_log import clear_logs, read_stream_chunk
 from app.web import api_error, require_api_login
 
 logger = get_logger(__name__)
@@ -122,11 +122,10 @@ def runtime_logs(request: Request, lines: int = Query(default=200)):
     require_api_login(request)
     limit = max(1, min(lines, 1000))
     chunk = read_stream_chunk(0, max_bytes=4 * 1024 * 1024, max_events=limit, visible_tail=True)
-    mtime_ns, _size = log_snapshot()
     return {
         "lines": [event.line for event in chunk.events],
         "source": "app.log",
-        "mtime_ns": mtime_ns,
+        "mtime_ns": chunk.mtime_ns,
         "reset_reason": chunk.reset_reason,
         "notice": "--- 历史日志过长，已截取最近片段 ---" if chunk.reset_reason == "tail_rebase" else "",
         # 使用最后一条完整物理行的游标，避免初次加载时跳过尚未写完的日志行。

@@ -26,10 +26,11 @@ _CURSOR_HEAD_CHECKPOINT_BYTES = 128
 _DISCARDING_CHECKPOINT_PREFIX = "discard:"
 _TRUNCATED_LINE_NOTICE = "--- 单条日志超过显示上限，内容已截断 ---"
 _MAX_SUPPRESSION_LOOKBACK_BYTES = 64 * 1024
-_LOG_HEADER_RE = re.compile(
+LOG_HEADER_RE = re.compile(
     r"^(?P<prefix>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \| "
-    r"(?:DEBUG|INFO|WARNING|ERROR|CRITICAL)\s*\| (?P<logger>[^|]+?) \| )"
-    r"(?P<message>.*)$"
+    r"(?P<level>DEBUG|INFO|WARNING|ERROR|CRITICAL)[ \t]*\| (?P<logger>[^|\r\n]+?) \| )"
+    r"(?P<message>.*)$",
+    re.MULTILINE,
 )
 _GENERATION_LOCK = Lock()
 _generation = 0
@@ -52,6 +53,7 @@ class RuntimeLogChunk:
     checkpoint: str = ""
     reset_checkpoint: str = ""
     generation: int = 0
+    mtime_ns: int = 0
 
 
 def log_generation() -> int:
@@ -79,7 +81,7 @@ def clear_logs() -> tuple[int, int, str, str]:
 def _fold_runtime_line(raw_line: str, suppressed: bool) -> tuple[str | None, bool]:
     """折叠历史 TeleBot traceback，并规范化可保留的轮询摘要。"""
     line = raw_line.rstrip("\r\n")
-    if match := _LOG_HEADER_RE.match(line):
+    if match := LOG_HEADER_RE.match(line):
         telebot = match.group("logger").strip().casefold() == "telebot"
         message = match.group("message")
         suppressed = telebot and message.startswith("Exception traceback:")
@@ -102,7 +104,7 @@ def _suppressed_before_offset(handle, offset: int) -> bool | None:
         collected = handle.read(chunk_size) + collected
         text = collected.decode("utf-8", errors="replace")
         for line in reversed(text.splitlines()):
-            match = _LOG_HEADER_RE.match(line)
+            match = LOG_HEADER_RE.match(line)
             if not match:
                 continue
             return (
@@ -158,58 +160,6 @@ def _decode_cursor_checkpoint(value: str) -> tuple[str, bool]:
     if checkpoint.startswith(_DISCARDING_CHECKPOINT_PREFIX):
         return checkpoint[len(_DISCARDING_CHECKPOINT_PREFIX):], True
     return checkpoint, False
-
-
-def _discarding_checkpoint(checkpoint: str) -> str:
-    return f"{_DISCARDING_CHECKPOINT_PREFIX}{checkpoint}"
-
-
-def _truncated_line_chunk(
-    handle, offset: int, stream_id: str, generation: int,
-) -> RuntimeLogChunk:
-    checkpoint = _discarding_checkpoint(_checkpoint_at(handle, offset))
-    event = RuntimeLogEvent(_TRUNCATED_LINE_NOTICE, offset, checkpoint)
-    return RuntimeLogChunk(
-        (event,), offset, stream_id, "line_truncated", offset, checkpoint, checkpoint,
-        generation,
-    )
-
-
-def _continue_discarding_line_chunk(
-    handle, offset: int, stream_id: str, generation: int,
-) -> RuntimeLogChunk:
-    checkpoint = _discarding_checkpoint(_checkpoint_at(handle, offset))
-    return RuntimeLogChunk(
-        (), offset, stream_id, checkpoint=checkpoint, generation=generation,
-    )
-
-def log_identity() -> str:
-    try:
-        return _stream_id_from_stat(APP_LOG.stat())
-    except OSError:
-        return ""
-
-
-def read_last_lines(limit: int = 200) -> list[str]:
-    count = max(1, min((limit or 200), 1000))
-    if not APP_LOG.exists():
-        return []
-    result: deque[str] = deque(maxlen=count)
-    suppressed = False
-    with APP_LOG.open("r", encoding="utf-8", errors="replace") as handle:
-        for raw_line in handle:
-            line, suppressed = _fold_runtime_line(raw_line, suppressed)
-            if line is not None:
-                result.append(line)
-    return [redact_sensitive_text(line) for line in result]
-
-
-def log_snapshot() -> tuple[int, int]:
-    try:
-        stat = APP_LOG.stat()
-    except OSError:
-        return 0, 0
-    return stat.st_mtime_ns, stat.st_size
 
 
 def read_stream_chunk(
@@ -279,6 +229,18 @@ def read_stream_chunk(
         else:
             reset_reason = ""
 
+        def truncated_line(offset: int) -> RuntimeLogChunk:
+            checkpoint = _DISCARDING_CHECKPOINT_PREFIX + _checkpoint_at(handle, offset)
+            if discarding_truncated_line:
+                return RuntimeLogChunk(
+                    (), offset, stream_id, checkpoint=checkpoint, generation=generation, mtime_ns=stat.st_mtime_ns,
+                )
+            notice = RuntimeLogEvent(_TRUNCATED_LINE_NOTICE, offset, checkpoint)
+            return RuntimeLogChunk(
+                (notice,), offset, stream_id, "line_truncated", offset, checkpoint, checkpoint,
+                generation, stat.st_mtime_ns,
+            )
+
         remaining_limit = limit
         if start > 0:
             handle.seek(start - 1)
@@ -290,41 +252,22 @@ def read_stream_chunk(
                 if not fragment.endswith(b"\n"):
                     # 首次识别时只提示一次；后续轮询通过 checkpoint 中的状态
                     # 有界丢弃同一物理行，直到遇到换行后再恢复正常交付。
-                    if discarding_truncated_line:
-                        return _continue_discarding_line_chunk(
-                            handle, start, stream_id, generation
-                        )
-                    return _truncated_line_chunk(handle, start, stream_id, generation)
+                    return truncated_line(start)
                 if discarding_truncated_line:
                     discarding_truncated_line = False
                 else:
                     reset_reason = reset_reason or "tail_rebase"
 
-        if remaining_limit <= 0:
-            checkpoint = _checkpoint_at(handle, start)
-            return RuntimeLogChunk(
-                (), start, stream_id, reset_reason, start, checkpoint, checkpoint,
-                generation,
-            )
-
         handle.seek(start)
         payload = handle.read(remaining_limit)
-        if not payload:
-            checkpoint = _checkpoint_at(handle, start)
-            return RuntimeLogChunk(
-                (), start, stream_id, reset_reason, start, checkpoint, checkpoint,
-                generation,
-            )
-
         last_newline = payload.rfind(b"\n")
         if last_newline < 0:
-            if len(payload) >= limit or start + len(payload) < size:
-                advanced = min(size, start + len(payload))
-                return _truncated_line_chunk(handle, advanced, stream_id, generation)
+            if payload and (len(payload) >= limit or start + len(payload) < size):
+                return truncated_line(min(size, start + len(payload)))
             checkpoint = _checkpoint_at(handle, start)
             return RuntimeLogChunk(
                 (), start, stream_id, reset_reason, start, checkpoint, checkpoint,
-                generation,
+                generation, stat.st_mtime_ns,
             )
 
         complete = payload[:last_newline + 1]
@@ -372,5 +315,5 @@ def read_stream_chunk(
     )
     return RuntimeLogChunk(
         events, start + end, stream_id, reset_reason, start,
-        checkpoint_after(end), reset_checkpoint, generation,
+        checkpoint_after(end), reset_checkpoint, generation, stat.st_mtime_ns,
     )

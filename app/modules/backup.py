@@ -10,8 +10,10 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
+import zlib
 from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -28,6 +30,7 @@ if TYPE_CHECKING:
 
 
 BACKUP_FORMAT_VERSION = 2
+_BACKUP_BUSY_SECONDS = 10.0
 _FULL_SNAPSHOT_REQUIRED = {"database/mediaflux.db", "config/user.env"}
 _ALLOWED_PAYLOADS = {
     "database/mediaflux.db",
@@ -88,11 +91,18 @@ def _sqlite_backup_file(
         return None
     try:
         source_context = (
-            readonly_connection(path.resolve(), timeout=10)
+            readonly_connection(path.resolve(), timeout=0)
             if source_connection is None else nullcontext(source_connection)
         )
         with source_context as source, closing(sqlite3.connect(target_path)) as target:
-            source.backup(target)
+            # backup 会在 BUSY/LOCKED 后自行重试。只限制等锁，不中断大库的正常复制。
+            deadline = time.monotonic() + _BACKUP_BUSY_SECONDS
+
+            def check_busy(status: int, _remaining: int, _total: int) -> None:
+                if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and time.monotonic() >= deadline:
+                    raise BackupError("SQLite 数据库持续被占用，已取消本次备份，请稍后重试")
+
+            source.backup(target, progress=check_busy)
             return _validated_schema_version(target)
     except sqlite3.Error as exc:
         raise BackupError(f"SQLite 在线备份失败：{exc}") from exc
@@ -356,7 +366,7 @@ def _verify_and_stage(
                     raise BackupError("备份数据库版本与 manifest 不一致")
     except FileNotFoundError as exc:
         raise BackupError(f"备份文件不存在：{path}") from exc
-    except zipfile.BadZipFile as exc:
+    except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
         raise BackupError("备份不是有效 ZIP 文件") from exc
     except (KeyError, TypeError, ValueError) as exc:
         raise BackupError("备份 manifest 与归档内容不一致") from exc

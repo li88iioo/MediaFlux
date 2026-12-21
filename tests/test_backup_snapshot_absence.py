@@ -45,6 +45,30 @@ def rewrite_manifest(archive, update):
             target.writestr(name, payload)
 
 
+@pytest.mark.parametrize("entry", ["manifest.json", "database/mediaflux.db"])
+def test_corrupt_compressed_entry_reports_failure_and_preserves_installation(tmp_path, capsys, entry):
+    from app.cli import main
+
+    archive = backup.create_backup(seed(tmp_path / "archived", "old"))
+    live = seed(tmp_path / "live", "current", token="keep")
+    before = state(live)
+    # 模拟传输后压缩数据损坏，但目录和文件头仍可正常读取。
+    with zipfile.ZipFile(archive) as zipped:
+        info = zipped.getinfo(entry)
+        assert info.compress_type == zipfile.ZIP_DEFLATED
+    with archive.open("r+b") as stream:
+        stream.seek(info.header_offset + 30 + len(entry) + len(info.extra))
+        stream.write(b"\xff")
+
+    with patch("app.runtime_paths.get_runtime_paths", return_value=live):
+        for command in ("verify", "restore"):
+            assert main(["backup", command, str(archive)]) == 2
+            message = capsys.readouterr().err
+            assert "MediaFlux backup failed" in message and "ZIP" in message
+            assert state(live) == before
+            assert backup.recover_pending_restore(live) is False
+
+
 @pytest.mark.parametrize("invalid_layout", ["empty", "foreign", "incomplete", "view"])
 def test_unrecognized_database_cannot_replace_good_backup_or_live_installation(tmp_path, invalid_layout):
     source = seed(tmp_path / "source", "archived")

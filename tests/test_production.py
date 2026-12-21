@@ -81,8 +81,6 @@ from app.modules.runtime_log import (
     RuntimeLogEvent,
     clear_logs,
     log_generation,
-    log_identity,
-    read_last_lines,
     read_stream_chunk,
 )
 from app.modules.scraper import (
@@ -4288,11 +4286,9 @@ class SecurityTests(InitializedWebTestCase):
             stream_id="abc:def",
             checkpoint="chunk-checkpoint",
             generation=7,
+            mtime_ns=123,
         )
-        with (
-            patch("app.routes.logs_api.read_stream_chunk", return_value=snapshot),
-            patch("app.routes.logs_api.log_snapshot", return_value=(123, 456)),
-        ):
+        with patch("app.routes.logs_api.read_stream_chunk", return_value=snapshot):
             response = self.client.get("/api/logs/runtime?lines=9999")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["source"], "app.log")
@@ -4301,6 +4297,31 @@ class SecurityTests(InitializedWebTestCase):
         self.assertEqual(response.json()["stream_id"], "abc:def")
         self.assertEqual(response.json()["checkpoint"], "chunk-checkpoint")
         self.assertEqual(response.json()["generation"], 7)
+
+    def test_runtime_log_rotation_keeps_timestamp_and_cursor_on_same_file(self):
+        headers = self._authenticated()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app.log"
+            path.write_text("original\n", encoding="utf-8")
+            original_mtime = path.stat().st_mtime_ns
+
+            def rotate_after_read(*args, **kwargs):
+                snapshot = read_stream_chunk(*args, **kwargs)
+                path.rename(path.with_suffix(".old"))
+                path.write_text("rotated\n", encoding="utf-8")
+                os.utime(path, (100, 100))
+                return snapshot
+
+            with (
+                patch("app.modules.runtime_log.APP_LOG", path),
+                patch("app.routes.logs_api.read_stream_chunk", side_effect=rotate_after_read),
+            ):
+                result = self.client.get("/api/logs/runtime", headers=headers).json()
+                self.assertEqual(result["lines"], ["original"])
+                self.assertEqual(result["mtime_ns"], original_mtime)
+                resumed = read_stream_chunk(result["offset"], expected_stream_id=result["stream_id"])
+                self.assertEqual(resumed.reset_reason, "rotated")
+                self.assertEqual([item.line for item in resumed.events], ["rotated"])
 
     def test_runtime_log_history_takes_visible_lines_before_the_requested_limit(self):
         headers = self._authenticated()
@@ -4570,7 +4591,7 @@ class SecurityTests(InitializedWebTestCase):
             )
             with patch("app.modules.runtime_log.APP_LOG", path):
                 self.assertEqual(
-                    read_last_lines(2),
+                    [item.line for item in read_stream_chunk(0, max_events=2, visible_tail=True).events],
                     ["GET https://api.telegram.org/bot123456:********/getMe", "three"],
                 )
                 lines, offset, rotated = _visible_runtime_chunk(0)
@@ -4724,17 +4745,16 @@ class SecurityTests(InitializedWebTestCase):
             path = Path(tmp) / "app.log"
             path.write_text("old-a\nold-b\n", encoding="utf-8")
             with patch("app.modules.runtime_log.APP_LOG", path):
-                original_stream_id = log_identity()
-                offset = path.stat().st_size
+                original = read_stream_chunk(0)
                 replacement = Path(tmp) / "replacement.log"
                 replacement.write_text("new-a\nnew-b\n", encoding="utf-8")
                 replacement.replace(path)
-                chunk = read_stream_chunk(offset, expected_stream_id=original_stream_id)
+                chunk = read_stream_chunk(original.offset, expected_stream_id=original.stream_id)
 
         self.assertEqual(chunk.reset_reason, "rotated")
         self.assertEqual(chunk.reset_offset, 0)
         self.assertEqual([item.line for item in chunk.events], ["new-a", "new-b"])
-        self.assertNotEqual(chunk.stream_id, original_stream_id)
+        self.assertNotEqual(chunk.stream_id, original.stream_id)
 
     def test_runtime_log_tail_rebase_keeps_long_telebot_traceback_suppressed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4844,7 +4864,8 @@ class SecurityTests(InitializedWebTestCase):
                 "Telegram Bot 连接超时（ConnectTimeout），将在后台自动重试"
             )
             with patch("app.modules.runtime_log.APP_LOG", path):
-                self.assertEqual(read_last_lines(10), [before, expected_summary, after])
+                history = read_stream_chunk(0, max_events=10, visible_tail=True)
+                self.assertEqual([item.line for item in history.events], [before, expected_summary, after])
                 lines, _, rotated = _visible_runtime_chunk(0)
                 self.assertFalse(rotated)
                 self.assertEqual(lines, [before, expected_summary, after])
