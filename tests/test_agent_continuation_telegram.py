@@ -1,22 +1,26 @@
 """后台续行 Telegram 边缘：原生事件/按钮 + 隔离 outbox，无真实发信。"""
 from __future__ import annotations
-from starlette.requests import Request
-from app.agent.kernel.session import AgentSession
-from typing import cast
 
 import asyncio
 import json
 import types
 import unittest
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import requests
+from starlette.requests import Request
 
 from app import database as db
-from app.agent.kernel.adapters import ApprovalView, consume_events
+from app.agent.kernel.adapters import consume_events
+from app.agent.kernel.capabilities import ToolEffect
 from app.agent.kernel.events import AgentEventType, EventFactory
 from app.agent.kernel.persistence import SQLiteKernelStore
+from app.agent.kernel.session import AgentSession
 from app.agent.kernel.session_state import SessionState
+from app.agent.kernel.tool_calls import EffectPlan
 from app.agent.transports import (
     EffectEnvelope,
     ExplainEnvelope,
@@ -79,8 +83,14 @@ class NativeEventSessionFixture:
         self.last_input = None
         self.last_confirmation = None
         self.query_approval = False
+        self.original_plan = EffectPlan(
+            plan_id=PLAN, owner=OWNER, session_id=SESSION, generation=1,
+            tool_name="media.subscribe", effect=ToolEffect.WRITE, arguments={},
+            snapshot_fingerprint="frozen-subscription", preview={"summary": "将创建新的订阅"},
+            expires_at=datetime(2099, 1, 1, tzinfo=UTC).timestamp(),
+        )
         self.pipeline = types.SimpleNamespace(
-            get_pending_plan=AsyncMock(return_value=types.SimpleNamespace(plan_id=PLAN)),
+            get_pending_plan=AsyncMock(return_value=self.original_plan),
         )
 
     async def run(self, agent_input):
@@ -91,10 +101,9 @@ class NativeEventSessionFixture:
         )
         yield factory.create(AgentEventType.TURN_STARTED)
         if self.query_approval:
-            yield factory.create(AgentEventType.EFFECT_APPROVAL_REQUIRED, {"plan": {
-                "plan_id": PLAN, "tool_name": "media.subscribe", "effect": "write",
-                "preview": {"summary": "候选已预检"}, "expires_at": "2099-01-01T00:00:00+00:00",
-            }})
+            plan = replace(self.original_plan, preview={"summary": "候选已预检"})
+            self.pipeline.get_pending_plan.return_value = plan
+            yield factory.create(AgentEventType.EFFECT_APPROVAL_REQUIRED, {"plan": plan.public_dict()})
         yield factory.create(
             AgentEventType.TURN_COMPLETED,
             status="approval_required" if self.query_approval else "success",
@@ -149,11 +158,10 @@ class AgentContinuationTelegramTests(unittest.TestCase):
             factory = EventFactory(session_id=SESSION, turn_id="turn-durable", request_id="resume-fixture")
             yield factory.create(AgentEventType.TURN_STARTED)
             if approval:
-                card = ApprovalView(
-                    PLAN, "media.subscribe", "write", {"summary": "将创建新的订阅"}, {},
-                    "2099-01-01T00:00:00+00:00",
+                yield factory.create(
+                    AgentEventType.EFFECT_APPROVAL_REQUIRED,
+                    {"plan": self.session.original_plan.public_dict(), "result": {}},
                 )
-                yield factory.create(AgentEventType.EFFECT_APPROVAL_REQUIRED, {"plan": card.to_dict(), "result": {}})
             yield factory.create(
                 AgentEventType.TURN_COMPLETED,
                 status="approval_required" if approval else status,
@@ -298,7 +306,8 @@ class AgentContinuationTelegramTests(unittest.TestCase):
     def test_valid_approval_sends_native_buttons_bound_to_owner_session_and_topic(self):
         self.publish(self.prepare(approval=True))
         self.assertTrue(center.drain_telegram_notifications())
-        _, _, kwargs = self.bot.sent[-1]
+        _, body, kwargs = self.bot.sent[-1]
+        self.assertNotIn("频率已达上限", body)
         buttons = [button for row in kwargs["reply_markup"].keyboard for button in row]
         self.assertEqual([button.text for button in buttons], ["确认执行", "取消", "只解释影响", "查看完整计划", "重发确认卡"])
         for button in buttons:
@@ -330,14 +339,12 @@ class AgentContinuationTelegramTests(unittest.TestCase):
 
         async def confirm(**kwargs):
             self.session.last_confirmation = kwargs
-            self.session.pipeline.get_pending_plan.return_value = types.SimpleNamespace(plan_id=next_plan)
+            plan = replace(self.session.original_plan, plan_id=next_plan, preview={"summary": "下一项需确认"})
+            self.session.pipeline.get_pending_plan.return_value = plan
             factory = EventFactory(session_id=kwargs["session_id"], turn_id="next-card", request_id=kwargs["request_id"],
                                    lifecycle_id=self.lifecycle_id)
             yield factory.create(AgentEventType.TURN_STARTED)
-            yield factory.create(AgentEventType.EFFECT_APPROVAL_REQUIRED, {"plan": {
-                "plan_id": next_plan, "tool_name": "media.subscribe", "effect": "write",
-                "preview": {"summary": "下一项需确认"}, "expires_at": "2099-01-01T00:00:00+00:00",
-            }})
+            yield factory.create(AgentEventType.EFFECT_APPROVAL_REQUIRED, {"plan": plan.public_dict()})
             yield factory.create(AgentEventType.TURN_COMPLETED, status="approval_required", answer="第一项已完成。")
 
         async def record_cancel(*, owner, session_id, plan_id, request_id):
@@ -368,7 +375,7 @@ class AgentContinuationTelegramTests(unittest.TestCase):
         self.assertIsNone(self.bot.edits[-1][3]["reply_markup"])
 
     def test_expired_cancelled_or_replaced_plan_sends_fact_without_old_buttons(self):
-        for current in (None, types.SimpleNamespace(plan_id="new-plan")):
+        for current in (None, replace(self.session.original_plan, plan_id="new-plan")):
             with self.subTest(current=current):
                 with db.get_conn() as conn:
                     conn.execute("DELETE FROM telegram_notification_outbox")
