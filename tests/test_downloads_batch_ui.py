@@ -297,6 +297,7 @@ class DownloadLogCleanupBrowserTests(unittest.TestCase):
                 with self.subTest(width=width):
                     page = browser.new_page(viewport={"width": width, "height": 960})
                     errors, calls, held = [], [], []
+                    qb_tasks = []
                     state: dict[str, DownloadListPageFixture] = {kind: result(kind) for kind in ("issues", "logs")}
                     batch_receipt = {}
                     batch_posts = []
@@ -322,7 +323,7 @@ class DownloadLogCleanupBrowserTests(unittest.TestCase):
                             else:
                                 route.fulfill(json=state[kind])
                         elif path == "/api/downloads/overview":
-                            route.fulfill(json={"qb": {"tasks": []}})
+                            route.fulfill(json={"qb": {"tasks": qb_tasks}})
                         else:
                             route.abort()
 
@@ -332,22 +333,40 @@ class DownloadLogCleanupBrowserTests(unittest.TestCase):
                     page.route("**/*", route_request)
                     page.clock.install()
                     page.goto("http://fixture.test/downloads")
+                    qb_all = page.locator("#qbSelectAll")
+                    with self.subTest(list_name="tasks"):
+                        self.assertTrue(qb_all.is_disabled())
                     page.add_script_tag(content=script)
                     page.evaluate("() => {window.readErrors=[]; window.appAlert=value=>window.readErrors.push(value);}")
                     page.wait_for_function("!loading")
                     self.assertEqual(calls, [], "未打开的日志与待处理面板不应提前读取")
-                    page.locator("#tabIssuesBtn").click()
-                    expect(page.locator("#issueList")).to_contain_text("当前没有")
+                    expect(qb_all).to_be_disabled()
+                    qb_tasks.append({"hash": "a" * 40, "name": "新任务", "state": "downloading"})
+                    page.locator("#refreshBtn").click()
+                    qb_all.check()
+                    expect(page.locator("[data-qb-select]")).to_be_checked()
                     for kind, tab, body, badge, pager in (
                         ("issues", "#tabIssuesBtn", "#issueList", "#tabIssuesBadge", "#downloadIssue"),
                         ("logs", "#tabLogsBtn", "#logList", "#tabLogsBadge", "#downloadLog"),
                     ):
+                        # 挂起首屏请求，确保全选不会在列表尚未返回时接受点击。
+                        select_all = page.locator("#issueSelectAll" if kind == "issues" else "#logSelectAll")
+                        hold.add(kind)
+                        with next_held_read(1):
+                            page.locator(tab).click()
+                        with self.subTest(list_name=kind):
+                            self.assertTrue(select_all.is_disabled())
+                        held.pop().fulfill(json=state[kind])
+                        hold.clear()
+                        expect(page.locator(body)).to_contain_text("当前没有" if kind == "issues" else "暂无下载日志")
+                        expect(select_all).to_be_disabled()
                         # 另一入口在空结果之后产生新记录，重新激活面板必须读取。
                         state[kind] = result(kind, "重新激活后新增")
                         page.locator("#tabTasksBtn").click()
                         page.locator(tab).click()
                         expect(page.locator(body)).to_contain_text("重新激活后新增")
                         expect(page.locator(badge)).to_have_text("1")
+                        expect(select_all).to_be_enabled()
                         state[kind] = result(kind, "手动刷新后更新")
                         page.locator("#refreshBtn").click()
                         expect(page.locator(body)).to_contain_text("手动刷新后更新")
@@ -364,6 +383,8 @@ class DownloadLogCleanupBrowserTests(unittest.TestCase):
                             page.locator("#refreshBtn").click()
                         self.assertTrue(page.evaluate("selector=>window.previousRow===document.querySelector(selector).firstElementChild", body))
                         expect(checkbox).to_be_checked()
+                        expect(select_all).to_be_checked()
+                        expect(select_all).to_be_enabled()
                         self.assertEqual(toolbar.bounding_box(), before)
                         held.pop().fulfill(json=state[kind])
                         hold.clear()

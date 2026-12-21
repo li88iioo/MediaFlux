@@ -72,7 +72,7 @@
         <div id="viewTasks" role="tabpanel" aria-labelledby="tabTasksBtn"{% if download_view != 'tasks' %} hidden{% endif %}>
             <div class="qb-task-toolbar" id="qbTaskToolbar" aria-label="qBittorrent 批量任务操作">
                 <label class="qb-select-all" for="qbSelectAll">
-                    <input id="qbSelectAll" type="checkbox" aria-label="全选实时任务">
+                    <input id="qbSelectAll" type="checkbox" aria-label="全选实时任务" disabled>
                     <span id="qbSelectionLabel" aria-live="polite">选择任务</span>
                 </label>
                 <div class="qb-bulk-actions">
@@ -102,7 +102,7 @@
         <div id="viewIssues" role="tabpanel" aria-labelledby="tabIssuesBtn"{% if download_view != 'issues' %} hidden{% endif %}>
             <div class="download-batch-toolbar" id="issueBatchToolbar" aria-label="待处理批量操作">
                 <label class="download-batch-select-all" for="issueSelectAll">
-                    <input id="issueSelectAll" type="checkbox" aria-label="全选本页待处理请求">
+                    <input id="issueSelectAll" type="checkbox" aria-label="全选本页待处理请求" disabled>
                     <span id="issueSelectionLabel" aria-live="polite">选择待处理</span>
                 </label>
                 <div class="download-batch-actions download-batch-actions-issues">
@@ -140,7 +140,7 @@
         <div id="viewLogs" role="tabpanel" aria-labelledby="tabLogsBtn"{% if download_view != 'logs' %} hidden{% endif %}>
             <div class="download-batch-toolbar" id="logBatchToolbar" aria-label="下载日志批量操作">
                 <label class="download-batch-select-all" for="logSelectAll">
-                    <input id="logSelectAll" type="checkbox" aria-label="全选本页下载日志">
+                    <input id="logSelectAll" type="checkbox" aria-label="全选本页下载日志" disabled>
                     <span id="logSelectionLabel" aria-live="polite">选择日志</span>
                 </label>
                 <div class="download-batch-actions download-batch-actions-logs">
