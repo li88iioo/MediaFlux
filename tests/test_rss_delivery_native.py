@@ -231,7 +231,7 @@ def test_full_selected_batch_claims_both_targets_and_mark_has_no_old_count_cutof
 
         def submit(_engine, row, **kwargs):
             observed.append((row["id"], row["download_method"]))
-            assert kwargs["entry_already_claimed"]
+            assert kwargs["submitted_at"]
             return {"pending": True, "ok": False}
 
         with patch.object(RSSEngine, "_download_entry", submit):
@@ -287,13 +287,21 @@ def test_batch_cancellation_preserves_started_receipt_and_restores_unstarted_ent
 
 
 @pytest.mark.parametrize("operation", ["download", "retry"])
-def test_cancellation_after_claim_before_first_submission_restores_complete_scope(operation):
+@pytest.mark.parametrize("boundary", ["claim", "resource_binding", "shared_pending_request"])
+def test_cancellation_before_first_submission_restores_complete_scope(operation, boundary):
     with isolated_test_database(), patch("app.modules.rss.capture_rss_qb_runtime_config", return_value=(RUNTIME, "")):
         sid = feed()
         ids = [entry(sid, number) for number in range(1, 3)]
         if operation == "retry":
             for identifier in ids:
                 rss_repo.record_rss_entry_failure(identifier, "qb_unavailable", True)
+        shared_request = None
+        if boundary == "shared_pending_request":
+            torrent = RSSEngine._entry_torrent_url(assert_present(rss_repo.get_rss_entry(ids[-1])))
+            item = download_dispatcher.DownloadInput("magnet", "Shared request", torrent)
+            request_id = download_dispatcher.create_request(item, "", "", origin="test:other-source")["id"]
+            shared_request = dict(assert_present(download_requests_repo.get_download_request(request_id)))
+            assert shared_request["status"] == "pending"
         with db.get_conn() as conn:
             conn.execute("UPDATE rss_entries SET processed=NULL WHERE id=?", (ids[0],))
         before = {identifier: dict(assert_present(rss_repo.get_rss_entry(identifier))) for identifier in ids}
@@ -302,15 +310,66 @@ def test_cancellation_after_claim_before_first_submission_restores_complete_scop
         cancellation = CancellationToken()
         claim_name = "claim_pending_rss_entries" if operation == "download" else "claim_retryable_failed_rss_entries"
         original_claim = getattr(rss_repo, claim_name)
+        original_bind = rss_repo.bind_rss_entry_download
+
         def claim(*args, **kwargs):
             rows = original_claim(*args, **kwargs)
-            cancellation.cancel("认领后取消")
+            if boundary == "claim":
+                cancellation.cancel("认领后取消")
             return rows
-        with patch.object(rss_repo, claim_name, side_effect=claim), patch.object(RSSEngine, "_download_entry") as backend:
+
+        def bind(*args, **kwargs):
+            original_bind(*args, **kwargs)
+            cancellation.cancel("保存资源身份后取消")
+
+        with (
+            patch.object(rss_repo, claim_name, side_effect=claim),
+            patch.object(rss_repo, "bind_rss_entry_download", side_effect=bind) as bound,
+            patch("app.clients.qbittorrent.QBittorrentClient.add_torrent_detailed") as backend,
+        ):
             result = rss_delivery.execute(operation, args, fingerprint, check_cancelled=cancellation.raise_if_cancelled)
         backend.assert_not_called()
+        assert bound.call_count == int(boundary != "claim")
         assert not result["ok"] and result["status"] == "cancelled" and result["data"]["cancelled"] == 2
-        assert all(dict(assert_present(rss_repo.get_rss_entry(identifier))) == before[identifier] for identifier in ids)
+        with db.get_conn() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM download_requests").fetchone()[0] == int(shared_request is not None)
+        if shared_request is not None:
+            assert dict(assert_present(download_requests_repo.get_download_request(shared_request["id"]))) == shared_request
+        assert {identifier: dict(assert_present(rss_repo.get_rss_entry(identifier))) for identifier in ids} == before
+        if boundary != "claim":
+            _, fresh = rss_delivery.prepare(operation, args)
+            with patch("app.clients.qbittorrent.QBittorrentClient.add_torrent_detailed", return_value=TorrentAddResult(True)) as resumed:
+                result = rss_delivery.execute(operation, args, fresh)
+            assert result["status"] == "completed" and resumed.call_count == len(ids)
+            if shared_request is not None:
+                assert assert_present(rss_repo.get_rss_entry(ids[-1]))["download_request_id"] == shared_request["id"]
+
+
+def test_explicit_cancel_is_preserved_if_automatic_configuration_also_changes():
+    from app.indexers import downloads
+
+    with isolated_test_database():
+        identifier = entry(feed(), 1)
+        before = assert_present(rss_repo.get_rss_entry(identifier))
+        cancellation = CancellationToken()
+        config_current = True
+        prepare = downloads.prepare_download_input
+
+        def interrupt(*args, **kwargs):
+            nonlocal config_current
+            config_current = False
+            cancellation.cancel("用户取消投递")
+            return prepare(*args, **kwargs)
+
+        with (
+            patch.object(downloads, "prepare_download_input", side_effect=interrupt),
+            patch("app.clients.qbittorrent.QBittorrentClient.add_torrent_detailed") as backend,
+            pytest.raises(asyncio.CancelledError, match="用户取消投递"),
+        ):
+            RSSEngine()._download_entry(before, qb_runtime_config=RUNTIME,
+                auto_guard=lambda *_: config_current, check_cancelled=cancellation.raise_if_cancelled)
+        backend.assert_not_called()
+        assert dict(assert_present(rss_repo.get_rss_entry(identifier))) == dict(before)
 
 
 def test_batch_cancellation_preserves_late_receipts_and_reassigned_claims():

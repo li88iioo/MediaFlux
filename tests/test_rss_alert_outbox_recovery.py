@@ -62,8 +62,14 @@ class RSSAlertOutboxRecoveryTests(IsolatedDatabaseTestCase):
         retry_notification(row["id"], lease_generation=row["lease_generation"],
                            claimed_revision=row["revision"], error="Busy", retry_after_seconds=60)
         self._notify(scheduler, sid, "partial_refresh")
+        feed_notice = self._outbox()[1]
         self.assertEqual(rss_repo.update_rss_entries_processed(ids[:1], True), 1)
-        self.assertEqual([r["status"] for r in self._outbox()], ["retry_wait", "pending"])
+        retrying, feed = self._outbox()
+        self.assertEqual(retrying["status"], "retry_wait")
+        self.assertEqual(retrying["event_key"], row["event_key"])
+        self.assertNotIn("e01", retrying["event_json"])
+        self.assertIn("e02", retrying["event_json"])
+        self.assertEqual(feed, feed_notice)
         self.assertEqual(rss_repo.update_rss_entries_processed(ids[1:], True), 1)
         self.assertEqual([r["status"] for r in self._outbox()], ["suppressed", "pending"])
         self.assertFalse(db.kv_get(rss_repo.rss_alert_key(sid)))
@@ -85,6 +91,183 @@ class RSSAlertOutboxRecoveryTests(IsolatedDatabaseTestCase):
         db.init_db()
         self.assertEqual([r["status"] for r in self._outbox()], ["suppressed"])
         self.assertEqual(claim_due_notifications(), [])
+
+    def _mixed_download_alert(self, case):
+        sid = rss_repo.add_rss_subscription("追剧", f"https://example.invalid/{case}")
+        accepted, retryable, other = (
+            int(rss_repo.add_rss_entry_with_media(sid, title, guid)["id"])
+            for title, guid in (("迟到受理", "late"), ("仍未提交", "timeout"), ("无关批次", "other"))
+        )
+        self.assertTrue(rss_repo.claim_rss_entry(accepted))
+        key = f"partial-late-{sid}"
+        rss_repo.bind_rss_entry_download(accepted, key, "qb")
+        rid, _ = download_requests.create_download_request(key, "magnet", initial_targets="qb")
+        download_requests.update_download_request(rid, status="manual_review", qb_status="outcome_unknown")
+        rss_repo.record_rss_entry_failure(accepted, "qb_outcome_unknown", False, request_id=rid)
+        for entry in (retryable, other):
+            rss_repo.record_rss_entry_failure(entry, "torrent_fetch_timeout", True)
+        return sid, accepted, rid, {
+            "failed": 2, "outcome_unknown_count": 1,
+            "failure_details": [{"id": accepted, "review_required": True}, {"id": retryable}],
+        }
+
+    def test_partial_late_acceptance_rebuilds_only_the_unsent_alert_after_source_change(self):
+        for case in ("pending", "sent", "missing_fields", "legacy_without_ids"):
+            with self.subTest(case=case):
+                sid, accepted, rid, result = self._mixed_download_alert(case)
+                RSSScheduler()._report_entry_failures(sid, result)
+                if case == "sent":
+                    self._ack_all()
+                original = self._outbox()[-1]
+                with db.get_conn() as conn:
+                    if case == "missing_fields":
+                        conn.execute("UPDATE telegram_notification_outbox SET event_json='{}' WHERE id=?", (original["id"],))
+                    elif case == "legacy_without_ids":
+                        conn.execute("UPDATE settings_kv SET value=json_remove(value,'$.entry_ids') WHERE key=?",
+                                     (rss_repo.rss_alert_key(sid),))
+                rss_repo.update_rss_subscription(sid, {"urls": "https://example.invalid/replacement"})
+                download_requests.update_download_request(rid, status="completed", qb_status="completed")
+                self.assertEqual(dict(rss_repo.get_rss_entry(accepted) or {})["status"], "downloaded")
+
+                db.init_db()
+                RSSScheduler()._report_entry_failures(sid, {})
+                rows = self._outbox()
+                if case == "sent":
+                    self.assertEqual(rows[-1], original)
+                    self.assertEqual(claim_due_notifications(), [])
+                    continue
+                if case == "legacy_without_ids":
+                    self.assertEqual(rows[-1]["status"], "suppressed")
+                    self.assertEqual(claim_due_notifications(), [])
+                    continue
+                row, = claim_due_notifications()
+                self.assertNotIn("无关批次", row["event_json"])
+                self.assertEqual(row["id"], original["id"])
+                self.assertEqual(row["event_key"], original["event_key"])
+                self.assertEqual(row["chat_id"], original["chat_id"])
+                event = center.deserialize_notification_event(row["event_json"])
+                self.assertIn(("失败", "1"), event.fields)
+                self.assertIn("仍未提交", render_event(event))
+                self.assertNotIn("迟到受理", render_event(event))
+                self.assertNotIn("待核对", render_event(event))
+                self.assertTrue(complete_notification(
+                    row["id"], lease_generation=row["lease_generation"],
+                    claimed_revision=row["revision"], message_id=123,
+                ))
+
+    def test_mixed_alert_in_flight_only_retries_still_failed_members(self):
+        for outcome in ("rejected", "unknown", "sent"):
+            with self.subTest(outcome=outcome):
+                sid, _, rid, result = self._mixed_download_alert(outcome)
+                RSSScheduler()._report_entry_failures(sid, result)
+                original, = claim_due_notifications()
+                lease = dict(lease_generation=original["lease_generation"], claimed_revision=original["revision"])
+                download_requests.update_download_request(rid, status="completed", qb_status="completed")
+                if outcome == "sent":
+                    self.assertTrue(complete_notification(original["id"], **lease, message_id=72))
+                else:
+                    retry_notification(original["id"], **lease, error="Busy", outcome_unknown=outcome == "unknown")
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE telegram_notification_outbox SET next_attempt_at='' WHERE id=?", (original["id"],))
+                db.init_db()
+                if outcome != "rejected":
+                    self.assertEqual(claim_due_notifications(), [])
+                    settled = self._outbox()[-1]
+                    self.assertEqual(settled["status"], "sent" if outcome == "sent" else "outcome_unknown")
+                    self.assertEqual(settled["event_json"], original["event_json"])
+                    continue
+                current, = claim_due_notifications()
+                self.assertEqual(current["event_key"], original["event_key"])
+                self.assertEqual(current["attempts"], 1)
+                self.assertFalse(complete_notification(original["id"], **lease, message_id=73))
+                self.assertTrue(complete_notification(
+                    current["id"], lease_generation=current["lease_generation"],
+                    claimed_revision=current["revision"], message_id=74,
+                ))
+                self.assertEqual(self._outbox()[-1]["event_json"], current["event_json"])
+                event = center.deserialize_notification_event(current["event_json"])
+                self.assertIn(("失败", "1"), event.fields)
+                self.assertIn("仍未提交", render_event(event))
+                self.assertNotIn("迟到受理", render_event(event))
+                self.assertNotIn("待核对", render_event(event))
+                self.assertNotIn("无关批次", render_event(event))
+
+    def test_late_download_receipt_cannot_resurrect_alert_before_reservation(self):
+        for timing in ("before_summary", "before_reservation"):
+            with self.subTest(timing=timing):
+                sid = rss_repo.add_rss_subscription(timing, f"https://example.invalid/{timing}")
+                eid = int(rss_repo.add_rss_entry_with_media(sid, "已受理", timing)["id"])
+                self.assertTrue(rss_repo.claim_rss_entry(eid))
+                rss_repo.bind_rss_entry_download(eid, timing, "qb")
+                rid, _ = download_requests.create_download_request(timing, "magnet", initial_targets="qb")
+                download_requests.update_download_request(rid, status="manual_review", qb_status="outcome_unknown")
+                rss_repo.record_rss_entry_failure(eid, "qb_outcome_unknown", False, request_id=rid)
+                result = {"failed": 1, "outcome_unknown_count": 1,
+                          "failure_details": [{"id": eid, "review_required": True}]}
+                scheduler = RSSScheduler()
+                save = scheduler._save_alert
+
+                def accept_then_save(*args, rid=rid, save=save, **kwargs):
+                    download_requests.update_download_request(rid, status="completed", qb_status="completed")
+                    return save(*args, **kwargs)
+
+                if timing == "before_summary":
+                    download_requests.update_download_request(rid, status="completed", qb_status="completed")
+                with patch.object(scheduler, "_save_alert", side_effect=accept_then_save):
+                    scheduler._report_entry_failures(sid, result)
+                self.assertEqual(dict(rss_repo.get_rss_entry(eid) or {})["status"], "downloaded")
+                self.assertFalse(db.kv_get(rss_repo.rss_alert_key(sid)))
+                self.assertFalse(self._outbox())
+
+    def test_late_receipt_during_mixed_reservation_keeps_retryable_failure(self):
+        for timing in ("before_reservation", "before_enqueue"):
+            with self.subTest(timing=timing):
+                sid, accepted, rid, result = self._mixed_download_alert(timing)
+                scheduler = RSSScheduler()
+                target, method = ((scheduler, "_save_alert") if timing == "before_reservation"
+                                  else (rss_repo, "get_rss_subscription"))
+                original = getattr(target, method)
+                received = False
+
+                def settle_then_continue(*args, **kwargs):
+                    nonlocal received
+                    if not received:
+                        received = True
+                        download_requests.update_download_request(rid, status="completed", qb_status="completed")
+                    return original(*args, **kwargs)
+
+                before = len(self._outbox())
+                with patch.object(target, method, side_effect=settle_then_continue):
+                    scheduler._report_entry_failures(sid, result)
+                self.assertEqual(dict(rss_repo.get_rss_entry(accepted) or {})["status"], "downloaded")
+                self.assertEqual(rss_repo.get_rss_failure_summary(sid)["failed_count"], 0)
+                row, = self._outbox()[before:]
+                event = center.deserialize_notification_event(row["event_json"])
+                self.assertIn(("失败", "1"), event.fields)
+                self.assertIn("仍未提交", render_event(event))
+                self.assertNotIn("迟到受理", render_event(event))
+                self.assertNotIn("无关批次", render_event(event))
+                self.assertNotIn("待核对", render_event(event))
+                self._ack_all()
+                RSSScheduler()._report_entry_failures(sid, {})
+                self.assertEqual([row["status"] for row in self._outbox()[before:]], ["sent"])
+
+    def test_current_batch_reports_only_remaining_failure_after_manual_skip(self):
+        sid = rss_repo.add_rss_subscription("追剧", "https://example.invalid/mixed")
+        ids = [int(rss_repo.add_rss_entry_with_media(sid, title, title)["id"]) for title in ("已处理", "应提醒")]
+        rss_repo.record_rss_entry_failure(ids[0], "qb_outcome_unknown", False)
+        rss_repo.record_rss_entry_failure(ids[1], "torrent_invalid", False)
+        self.assertEqual(rss_repo.update_rss_entries_processed(ids[:1], True), 1)
+        RSSScheduler()._report_entry_failures(sid, {
+            "failed": 2, "outcome_unknown_count": 1,
+            "failure_details": [{"id": ids[0], "review_required": True}, {"id": ids[1]}],
+        })
+        row, = self._outbox()
+        event = center.deserialize_notification_event(row["event_json"])
+        self.assertIn(("失败", "1"), event.fields)
+        self.assertIn("应提醒", render_event(event))
+        self.assertNotIn("待核对", render_event(event))
+        self.assertNotIn("未取得条目详情", render_event(event))
 
     def test_entry_alert_is_retired_on_recovery_or_deletion_during_delivery(self):
         for deleted in (False, True):

@@ -21,6 +21,48 @@ _ADMISSION_CURSOR_KEY = "rss.scheduler.last_admitted_id"
 _FEED_ISSUES = {"all_sources_failed", "partial_refresh"}
 
 
+def rss_alert_signature(code, fields, reason_codes, identity):
+    signature = (code, *(str(value) for _label, value in fields), *reason_codes)
+    return signature + (identity,) if identity else signature
+
+
+def rss_issue_event(sub_id: int, name: str, fields, lines) -> NotificationEvent:
+    return NotificationEvent(
+        "⚠️ RSS 周期任务需要处理",
+        fields=(("订阅", redact_sensitive_text(name or f"订阅 #{sub_id}")), NOTIFICATION_SECTION_BREAK, *fields),
+        lines=lines,
+        footer="相同问题只提醒一次；原因变化或恢复后再次发生会重新提醒。",
+        layout="relaxed",
+    )
+
+
+def rss_entry_alert_content(summary, failures, failed: int, unknown: int):
+    fields: list[tuple[str, object]] = [
+        ("状态", "提交结果待人工核对，请勿重复提交" if unknown else "周期下载部分失败"),
+    ]
+    if unknown:
+        fields.append(("待核对", unknown))
+    fields.append(("失败", str(max(0, failed - unknown))))
+    fields.extend(("原因", f"{RSS_FAILURE_LABELS.get(group['code']) or '未分类失败'} · {group['count']} 条")
+                  for group in summary["reasons"])
+    if failed > summary["failed_count"]:
+        fields.append(("原因", f"未取得条目详情，请查看下载中心 · {failed - summary['failed_count']} 条"))
+    lines = []
+    for entry in summary["entries"]:
+        title = " ".join(redact_sensitive_text(entry["title"]).split())[:160]
+        detail = failures.get(entry["id"], {}).get("error")
+        reason = " ".join(redact_sensitive_text(detail).split())[:200] if detail else (
+            RSS_FAILURE_LABELS.get(entry["failure_code"]) or "未分类失败"
+        )
+        lines.append(f"• #{entry['id']} {title}：{reason}")
+    if failed > len(lines):
+        lines.append(f"另有 {failed - len(lines)} 条未展开。")
+    lines.append("请在下载中心查看详情并处理；待核对条目请先确认下载器任务，勿直接重投。" if unknown
+                 else "请在下载中心查看失败详情，处理原因后再重试。")
+    return ("outcome_unknown" if unknown else "partial_failure", fields, tuple(lines),
+            tuple(group["code"] for group in summary["reasons"]))
+
+
 class RSSScheduler:
     def __init__(self):
         self._stop_event = threading.Event()
@@ -69,19 +111,27 @@ class RSSScheduler:
                 )
         return value
 
-    def _save_alert(self, sub_id: int, alert: dict, *, feed_failure_id: str = "") -> bool:
+    def _save_alert(
+        self, sub_id: int, alert: dict, *, feed_failure_id: str = "",
+        entry_check: tuple[tuple[int, ...] | None, str] | None = None,
+    ) -> bool:
         feed = alert["signature"][0] in _FEED_ISSUES
         key = rss_repo.rss_alert_key(sub_id, feed=feed)
-        encoded = json.dumps(alert, ensure_ascii=False, separators=(",", ":"))
         with db.get_conn() as conn:
             if alert["accepted"]:
                 # 投递期间手动刷新可能已结束该故障，迟到的 ACK 不能复活它。
                 return bool(conn.execute(
-                    "UPDATE settings_kv SET value=?,updated_at=? WHERE key=? AND "
+                    "UPDATE settings_kv SET value=json_set(value,'$.accepted',json('true')),updated_at=? WHERE key=? AND "
                     "CASE WHEN json_valid(value) THEN json_extract(value,'$.event_key') END=?",
-                    (encoded, db.now(), key, alert["event_key"]),
+                    (db.now(), key, alert["event_key"]),
                 ).rowcount)
             conn.execute("BEGIN IMMEDIATE")
+            if entry_check is not None:
+                # 汇总后、入队前可能已收到下载器的成功回执。只有仍一致的失败集合才能登记告警。
+                ids, identity = entry_check
+                current = rss_repo.get_rss_failure_summary(sub_id, entry_ids=ids, connection=conn)
+                if current["identity"] != identity or current["resolved_ids"]:
+                    return False
             if feed_failure_id and not conn.execute(
                 "DELETE FROM settings_kv WHERE key=? AND value=?",
                 (rss_repo.feed_failure_key(sub_id), feed_failure_id),
@@ -89,23 +139,23 @@ class RSSScheduler:
                 return False
             # 同一事务内撤下被替代的旧告警，避免后续恢复只能找到最后一条。
             rss_repo.clear_rss_alert(conn, sub_id, feed=feed, replacement_event_key=alert["event_key"])
-            db.kv_set_conn(conn, key, encoded)
+            db.kv_set_conn(conn, key, json.dumps(alert, ensure_ascii=False, separators=(",", ":")))
             return True
 
     def _notify_issue(
         self, sub_id: int, code: str, fields: list[tuple[str, object]], *,
         lines: tuple[str, ...] = (), reason_codes: tuple[str, ...] = (), identity: str = "", feed_failure_id: str = "",
-    ) -> None:
-        signature = (code, *(str(value) for _label, value in fields), *reason_codes)
-        if identity:
-            signature += (identity,)
+        entry_ids: tuple[int, ...] | None = (), tracked_ids: list[int] | None = None,
+    ) -> bool:
+        """返回条目告警快照是否在登记前失效。"""
+        signature = rss_alert_signature(code, fields, reason_codes, identity)
         try:
             alert: dict[str, Any] | None = self._persisted_alert(
                 sub_id, feed=code in _FEED_ISSUES, entry_signature=signature if identity else (),
             )
             same_issue = alert is not None and tuple(alert["signature"]) == signature
             if same_issue and alert["accepted"]:
-                return
+                return False
             if not same_issue:
                 # 先持久化本次故障身份再入 outbox；重启/ACK 失败均复用该 key。
                 # 恢复或问题变化后生成新身份，避免旧一次性事件永久吞掉复发。
@@ -114,20 +164,23 @@ class RSSScheduler:
                     "event_key": f"rss-alert:{sub_id}:{uuid.uuid4().hex}",
                 }
             assert alert is not None
-            if not self._save_alert(sub_id, alert, feed_failure_id=feed_failure_id):
-                return
+            if tracked_ids is not None:
+                alert["entry_ids"] = tracked_ids
+            # None 对应历史未决集合。无条目编号的提交异常没有可比对的持久快照。
+            check = (entry_ids, identity) if identity and entry_ids != () else None
+            if not self._save_alert(sub_id, alert, feed_failure_id=feed_failure_id, entry_check=check):
+                return check is not None
             subscription = rss_repo.get_rss_subscription(sub_id)
             # 读取名称期间可能换源或已手动恢复，旧事件不能借新配置发送。
             if feed_failure_id and (self._persisted_alert(sub_id, feed=True) or {}).get("event_key") != alert["event_key"]:
-                return
+                return False
         except Exception as exc:
             logger.warning(
                 "RSS 周期告警状态读取异常 sub#%s type=%s",
                 sub_id,
                 type(exc).__name__,
             )
-            return
-        name = redact_sensitive_text(subscription["name"] or f"订阅 #{sub_id}") if subscription else f"订阅 #{sub_id}"
+            return False
         try:
             from app.modules.telegram_notification_center import (
                 publish_notification_event,
@@ -139,17 +192,7 @@ class RSSScheduler:
 
             accepted = bool(publish_notification_event(
                 alert["event_key"],
-                NotificationEvent(
-                    "⚠️ RSS 周期任务需要处理",
-                    fields=(
-                        ("订阅", name),
-                        NOTIFICATION_SECTION_BREAK,
-                        *tuple(fields),
-                    ),
-                    lines=lines,
-                    footer="相同问题只提醒一次；原因变化或恢复后再次发生会重新提醒。",
-                    layout="relaxed",
-                ),
+                rss_issue_event(sub_id, subscription["name"] if subscription else "", fields, lines),
                 topic=NotificationTopic.RSS,
                 importance=NotificationImportance.ERROR,
             ))
@@ -159,25 +202,24 @@ class RSSScheduler:
                 sub_id,
                 type(exc).__name__,
             )
-            return
-        if not accepted:
-            return
-        try:
-            self._save_alert(sub_id, {**alert, "accepted": True})
-        except Exception as exc:
-            # 已入 outbox 但 ACK 未落盘时不要假装完成；下轮复用同一事件收敛。
-            logger.warning(
-                "RSS 周期告警状态保存异常 sub#%s type=%s",
-                sub_id,
-                type(exc).__name__,
-            )
-            return
+            return False
+        if accepted:
+            try:
+                self._save_alert(sub_id, {**alert, "accepted": True})
+            except Exception as exc:
+                # 已入 outbox 但 ACK 未落盘时不要假装完成；下轮复用同一事件收敛。
+                logger.warning(
+                    "RSS 周期告警状态保存异常 sub#%s type=%s",
+                    sub_id,
+                    type(exc).__name__,
+                )
+        return False
 
-    def _clear_issue(self, sub_id: int) -> None:
+    def _clear_issue(self, sub_id: int, *, keep_pending_entries: bool = False) -> None:
         try:
             with db.get_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                rss_repo.clear_rss_alert(conn, sub_id, feed=False)
+                rss_repo.clear_rss_alert(conn, sub_id, feed=False, keep_pending_entries=keep_pending_entries)
         except Exception as exc:
             logger.warning(
                 "RSS 周期告警状态清理异常 sub#%s type=%s",
@@ -328,52 +370,37 @@ class RSSScheduler:
                 if current is threading.current_thread():
                     self._workers.pop(sub_id, None)
 
-    def _report_entry_failures(self, sub_id: int, result: dict) -> None:
+    def _report_entry_failures(self, sub_id: int, result: dict, *, retry_on_change: bool = True) -> None:
         failures = {item["id"]: item for item in result.get("failure_details") or []}
         failed = int(result.get("failed") or 0)
         unknown = int(result.get("outcome_unknown_count") or 0)
-        summary = rss_repo.get_rss_failure_summary(
-            sub_id, entry_ids=tuple(failures) if failed or unknown else None,
-        )
+        current_batch = bool(failed or unknown)
+        summary = rss_repo.get_rss_failure_summary(sub_id, entry_ids=tuple(failures) if current_batch else None)
+        for entry_id in summary["resolved_ids"]:
+            failed = max(0, failed - 1)
+            if failures.pop(entry_id).get("review_required"):
+                unknown = max(0, unknown - 1)
+        if current_batch and not (failed or unknown):
+            return
         # 本轮有失败时只说明本轮，空轮次则继续提醒尚未处理的终态失败。
         # 并发冲突等没有持久失败记录时仍保留实际回执，不能宣布成功。
-        if not (failed or unknown):
+        if not current_batch:
             failed, unknown = summary["failed_count"], summary["outcome_unknown_count"]
         if not (failed or unknown):
-            self._clear_issue(sub_id)
+            self._clear_issue(sub_id, keep_pending_entries=True)
             return
         logger.warning(
             "RSS 周期下载%s sub#%s outcome_unknown=%s failed=%s",
             "结果待核对" if unknown else "部分失败", sub_id, unknown, failed,
         )
-        fields: list[tuple[str, object]] = [
-            ("状态", "提交结果待人工核对，请勿重复提交" if unknown else "周期下载部分失败"),
-        ]
-        if unknown:
-            fields.append(("待核对", unknown))
-        # failed 包含未知结果，展示时分开，避免将待核对误称为确定失败。
-        fields.append(("失败", str(max(0, failed - unknown))))
-        fields.extend(("原因", f"{RSS_FAILURE_LABELS.get(group['code']) or '未分类失败'} · {group['count']} 条")
-                      for group in summary["reasons"])
-        if failed > summary["failed_count"]:
-            fields.append(("原因", f"未取得条目详情，请查看下载中心 · {failed - summary['failed_count']} 条"))
-        lines = []
-        for entry in summary["entries"]:
-            title = " ".join(redact_sensitive_text(entry["title"]).split())[:160]
-            detail = failures.get(entry["id"], {}).get("error")
-            reason = " ".join(redact_sensitive_text(detail).split())[:200] if detail else (
-                RSS_FAILURE_LABELS.get(entry["failure_code"]) or "未分类失败"
-            )
-            lines.append(f"• #{entry['id']} {title}：{reason}")
-        remaining = failed - len(lines)
-        if remaining > 0:
-            lines.append(f"另有 {remaining} 条未展开。")
-        lines.append("请在下载中心查看详情并处理；待核对条目请先确认下载器任务，勿直接重投。" if unknown
-                     else "请在下载中心查看失败详情，处理原因后再重试。")
-        self._notify_issue(
-            sub_id, "outcome_unknown" if unknown else "partial_failure", fields, lines=tuple(lines),
-            reason_codes=tuple(group["code"] for group in summary["reasons"]), identity=summary["identity"],
+        code, fields, lines, reason_codes = rss_entry_alert_content(summary, failures, failed, unknown)
+        snapshot_changed = self._notify_issue(
+            sub_id, code, fields, lines=lines, reason_codes=reason_codes, identity=summary["identity"],
+            entry_ids=tuple(failures) if current_batch else None, tracked_ids=summary["failed_ids"],
         )
+        if snapshot_changed and retry_on_change:
+            # 空轮次只补报终态失败，本批仍可重试的失败要在当前轮重新汇总。
+            self._report_entry_failures(sub_id, result, retry_on_change=False)
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():

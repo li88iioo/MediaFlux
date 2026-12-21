@@ -6105,19 +6105,19 @@ class SecurityTests(InitializedWebTestCase):
                 db.DB_PATH = original
 
     def test_rss_entry_claim_prevents_duplicate_submission(self):
+        import json
+
         infohash = "1" * 40
-        entry = {
-            "id": 7,
-            "rss_item_id": 3,
-            "title": "Episode 01",
-            "status": "pending",
-            "processed": 0,
-            "payload": ('{"torrent_url":"magnet:?xt=urn:btih:' + infohash + '"}'),
-            "download_method": "qb",
-            "qb_save_path": "/downloads/anime",
-            "gy_target_dir": "",
-            "gy_target_dir_name": "",
-        }
+        self.enterContext(isolated_test_database())
+        sub_id = rss_repo.add_rss_subscription(
+            "Demo", "https://example.com/rss", download_method="qb", qb_save_path="/downloads/anime"
+        )
+        entry_id = rss_repo.add_rss_entry_with_media(
+            sub_id, "Episode 01", "episode-01",
+            payload=json.dumps({"torrent_url": "magnet:?xt=urn:btih:" + infohash}),
+        )["id"]
+        # 两个请求均已读到同一个待处理快照，实际领取交给 SQLite 仲裁。
+        entry = rss_repo.get_rss_entry(entry_id)
         submission = {
             "request_id": 31,
             "created": True,
@@ -6135,7 +6135,7 @@ class SecurityTests(InitializedWebTestCase):
         engine = RSSEngine()
         with (
             patch("app.repositories.rss.get_rss_entry", return_value=entry),
-            patch("app.repositories.rss.claim_rss_entry", side_effect=[True, False]) as claim,
+            patch("app.repositories.rss.claim_rss_entry", wraps=rss_repo.claim_rss_entry) as claim,
             patch(
                 "app.indexers.downloads.submit_download_input", return_value=submission
             ) as submit,
@@ -6150,10 +6150,11 @@ class SecurityTests(InitializedWebTestCase):
                 },
             ),
         ):
-            first = engine.download(7)
-            second = engine.download(7)
+            first = engine.download(entry_id)
+            second = engine.download(entry_id)
         self.assertTrue(first["ok"])
         self.assertFalse(second["ok"])
+        self.assertTrue(second["pending"])
         self.assertEqual(claim.call_count, 2)
         submit.assert_called_once()
 

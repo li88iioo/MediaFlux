@@ -14,6 +14,7 @@ from app.modules.rss_subscription_config import (
     RSSSubscriptionConfigError,
     normalize_rss_subscription_create,
 )
+from app.modules.rss_subscriptions import apply_change
 from app.services import inspect_series_episode_inventory_by_tmdb
 from tests.support import IsolatedDatabaseTestCase, assert_present
 
@@ -161,33 +162,99 @@ class RSSMediaDedupeTests(IsolatedDatabaseTestCase):
                 self.assertEqual(dict(row), before)
 
     def test_pending_rebind_refreshes_identity_before_auto_claim(self):
-        title = "Bound S01E01 1080p"
-        for available in (True, False):
-            with self.subTest(in_library=available):
+        for previous_tmdb_id, tmdb_id, available, episode in (
+            ("111", "222", True, "S01E01"), ("111", "222", False, "S01E01"),
+            ("111", "", False, "S01E01"), ("111", "", False, "S01E01-E02"),
+            ("111", "222", False, "S01E01-E02"), ("", "222", False, "S01E01E03"),
+        ):
+            with self.subTest(previous_tmdb_id=previous_tmdb_id, tmdb_id=tmdb_id, in_library=available, episode=episode):
+                title = f"Bound {episode} 1080p"
                 sid = rss_repo.add_rss_subscription(
                     "Bound", "https://example.invalid/rss", action="download", download_method="guangya",
-                    media_tmdb_id="111", skip_existing_episodes=1,
+                    media_tmdb_id=previous_tmdb_id, skip_existing_episodes=bool(previous_tmdb_id),
                 )
-                infohash = ("a" if available else "b") * 40
+                infohash = f"{sid:040x}"
                 _, before = self.refresh_feed(sid, title, infohash=infohash)
-                self.assertEqual((before["status"], before["media_key"]), ("pending", "tmdb:111:tv:S01E001"))
-                rss_repo.update_rss_subscription(sid, {"media_tmdb_id": "222"})
+                single_episode = episode == "S01E01"
+                self.assertEqual((before["status"], before["media_tmdb_id"]), ("pending", previous_tmdb_id))
+                self.assertEqual(before["media_key"], f"tmdb:{previous_tmdb_id}:tv:S01E001" if previous_tmdb_id and single_episode else "")
+                edited = apply_change("update", {
+                    "subscription_id": sid, "media_tmdb_id": tmdb_id, "skip_existing_episodes": bool(tmdb_id),
+                })
+                self.assertTrue(edited["ok"], edited)
                 positions = {(1, 1)} if available else set()
                 with patch("app.modules.download_dispatcher._submit_guangya", return_value={"ok": True, "task_id": "offline"}) as submit:
                     result, after = self.refresh_feed(sid, title, positions=positions, auto=True, infohash=infohash)
                     repeated, final = self.refresh_feed(sid, title, positions=positions, auto=True, infohash=infohash)
-                    if not available:
+                    if tmdb_id and not available:
                         rss_repo.update_rss_subscription(sid, {"media_tmdb_id": "333"})
                         _, preserved = self.refresh_feed(sid, title, positions={(1, 1)}, auto=True, infohash=infohash)
                         self.assertEqual(dict(preserved), dict(after))
-                self.assertEqual((result["downloaded"], result["refresh"]["new"], result["refresh"]["library_skipped"]),
+                self.assertEqual((result["downloaded"], result["refresh"]["new"], result["refresh"].get("library_skipped", 0)),
                                  (int(not available), 0, int(available)))
-                self.assertEqual((after["id"], after["media_key"], after["status"]),
-                                 (before["id"], "tmdb:222:tv:S01E001", "skipped" if available else "downloaded"))
+                self.assertEqual((after["id"], after["media_tmdb_id"], after["media_key"], after["status"]),
+                                 (before["id"], tmdb_id, f"tmdb:{tmdb_id}:tv:S01E001" if tmdb_id and single_episode else "",
+                                  "skipped" if available else "downloaded"))
                 self.assertEqual(after["download_request_id"] is None, available)
                 self.assertEqual(repeated["downloaded"], 0)
                 self.assertEqual(dict(final), dict(after))
                 self.assertEqual(submit.call_count, int(not available))
+
+    def test_restored_feed_submits_rediscovered_episode_but_keeps_manual_skip(self):
+        restored = "https://restored.invalid/rss"
+        other = "https://other.invalid/rss"
+        urls = f"{restored}\n{other}"
+        sid = rss_repo.add_rss_subscription(
+            "Offline feeds", urls, action="download", download_method="guangya",
+        )
+        feed = (
+            '<rss version="2.0"><channel><title>Bound</title>'
+            + ''.join(
+                f'<item><title>Bound S01E{episode:02d} 1080p</title><guid>episode-{episode}</guid>'
+                f'<link>magnet:?xt=urn:btih:{episode:040x}</link></item>'
+                for episode in (1, 2)
+            )
+            + '</channel></rss>'
+        ).encode()
+
+        def fetch(url, **_):
+            if url == other:
+                raise RuntimeError("fixture feed unavailable")
+            return feed, {}
+
+        engine = RSSEngine()
+        self.addCleanup(engine.close)
+
+        def episodes():
+            return {row["guid"]: row for row in rss_repo.list_rss_entries(sub_id=sid).items}
+
+        with (
+            patch("app.modules.rss._fetch_rss_payload", side_effect=fetch),
+            patch("app.modules.download_dispatcher._submit_guangya", return_value={
+                "ok": True, "task_id": "offline-restored",
+            }) as submit,
+        ):
+            self.assertEqual(engine.refresh(sid)["new"], 2)
+            initial = {guid: row["id"] for guid, row in episodes().items()}
+            self.assertEqual(rss_repo.update_rss_entries_processed([initial["episode-2"]], True), 1)
+            rss_repo.update_rss_subscription(sid, {"urls": other})
+            removed = episodes()["episode-1"]
+            self.assertEqual((removed["status"], removed["skip_reason"]), ("skipped", "订阅来源已移除"))
+
+            rss_repo.update_rss_subscription(sid, {"urls": urls})
+            self.assertEqual(assert_present(rss_repo.get_rss_entry(removed["id"]))["status"], "skipped")
+            result = engine.auto_download(sid)
+            self.assertEqual((result["refresh"]["failed_sources"], result["downloaded"]), (1, 1))
+            self.assertEqual(engine.auto_download(sid)["downloaded"], 0)
+
+        rows = episodes()
+        self.assertEqual({guid: row["id"] for guid, row in rows.items()}, initial)
+        episode, manual = rows["episode-1"], rows["episode-2"]
+        self.assertEqual((episode["status"], episode["skip_reason"]), ("downloaded", ""))
+        self.assertTrue(episode["download_request_id"])
+        self.assertEqual((manual["status"], manual["skip_reason"], manual["download_request_id"]),
+                         ("skipped", "", None))
+        submit.assert_called_once()
 
     def test_stale_pending_binding_waits_for_verified_same_source_refresh(self):
         title = "Bound S01E01 1080p"
@@ -200,6 +267,14 @@ class RSSMediaDedupeTests(IsolatedDatabaseTestCase):
         for options in ({"present": False}, {"verified": False}, {"infohash": "c" * 40},
                         {"inventory": {"sources": 1, "ready": 0, "unavailable": 1, "truncated": 0}}):
             with self.subTest(options=options), patch("app.modules.download_dispatcher._submit_guangya") as submit:
+                result, row = self.refresh_feed(sid, title, auto=True, **options)
+                self.assertEqual((result["downloaded"], result["deferred"]), (0, 1))
+                self.assertEqual(dict(row), dict(before))
+                submit.assert_not_called()
+
+        rss_repo.update_rss_subscription(sid, {"media_tmdb_id": ""})
+        for options in ({"present": False}, {"infohash": "c" * 40}):
+            with self.subTest(unbound_options=options), patch("app.modules.download_dispatcher._submit_guangya") as submit:
                 result, row = self.refresh_feed(sid, title, auto=True, **options)
                 self.assertEqual((result["downloaded"], result["deferred"]), (0, 1))
                 self.assertEqual(dict(row), dict(before))
@@ -232,6 +307,10 @@ class RSSMediaDedupeTests(IsolatedDatabaseTestCase):
             "Bound", "https://example.invalid/rss", media_tmdb_id="105556",
         )
         eid = self.historical_skip(sid, "Bound S01E01 1080p", reason="相同 TMDB 剧集已在 RSS 队列或下载记录中")
+        rss_repo.update_rss_subscription(sid, {"media_tmdb_id": ""})
+        _, unbound = self.refresh_feed(sid, "Bound S01E01 1080p")
+        self.assertEqual((unbound["id"], unbound["status"], unbound["media_tmdb_id"]), (eid, "skipped", "105556"))
+        rss_repo.update_rss_subscription(sid, {"media_tmdb_id": "105556"})
         _, row = self.refresh_feed(sid, "Bound S01E01 1080p")
         self.assertEqual((row["id"], row["status"]), (eid, "pending"))
         self.assertEqual(rss_repo.update_rss_entries_processed([eid], True), 1)
@@ -313,6 +392,9 @@ class RSSMediaDedupeTests(IsolatedDatabaseTestCase):
                 rss_repo.update_rss_subscription(sid, {"media_tmdb_id": "222"})
                 _, rebound = self.refresh_feed(sid, "Bound - 01 [1080p]")
                 self.assertEqual(dict(rebound), before)
+                rss_repo.update_rss_subscription(sid, {"media_tmdb_id": ""})
+                _, unbound = self.refresh_feed(sid, "Bound - 01 [1080p]")
+                self.assertEqual(dict(unbound), before)
 
     def test_media_identity_only_accepts_structured_episode_labels(self) -> None:
         self.assertEqual(parse_episode_label("S02E03", default_season=1), (2, 3))

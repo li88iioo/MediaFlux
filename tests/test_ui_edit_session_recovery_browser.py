@@ -1680,6 +1680,10 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
     def test_media_desktop_control_metrics_are_not_enlarged_by_mobile_rules(self):
         page = self.make_page("rss", 1280)
         self.edit(1)
+        # 入场动画从 scale(.98) 开始，测量前等待弹窗恢复实际尺寸。
+        page.locator("#mediaSubModal [role=dialog]").evaluate(
+            "el => Promise.all(el.getAnimations().map(animation => animation.finished))"
+        )
         self.assertEqual(page.locator("#ms_sites").evaluate("el => getComputedStyle(el).fontSize"), "14px")
         bounding_box_result = page.locator("#mediaSubSaveBtn").bounding_box()
         assert bounding_box_result is not None

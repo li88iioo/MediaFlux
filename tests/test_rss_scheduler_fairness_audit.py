@@ -258,6 +258,49 @@ class RSSSchedulerRefreshBackoffTests(unittest.TestCase):
                 failed_at = self.clock
                 self.assertIsNone(assert_present(rss_repo.get_rss_subscription(self.sid))["last_refreshed_at"])
 
+    def test_http_success_without_a_feed_backs_off_across_restart(self):
+        self.feeds.update({
+            self.sources[0]: b"<html><head><title>Sign in</title></head><body>Sign in required</body></html>",
+            self.sources[1]: b"",
+        })
+        self._tick(*self.sources)
+        self.assertIsNone(assert_present(rss_repo.get_rss_subscription(self.sid))["last_refreshed_at"])
+        self.assertEqual(rss_repo.list_rss_entries(self.sid).total, 0)
+        alert = assert_present(self.scheduler._persisted_alert(self.sid, feed=True))
+        self.assertEqual(alert["signature"][0], "all_sources_failed")
+
+        self.assertTrue(self.scheduler.stop())
+        db.configure_database(self.database_path, test_mode=True)
+        db.init_db()
+        self.scheduler = module.RSSScheduler()
+        self.addCleanup(self.scheduler.stop)
+        self.clock += timedelta(minutes=5, seconds=-1)
+        self._tick()
+        self.clock += timedelta(seconds=1)
+        self.feeds.update(dict.fromkeys(self.sources, self.empty_feed))
+        self._tick(*self.sources)
+        self.assertEqual(assert_present(rss_repo.get_rss_subscription(self.sid))["last_refreshed_at"], self._timestamp())
+        self.assertIsNone(self.scheduler._persisted_alert(self.sid, feed=True))
+
+    def test_non_feed_xml_reports_partial_refresh_and_preserves_valid_entries(self):
+        self.feeds.update({
+            self.sources[0]: self.feed,
+            self.sources[1]: b"<error><message>Feed temporarily unavailable</message></error>",
+        })
+        self._tick(*self.sources)
+        self.assertEqual(rss_repo.list_rss_entries(self.sid).total, 1)
+        self.assertEqual(assert_present(rss_repo.get_rss_subscription(self.sid))["last_refreshed_at"], self._timestamp())
+        alert = assert_present(self.scheduler._persisted_alert(self.sid, feed=True))
+        self.assertEqual(alert["signature"][0], "partial_refresh")
+
+        self.clock += timedelta(minutes=self.interval)
+        self.feeds[self.sources[1]] = self.feed.replace(b"RSS recovery fixture", b"Recovered second source")
+        self._tick(*self.sources)
+        entries = rss_repo.list_rss_entries(self.sid)
+        self.assertEqual(entries.total, 2)
+        self.assertEqual({entry["title"] for entry in entries.items}, {"RSS recovery fixture", "Recovered second source"})
+        self.assertIsNone(self.scheduler._persisted_alert(self.sid, feed=True))
+
     def test_queued_worker_rechecks_due_after_manual_refresh_or_disable(self):
         for mode in ("failed", "success", "disabled"):
             with self.subTest(mode=mode):

@@ -405,6 +405,10 @@ def _rss_retry_rejection_error(admission: dict[str, Any]) -> str:
     }.get(reason, "条目正在提交或已被处理")
 
 
+class _RSSAutoDeliveryCancelled(asyncio.CancelledError):
+    """自动轮次的订阅配置已经失效。"""
+
+
 @dataclass
 class RSSEntry:
     """单条 RSS 条目。"""
@@ -452,11 +456,12 @@ class MikanParser:
             logger.error("RSS 拉取失败 type=%s", type(exc).__name__)
             return []
 
-        if feed.bozo and not feed.entries:
+        # 空的有效订阅是正常结果。HTTP 成功也可能只返回登录页或错误正文。
+        if not feed.get("version") or (feed.bozo and not feed.entries):
             self.last_error_code = "parse_failed"
             logger.warning(
                 "RSS 解析异常 type=%s",
-                type(feed.bozo_exception).__name__,
+                type(feed.bozo_exception).__name__ if feed.bozo else "unrecognized_feed",
             )
             return []
 
@@ -957,7 +962,7 @@ class RSSEngine:
         self,
         entry,
         *,
-        entry_already_claimed: bool = False,
+        submitted_at: str | None = None,
         qb_runtime_config: dict | None = None,
         auto_guard: Callable[[sqlite3.Connection | None, sqlite3.Row | None], bool] | None = None,
         guangya_credential_generation: int | None = None,
@@ -966,8 +971,18 @@ class RSSEngine:
         """将单条 RSS 下载统一接入 download_request / DownloadTracker。"""
         if not entry:
             return {"error": "条目不存在", "ok": False}
-        if auto_guard is not None and not auto_guard(None, None):
-            return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
+
+        def check_submission_cancelled() -> None:
+            if check_cancelled is not None:
+                check_cancelled()
+            if auto_guard is not None and not auto_guard(None, None):
+                raise _RSSAutoDeliveryCancelled
+
+        if auto_guard is not None:
+            try:
+                check_submission_cancelled()
+            except _RSSAutoDeliveryCancelled:
+                return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
 
         entry_id = int(entry["id"])
         if entry["status"] == "downloaded" or bool(entry["processed"]):
@@ -1007,7 +1022,7 @@ class RSSEngine:
                     "error": download_requests_repo.RSS_QB_SAVE_PATH_UNKNOWN}
         # 先复用下载中心的准入判断，再重开历史回执。配置/规则拒绝不等于
         # 后端提交失败，不得覆盖原受理记录或让用户丢失再次重试的入口。
-        if delivery["retryable"] and auto_guard is None and not entry_already_claimed:
+        if delivery["retryable"] and auto_guard is None and submitted_at is None:
             capability = download_resubmit_capabilities(retry_source, qb_runtime_config=runtime)[method] if retry_source else {}
             if not capability.get("enabled"):
                 return {"ok": False, "existing": True, "method": method,
@@ -1031,10 +1046,12 @@ class RSSEngine:
                     "infohash": infohash,
                     "already_processed": True,
                 }
-        # 自动任务在领取事务内复核当前订阅和条目身份。领取获胜后沿原回执收口。
+        # 领取核对条目身份。下载中心在准备资源和提交后端时继续核对订阅。
         admission: dict[str, Any] = {}
-        claimed = entry_already_claimed or rss_repo.claim_rss_entry(entry_id, admission=admission, auto_guard=auto_guard)
+        claimed = submitted_at is not None or rss_repo.claim_rss_entry(entry_id, admission=admission, auto_guard=auto_guard)
         if admission.get("retry_reason") == "auto_binding_changed":
+            if check_cancelled is not None:
+                check_cancelled()
             return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
         if not torrent_url and not linked_key:
             code, message = ("missing_torrent_url", "条目无种子链接") if isinstance(payload, dict) else ("invalid_payload", "条目数据无效")
@@ -1053,8 +1070,10 @@ class RSSEngine:
                 rejected.update(review_required=True, request_id=delivery["request_id"])
             return rejected
 
+        submitted_at = submitted_at or admission["submitted_at"]
         request_id = 0
         stage = "submit"
+
         try:
             submission_options: dict[str, Any] = {
                 "qb_category": str(defaults.get("category") or ""),
@@ -1062,8 +1081,8 @@ class RSSEngine:
             }
             if guangya_credential_generation is not None:
                 submission_options["guangya_credential_generation"] = guangya_credential_generation
-            if check_cancelled is not None:
-                submission_options["check_cancelled"] = check_cancelled
+            if auto_guard is not None or check_cancelled is not None:
+                submission_options["check_cancelled"] = check_submission_cancelled
             from app.indexers.downloads import submit_download_input
             if linked_key:
                 from app.repositories.rss import bind_rss_entry_download
@@ -1116,6 +1135,12 @@ class RSSEngine:
                     log_path=_safe_download_source_marker(torrent_url),
                 )
             request_id = int(submission.get("request_id") or 0)
+        except asyncio.CancelledError as exc:
+            if auto_guard is not None:
+                release_unsubmitted_rss_entries([entry], submitted_at=submitted_at, automatic=True)
+            if not isinstance(exc, _RSSAutoDeliveryCancelled):
+                raise
+            return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
         except RSSMediaAlreadyClaimedError:
             return {"ok": True, "existing": True, "method": method, "status": "skipped",
                     "already_processed": True}
@@ -1169,10 +1194,25 @@ class RSSEngine:
                 "request_id": request_id,
             }
 
+        return self._settle_submission(
+            entry, method, submission, request_id=request_id, submitted_at=submitted_at, infohash=infohash,
+            torrent_url=torrent_url, retry_source=retry_source if linked_key else None,
+        )
+
+    def _settle_submission(
+        self, entry, method: str, submission: dict, *, request_id: int, submitted_at: str,
+        infohash: str, torrent_url: str, retry_source,
+    ) -> dict:
+        """按下载中心实际受理记录结算，保留原单和重提单的归属。"""
+        entry_id = int(entry["id"])
         summary = submission.get("summary") or {}
         dispatch = submission.get("dispatch") or {}
         current_entry = rss_repo.get_rss_entry(entry_id)
-        if (linked_key and summary.get("duplicate") and retry_source is not None
+        if (request_id and retry_source is None and current_entry is not None
+                and current_entry["status"] == "submitting" and current_entry["download_request_id"] != request_id):
+            rss_repo.reconcile_rss_submission(entry_id, request_id, method, submitted_at=submitted_at)
+            current_entry = rss_repo.get_rss_entry(entry_id)
+        if (summary.get("duplicate") and retry_source is not None
                 and (current_entry is None or current_entry["download_request_id"] != request_id)):
             # 未接管的 canonical 冲突按原 owner 收尾；并发 successor 由仓储 owner 检查保护。
             request_id = int(retry_source["id"])
@@ -1202,13 +1242,8 @@ class RSSEngine:
                     rss_item_id=int(entry["rss_item_id"]),
                     request_id=request_id or None,
                     status="existing",
-                    backend_task_id=(
-                        str(current_request["qb_task_id"] or "")
-                        if current_request is not None and method == "qb"
-                        else str(current_request["gy_task_id"] or "")
-                        if current_request is not None
-                        else infohash
-                    ),
+                    backend_task_id=str(current_request["qb_task_id" if method == "qb" else "gy_task_id"] or "")
+                    if current_request is not None else infohash,
                 )
         else:
             failure_code, retryable, review_required = self._backend_failure(method, submission)
@@ -1383,7 +1418,7 @@ class RSSEngine:
                 if check_cancelled:
                     check_cancelled()
                 result = self._download_entry(
-                    row, entry_already_claimed=True, qb_runtime_config=runtime_config,
+                    row, submitted_at=submitted_at, qb_runtime_config=runtime_config,
                     guangya_credential_generation=guangya_credential_generation,
                     check_cancelled=check_cancelled,
                 )

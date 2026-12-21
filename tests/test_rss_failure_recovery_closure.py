@@ -23,7 +23,7 @@ from app.clients.qbittorrent import TorrentAddResult
 from app.modules import download_dispatcher as dispatcher
 from app.modules.download_tracker import DownloadTracker
 from app.modules.media_identity import parse_episode_label
-from app.modules.rss import RSSEngine, rss_entry_delivery
+from app.modules.rss import MikanParser, RSSEngine, RSSEntry, rss_entry_delivery
 from app.repositories.download_requests import apply_download_tracker_update
 from app.repositories.rss import bind_rss_entry_download, rss_retry_source_is_safe
 from app.routes import downloads_api, rss_api
@@ -1093,25 +1093,65 @@ class RSSFailureRecoveryClosureTests(InitializedWebTestCase):
 
     def test_two_pending_resources_share_one_atomic_consumption_right(self):
         _, first, _ = self.pending(media_key="tmdb:42:tv:S01E001")
-        _, second, _ = self.pending(media_key="tmdb:42:tv:S01E001")
+        sid, second, alternate = self.pending(media_key="tmdb:42:tv:S01E001")
+        engine = RSSEngine()
+        self.addCleanup(engine.close)
         entered, release = threading.Event(), threading.Event()
+
         def submit(row, **kwargs):
             entered.set()
             self.assertTrue(release.wait(5))
             return self.success(row, **kwargs)
-        with patch.object(dispatcher, "_submit_qb", side_effect=submit) as backend, ThreadPoolExecutor(max_workers=1) as pool:
-            task = pool.submit(RSSEngine().download, first)
-            try:
-                self.assertTrue(entered.wait(5))
-                result = RSSEngine().download(second)
-                self.assertTrue(result["existing"], result)
-                get_rss_entry_result_14 = rss_repo.get_rss_entry(second)
-                assert get_rss_entry_result_14 is not None
-                self.assertEqual(get_rss_entry_result_14["status"], "skipped")
-            finally:
-                release.set()
-            self.assertTrue(task.result(timeout=5)["ok"])
-        backend.assert_called_once()
+
+        app = FastAPI()
+        app.include_router(rss_api.router)
+        client = self.enterContext(TestClient(app))
+        subscription_path = f"/api/rss/subscriptions/{sid}"
+        feed_entry = RSSEntry(
+            title="Episode", guid=f"guid-{self.sequence}", torrent_url=alternate.source_value,
+            episode="S01E01", series_title="Bound",
+        )
+        with (
+            patch.dict("os.environ", {"QB_URL": "http://qb.invalid"}),
+            patch.object(MikanParser, "parse", return_value=[feed_entry]),
+            patch.object(RSSEngine, "_bound_tv_title_keys", return_value=({"bound"}, True)),
+            patch("app.modules.download_tracker.get_download_tracker"),
+        ):
+            with patch.object(dispatcher, "_submit_qb", side_effect=submit) as backend, ThreadPoolExecutor(max_workers=1) as pool:
+                task = pool.submit(engine.download, first)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    result = engine.download(second)
+                    self.assertTrue(result["existing"], result)
+                    waiting = assert_present(rss_repo.get_rss_entry(second))
+                    self.assertEqual((waiting["status"], waiting["download_request_id"]), ("skipped", None))
+
+                    edited = client.put(subscription_path, json={"qb_save_path": "/alternate"})
+                    self.assertEqual(edited.status_code, 200, edited.text)
+                    polled = client.post(f"{subscription_path}/auto")
+                    self.assertEqual(polled.status_code, 200, polled.text)
+                    self.assertEqual(polled.json()["result"]["downloaded"], 0)
+                finally:
+                    release.set()
+                accepted = task.result(timeout=5)
+                self.assertTrue(accepted["ok"], accepted)
+                backend.assert_called_once()
+
+            initial_request = accepted["request_id"]
+            self.fail_request(initial_request)
+            with patch.object(dispatcher, "_submit_qb", side_effect=self.success) as backend:
+                polled = client.post(f"{subscription_path}/auto")
+                self.assertEqual(polled.status_code, 200, polled.text)
+                self.assertEqual(polled.json()["result"]["downloaded"], 1, polled.text)
+                self.assertEqual(client.post(f"{subscription_path}/auto").json()["result"]["downloaded"], 0)
+                backend.assert_called_once()
+                self.assertEqual(backend.call_args.kwargs["save_path"], "/alternate")
+
+            receipt = assert_present(rss_repo.get_rss_entry(second))
+            self.assertEqual(receipt["status"], "downloaded")
+            self.assertTrue(receipt["download_request_id"])
+            self.assertNotEqual(receipt["download_request_id"], initial_request)
+            self.assertEqual(rss_entry_delivery(rss_repo.get_rss_entry(first))["backend_status"], "failed")
 
     def test_batch_claimed_snapshot_still_submits_same_episode_once(self):
         self.pending(media_key="tmdb:42:tv:S01E001")

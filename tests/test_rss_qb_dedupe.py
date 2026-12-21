@@ -12,7 +12,8 @@ from app.repositories import rss as rss_repo
 from app.clients.qbittorrent import TorrentAddResult, TorrentTask
 from app.modules.download_dispatcher import normalize_download_url, request_keys
 from app.modules.download_tracker import DownloadTracker, _QBTaskIndex
-from app.modules.rss import RSSEngine
+from app.modules.rss import MikanParser, RSSEngine, RSSEntry
+from app.modules.rss_subscriptions import apply_change
 from tests.support import IsolatedDatabaseTestCase
 from tests.support import seed_rss_entry_state
 
@@ -441,6 +442,190 @@ class RSSQBUnifiedDownloadTests(IsolatedDatabaseTestCase):
         self.assertFalse(entry["failure_retryable"])
 
 
+
+    def test_restart_resumes_auto_before_resource_binding(self) -> None:
+        self._restart_during_rss_submission("prepare_download_input")
+
+    def test_restart_resumes_auto_after_binding_before_request_creation(self) -> None:
+        self._restart_during_rss_submission("create_request")
+
+    def test_restart_resumes_automatic_rss_with_pending_download_request(self) -> None:
+        self._restart_during_rss_submission("automatic")
+
+    def test_restart_does_not_turn_manual_rss_submission_into_automatic_delivery(self) -> None:
+        self._restart_during_rss_submission("manual")
+
+    def test_restart_does_not_replay_automatic_rss_after_backend_started(self) -> None:
+        self._restart_during_rss_submission("backend")
+
+    def test_restart_resumes_unstarted_rss_target_on_a_shared_request(self) -> None:
+        self._restart_with_other_backend_already_submitted(completed=False)
+
+    def test_restart_resumes_rss_if_the_other_backend_has_since_completed(self) -> None:
+        self._restart_with_other_backend_already_submitted(completed=True)
+
+    def _restart_with_other_backend_already_submitted(self, *, completed: bool) -> None:
+        from app.indexers import downloads
+
+        class ProcessStopped(BaseException):
+            pass
+
+        infohash = "e" * 40
+        url = f"magnet:?xt=urn:btih:{infohash}"
+        sid = self._subscription(save_path="/old")
+        rss_repo.update_rss_subscription(sid, {"action": "download"})
+        resource = RSSEntry(title="Episode", guid="cross-target", torrent_url=url)
+        with (
+            patch.object(MikanParser, "parse", return_value=[resource]),
+            patch("app.modules.download_tracker.get_download_tracker"),
+            patch("app.modules.download_dispatcher._submit_guangya", return_value={"ok": True, "task_id": "cloud-1"}) as cloud,
+            patch("app.modules.download_dispatcher._submit_qb", return_value={"ok": True, "task_id": infohash}) as backend,
+        ):
+            manual = downloads.submit_download_input(normalize_download_url(url), "guangya", origin="indexer")
+            self.assertTrue(manual["dispatch"]["ok"], manual)
+            with patch.object(downloads, "dispatch_missing_targets", side_effect=ProcessStopped), self.assertRaises(ProcessStopped):
+                RSSEngine().auto_download(sid)
+
+            stranded = rss_repo.list_rss_entries(sub_id=sid).items[0]
+            self.assertEqual((stranded["status"], stranded["download_request_id"], stranded["delivery_backend_status"]),
+                             ("submitting", manual["request_id"], ""))
+            backend.assert_not_called()
+
+            if completed:
+                download_requests_repo.update_download_request(manual["request_id"], status="completed", gy_status="completed")
+            db.init_db()
+            edited = apply_change("update", {"subscription_id": sid, "qb_save_path": "/new"})
+            self.assertTrue(edited["ok"], edited)
+            resumed = RSSEngine().auto_download(sid)
+            self.assertEqual(resumed["downloaded"], 1, resumed)
+            receipt = assert_present(rss_repo.get_rss_entry(stranded["id"]))
+            self.assertEqual((receipt["status"], receipt["delivery_backend_status"]), ("downloaded", "submitted"))
+            self.assertEqual(receipt["download_request_id"] != manual["request_id"], completed)
+            old_request = assert_present(download_requests_repo.get_download_request(manual["request_id"]))
+            self.assertEqual(old_request["gy_status"], "completed" if completed else "submitted")
+            self.assertEqual(RSSEngine().auto_download(sid)["downloaded"], 0)
+            cloud.assert_called_once()
+            backend.assert_called_once()
+            self.assertEqual(backend.call_args.kwargs["save_path"], "/new")
+
+    def test_automatic_rss_joins_manual_request_found_by_legacy_http_key(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from app.indexers.downloads import submit_download_input
+
+        infohash = "f" * 40
+        url = f"https://fixture.invalid/{infohash}.torrent"
+        sid = self._subscription()
+        rss_repo.update_rss_subscription(sid, {"action": "download"})
+        resource = RSSEntry(title="Episode", guid="legacy-key", torrent_url=url)
+        legacy_item = normalize_download_url(url)
+        self.assertNotEqual(request_keys(legacy_item)[0], request_keys(RSSEngine._download_input({"title": "Episode"}, url))[0])
+        entered, release = Event(), Event()
+
+        def submit(*_args, **_kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return {"ok": True, "task_id": infohash}
+
+        with (
+            patch.object(MikanParser, "parse", return_value=[resource]),
+            patch("app.modules.download_tracker.get_download_tracker"),
+            patch("app.modules.download_dispatcher._submit_qb", side_effect=submit) as backend,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            first = pool.submit(submit_download_input, legacy_item, "qb", origin="indexer")
+            try:
+                self.assertTrue(entered.wait(5))
+                auto = RSSEngine().auto_download(sid)
+                waiting = rss_repo.list_rss_entries(sub_id=sid).items[0]
+                self.assertTrue(RSSEngine().download(waiting["id"])["pending"])
+            finally:
+                release.set()
+            manual = first.result(timeout=5)
+            self.assertTrue(manual["dispatch"]["ok"], manual)
+            db.init_db()
+            receipt = rss_repo.list_rss_entries(sub_id=sid).items[0]
+            self.assertEqual((receipt["status"], receipt["download_request_id"]), ("downloaded", manual["request_id"]))
+            self.assertEqual((auto["downloaded"], auto.get("pending"), auto["failed"]), (0, 1, 0), auto)
+            self.assertEqual(RSSEngine().auto_download(sid)["downloaded"], 0)
+            duplicate_sid = self._subscription("After receipt")
+            rss_repo.update_rss_subscription(duplicate_sid, {"action": "download"})
+            duplicate = RSSEngine().auto_download(duplicate_sid)
+            self.assertEqual((duplicate["downloaded"], duplicate["existing"], duplicate["failed"]), (0, 1, 0), duplicate)
+            self.assertEqual(rss_repo.list_rss_entries(sub_id=duplicate_sid).items[0]["download_request_id"], manual["request_id"])
+            backend.assert_called_once()
+
+    def _restart_during_rss_submission(self, boundary: str) -> None:
+        from app.indexers import downloads
+
+        class ProcessStopped(BaseException):
+            pass
+
+        infohash = "c" * 40
+        resource = RSSEntry(title="Episode", guid="restart", torrent_url=f"magnet:?xt=urn:btih:{infohash}")
+        sid = self._subscription(save_path="/old")
+        rss_repo.update_rss_subscription(sid, {"action": "download"})
+        with (
+            patch.object(MikanParser, "parse", return_value=[resource]),
+            patch("app.modules.download_tracker.get_download_tracker"),
+            patch("app.modules.download_dispatcher._submit_qb", return_value={"ok": True, "task_id": infohash}) as backend,
+        ):
+            engine = RSSEngine()
+            before_request = boundary in {"prepare_download_input", "create_request"}
+            if boundary == "backend":
+                backend.side_effect = ProcessStopped
+                with self.assertRaises(ProcessStopped):
+                    engine.auto_download(sid)
+                backend.assert_called_once()
+                backend.reset_mock(side_effect=True)
+            else:
+                with patch.object(downloads, boundary if before_request else "dispatch_request", side_effect=ProcessStopped), self.assertRaises(ProcessStopped):
+                    if boundary == "manual":
+                        engine.refresh(sid)
+                        engine.download(rss_repo.list_rss_entries(sub_id=sid).items[0]["id"])
+                    else:
+                        engine.auto_download(sid)
+                backend.assert_not_called()
+            stranded = rss_repo.list_rss_entries(sub_id=sid).items[0]
+            request_id = stranded["download_request_id"]
+            self.assertEqual(stranded["status"], "submitting")
+            if before_request:
+                self.assertIsNone(request_id)
+                self.assertEqual(bool(stranded["download_request_key"]), boundary == "create_request")
+            else:
+                self.assertIsNotNone(request_id)
+                self.assertEqual((stranded["delivery_status"], stranded["delivery_backend_status"]),
+                                 ("submitting", "submitting") if boundary == "backend" else ("pending", ""))
+
+            db.init_db()
+            edited = apply_change("update", {"subscription_id": sid, "qb_save_path": "/new"})
+            self.assertTrue(edited["ok"], edited)
+            resumed = RSSEngine().auto_download(sid)
+            if boundary in {"manual", "backend"}:
+                self.assertEqual(resumed["downloaded"], 0, resumed)
+                backend.assert_not_called()
+                receipt = assert_present(rss_repo.get_rss_entry(stranded["id"]))
+                self.assertEqual(receipt["download_request_id"], request_id)
+                if boundary == "backend":
+                    self.assertEqual((receipt["status"], receipt["delivery_backend_status"]), ("failed", "manual_review"))
+                else:
+                    self.assertEqual((receipt["status"], receipt["delivery_status"]), ("submitting", "pending"))
+                return
+            self.assertEqual(resumed["downloaded"], 1, (resumed, dict(assert_present(rss_repo.get_rss_entry(stranded["id"])))))
+            backend.assert_called_once()
+            self.assertEqual(backend.call_args.kwargs["save_path"], "/new")
+            if before_request:
+                request_id = rss_repo.list_rss_entries(sub_id=sid).items[0]["download_request_id"]
+                self.assertIsNotNone(request_id)
+            duplicate_sid = self._subscription("Same resource", save_path="/other")
+            rss_repo.update_rss_subscription(duplicate_sid, {"action": "download"})
+            duplicate = RSSEngine().auto_download(duplicate_sid)
+            self.assertEqual((duplicate["downloaded"], duplicate["existing"]), (0, 1), duplicate)
+            backend.assert_called_once()
+            for subscription_id in (sid, duplicate_sid):
+                receipt = rss_repo.list_rss_entries(sub_id=subscription_id).items[0]
+                self.assertEqual((receipt["status"], receipt["download_request_id"]), ("downloaded", request_id))
 
     def test_concurrent_duplicate_waits_for_actual_backend_receipt(self) -> None:
         import threading

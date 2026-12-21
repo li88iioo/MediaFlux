@@ -71,6 +71,14 @@ def _future_stamp(delay_seconds: int, *, base_stamp: str = "") -> str:
 _RSS_ALERT = re.compile(r"rss-alert:([0-9]+):[0-9a-f]{32}")
 
 
+def _rss_payload(conn: sqlite3.Connection, key: str, payload: str) -> str | None:
+    alert = _RSS_ALERT.fullmatch(key.removeprefix("tg:event:rss:").rpartition(":")[0])
+    if not alert:
+        return payload
+    from app.repositories.rss import refresh_rss_alert_publication
+    return refresh_rss_alert_publication(conn, int(alert[1]), alert[0], payload)
+
+
 def suppress_rss_alert(conn: sqlite3.Connection, sub_id: int, event: str, stamp: str) -> None:
     match = _RSS_ALERT.fullmatch(event)
     if match and match[1] == str(sub_id):
@@ -146,14 +154,9 @@ def upsert_notification(
     stamp = db.now()
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if topic == "rss" and (alert := _RSS_ALERT.fullmatch(key.removeprefix("tg:event:rss:").rpartition(":")[0])):
-            from app.repositories.rss import rss_alert_key
-            # 同一事务内验证故障仍有效，避免恢复/换源后的旧投递重新入队。
-            if not conn.execute(
-                "SELECT 1 FROM settings_kv WHERE key IN (?,?) AND "
-                "CASE WHEN json_valid(value) THEN json_extract(value,'$.event_key') END=?",
-                (rss_alert_key(int(alert[1])), rss_alert_key(int(alert[1]), feed=True), alert[0]),
-            ).fetchone():
+        if topic == "rss":
+            payload = _rss_payload(conn, key, payload)
+            if payload is None:
                 return None
         # 源回执与目标线程必须在同一写事务内校验/更新；只在移交前读取
         # 租约会留下终态已发布、旧接纳随后覆写的窗口。
@@ -708,6 +711,39 @@ def invalidate_pending_download_notifications_conn(
     return {threads[str(row["thread_key"])] for row in rows}
 
 
+def _prepare_delivery(conn: sqlite3.Connection, item: dict[str, Any], stamp: str) -> bool:
+    """领取事务内使用最新事实，已在途的投递只按原租约结算。"""
+    if item["topic"] == "rss":
+        payload = _rss_payload(conn, item["event_key"], item["event_json"])
+        if payload is None:
+            reason = "FeedRecovered"
+        elif payload == item["event_json"]:
+            return True
+        else:
+            # 上一次发送期间可能收到部分下载回执。原地址、重试次数和等待时间不变。
+            conn.execute(
+                "UPDATE telegram_notification_outbox SET event_json=?,revision=revision+1 WHERE id=?",
+                (payload, item["id"]),
+            )
+            item["event_json"] = payload
+            item["revision"] += 1
+            return True
+    elif item["topic"] == "media_subscription" and (notice := re.fullmatch(
+        r"tg:event:media_subscription:media-subscription:([0-9]+):missing:[0-9a-f]+", item["event_key"]
+    )):
+        from app.repositories.media_experience import obsolete_candidate_notice
+        if not obsolete_candidate_notice(conn, int(notice[1])):
+            return True
+        reason = "CandidatesExpired"
+    else:
+        return True
+    conn.execute(
+        "UPDATE telegram_notification_outbox SET status='suppressed',last_error=?,updated_at=? WHERE id=?",
+        (reason, stamp, item["id"]),
+    )
+    return False
+
+
 def claim_due_notifications(
     *, limit: int = 20, event_key: str = "",
 ) -> list[dict[str, Any]]:
@@ -756,16 +792,9 @@ def claim_due_notifications(
             tuple(params),
         ).fetchall()
         for row in rows:
-            if row["topic"] == "media_subscription" and (notice := re.fullmatch(
-                r"tg:event:media_subscription:media-subscription:([0-9]+):missing:[0-9a-f]+", row["event_key"]
-            )):
-                from app.repositories.media_experience import obsolete_candidate_notice
-                if obsolete_candidate_notice(conn, int(notice[1])):
-                    conn.execute(
-                        "UPDATE telegram_notification_outbox SET status='suppressed',"
-                        "last_error='CandidatesExpired',updated_at=? WHERE id=?", (stamp, row["id"]),
-                    )
-                    continue
+            item = dict(row)
+            if not _prepare_delivery(conn, item, stamp):
+                continue
             generation = int(row["lease_generation"] or 0)
             updated = conn.execute(
                 "UPDATE telegram_notification_outbox SET status='sending',"
@@ -775,7 +804,6 @@ def claim_due_notifications(
             )
             if updated.rowcount != 1:
                 continue
-            item = dict(row)
             item["lease_generation"] = generation + 1
             claimed.append(item)
     return claimed

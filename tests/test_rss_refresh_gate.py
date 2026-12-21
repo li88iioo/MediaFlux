@@ -615,15 +615,14 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
         source_url = "https://example.invalid/feed"
-        parsed = SimpleNamespace(bozo=False, entries=[])
+        parser = MikanParser()
 
         with patch(
             "app.modules.rss.socket.getaddrinfo",
             return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
-        ), patch("app.modules.rss.httpx.Client", return_value=client) as client_factory, patch(
-            "app.modules.rss.feedparser.parse", return_value=parsed
-        ) as parse:
-            self.assertEqual(MikanParser().parse(source_url), [])
+        ), patch("app.modules.rss.httpx.Client", return_value=client) as client_factory:
+            self.assertEqual(parser.parse(source_url), [])
+        self.assertEqual(parser.last_error_code, "")
 
         options = client_factory.call_args.kwargs
         self.assertEqual(options["timeout"].connect, 10)
@@ -634,7 +633,6 @@ class RSSRefreshGateTests(IsolatedDatabaseTestCase):
         self.assertEqual(observed["url"], "https://93.184.216.34/feed")
         self.assertEqual(observed["host"], "example.invalid")
         self.assertEqual(observed["sni"], "example.invalid")
-        parse.assert_called_once()
 
     def test_source_validation_rejects_http_private_hosts_credentials_and_oversized_lists(self):
         rejected = (
@@ -1141,6 +1139,68 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
                 (entry_id, f"rss:{sid}"),
             ).fetchall()
         self.assertEqual([tuple(row) for row in receipts], [("downloaded", 1, "submitted", "submitted")])
+
+    def test_web_auto_rechecks_edit_after_claim_before_dispatch(self):
+        self._web_auto_edit_before_backend(False)
+
+    def test_web_auto_rechecks_edit_after_download_target_claim(self):
+        self._web_auto_edit_before_backend(True)
+
+    def _web_auto_edit_before_backend(self, target_claimed):
+        from app.indexers import downloads
+        from app.repositories import download_requests
+
+        task_hash = ("d" if target_claimed else "b") * 40
+        item = RSSEntry(title="Episode", guid="edit-after-claim", torrent_url=f"magnet:?xt=urn:btih:{task_hash}")
+        module, name = ((download_requests, "claim_download_request") if target_claimed
+                        else (downloads, "prepare_download_input"))
+        selected = getattr(module, name)
+        with (
+            patch.dict("os.environ", {"QB_URL": "http://downloader.invalid"}),
+            patch.object(MikanParser, "parse", return_value=[item]),
+            patch("app.modules.download_tracker.get_download_tracker"),
+            patch("app.modules.download_dispatcher._submit_qb", return_value={"ok": True, "task_id": task_hash}) as submit_qb,
+            TestClient(create_app(start_background=False)) as client,
+        ):
+            login = client.post("/login", data={
+                "username": "admin", "password": "123456", "csrf_token": self._csrf(client.get("/login").text),
+            }, follow_redirects=False)
+            self.assertEqual(login.status_code, 302)
+            headers = {"X-CSRF-Token": self._csrf(client.get("/settings").text)}
+            created = client.post("/api/rss/subscriptions", headers=headers, json={
+                "name": "Edit during automatic delivery", "urls": "https://edit.invalid/rss",
+                "action": "download", "download_method": "qb", "qb_save_path": "/old",
+            })
+            self.assertEqual(created.status_code, 200, created.text)
+            sid = created.json()["id"]
+            path = f"/api/rss/subscriptions/{sid}"
+
+            def edit_after_claim(*args, **kwargs):
+                result = selected(*args, **kwargs)
+                row = rss_repo.list_rss_entries(sub_id=sid).items[0]
+                self.assertEqual(row["status"], "submitting")
+                self.assertEqual(row["delivery_backend_status"], "submitting" if target_claimed else None)
+                change = {"qb_save_path": "/new"} if target_claimed else {"enabled": False, "qb_save_path": "/new"}
+                saved = client.put(path, headers=headers, json=change)
+                self.assertEqual(saved.status_code, 200, saved.text)
+                return result
+
+            with patch.object(module, name, side_effect=edit_after_claim):
+                stopped = client.post(f"{path}/auto", headers=headers)
+            self.assertEqual(submit_qb.call_count, 0, (stopped.text, submit_qb.call_args))
+            before_resume = rss_repo.list_rss_entries(sub_id=sid).items[0]
+            self.assertEqual((before_resume["status"], before_resume["download_request_id"],
+                              before_resume["download_request_key"]), ("pending", None, ""))
+            if not target_claimed:
+                self.assertEqual(client.post(f"{path}/auto", headers=headers).status_code, 400)
+                self.assertEqual(client.put(path, headers=headers, json={"enabled": True}).status_code, 200)
+            resumed = client.post(f"{path}/auto", headers=headers)
+            self.assertEqual(resumed.status_code, 200, resumed.text)
+            self.assertEqual(resumed.json()["result"]["downloaded"], 1, resumed.text)
+            submit_qb.assert_called_once()
+            self.assertEqual(submit_qb.call_args.kwargs["save_path"], "/new")
+            self.assertEqual(client.post(f"{path}/auto", headers=headers).json()["result"]["downloaded"], 0)
+            submit_qb.assert_called_once()
 
     def test_web_refresh_exception_is_sanitized(self):
         secret = "https://secret.invalid/rss?passkey=RSS_SECRET"
