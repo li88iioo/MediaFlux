@@ -151,6 +151,43 @@ class DownloadNotificationReconciliationTests(unittest.TestCase):
         self.assertTrue(published.accepted)
         return request_id, published
 
+    def test_skipped_confirmation_edits_existing_request_without_a_new_notification(self):
+        from app.repositories import organize_confirmations
+
+        request_id, _ = download_requests_repo.create_download_request(
+            'skip-staged', 'magnet', title='确认测试', chat_id='100',
+        )
+        task = {'task_id': 'task', 'sources': [{'id': 'stage', 'stats': {'need_confirm': 1, 'moved': 0}}]}
+        run_id = db.add_task_run('guangya_organize', 'download', 'success', json.dumps(task))
+        download_requests_repo.update_download_request(
+            request_id, status='completed', targets='guangya', gy_status='completed', gy_isolated=1,
+            gy_target_dir='stage', gy_staging_cleanup_status='retained',
+            gy_staging_cleanup_error=download_requests_repo.STAGING_AWAITING_CONFIRMATION,
+            organize_task_id='task', organize_run_id=run_id, organize_started=1,
+            organize_status='requires_manual', strm_status='skipped',
+            notification_event_status='completed', notification_delivery_status='sent',
+        )
+        organize_confirmations.create_organize_confirmation(
+            token='skip', fingerprint='skip', chat_id='100', source_name='stage', directory_path='/',
+            payload={'organize_task_id': 'task', 'download_request_ids': [request_id],
+                     'source_dir_id': 'stage', 'files': [{'file_id': 'video'}], 'allow_skip_terminal': True},
+            organize_task_id='task', expires_at='2099-01-01 00:00:00',
+        )
+        published = publish_download_lifecycle(request_id)
+        self.assertIn(('光鸭整理', '需要确认'), self.sender.call_args.args[0].fields)
+        organize_confirmations.cancel_organize_confirmation(
+            'skip', chat_id='100', resolution='skipped', enqueue_delivery=False,
+        )
+        db.init_db()
+        DownloadTracker()._update_request(download_requests_repo.get_download_request(request_id), [], [])
+        center.drain_telegram_notifications(event_key=published.event_key)
+        self.editor.assert_called_once()
+        event = self.editor.call_args.args[0]
+        self.assertIn(('光鸭整理', '已跳过'), event.fields)
+        self.assertIn('文件保留在原处', event.footer)
+        self.assertEqual(event.state, 'downloaded')
+        self.sender.assert_called_once()
+
     def test_staging_result_before_first_delivery_replaces_the_queued_card(self):
         request_id, published = self._archive_notice(deliver_now=False)
         staging = get_staging_cleanup_request(request_id)

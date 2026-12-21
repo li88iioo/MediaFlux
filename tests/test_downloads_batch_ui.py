@@ -493,6 +493,8 @@ class DownloadLogCleanupBrowserTests(unittest.TestCase):
                     rows: list[dict] = [{'id': i, 'source': 'guangya', 'title': f'剧集{i}.mp4',
                              'status': 'failed', 'path': '', 'created_at': '2026-11-09 00:00:00'}
                             for i in range(1, 54)]
+                    rows[0].update(status='success', organize_notice='本次已跳过 8 项媒体，文件保留在原处',
+                                   postprocess_issues=[{'label': 'STRM 同步', 'error': '上次同步中断'}])
                     rows.append({**rows[0], 'id': 54, 'source': 'qb', 'title': '保留的日志',
                                  'status': 'success', 'request_id': 94, 'retry_local_import': True,
                                  'postprocess_issues': [{'key': 'local_import', 'label': '本地入库',
@@ -542,6 +544,8 @@ class DownloadLogCleanupBrowserTests(unittest.TestCase):
                     page.evaluate('window.appAlert=async()=>{}')
                     page.select_option('#logSource', 'guangya')
                     expect(page.locator('#downloadLogPageInfo')).to_contain_text('共 53 条')
+                    expect(page.locator('#logList')).to_contain_text('本次已跳过 8 项媒体，文件保留在原处')
+                    expect(page.locator('#logList')).to_contain_text('STRM 同步：上次同步中断')
                     expect(page.locator('#logClearAll')).to_have_text('清空筛选结果')
                     page.locator('#downloadLogNext').click()
                     expect(page.locator('#downloadLogPageInfo')).to_contain_text('第 2')

@@ -388,6 +388,21 @@ class ReorganizedDownloadReconciliationTests(IsolatedDatabaseTestCase):
         self.assertEqual(get_download_request_result_2['gy_staging_cleanup_status'], 'completed')
         self.assertEqual(cloud.deleted, ['stage'])
 
+    def test_explicit_skip_can_only_be_closed_with_verified_reorganization(self):
+        from app.repositories.download_staging import list_staging_cleanup_requests
+
+        organize_confirmations_repo.update_organize_confirmation(
+            'card', status='cancelled', result_json=json.dumps({'resolution': 'skipped'}))
+        download_requests_repo.update_download_request(self.request_id, organize_status='skipped', organize_started=1)
+        snapshot = list_staging_cleanup_requests(source_id='stage')[0]
+        self.assertTrue(queue.can_verify_reorganized_request(snapshot))
+        self.assertFalse(queue.can_verify_reorganized_request({**snapshot, 'organize_started': -1}))
+        self.assertEqual(organize_history.reconcile_reorganized_confirmations(['stage']), [])
+        self.assertEqual(organize_history.reconcile_reorganized_confirmations(
+            ['stage'], recovery={'request': snapshot, 'members': queue.reorganized_source_evidence('stage')},
+        ), ['card'])
+        self.assertEqual(list_staging_cleanup_requests(source_id='stage')[0]['organize_status'], 'completed')
+
     def test_failed_recovery_rejects_cancel_resubmit_rebind_hidden_and_unknown_cleanup(self):
         mutations = [
             {'status': 'cancelled'}, {'status': 'resubmitted'}, {'organize_task_id': 'new-task'},

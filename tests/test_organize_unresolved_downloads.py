@@ -403,6 +403,34 @@ class UnresolvedDownloadCompletionTests(unittest.TestCase):
         self.assertEqual((row["strm_status"], row["strm_error"]), ("skipped", "无变更"))
         self.assertTrue(row["strm_finished_at"])
 
+    def test_skip_in_download_task_keeps_files_and_admission_without_enqueuing_strm(self):
+        request, admission, _ = self.seed(root="stage", isolated=True)
+        cloud = _CloudTree()
+        cloud.add_file("stage-0", "stage")
+        plans = self.plans(root="stage", match=MatchResult(error="等待识别", need_confirm=True))
+        group = {
+            "source_dir_id": "stage", "source_parent_id": "stage", "source_name": "MF-case",
+            "directory": "/", "identity": "测试剧集", "download_request_ids": [request],
+            "organize_task_id": "test-task", "files": [
+                {"file_id": "stage-0", "name": plans[0].original_name, "parent_id": "stage"},
+            ],
+        }
+        with patch.object(organize_confirmations.feature_gate, "recognition_review_enabled", return_value=False):
+            action = organize_confirmations.create_confirmation_actions(
+                group, OrganizeRules(target_dir_id="archive"), chat_id="offline", notification_suppressed=True,
+            )[0]
+        self.execute({"stage": (plans, self.stats(total=1, need_confirm=1))},
+                     [request], cloud=cloud, isolated=True, link_strm=True)
+        token = action.callback_data.split(":")[1]
+        organize_confirmations.skip_confirmation(token, chat_id="offline")
+        for _ in range(2):
+            row = assert_present(download_requests_repo.get_download_request(request))
+            self.assertEqual((row["organize_status"], row["strm_status"]), ("skipped", "skipped"))
+            self.assertEqual(self.admission_status(admission), "processing")
+            self.assertEqual(strm_repo.count_pending_strm_change_targets(), 0)
+            self.assertEqual(cloud.deleted, [])
+            db.init_db()
+
     def test_pending_confirmation_skips_this_round_until_linked_strm_enqueue(self):
         request, admission, _ = self.seed()
         plans = self.plans(match=MatchResult(error="待用户确认", need_confirm=True))

@@ -25,7 +25,7 @@ from app.modules.local_media_outcomes import (
     local_media_task_outcome,
 )
 from app.modules.local_media_models import LocalMediaTask, linked_local_media_task_id
-from app.modules.organize_results import read_organize_result
+from app.modules.organize_results import read_organize_source_stats
 from app.modules.telegram_media_projection import (
     attach_bounded_media_details,
     build_media_detail_blocks,
@@ -155,18 +155,7 @@ def _current_organize_source_stats(row) -> dict[str, Any]:
     # 人工重新整理可能更新请求完成时间，同时保留旧的运行关联。
     if not run["started_at"] <= finished_at <= (run["finished_at"] or ""):
         return {}
-    try:
-        result = read_organize_result(json.loads(run["result"] or "{}"))
-    except (TypeError, ValueError, OverflowError):
-        return {}
-    sources = result.get("sources")
-    if result.get("task_id") != task_id or not isinstance(sources, list):
-        return {}
-    matches = [
-        source.get("stats") for source in sources
-        if isinstance(source, dict) and source.get("id") == source_id
-    ]
-    return matches[0] if len(matches) == 1 and isinstance(matches[0], dict) else {}
+    return read_organize_source_stats(run["result"], task_id=task_id, source_id=source_id)
 
 
 def _overall_state(row, *, archive_status: str, verification_status: str = "", local_issue: bool = False,
@@ -470,7 +459,7 @@ def download_notification_obsolescence(item: Mapping[str, Any], event: Notificat
         if (payload.get("staging_outbox_id"), payload.get("staging_revision")) == (item["id"], item["revision"]):
             return "stale"
     if event.lifecycle.get(staging_key) is True:
-        if row is None or row["status"] != "completed" or row["organize_status"] != "completed":
+        if row is None or row["status"] != "completed" or row["organize_status"] not in {"completed", "skipped", "partial"}:
             return "cancelled"
         # 原队列可完成一次首发。已有回执或编辑被拒后只能编辑，不能降级为新发。
         if item.get("message_id") or item.get("delivered_revision"):
@@ -519,7 +508,7 @@ def publish_download_lifecycle(
         )
         if staging_refresh:
             original = _notification_payload(row).get("staging_outbox_id")
-            if (snapshot is None or row["status"] != "completed" or row["organize_status"] != "completed"
+            if (snapshot is None or row["status"] != "completed" or row["organize_status"] not in {"completed", "skipped", "partial"}
                     or (original and original != snapshot.outbox_id)):
                 return NotificationPublishResult(True, status="OriginalMessageUnavailable")
             if not (snapshot.message_id and snapshot.delivered_revision) and not (

@@ -209,6 +209,7 @@
             processing: {label: '待整理入库', className: 'is-processing', icon: 'package-open'},
             manual_review: {label: '需要核验', className: 'is-inconclusive', icon: 'shield-alert'},
             delivery_failed: {label: '下载失败', className: 'is-error', icon: 'circle-x'},
+            organize_skipped: {label: '已跳过整理', className: 'is-paused', icon: 'skip-forward'},
             candidate_waiting_auto: {label: '候选未达门槛', className: 'is-candidate', icon: 'list-filter'},
             candidate_waiting_confirm: {label: '候选待确认', className: 'is-candidate', icon: 'list-filter'},
             candidate_available: {label: '已找到候选', className: 'is-candidate', icon: 'list-filter'},
@@ -229,7 +230,12 @@
         if (primary === 'downloading') return `缺失 ${missing || active} ${unit} · ${target} 正在下载，完成后将自动整理入库`;
         if (primary === 'processing') return `缺失 ${missing || active} ${unit} · 下载已完成，正在整理并等待媒体库入库`;
         if (primary === 'manual_review') return (workflow.attention_reasons || []).join('；') || `有 ${Number(workflow.manual_review_count || active)} 个任务需要人工核验，请查看资源候选或下载任务`;
-        if (primary === 'delivery_failed') return `缺失 ${missing} ${unit} · 最近一次下载失败，请在下载中心处理对应请求`;
+        if (primary === 'delivery_failed') {
+            const reason = (workflow.attention_reasons || []).join('；') || `缺失 ${missing} ${unit} · 最近一次下载失败`;
+            return `${reason}。请在下载中心处理对应请求。`;
+        }
+        if (primary === 'organize_skipped') return `已有 ${Number(workflow.organize_skipped_count || 0)} 项跳过整理，等待核对媒体库`;
+        if (primary === 'paused') return '订阅已暂停';
         if (primary === 'candidate_waiting_auto') return `缺失 ${missing} ${unit} · 已找到 ${available} 个候选，尚未满足自动下载条件`;
         if (primary === 'candidate_waiting_confirm') return `缺失 ${missing} ${unit} · ${available} 个候选等待你确认后推送`;
         if (primary === 'candidate_available') return `缺失 ${missing} ${unit} · 已找到 ${available} 个资源候选`;
@@ -1133,70 +1139,98 @@
         return '电影';
     }
 
-    function candidateDeliveryView(item) {
-        const delivery = item.delivery || {};
-        const requestStatus = String(delivery.request_status || '');
-        const admissionStatus = String(delivery.status || '');
-        if (requestStatus === 'cancelled' || admissionStatus === 'cancelled') {
-            return {label: '已停止跟踪', tone: 'warning', hint: '取消后不会自动重启。请重新检查或搜索，并手动选择新资源。'};
-        }
-        const postFailed = ['failed', 'requires_manual'].includes(String(delivery.organize_status || ''))
-            || ['failed', 'requires_manual'].includes(String(delivery.local_import_status || ''))
-            || ['failed'].includes(String(delivery.strm_status || ''));
-        if (postFailed) return {label: '处理失败', tone: 'error', requestView: 'logs'};
-        if (requestStatus === 'manual_review' || [delivery.qb_status, delivery.gy_status].some((status) => ['outcome_unknown', 'manual_review'].includes(status))) {
-            return {label: '需要核验', tone: 'warning', requestView: 'issues'};
-        }
-        if (requestStatus === 'failed' || admissionStatus === 'failed') return {label: '下载失败', tone: 'error', requestView: 'issues'};
-        if (admissionStatus === 'completed') return {label: '已入库', tone: 'success'};
-        if (requestStatus === 'completed' || admissionStatus === 'processing') return {label: '等待入库', tone: 'processing'};
-        if (requestStatus === 'downloading' || admissionStatus === 'downloading') return {label: '下载中', tone: 'downloading'};
-        if (item.status === 'submitted' || admissionStatus) return {label: '已提交', tone: 'submitted'};
-        return null;
+    const candidateDeliveryStates = {
+        cancelled: {label: '已停止跟踪', tone: 'warning', hint: '取消后不会自动重启。请重新检查或搜索，并手动选择新资源。'},
+        completed: {label: '已入库', tone: 'success', requestView: 'logs'},
+        submitted: {label: '已提交', tone: 'submitted'},
+        downloading: {label: '下载中', tone: 'downloading'},
+        processing: {label: '等待入库', tone: 'processing'},
+        organize_skipped: {label: '已跳过整理', tone: 'submitted', requestView: 'logs'},
+        manual_review: {label: '需要核验', tone: 'warning', requestView: 'issues'},
+        postprocess_confirmation: {label: '需要人工确认', tone: 'warning', requestView: 'logs'},
+        postprocess_review: {label: '请核对整理日志', tone: 'warning', requestView: 'logs'},
+        failed: {label: '下载失败', tone: 'error', requestView: 'issues'},
+        postprocess_failed: {label: '处理失败', tone: 'error', requestView: 'logs'},
+    };
+
+    function candidateReasons(item) {
+        const reasons = Array.isArray(item.match_reasons) ? item.match_reasons : [];
+        const availability = ['download_ready', 'download_resolvable', '已取得下载入口', '可在提交前解析下载地址', '可直接提交', '可直接提交下载'];
+        const positions = {exact_episode: '精确匹配', episode_pack: '多集资源', season_pack: '整季资源', conflict: '季集冲突'};
+        return reasons.filter((reason) => item.status === 'available' || !availability.includes(reason)).map((reason) => {
+            const position = /^季集匹配[：:]\s*(\w+|未核实)$/u.exec(reason);
+            if (position) {
+                const known = positions[position[1]];
+                return known ? `季集匹配：${known}` : item.delivery?.phase === 'completed' ? '' : '季集匹配：未核实';
+            }
+            return ({download_ready: '已取得下载入口', download_resolvable: '可在提交前解析下载地址'})[reason] || reason;
+        }).filter(Boolean);
     }
 
     function renderCandidates(subscription, rows) {
-        elements.candidateList.replaceChildren();
+        const historyOpen = elements.candidateList.querySelector('details.subscription-candidate-history')?.open || false;
         if (!rows.length) {
-            elements.candidateList.append(emptyState('search-x', '暂无有效候选', '请先执行一次媒体巡检，或等待资源站返回新资源。'));
+            elements.candidateList.replaceChildren(emptyState('search-x', '暂无有效候选', '请先执行一次媒体巡检，或等待资源站返回新资源。'));
             renderIcons(elements.candidateList);
             return;
         }
+        const ready = [];
+        const current = [];
+        const history = [];
         rows.forEach((item) => {
             const row = node('article', 'subscription-candidate-row');
             const body = node('div', 'subscription-candidate-body');
             const top = node('div', 'subscription-candidate-top');
             top.append(node('span', 'subscription-position', candidateLabel(item)), node('span', 'subscription-candidate-site', item.site_name || item.site_id || '未知站点'));
-            const deliveryView = candidateDeliveryView(item);
-            if (deliveryView) top.append(node('span', `subscription-candidate-delivery is-${deliveryView.tone}`, deliveryView.label));
+            const available = item.status === 'available';
+            const delivery = item.delivery || {};
+            const deliveryView = candidateDeliveryStates[delivery.phase] || (available ? null : candidateDeliveryStates.submitted);
+            if (deliveryView) {
+                const locked = available ? '' : ' subscription-candidate-locked';
+                top.append(node('span', `subscription-candidate-delivery is-${deliveryView.tone}${locked}`, deliveryView.label));
+            }
             const title = node('strong', '', item.title || '未命名资源');
             const meta = node('div', 'subscription-candidate-meta');
             [item.size_text || formatSize(item.size_bytes), item.seeders !== null && item.seeders !== undefined ? `种子 ${item.seeders}` : '', item.published_at ? `发布 ${formatDate(item.published_at)}` : '', item.relevance_score !== null && item.relevance_score !== undefined ? `匹配 ${item.relevance_score}%` : ''].filter(Boolean).forEach((value) => meta.append(node('span', '', value)));
             body.append(top, title, meta);
-            if (Array.isArray(item.match_reasons) && item.match_reasons.length) body.append(node('p', 'subscription-candidate-reason', item.match_reasons.join(' · ')));
-            if (item.delivery?.error) body.append(node('p', 'subscription-candidate-error', item.delivery.error));
+            const reasons = candidateReasons(item);
+            if (reasons.length) body.append(node('p', 'subscription-candidate-reason', reasons.join(' · ')));
+            if (delivery.error) body.append(node('p', deliveryView?.tone === 'error' ? 'subscription-candidate-error' : 'subscription-candidate-reason', delivery.error));
             if (deliveryView?.hint) body.append(node('p', 'subscription-candidate-reason', deliveryView.hint));
             const actions = node('div', 'subscription-candidate-actions');
-            if (item.status === 'available') {
+            if (available) {
                 const target = subscription.download_target || 'guangya';
                 const label = target === 'both' ? '同时发送到 qB + 光鸭' : target === 'qb' ? '发送到 qB' : '发送到光鸭';
                 const button = node('button', 'rss-btn is-accent', label);
                 button.type = 'button'; button.dataset.candidateId = String(item.id); button.dataset.target = target; button.prepend(icon(target === 'qb' ? 'download' : target === 'both' ? 'send' : 'cloud-download')); actions.append(button);
             } else {
-                const locked = node('span', 'subscription-candidate-locked', deliveryView?.label || '已提交');
-                locked.prepend(icon(deliveryView?.tone === 'error' ? 'triangle-alert' : 'activity'));
-                actions.append(locked);
-                const requestId = Number(item.delivery?.request_id || item.request_id || 0);
-                if (deliveryView?.requestView && requestId > 0) {
+                const requestId = Number(delivery.request_id || item.request_id || 0);
+                const requestView = delivery.attention_cleared ? 'logs' : deliveryView?.requestView;
+                if (requestView && requestId > 0) {
                     const recovery = node('a', 'rss-btn', `下载中心 · 请求 #${requestId}`);
-                    recovery.href = `/downloads?view=${deliveryView.requestView}`;
+                    recovery.href = `/downloads?view=${requestView}`;
                     recovery.prepend(icon('external-link'));
                     actions.append(recovery);
                 }
             }
             row.append(body, actions);
-            elements.candidateList.append(row);
+            if (available) ready.push(row);
+            else if (['completed', 'organize_skipped', 'cancelled'].includes(delivery.phase)) history.push(row);
+            else current.push(row);
         });
+        if (history.length) {
+            const section = node('details', 'subscription-candidate-history');
+            section.open = historyOpen;
+            const summary = node('summary', 'subscription-candidate-row');
+            const label = node('strong', '', `历史记录（${history.length}）`);
+            const affordance = node('span', 'icon-action');
+            affordance.setAttribute('aria-hidden', 'true');
+            affordance.append(icon('chevrons-up-down'));
+            summary.append(label, affordance);
+            section.append(summary, ...history);
+            current.push(section);
+        }
+        elements.candidateList.replaceChildren(...ready, ...current);
         renderIcons(elements.candidateList);
     }
 
@@ -1209,7 +1243,7 @@
         const subscriptionId = Number(item.id);
         state.candidateSubscriptionId = subscriptionId;
         elements.candidateTitle.textContent = `资源候选 · ${item.title || '媒体订阅'}`;
-        elements.candidateHint.textContent = `候选按匹配度排序；已提交的季集会由下载准入去重。`;
+        elements.candidateHint.textContent = '优先显示可提交候选和待处理的下载。';
         elements.candidateStatus.textContent = '';
         showSkeleton(elements.candidateList, 3, 'candidate');
         openModal(elements.candidateModal, trigger);

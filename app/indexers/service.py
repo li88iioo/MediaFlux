@@ -743,6 +743,11 @@ class IndexerService:
         )
         return result
 
+    def result_available(self, result_id: str) -> bool:
+        """关闭失败的实例只留给后续清理，不能再承担下载。"""
+        with self._runtime_lock:
+            return not (self._closing or self._closed) and self.result_store.contains(result_id)
+
     def get_result(self, result_id: str, *, scope: str = "manual") -> IndexerItem:
         """读取共享结果，并按当前调用入口允许的来源集合校验。"""
         self._ensure_open()

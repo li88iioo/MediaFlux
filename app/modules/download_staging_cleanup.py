@@ -218,7 +218,7 @@ def cleanup_download_staging(
             if len(owners) != 1 or int(owners[0]['id']) != request_id:
                 raise _RetainDirectory('protected', '隔离目录归属不唯一，已保留')
             if unresolved_staging_confirmations(root_id):
-                raise _RetainDirectory('protected', '下载目录仍有待确认或失败的整理事项，已保留')
+                raise _RetainDirectory('protected', download_requests_repo.STAGING_AWAITING_CONFIRMATION)
             if not enabled:
                 summary = staging_confirmation_summary(root_id)
                 # 只有全部成功确认可消除历史假告警；已查到的真实残留不能改成策略跳过。

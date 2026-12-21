@@ -720,27 +720,25 @@ def _prepare_delivery(conn: sqlite3.Connection, item: dict[str, Any], stamp: str
     """领取事务内使用最新事实，已在途的投递只按原租约结算。"""
     if item["topic"] == "rss":
         payload = _rss_payload(conn, item["event_key"], item["event_json"])
-        if payload is None:
-            reason = "FeedRecovered"
-        elif payload == item["event_json"]:
-            return True
-        else:
-            # 上一次发送期间可能收到部分下载回执。原地址、重试次数和等待时间不变。
-            conn.execute(
-                "UPDATE telegram_notification_outbox SET event_json=?,revision=revision+1 WHERE id=?",
-                (payload, item["id"]),
-            )
-            item["event_json"] = payload
-            item["revision"] += 1
-            return True
+        reason = "FeedRecovered"
     elif item["topic"] == "media_subscription" and (notice := re.fullmatch(
         r"tg:event:media_subscription:media-subscription:([0-9]+):missing:[0-9a-f]+", item["event_key"]
     )):
-        from app.repositories.media_experience import obsolete_candidate_notice
-        if not obsolete_candidate_notice(conn, int(notice[1])):
-            return True
+        from app.repositories.media_experience import refresh_candidate_publication
+        payload = refresh_candidate_publication(conn, int(notice[1]), item["event_json"])
         reason = "CandidatesExpired"
     else:
+        return True
+    if payload == item["event_json"]:
+        return True
+    if payload is not None:
+        # 只更新尚未发出的内容，原地址、重试次数和等待时间不变。
+        conn.execute(
+            "UPDATE telegram_notification_outbox SET event_json=?,revision=revision+1 WHERE id=?",
+            (payload, item["id"]),
+        )
+        item["event_json"] = payload
+        item["revision"] += 1
         return True
     conn.execute(
         "UPDATE telegram_notification_outbox SET status='suppressed',last_error=?,updated_at=? WHERE id=?",

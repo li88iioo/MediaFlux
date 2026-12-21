@@ -93,8 +93,11 @@ def active_organize_confirmation_refs(conn: sqlite3.Connection) -> tuple[set[str
     return files, tasks, tokens
 
 
-def settle_terminal_confirmation_logs(conn: sqlite3.Connection, *, token: str = "") -> int:
-    """确认终态与原待确认日志一起结算；启动恢复也使用同一规则。"""
+def settle_terminal_confirmations(conn: sqlite3.Connection, *, token: str = "") -> int:
+    """原日志和下载请求在确认事务内一起结算，允许日志已清理。"""
+    from app.repositories import download_staging_reconcile
+
+    download_staging_reconcile.reconcile_download_confirmations(conn, token=token)
     scope = """
         AND l.file_id IN (
             SELECT json_extract(CASE WHEN m.type='object' THEN m.value ELSE '{}' END,'$.file_id')
@@ -231,6 +234,7 @@ def reconcile_reorganized_confirmations(
     )
     from app.repositories.download_staging_reconcile import (
         _eligible, _object, _recover_reorganized_request, _success, enqueue_confirmation_cleanup,
+        reconcile_download_confirmations,
     )
 
     resolved: list[str] = []
@@ -462,6 +466,10 @@ def reconcile_reorganized_confirmations(
                 assert completed is not None  # 同一写事务内刚刚更新的确认必定存在。
                 enqueue_reorganized_confirmation_delivery(connection, completed, timestamp=timestamp)
                 resolved.append(token)
+        # 逐文件纠正也能结束最后一个在等选择的组。等整轮回执齐全再判断混合结果。
+        if correction_confirmation_id is not None:
+            for token in resolved:
+                reconcile_download_confirmations(connection, token=token)
     return resolved
 
 
@@ -982,6 +990,11 @@ def _settle_organize_task_run_conn(conn, run_id: int, result: dict, timestamp: s
          timestamp, json.dumps(result, ensure_ascii=False, default=str),
          result.get("persistence_error") or result["error"], run_id),
     )
+    if any(fields.get("organize_status") == "requires_manual" for fields in settlement["requests"].values()):
+        # 确认卡可能在父运行写回前已经处理完，不能重新打开已结束的待确认。
+        from app.repositories import download_staging_reconcile
+
+        download_staging_reconcile.reconcile_download_confirmations(conn, run_id=run_id)
     return result
 
 
@@ -1019,7 +1032,6 @@ def next_unsettled_organize_task_run(after_id: int = 0) -> sqlite3.Row | None:
 def _recover_after_restart(conn, timestamp: str) -> None:
     """恢复整理确认、写审计与版本化运行结果；回执使用同一事务。"""
     reconcile_reorganized_confirmations(conn=conn)
-    settle_terminal_confirmation_logs(conn)
     _recover_return_receipts_conn(conn, timestamp, limit=-1)
     for run in conn.execute(
         "SELECT id,result FROM task_runs WHERE task_name='guangya_organize' AND status='partial' "
@@ -1069,6 +1081,7 @@ def _recover_after_restart(conn, timestamp: str) -> None:
         organize_confirmations_repo.fail_interrupted_running_confirmations_conn(
             conn, timestamp=timestamp, tokens=unproven_tokens,
         )
+    settle_terminal_confirmations(conn)
     # pending 候选由 Telegram 确认调度器统一过期并投递终态卡片；
     # 这里提前改状态会让卡片与父任务汇总失去主动收口机会。
     conn.execute(

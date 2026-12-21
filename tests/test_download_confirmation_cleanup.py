@@ -4,11 +4,13 @@ from __future__ import annotations
 from typing import Any
 
 import json
+import sqlite3
 from unittest.mock import patch
 
 from app import database as db
 from app.repositories import organize_confirmations as organize_confirmations_repo
 from app.repositories import download_requests as download_requests_repo
+from app.repositories import organize_history
 from app.modules import organize_confirmations as confirmations
 from app.modules.organize import OrganizeRules
 from app.repositories.download_staging import requests_for_download_confirmation
@@ -52,6 +54,146 @@ class DownloadConfirmationCleanupTests(IsolatedDatabaseTestCase):
             return confirmations._finalize_confirmed_downloads(
                 payload or self.payload, self.cloud, self.stats, self.rules,
             )
+
+    def pending_download(self, sizes=(1,), *, moved=0, running=False):
+        result: dict[str, Any] = {'task_id': 'task-case', 'sources': [
+            {'id': 'stage', 'stats': {'need_confirm': sum(sizes), 'moved': moved}},
+        ]}
+        run = db.add_task_run('guangya_organize', 'download', result=json.dumps(result))
+        if not running:
+            db.finish_task_run(run, 'success', result=json.dumps(result))
+        download_requests_repo.update_download_request(
+            self.request_id, organize_run_id=run, organize_status='running' if running else 'requires_manual',
+            organize_error=f'仍有 {sum(sizes)} 项媒体等待人工确认',
+            gy_staging_cleanup_error='下载目录仍有待确认或失败的整理事项，已保留',
+            strm_status='failed', strm_error='原同步被中断',
+        )
+        for group, count in enumerate(sizes):
+            token = f'group-{group}'
+            organize_confirmations_repo.create_organize_confirmation(
+                token=token, fingerprint=token, chat_id='test', source_name='MF-case', directory_path='/',
+                organize_task_id='task-case', expires_at='2099-01-01 00:00:00',
+                payload={**self.payload, 'organize_task_id': 'task-case', 'download_request_ids': [self.request_id],
+                         'allow_skip_terminal': True, 'files': [
+                             {'file_id': f'{token}-{i}', 'parent_id': 'stage'} for i in range(count)
+                         ]},
+            )
+        return run, result
+
+    def skip(self, index=0):
+        with patch.object(confirmations, '_dispatch_ended_confirmation'), patch.object(
+            confirmations, '_maybe_update_parent_organize_rollup'
+        ):
+            confirmations.skip_confirmation(f'group-{index}', chat_id='test')
+
+    def request(self):
+        return dict(assert_present(download_requests_repo.get_download_request(self.request_id)))
+
+    def test_skip_counts_videos_and_preserves_independent_strm_failure(self):
+        self.pending_download((3, 1))
+        self.skip()
+        first = self.request()
+        self.assertEqual(first['organize_status'], 'requires_manual')
+        self.assertIn('1 项媒体', first['organize_error'])
+        self.skip(1)
+        row = self.request()
+        self.assertEqual((row['status'], row['gy_status'], row['organize_status']), ('completed', 'completed', 'skipped'))
+        self.assertIn('跳过', row['organize_error'])
+        self.assertTrue(row['organize_finished_at'])
+        self.assertEqual((row['strm_status'], row['strm_error']), ('failed', '原同步被中断'))
+        self.assertEqual(row['gy_staging_cleanup_status'], 'retained')
+        self.assertNotIn('待确认', row['gy_staging_cleanup_error'])
+        self.assertIn('stage', download_requests_repo.list_protected_guangya_staging_ids())
+        self.assertFalse(download_requests_repo.claim_download_request_organize(self.request_id))
+        self.assertEqual(self.cloud.deleted, [])
+        download_requests_repo.add_download_log('guangya', 'test', status='success', request_id=self.request_id)
+        log = download_requests_repo.download_log_page()['items'][0]
+        self.assertIn('跳过 4 项', log['organize_notice'])
+        self.assertEqual([issue['key'] for issue in log['postprocess_issues']], ['strm'])
+        with self.assertRaises(ValueError):
+            self.skip(1)
+
+    def test_restart_repairs_eight_historical_skips_without_resending(self):
+        self.pending_download((1,) * 8)
+        with db.get_conn() as conn:
+            conn.execute("UPDATE organize_confirmations SET status='cancelled',result_json=?,completed_at=? "
+                         "WHERE organize_task_id='task-case'", (json.dumps({'resolution': 'skipped'}), db.now()))
+            conn.execute("UPDATE download_requests SET attention_cleared_at=?,notification_delivery_status='sent' "
+                         "WHERE id=?", (db.now(), self.request_id))
+        before = self.request()
+        self.assertTrue(before['attention_cleared_at'])
+        db.init_db()
+        row = self.request()
+        self.assertEqual(row['organize_status'], 'skipped')
+        for key in ('notification_delivery_status', 'notification_event_status', 'attention_cleared_at', 'updated_at'):
+            self.assertEqual(row[key], before[key])
+        db.init_db()
+        self.assertEqual(row, self.request())
+
+    def test_receipt_arriving_after_skip_cannot_reopen_confirmation(self):
+        run, result = self.pending_download(running=True)
+        self.skip()
+        self.assertEqual(self.request()['organize_status'], 'running')
+        result['request_settlement'] = {'status': 'completed', 'error': '', 'message': '', 'requests': {
+            str(self.request_id): {'organize_status': 'requires_manual', 'organize_error': '仍有 1 项媒体等待人工确认'},
+        }}
+        organize_history.settle_organize_task_run(run, result)
+        self.assertEqual(self.request()['organize_status'], 'skipped')
+
+    def test_prior_movement_is_not_hidden_by_skip(self):
+        self.pending_download(moved=1)
+        self.skip()
+        self.assertEqual(self.request()['organize_status'], 'partial')
+        self.assertNotIn('等待', self.request()['organize_error'])
+
+    def test_expired_and_deferred_are_not_explicit_skips(self):
+        self.pending_download((1, 1, 1))
+        organize_confirmations_repo.cancel_organize_confirmation(
+            'group-0', chat_id='test', resolution='deferred', enqueue_delivery=False,
+        )
+        with db.get_conn() as conn:
+            conn.execute("UPDATE organize_confirmations SET expires_at='2000-01-01' WHERE token='group-1'")
+        with patch.object(confirmations, 'enqueue_expired_confirmation_delivery'):
+            organize_confirmations_repo.expire_organize_confirmation_with_delivery('group-1')
+        self.assertEqual(self.request()['organize_status'], 'requires_manual')
+        self.skip(2)
+        row = self.request()
+        self.assertEqual(row['organize_status'], 'partial')
+        for label in ('1 项暂不处理', '1 项确认已过期', '1 项已跳过'):
+            self.assertIn(label, row['organize_error'])
+
+    def test_write_failure_rolls_back_skip_and_download_together(self):
+        self.pending_download()
+        with db.get_conn() as conn:
+            conn.execute("CREATE TRIGGER block_skip BEFORE UPDATE OF organize_status ON download_requests "
+                         "BEGIN SELECT RAISE(ABORT,'write failed'); END")
+        try:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'write failed'):
+                self.skip()
+        finally:
+            with db.get_conn() as conn:
+                conn.execute('DROP TRIGGER block_skip')
+        self.assertEqual(self.request()['organize_status'], 'requires_manual')
+        card = assert_present(organize_confirmations_repo.get_organize_confirmation('group-0'))
+        self.assertEqual(card['status'], 'pending')
+        self.skip()
+        self.assertEqual(self.request()['organize_status'], 'skipped')
+
+    def test_missing_group_never_settles(self):
+        self.pending_download((1, 1))
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM organize_confirmations WHERE token='group-1'")
+        self.skip()
+        self.assertEqual(self.request()['organize_status'], 'requires_manual')
+        db.init_db()
+        self.assertEqual(self.request()['organize_status'], 'requires_manual')
+
+    def test_rebound_request_never_settles_under_old_confirmation(self):
+        self.pending_download()
+        download_requests_repo.update_download_request(self.request_id, organize_task_id='newer')
+        self.skip()
+        db.init_db()
+        self.assertEqual(self.request()['organize_status'], 'requires_manual')
 
     def test_completed_legacy_card_closes_original_request_and_cleans_its_exact_root(self):
         self.assertEqual(self.finish(), [self.request_id])

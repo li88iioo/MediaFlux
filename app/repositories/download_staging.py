@@ -336,6 +336,12 @@ def requeue_relocated_staging(expected: dict, *, parent_id: str, nsfw: bool) -> 
     return True
 
 
+def confirmation_matches_request(payload: dict, request_id: int) -> bool:
+    ids = payload.get('download_request_ids')
+    return (isinstance(ids, list) and 0 < len(ids) <= 100 and request_id in ids
+            and all(type(value) is int and value > 0 for value in ids))
+
+
 def requests_for_download_confirmation(payload: dict, *, strict: bool = False, conn=None) -> list[dict]:
     """新卡按业务关联校验，旧卡只接受唯一且精确绑定的隔离source ID。"""
     source_id = str(payload.get('source_dir_id') or '').strip()
@@ -349,16 +355,10 @@ def requests_for_download_confirmation(payload: dict, *, strict: bool = False, c
             raise ValueError('原下载请求关联缺失或不唯一，请重新核对整理任务')
         return []
     row = owners[0]
-    if 'download_request_ids' in payload:
-        ids = payload['download_request_ids']
-        if (
-            not isinstance(ids, list) or not ids or len(ids) > 100
-            or any(type(value) is not int or value <= 0 for value in ids)
-            or int(row['id']) not in ids
-        ):
-            if strict:
-                raise ValueError('原下载请求关联已变化，请重新核对整理任务')
-            return []
+    if 'download_request_ids' in payload and not confirmation_matches_request(payload, row['id']):
+        if strict:
+            raise ValueError('原下载请求关联已变化，请重新核对整理任务')
+        return []
     task_id = str(payload.get('organize_task_id') or '').strip()
     if task_id and task_id != str(row.get('organize_task_id') or ''):
         if strict:

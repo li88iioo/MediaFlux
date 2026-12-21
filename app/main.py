@@ -662,7 +662,8 @@ def create_app(*, start_background: bool = False) -> FastAPI:
 
             proxy_manager = get_media_proxy_manager()
             _app.state.media_proxy_manager = proxy_manager
-            from app.indexers.runtime import bind_indexer_event_loop
+            from app.indexers.runtime import bind_indexer_event_loop, indexer_result_available
+            from app.repositories.media_subscriptions import bind_candidate_results
 
             indexer_event_loop = asyncio.get_running_loop()
             previous_exception_handler = indexer_event_loop.get_exception_handler()
@@ -695,6 +696,8 @@ def create_app(*, start_background: bool = False) -> FastAPI:
                 exception_handler_installed = True
                 bind_indexer_event_loop(indexer_event_loop)
                 indexer_bound = True
+                # 先撤下随旧进程失效的候选，再允许两级通知队列投递及新巡检发布。
+                lifetime.enter_context(bind_candidate_results(indexer_result_available))
                 # 后台媒体订阅线程可能立即使用全局 Indexer；必须先绑定其唯一
                 # 异步运行循环，避免启动窗口内创建跨循环的 HTTP 客户端。
                 if start_background:

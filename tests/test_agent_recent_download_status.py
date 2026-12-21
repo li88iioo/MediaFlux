@@ -347,6 +347,7 @@ class RecentDownloadStatusProjectionTests(IsolatedDatabaseTestCase):
             (1, "completed", "skipped", "completed"),
             (1, "completed", "", "completed"),
             (-1, "skipped", "skipped", "completed"),
+            (1, "skipped", "skipped", "completed"),
             (-1, "failed", "skipped", "manual_review"),
             (1, "completed", "partial", "manual_review"),
             (1, "requires_manual", "pending", "awaiting_confirmation"),
@@ -360,6 +361,8 @@ class RecentDownloadStatusProjectionTests(IsolatedDatabaseTestCase):
                 self.assertEqual(result.data["phase"], phase)
                 if organize == "completed":
                     self.assertEqual(result.data["local_processing"]["guangya_organize"], "completed")
+                if organize == "skipped":
+                    self.assertEqual("文件留在原处" in result.summary, started == 1)
 
     def test_immediate_failure_does_not_read_database(self):
         store = RecentDownloadSubmissionStore()

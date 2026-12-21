@@ -476,6 +476,8 @@ def build_recent_download_status(
 
     status = "attention" if needs_attention else ("completed" if terminal else "in_progress")
     summary = _phase_summary(phase)
+    if download_requests_repo.download_organize_was_skipped(row):
+        summary += "，光鸭整理已跳过，文件留在原处"
     if processing.get("local_import") == "cancelled":
         summary += "，本地自动入库已停止"
     return ToolResult(

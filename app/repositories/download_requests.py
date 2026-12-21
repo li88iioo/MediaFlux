@@ -233,6 +233,11 @@ def count_download_logs(source: str | None = None, status: str | None = None,
         ).fetchone()[0])
 
 
+def download_organize_was_skipped(row: Mapping[str, Any] | sqlite3.Row) -> bool:
+    """仅标记实际进入整理后跳过的请求，区别于仅下载模式。"""
+    return row["organize_status"] == "skipped" and row["organize_started"] == 1
+
+
 def download_log_page(source: str | None = None, status: str | None = None,
                       keyword: str = "", page: int = 1, page_size: int = 20) -> dict:
     """同一读事务内取得筛选结果、分页与清理上限。"""
@@ -259,7 +264,10 @@ def download_log_page(source: str | None = None, status: str | None = None,
         items = []
         for row in rows:
             request = requests.get(row["request_id"])
+            notice = (request["organize_error"] if request is not None and row["source"] == "guangya"
+                      and download_organize_was_skipped(request) else "")
             items.append({**dict(row),
+                          **({"organize_notice": safe_download_text(notice, limit=200)} if notice else {}),
                           "local_import_status": str(request["local_import_status"] or "")
                           if request is not None and row["source"] == "qb" else "",
                           "postprocess_issues": _public_postprocess_issues(request)
@@ -319,7 +327,8 @@ def download_postprocess_issues(row) -> list[dict[str, str]]:
     issues = []
     for key, label, states in _POSTPROCESS_ISSUE_STAGES:
         status = str(values.get(f"{key}_status") or "")
-        if key == "organize" and int(values.get("organize_started") or 0) < 0 and status not in states:
+        # -1 阻止 tracker 再次启动。仅下载模式的暂存收尾也会写入它。
+        if key == "organize" and status != "skipped" and status not in states and int(values.get("organize_started") or 0) < 0:
             status = "failed"
         if status in states:
             issues.append({"key": key, "label": label, "status": status,
@@ -333,12 +342,18 @@ def download_postprocess_failure(key: str, detail: str) -> str:
     return f"下载后处理失败（{label}）：{detail or '请在下载记录中重试'}"[:500]
 
 
+STAGING_AWAITING_CONFIRMATION = "下载目录仍有待确认或失败的整理事项，已保留"
+STAGING_RETAINED_ON_SKIP = "本次已跳过整理，原目录已保留"
+
+
 def download_staging_issue(row) -> dict[str, str] | None:
     keys = row.keys()
     cleanup_status = str(row["gy_staging_cleanup_status"] or "") if "gy_staging_cleanup_status" in keys else ""
     if cleanup_status not in {"retained", "failed"}:
         return None
     error = row["gy_staging_cleanup_error"] if "gy_staging_cleanup_error" in keys else ""
+    if cleanup_status == "retained" and error == STAGING_RETAINED_ON_SKIP:
+        return None
     return {"key": "staging_cleanup", "label": "暂存清理", "status": cleanup_status, "error": str(error or "")}
 
 
@@ -1938,7 +1953,7 @@ def refresh_staging_notification_conn(conn: sqlite3.Connection, request_id: int,
     """只更新已受理的原卡，包括尚未取得首次投递回执的版本。"""
     cards = conn.execute(
         """
-        SELECT d.gy_staging_cleanup_status,
+        SELECT d.gy_staging_cleanup_status,d.gy_staging_cleanup_error,d.organize_status,
                json_extract(CASE WHEN json_valid(n.event_json) THEN n.event_json END, '$.state') AS state,
                json_set(CASE WHEN json_valid(d.notification_payload_json) THEN d.notification_payload_json ELSE '{}' END,
                         '$.staging_outbox_id', n.id, '$.staging_revision', n.revision) AS payload
@@ -1946,7 +1961,7 @@ def refresh_staging_notification_conn(conn: sqlite3.Connection, request_id: int,
           ON n.topic='download' AND n.thread_key='download:'||d.id
           AND n.chat_id=COALESCE(NULLIF(json_extract(CASE WHEN json_valid(d.notification_payload_json)
               THEN d.notification_payload_json END, '$.chat_id'), ''), NULLIF(d.chat_id, ''), n.chat_id)
-        WHERE d.id=? AND d.organize_status='completed' AND d.status='completed'
+        WHERE d.id=? AND d.organize_status IN ('completed','skipped','partial') AND d.status='completed'
           AND d.notification_delivery_status IN ('sending','sent')
           AND ((n.message_id>0 AND n.delivered_revision>0) OR
                (COALESCE(n.message_id,0)=0 AND n.delivered_revision=0 AND n.status IN ('pending','retry_wait','sending')))
@@ -1954,7 +1969,8 @@ def refresh_staging_notification_conn(conn: sqlite3.Connection, request_id: int,
         """,
         (request_id,),
     ).fetchall()
-    if len(cards) == 1 and (download_staging_issue(cards[0]) or cards[0]["state"] in {"attention", "error"}):
+    if len(cards) == 1 and (cards[0]["organize_status"] != "completed" or download_staging_issue(cards[0])
+                            or cards[0]["state"] in {"attention", "error"}):
         # 同事务撤销尚未结算的旧领取，迟到回执不能把新结果标成已投递。
         fields = _download_notification_refresh_fields(STAGING_NOTIFICATION_EDIT_ONLY, timestamp)
         fields["notification_payload_json"] = cards[0]["payload"]

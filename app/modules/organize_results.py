@@ -5,6 +5,7 @@ Web、Telegram 和调度器都直接消费该结构，禁止从自由格式日�
 """
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
@@ -174,6 +175,20 @@ def read_organize_result(payload: object) -> dict[str, Any]:
     except (TypeError, ValueError):
         normalized["schema_version"] = ORGANIZE_RESULT_SCHEMA_VERSION
     return normalized
+
+
+def read_organize_source_stats(encoded: str, *, task_id: str, source_id: str) -> dict[str, Any]:
+    """下载结算与通知只认同一运行内唯一命中的来源统计。"""
+    try:
+        result = read_organize_result(json.loads(encoded or "{}"))
+    except (TypeError, ValueError, OverflowError):
+        return {}
+    sources = result.get("sources")
+    if result.get("task_id") != task_id or not isinstance(sources, list):
+        return {}
+    matches = [source.get("stats") for source in sources
+               if isinstance(source, dict) and source.get("id") == source_id]
+    return matches[0] if len(matches) == 1 and isinstance(matches[0], dict) else {}
 
 
 _TASK_STATUSES = {

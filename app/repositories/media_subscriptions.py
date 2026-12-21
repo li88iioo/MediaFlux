@@ -5,7 +5,7 @@ import json
 import sqlite3
 import unicodedata
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterable, Literal, TypedDict
@@ -14,6 +14,7 @@ from app.logger import redact_sensitive_text
 from app.repositories.download_requests import (
     ACTIVE_MEDIA_ADMISSIONS_SQL as _ACTIVE_DOWNLOAD_ADMISSION_STATES,
     POSTPROCESS_REVIEW_STATES,
+    download_organize_was_skipped,
     download_target_backends,
     download_target_unsettled_sql,
     download_postprocess_failure,
@@ -330,6 +331,7 @@ class _SubscriptionWorkflow(TypedDict):
     submitted_count: int
     downloading_count: int
     processing_count: int
+    organize_skipped_count: int
     manual_review_count: int
     failed_count: int
     attention_reasons: list[str]
@@ -337,44 +339,98 @@ class _SubscriptionWorkflow(TypedDict):
 
 
 _DeliveryPhase = Literal[
-    "", "failed_count", "submitted_count", "downloading_count", "processing_count", "manual_review_count",
+    "", "cancelled", "completed", "submitted", "downloading", "processing", "organize_skipped",
+    "failed", "postprocess_failed", "manual_review", "postprocess_review", "postprocess_confirmation",
 ]
 _DELIVERY_PHASE_ORDER: dict[_DeliveryPhase, int] = {
-    "": 0, "failed_count": 1, "submitted_count": 2, "downloading_count": 3,
-    "processing_count": 4, "manual_review_count": 5,
+    "": 0, "cancelled": 0, "completed": 0, "organize_skipped": 1,
+    "submitted": 2, "downloading": 3, "processing": 4, "failed": 5, "postprocess_failed": 5,
+    "manual_review": 6, "postprocess_review": 6, "postprocess_confirmation": 6,
+}
+_WorkflowCount = Literal[
+    "submitted_count", "downloading_count", "processing_count", "organize_skipped_count", "failed_count", "manual_review_count",
+]
+_WORKFLOW_COUNTS: dict[_DeliveryPhase, _WorkflowCount] = {
+    "submitted": "submitted_count", "downloading": "downloading_count",
+    "processing": "processing_count", "organize_skipped": "organize_skipped_count",
+    "failed": "failed_count", "postprocess_failed": "failed_count",
+    "manual_review": "manual_review_count", "postprocess_review": "manual_review_count",
+    "postprocess_confirmation": "manual_review_count",
 }
 
 
-def _admission_workflow_phase(row, target: str) -> tuple[_DeliveryPhase, list[str]]:
-    admission_status = row["admission_status"]
-    request_status = row["status"]
-    target_error = completed_request_target_error(row)
+def _postprocess_delivery_phase(
+    row: dict[str, Any], skip_reason: str,
+) -> tuple[_DeliveryPhase, list[str]] | None:
     issues = download_postprocess_issues(row)
+    if not issues:
+        return None
+    reasons = [f"{item['label']}：{item['error'] or '需要处理，请查看原任务'}" for item in issues]
+    if skip_reason:
+        reasons.append(skip_reason)
+    if any(item["status"] == "requires_manual" for item in issues):
+        return "postprocess_confirmation", reasons
+    if any(item["status"] in POSTPROCESS_REVIEW_STATES for item in issues):
+        return "postprocess_review", reasons
+    return "postprocess_failed", reasons
+
+
+def _receipt_review_phase(row: dict[str, Any], target: str) -> tuple[_DeliveryPhase, list[str]] | None:
+    single_target_review = (
+        row.get("request_status") == "manual_review"
+        and row.get("request_targets") == target
+        and target in {"qb", "guangya"}
+        and row.get("target_scope") in {"", target}
+    )
+    # 准入完成来自实际库存观察；移出待处理只消化单目标旧告警。
+    if (row.get("admission_status") == "completed" and single_target_review and row.get("attention_cleared_at")
+            and (row["qb_status"] or row["gy_status"]) in {None, "", "manual_review", "outcome_unknown", "completed"}):
+        return "completed", []
     review = download_request_review_stages(row, target=target)
-    needs_review = review or any(item["status"] in POSTPROCESS_REVIEW_STATES for item in issues)
-    if admission_status in {"released", "cancelled"} or request_status in {"cancelled", "resubmitted"} or (
-        admission_status == "completed" and not target_error and not needs_review
-    ):
-        return "", []
-    reasons = [target_error] if target_error else [
-        f"{item['label']}：{item['error'] or '需要处理，请查看原任务'}" for item in issues
-    ]
-    reasons.extend(f"{stage['label']}：{stage['error'] or '提交结果待核验'}" for stage in review)
-    if target_error or needs_review:
-        return "manual_review_count", reasons
-    if "failed" in {admission_status, request_status} or any(item["status"] == "failed" for item in issues):
-        return "failed_count", reasons
+    if review:
+        return "manual_review", [f"{stage['label']}：{stage['error'] or '提交结果待核验'}" for stage in review]
+    if single_target_review:
+        return "manual_review", [row.get("request_error") or "下载请求的提交结果待核验"]
+    return None
+
+
+def _delivery_phase(row: dict[str, Any], target: str) -> tuple[_DeliveryPhase, list[str]]:
+    admission_status = row.get("admission_status")
+    request_status = row["status"]
+    if target_error := completed_request_target_error(row):
+        return "manual_review", [target_error]
+    skip_reason = ""
+    if download_organize_was_skipped(row):
+        skip_reason = row.get("organize_error") or "本次自动整理已跳过，等待媒体库核对"
+    if postprocess := _postprocess_delivery_phase(row, skip_reason):
+        return postprocess
+    if "failed" in {request_status, row["qb_status"], row["gy_status"]}:
+        return "failed", [row["error"] or "下载请求失败"]
+    if review := _receipt_review_phase(row, target):
+        return review
+    if admission_status in {"released", "cancelled"} or request_status in {"cancelled", "resubmitted"}:
+        return "cancelled", []
+    if admission_status == "completed":
+        return "completed", []
+    if skip_reason and (request_status == "completed" or row["gy_status"] == "completed"):
+        # 已核对的跳过回执替代旧的准入失败展示，保留原准入状态供去重使用。
+        reviewed_skip = (row.get("request_status") == row["gy_status"] == "completed"
+                         and bool(row.get("attention_cleared_at")))
+        if admission_status != "failed" or reviewed_skip:
+            return "organize_skipped", [skip_reason]
+    if admission_status == "failed":
+        return "failed", [row.get("admission_error") or row["error"] or "下载请求失败"]
     if admission_status == "processing" or request_status == "completed":
-        return "processing_count", reasons
+        return "processing", []
     if "downloading" in {admission_status, request_status} or {row["qb_status"], row["gy_status"]} & {
         "downloading", "completed",
     }:
-        return "downloading_count", reasons
+        return "downloading", []
     if admission_status in {"claimed", "dispatching", "submitted"} or request_status in {
         "pending", "submitting", "submitted",
     }:
-        return "submitted_count", reasons
-    return "", reasons
+        return "submitted", []
+    return "", []
 
 
 def list_media_subscription_workflows(
@@ -393,6 +449,7 @@ def list_media_subscription_workflows(
             "submitted_count": 0,
             "downloading_count": 0,
             "processing_count": 0,
+            "organize_skipped_count": 0,
             "manual_review_count": 0,
             "failed_count": 0,
             "attention_reasons": [],
@@ -401,18 +458,15 @@ def list_media_subscription_workflows(
         for subscription_id in ids
     }
     with get_conn() as conn:
+        _register_candidate_lookup(conn)
         candidate_rows = conn.execute(
             "SELECT subscription_id,"
-            "SUM(CASE WHEN status='available' "
-            "AND datetime(expires_at)>datetime('now','localtime') THEN 1 ELSE 0 END) "
-            "AS available_candidate_count,"
+            "SUM(status='available') AS available_candidate_count,"
             "SUM(CASE WHEN status='submitted' THEN 1 ELSE 0 END) AS submitted_candidate_count,"
-            "MAX(CASE WHEN status='available' "
-            "AND datetime(expires_at)>datetime('now','localtime') "
-            "THEN relevance_score ELSE NULL END) AS max_relevance_score "
+            "MAX(CASE WHEN status='available' THEN relevance_score END) AS max_relevance_score "
             "FROM media_subscription_candidates "
             "WHERE (status='submitted' OR (status='available' "
-            "AND datetime(expires_at)>datetime('now','localtime'))) "
+            "AND datetime(expires_at)>datetime('now','localtime') AND result_available(result_id))) "
             f"AND subscription_id IN ({placeholders}) GROUP BY subscription_id",
             ids,
         ).fetchall()
@@ -427,18 +481,21 @@ def list_media_subscription_workflows(
         workflow = result[subscription_id]
         phase: _DeliveryPhase = ""
         for target, receipt in receipts.items():
-            current, reasons = _admission_workflow_phase(receipt, target)
+            current, reasons = _delivery_phase(receipt, target)
             if _DELIVERY_PHASE_ORDER[current] > _DELIVERY_PHASE_ORDER[phase]:
                 phase = current
+            count = _WORKFLOW_COUNTS.get(current)
+            if count not in {"manual_review_count", "failed_count"}:
+                continue
             for reason in reasons:
                 reason = redact_sensitive_text(reason)[:500]
                 if reason not in workflow["attention_reasons"] and len(workflow["attention_reasons"]) < 3:
                     workflow["attention_reasons"].append(reason)
             request_id = int(receipt["request_id"] or 0)
-            if current == "manual_review_count" and request_id and request_id not in workflow["review_request_ids"]:
+            if count == "manual_review_count" and request_id and request_id not in workflow["review_request_ids"]:
                 workflow["review_request_ids"].append(request_id)
-        if phase:
-            workflow[phase] += 1
+        if count := _WORKFLOW_COUNTS.get(phase):
+            workflow[count] += 1
     return result
 
 
@@ -709,6 +766,22 @@ def media_subscription_check_is_active(
         return cur.rowcount == 1
 
 
+_DOWNLOAD_COUNTS = ("auto_submitted", "auto_existing", "auto_pending", "auto_review")
+
+
+def record_check_download_progress(
+    subscription_id: int, run_id: int, revision: int, result: Mapping[str, Any],
+) -> None:
+    """后续分集失败或重启时保留已知回执，不提前发布尚未结算的库存。"""
+    progress = {key: result[key] for key in _DOWNLOAD_COUNTS if result.get(key)}
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE media_subscription_runs SET payload_json=? "
+            "WHERE id=? AND subscription_id=? AND subscription_revision=? AND status='running'",
+            (_json(progress, {}), run_id, subscription_id, revision),
+        )
+
+
 def recover_stale_media_subscription_checks(*, stale_minutes: int = 30) -> int:
     """恢复因进程退出而遗留的 checking 状态，避免订阅永久停摆。"""
     minutes = max(5, min((stale_minutes or 30), 1440))
@@ -735,16 +808,26 @@ def recover_stale_media_subscription_checks(*, stale_minutes: int = 30) -> int:
                 *stale_ids,
             ),
         )
-        conn.execute(
+        interrupted_runs = conn.execute(
             "UPDATE media_subscription_runs SET status='failed',summary=?,error=?,finished_at=? "
-            f"WHERE subscription_id IN ({placeholders}) AND status='running'",
+            f"WHERE subscription_id IN ({placeholders}) AND status='running' "
+            "RETURNING id,subscription_id,subscription_revision",
             (
                 "上次检查在进程退出前中断，已自动恢复",
                 "检查因进程退出而中断",
                 stamp,
                 *stale_ids,
             ),
-        )
+        ).fetchall()
+        for run in interrupted_runs:
+            _enqueue_run_notification(
+                conn,
+                subscription_id=run["subscription_id"],
+                run_id=run["id"],
+                subscription_revision=run["subscription_revision"],
+                event_type="error",
+                stamp=stamp,
+            )
         return (cur.rowcount or 0)
 
 
@@ -755,8 +838,8 @@ def _enqueue_run_notification(
     run_id: int,
     subscription_revision: int,
     event_type: str,
-    payload: dict[str, Any],
     stamp: str,
+    payload: dict[str, Any] | None = None,
 ) -> bool:
     flag = {
         "missing": "notify_on_missing",
@@ -767,14 +850,29 @@ def _enqueue_run_notification(
     if flag is None:
         return False
     rule = conn.execute(
-        f"SELECT enabled,{flag} AS event_enabled "
-        "FROM media_subscription_notification_rules WHERE subscription_id=?",
-        (subscription_id,),
+        f"SELECT r.enabled,r.{flag} AS event_enabled,s.title,s.action, "
+        "CASE WHEN c.status='failed' AND json_valid(c.payload_json) THEN c.payload_json END AS progress "
+        "FROM media_subscription_notification_rules r JOIN media_subscriptions s ON s.id=r.subscription_id "
+        "JOIN media_subscription_runs c ON c.id=? AND c.subscription_id=s.id AND c.subscription_revision=s.revision "
+        "WHERE s.id=? AND s.revision=? AND s.enabled=1 AND s.deleted_at IS NULL",
+        (run_id, subscription_id, subscription_revision),
     ).fetchone()
     if rule is None or not int(rule["enabled"] or 0) or not int(rule["event_enabled"] or 0):
         return False
     event_key = f"media-subscription-run:{run_id}:{event_type}"
-    encoded = _json(payload, {})
+    notice = {
+        "subscription_number": subscription_id,
+        "title": str(rule["title"] or ""),
+        "status": event_type,
+        **(payload or {}),
+    }
+    if rule["progress"]:
+        progress = json.loads(rule["progress"])
+        if isinstance(progress, dict):
+            notice.update({key: progress[key] for key in _DOWNLOAD_COUNTS
+                           if type(progress.get(key)) is int and progress[key] > 0})
+    elif event_type != "error":
+        notice["action"] = str(notice.get("action") or rule["action"] or "notify")
     cur = conn.execute(
         "INSERT INTO media_subscription_notification_outbox("
         "event_key,subscription_id,subscription_revision,run_id,event_type,payload_json,"
@@ -783,7 +881,7 @@ def _enqueue_run_notification(
         "ON CONFLICT(event_key) DO NOTHING",
         (
             event_key, subscription_id, subscription_revision, run_id,
-            event_type, encoded, stamp, stamp, stamp,
+            event_type, _json(notice, {}), stamp, stamp, stamp,
         ),
     )
     return cur.rowcount == 1
@@ -843,10 +941,6 @@ def finalize_media_subscription_check(
             (final_status, final_summary, _json(payload, {}), final_error, stamp, run_id),
         )
         if committed and final_status in {"missing", "satisfied", "inconclusive"}:
-            subscription = conn.execute(
-                "SELECT title,action FROM media_subscriptions WHERE id=?",
-                (subscription_id,),
-            ).fetchone()
             result_payload = payload if isinstance(payload, dict) else {}
             _enqueue_run_notification(
                 conn,
@@ -855,26 +949,18 @@ def finalize_media_subscription_check(
                 subscription_revision=subscription_revision,
                 event_type=final_status,
                 payload={
-                    "subscription_number": subscription_id,
-                    "title": str(subscription["title"] or "") if subscription else "",
-                    "status": final_status,
                     "expected_count": expected_count,
                     "local_count": local_count,
                     "inflight_count": max(0, int(result_payload.get("inflight_count") or 0)),
                     "missing_count": missing_count,
                     "summary": (summary or "")[:300],
-                    "action": str(
-                        result_payload.get("action")
-                        or (subscription["action"] if subscription else "notify")
-                        or "notify"
-                    ),
+                    "action": result_payload.get("action"),
                     "search_status": result_payload.get("search_status", ""),
                     "candidate_ids": sorted(set(notification_candidate_ids)),
                     "unverified_season_count": len(result_payload.get("unverified_seasons") or []),
                     **{
                         key: max(0, int(result_payload.get(key) or 0))
-                        for key in ("auto_submitted", "auto_existing", "auto_pending", "auto_review",
-                                    "candidate_count", "unverified_air_date_count")
+                        for key in (*_DOWNLOAD_COUNTS, "candidate_count", "unverified_air_date_count")
                     },
                 },
                 stamp=stamp,
@@ -884,9 +970,9 @@ def finalize_media_subscription_check(
 
 def fail_media_subscription_check(
     subscription_id: int, run_id: int, *, interval_minutes: int, error: str,
-    subscription_revision: int,
+    subscription_revision: int, last_search: dict[str, int] | None = None,
 ) -> bool:
-    """结束失败检查，但不覆盖用户在检查期间设置的 paused 状态。"""
+    """结束仍归当前运行持有的检查，保留上一轮库存事实与本轮已搜索的位置。"""
     stamp = now()
     next_check = _next_check(interval_minutes, base=stamp)
     message = (error or "媒体订阅巡检失败")[:500]
@@ -894,13 +980,17 @@ def fail_media_subscription_check(
         conn.execute("BEGIN IMMEDIATE")
         cur = conn.execute(
             "UPDATE media_subscriptions SET status='error',last_error=?,last_checked_at=?,"
-            "next_check_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL AND enabled=1 "
+            "next_check_at=?,updated_at=?,result_json=COALESCE(json_patch("
+            "CASE WHEN json_valid(result_json) THEN result_json ELSE '{}' END, ?),result_json) "
+            "WHERE id=? AND deleted_at IS NULL AND enabled=1 "
             "AND status='checking' AND revision=? AND EXISTS ("
             "SELECT 1 FROM media_subscription_runs r WHERE r.id=? "
             "AND r.subscription_id=media_subscriptions.id "
             "AND r.subscription_revision=media_subscriptions.revision AND r.status='running')",
             (
-                message, stamp, next_check, stamp, subscription_id,
+                message, stamp, next_check, stamp,
+                _json({"_search_rotation": last_search}, {}) if last_search is not None else None,
+                subscription_id,
                 subscription_revision, run_id,
             ),
         )
@@ -913,21 +1003,12 @@ def fail_media_subscription_check(
             (run_status, run_message, run_message, stamp, run_id),
         )
         if committed:
-            subscription = conn.execute(
-                "SELECT title FROM media_subscriptions WHERE id=?",
-                (subscription_id,),
-            ).fetchone()
             _enqueue_run_notification(
                 conn,
                 subscription_id=subscription_id,
                 run_id=run_id,
                 subscription_revision=subscription_revision,
                 event_type="error",
-                payload={
-                    "subscription_number": subscription_id,
-                    "title": str(subscription["title"] or "") if subscription else "",
-                    "status": "error",
-                },
                 stamp=stamp,
             )
         return committed
@@ -1003,6 +1084,46 @@ def clear_media_subscription_runs() -> dict[str, int]:
         return {"deleted": deleted, "retained": retained}
 
 
+# 仅持有索引器的应用生命周期可判定结果丢失，离线数据库维护只按有效期处理。
+_candidate_lookup: Callable[[str], bool] | None = None
+
+
+@contextmanager
+def bind_candidate_results(lookup: Callable[[str], bool]):
+    global _candidate_lookup
+    previous, _candidate_lookup = _candidate_lookup, lookup
+    try:
+        yield expire_media_subscription_candidates()
+    finally:
+        _candidate_lookup = previous
+
+
+def _register_candidate_lookup(conn: sqlite3.Connection) -> None:
+    """在排序、分页、统计和投递之前筛选，不为只读操作写库。"""
+    conn.create_function("result_available", 1, _candidate_lookup or (lambda _: True))
+
+
+def current_subscription_candidate_ids(
+    subscription_id: int, revision: int, ids: Iterable[int] | None, *,
+    connection: sqlite3.Connection | None = None, include_submitted: bool = False,
+) -> set[int]:
+    """在原巡检范围内核对候选。旧提醒没有成员编号时仅判断是否仍有可用项。"""
+    params: list[Any] = [subscription_id, revision, include_submitted]
+    scope = " LIMIT 1"
+    if ids is not None:
+        scope = " AND c.id IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(list(ids)))
+    with nullcontext(connection) if connection is not None else get_conn() as conn:
+        _register_candidate_lookup(conn)
+        return {row[0] for row in conn.execute(
+            "SELECT c.id FROM media_subscriptions s JOIN media_subscription_candidates c ON c.subscription_id=s.id "
+            "WHERE s.id=? AND s.revision=? AND s.deleted_at IS NULL AND s.enabled=1 "
+            "AND ((? AND c.status='submitted') OR (c.status='available' "
+            "AND datetime(c.expires_at)>datetime('now','localtime') AND result_available(c.result_id)))" + scope,
+            params,
+        )}
+
+
 def _expire_media_subscription_candidates_conn(
     conn: sqlite3.Connection,
     *,
@@ -1018,9 +1139,13 @@ def _expire_media_subscription_candidates_conn(
     if candidate_id is not None:
         clause += " AND id=?"
         params.append(candidate_id)
+    _register_candidate_lookup(conn)
     cur = conn.execute(
-        "UPDATE media_subscription_candidates SET status='expired',updated_at=? "
-        "WHERE status='available' AND datetime(expires_at)<=datetime('now','localtime')" + clause,
+        "UPDATE media_subscription_candidates SET status='expired',updated_at=?,"
+        "download_state=CASE WHEN datetime(expires_at)>datetime('now','localtime') "
+        "THEN 'result_expired' ELSE download_state END "
+        "WHERE status='available' AND (datetime(expires_at)<=datetime('now','localtime') "
+        "OR NOT result_available(result_id))" + clause,
         params,
     )
     return (cur.rowcount or 0)
@@ -1103,9 +1228,11 @@ def get_media_subscription_candidate(
     with nullcontext(connection) if connection is not None else get_conn() as conn:
         if refresh_expiry:
             _expire_media_subscription_candidates_conn(conn, candidate_id=candidate_id)
+        else:
+            _register_candidate_lookup(conn)
         return conn.execute(
             "SELECT * FROM media_subscription_candidates WHERE id=? AND "
-            "(? OR status!='available' OR datetime(expires_at)>datetime('now','localtime'))",
+            "(? OR status!='available' OR (datetime(expires_at)>datetime('now','localtime') AND result_available(result_id)))",
             (candidate_id, refresh_expiry),
         ).fetchone()
 
@@ -1130,48 +1257,61 @@ def list_media_subscription_candidates(
     with nullcontext(connection) if connection is not None else get_conn() as conn:
         if refresh_expiry:
             _expire_media_subscription_candidates_conn(conn, subscription_id=subscription_id)
+        else:
+            _register_candidate_lookup(conn)
         candidates = conn.execute(
-            "SELECT c.*,NULL AS delivery_admission_id,NULL AS delivery_status,"
-            "NULL AS delivery_error,r.id AS delivery_request_id,"
-            "r.status AS delivery_request_status,r.qb_status AS delivery_qb_status,"
-            "r.gy_status AS delivery_gy_status,r.organize_status AS delivery_organize_status,"
-            "r.local_import_status AS delivery_local_import_status,"
-            "r.strm_status AS delivery_strm_status,r.error AS delivery_request_error "
-            "FROM media_subscription_candidates c "
-            "LEFT JOIN download_requests r ON r.id=c.request_id "
+            "SELECT c.* FROM media_subscription_candidates c "
             "WHERE c.subscription_id=?" + clause +
-            " AND (? OR c.status!='available' OR datetime(c.expires_at)>datetime('now','localtime'))"
+            " AND (? OR c.status!='available' OR (datetime(c.expires_at)>datetime('now','localtime') AND result_available(c.result_id)))"
             " ORDER BY c.media_key,c.relevance_score DESC,c.seeders DESC,c.id DESC LIMIT ?",
             params,
         ).fetchall()
         receipts_by_candidate = _latest_admission_receipts(conn, "candidate_id", [row["id"] for row in candidates])
+        unbound_request_ids = {
+            row["request_id"] for row in candidates
+            if row["request_id"] and (row["id"], row["media_key"]) not in receipts_by_candidate
+        }
+        legacy_requests = {}
+        if unbound_request_ids:
+            legacy_requests = {row["request_id"]: row for row in conn.execute(
+                "SELECT r.id AS request_id,r.attention_cleared_at," + _ADMISSION_REQUEST_COLUMNS + " "
+                "FROM download_requests r WHERE r.id IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(unbound_request_ids)),),
+            )}
     result = []
     for row in candidates:
         candidate = dict(row)
-        receipts = receipts_by_candidate.get((row["id"], row["media_key"]))
-        if receipts:
-            primary_target, primary = max(
-                receipts.items(),
-                key=lambda pair: (_DELIVERY_PHASE_ORDER[_admission_workflow_phase(pair[1], pair[0])[0]], pair[1]["id"]),
-            )
-            _, reasons = _admission_workflow_phase(primary, primary_target)
-            qb = receipts.get("qb", {})
-            guangya = receipts.get("guangya", {})
-            candidate.update(
-                delivery_admission_id=primary["id"], delivery_status=primary["admission_status"],
-                delivery_error=reasons[0] if reasons else primary["admission_error"],
-                delivery_request_id=primary["request_id"], delivery_request_status=primary["status"],
-                delivery_request_error=primary["error"],
-                delivery_qb_status=qb.get("qb_status"), delivery_gy_status=guangya.get("gy_status"),
-                delivery_local_import_status=qb.get("local_import_status"),
-                delivery_organize_status=guangya.get("organize_status"), delivery_strm_status=guangya.get("strm_status"),
-                delivery_target_requests={
-                    target: {"request_id": receipt["request_id"], "status": receipt["status"]}
-                    for target, receipt in receipts.items() if receipt["request_id"]
-                },
-            )
+        receipts = receipts_by_candidate.get((row["id"], row["media_key"]), {})
+        legacy = legacy_requests.get(row["request_id"])
+        if receipts or legacy is not None:
+            candidate["delivery"] = _candidate_delivery(receipts, legacy)
         result.append(candidate)
     return result
+
+
+def _candidate_delivery(receipts: dict[str, dict[str, Any]], legacy: sqlite3.Row | None) -> dict[str, Any]:
+    if receipts:
+        ranked = [(_delivery_phase(receipt, target), receipt) for target, receipt in receipts.items()]
+        (phase, reasons), primary = max(ranked, key=lambda item: (_DELIVERY_PHASE_ORDER[item[0][0]], item[1]["id"]))
+        qb = receipts.get("qb", {})
+        guangya = receipts.get("guangya", {})
+    else:
+        primary = qb = guangya = media_admission_receipt(legacy)
+        phase, reasons = _delivery_phase(primary, "")
+    return {
+        "phase": phase,
+        "admission_id": primary.get("id"), "status": primary.get("admission_status"),
+        "error": redact_sensitive_text("；".join(reasons))[:500],
+        "request_id": primary["request_id"], "request_status": primary["status"],
+        "attention_cleared": bool(primary.get("attention_cleared_at")),
+        "qb_status": qb.get("qb_status"), "gy_status": guangya.get("gy_status"),
+        "local_import_status": qb.get("local_import_status"),
+        "organize_status": guangya.get("organize_status"), "strm_status": guangya.get("strm_status"),
+        "target_requests": {
+            target: {"request_id": receipt["request_id"], "status": receipt["status"]}
+            for target, receipt in receipts.items() if receipt["request_id"]
+        } if receipts else None,
+    }
 
 
 def _available_candidate_matches(
@@ -1239,8 +1379,9 @@ def _transfer_media_download_admissions_conn(
     try:
         for row in rows:
             owned = set(download_target_backends(row["target_scope"] or row["targets"])) or selected
-            if row["status"] == "failed" and row["request_status"] == "failed":
-                # 整单失败后，人工仍可为同一资源改选接收端。
+            request_targets = set(download_target_backends(row["targets"]))
+            if row["status"] == row["request_status"] == "failed" and len(owned | request_targets) == 1:
+                # 仅单目标整单失败可改选接收端。双目标重试保留另一端的归属。
                 owned = selected
             transferring = owned & selected
             if not transferring:
@@ -1330,7 +1471,7 @@ def _latest_admission_receipts(
         f"WITH latest AS (SELECT MAX(id) AS id FROM media_download_admissions "
         f"WHERE {column} IN (SELECT value FROM json_each(?)) GROUP BY {column},media_key,target_scope) "
         "SELECT a.id,a.subscription_id,a.candidate_id,a.media_key,a.request_id,a.target_scope,a.retry_parent_id,"
-        "a.status AS admission_status,a.error AS admission_error," + _ADMISSION_REQUEST_COLUMNS + " "
+        "a.status AS admission_status,a.error AS admission_error,r.attention_cleared_at," + _ADMISSION_REQUEST_COLUMNS + " "
         "FROM latest JOIN media_download_admissions a ON a.id=latest.id "
         "LEFT JOIN download_requests r ON r.id=a.request_id ORDER BY a.id",
         (json.dumps(ids),),
@@ -1340,7 +1481,7 @@ def _latest_admission_receipts(
         selected = receipts.setdefault((row[column], row["media_key"]), {})
         targets = download_target_backends(row["target_scope"] or row["targets"]) or ("qb", "guangya")
         for target in targets:
-            selected[target] = media_admission_receipt(row, target=target)
+            selected[target] = {**media_admission_receipt(row, target=target), "request_targets": row["targets"]}
     return receipts
 
 
@@ -1408,11 +1549,16 @@ def _download_request_admission_projection(
         error = str(request["error"] or "下载任务需要人工核验")[:500]
     elif request_status == "completed":
         issues = download_postprocess_issues(request)
-        failed_stage = next((item for item in issues if item["status"] == "failed"), None)
-        if failed_stage is not None:
+        # 准入覆盖整组目标。单侧失败不能放行仍在执行、待人工核对或已成功的另一侧。
+        failed = [item for item in issues if item["status"] == "failed"]
+        failed_targets = {"qb" if item["key"] == "local_import" else "guangya" for item in failed}
+        both = request["targets"] == "both" and request["qb_status"] == request["gy_status"] == "completed"
+        # 用户已跳过整理时，STRM 失败仍由原下载承接到库存核对，避免自动再下发。
+        if (failed and len(failed) == len(issues) and (not both or len(failed_targets) == 2)
+                and not download_organize_was_skipped(request)):
             status = "failed"
             completed_at = stamp
-            error = download_postprocess_failure(failed_stage["key"], failed_stage["error"])
+            error = download_postprocess_failure(failed[0]["key"], failed[0]["error"])
         else:
             status = "processing"
             error = "；".join(f"{item['label']}：{item['error'] or '需要处理，请查看原任务；无需重复下载'}" for item in issues)

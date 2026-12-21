@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 
@@ -10,6 +11,7 @@ from app.repositories.download_requests import _GUANGYA_FOLLOWUP_ALLOWED_SQL
 from app.repositories import organize_history as organize_history_repo
 from app.repositories.download_staging import (
     _unsafe_confirmation_stats,
+    confirmation_matches_request,
     list_staging_cleanup_requests,
     requests_for_download_confirmation,
     same_staging_identity,
@@ -50,6 +52,125 @@ def _eligible(row: dict) -> bool:
         and bool(str(row.get('gy_staging_parent_dir') or '').strip())
         and bool(str(row.get('gy_staging_name') or '').strip())
     )
+
+
+def _card_outcome(card, count: int) -> str:
+    status = card['status']
+    if status in ('pending', 'queued', 'running'):
+        return 'pending'
+    if not card['completed_at']:
+        return ''
+    if status == 'failed':
+        return 'failed'
+    result = _object(card['result_json'])
+    resolution = result.get('resolution')
+    if status == 'cancelled' and resolution in ('skipped', 'deferred'):
+        return resolution
+    if status == 'expired' and resolution == 'expired':
+        return 'expired'
+    if status == 'completed' and not _unsafe_confirmation_stats(card['result_json']):
+        if result.get('moved') == 0 and result.get('skipped') == count and not result.get('duplicate_recycled'):
+            return 'skipped'
+        return 'completed'
+    return ''
+
+
+def _confirmation_progress(conn, row, source: dict) -> tuple[str, str, str | None] | None:
+    """按当前票据的主视频计数。缺组、重叠、换绑均不能凭部分回执结束整单。"""
+    from app.repositories.organize_confirmations import confirmation_member_ids
+
+    expected = source.get('need_confirm')
+    if type(expected) is not int or expected <= 0:
+        return None
+    cards = conn.execute(
+        "SELECT c.status,c.payload_json,c.result_json,c.completed_at FROM organize_confirmations c "
+        "WHERE c.organize_task_id=? AND NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
+        "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id)", (row['organize_task_id'],),
+    )
+    seen: set[str] = set()
+    counts: Counter[str] = Counter()
+    finished = ''
+    for card in cards:
+        payload = _object(card['payload_json'])
+        if str(payload.get('source_dir_id')) != row['gy_target_dir']:
+            continue
+        if (payload.get('organize_task_id') != row['organize_task_id']
+                or payload.get('kind', 'guangya') != 'guangya'
+                or not confirmation_matches_request(payload, row['id'])
+                or not isinstance(payload.get('files'), list)):
+            return None
+        members = confirmation_member_ids(payload, companions=False)
+        count = len(members)
+        if not count or count != len(payload['files']) or not seen.isdisjoint(members):
+            return None
+        seen.update(members)
+        outcome = _card_outcome(card, count)
+        if not outcome:
+            return None
+        counts[outcome] += count
+        finished = max(finished, card['completed_at'] or '')
+    if len(seen) != expected:
+        return None
+    if pending := counts['pending']:
+        return 'requires_manual', f'仍有 {pending} 项媒体等待人工确认', None
+    if counts['skipped'] == expected and source.get('moved') == 0 and not source.get('duplicate_recycled'):
+        return 'skipped', f'本次已跳过 {expected} 项媒体，文件保留在原处', finished
+    reasons = [f'{counts[key]} 项{label}' for key, label in (
+        ('skipped', '已跳过'), ('deferred', '暂不处理'), ('expired', '确认已过期'), ('failed', '确认失败'),
+    ) if counts[key]]
+    if reasons:
+        return 'partial', '、'.join(reasons) + '，请核对整理日志', finished
+    return None  # 全部成功仍由原有归档凭据和清理流程结算。
+
+
+def reconcile_download_confirmations(conn, *, token: str = '', run_id: int = 0) -> None:
+    """确认、父运行回执与启动恢复共用写事务，只修正原整理阶段，不授予新的云端操作。"""
+    from app.modules.organize_results import read_organize_source_stats
+    from app.repositories import download_requests, media_subscriptions
+
+    scope: str = ''
+    params: tuple[str | int, ...] = ()
+    if token:
+        # 普通整源任务的确认无下载单，不扫描下载历史。仅按本次确认持有的请求主键定位。
+        scope = (" AND d.id IN (SELECT j.value FROM organize_confirmations c, "
+                 "json_each(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.download_request_ids') j "
+                 "WHERE c.token=? AND j.type='integer') "
+                 "AND d.organize_task_id=(SELECT organize_task_id FROM organize_confirmations WHERE token=?)")
+        params = (token, token)
+    elif run_id:
+        scope, params = ' AND d.organize_run_id=?', (run_id,)
+    requests = conn.execute(
+        "SELECT d.id,d.gy_target_dir,d.organize_task_id,d.organize_error,d.attention_cleared_at,t.result "
+        "FROM download_requests d JOIN task_runs t ON t.id=d.organize_run_id "
+        "WHERE d.organize_status='requires_manual' AND d.organize_started=1 AND d.gy_isolated=1 "
+        "AND d.gy_target_dir NOT IN ('','0') "
+        "AND d.gy_status='completed' AND d.targets IN ('guangya','both') "
+        "AND d.status IN ('completed','manual_review','submitted','downloading') "
+        "AND d.organize_task_id<>'' AND t.task_name='guangya_organize' AND t.status IN ('success','partial')"
+        + scope + " AND NOT EXISTS (SELECT 1 FROM download_requests other "
+        "WHERE other.gy_isolated=1 AND other.gy_target_dir=d.gy_target_dir AND other.id<>d.id)", params,
+    ).fetchall()
+    for row in requests:
+        source = read_organize_source_stats(row['result'], task_id=row['organize_task_id'], source_id=row['gy_target_dir'])
+        progress = _confirmation_progress(conn, row, source)
+        if progress is None:
+            continue
+        status, message, finished = progress
+        if not finished and message == row['organize_error']:
+            continue
+        stamp = db.now()
+        conn.execute(
+            "UPDATE download_requests SET organize_status=?,organize_error=?,organize_finished_at=?,organize_next_retry_at=NULL,"
+            "updated_at=COALESCE(?,updated_at),"
+            "gy_staging_cleanup_error=CASE WHEN ? IS NOT NULL AND gy_staging_cleanup_status='retained' "
+            "AND gy_staging_cleanup_error=? THEN ? ELSE gy_staging_cleanup_error END WHERE id=?",
+            (status, message, finished, stamp if token else None, finished, download_requests.STAGING_AWAITING_CONFIRMATION,
+             download_requests.STAGING_RETAINED_ON_SKIP if status == 'skipped' else '未完成全部归档，已保留原目录',
+             row['id']),
+        )
+        media_subscriptions._sync_media_download_admissions_conn(conn, row['id'], stamp)
+        if token and finished and not row['attention_cleared_at']:
+            download_requests.refresh_staging_notification_conn(conn, row['id'], stamp)
 
 
 def enqueue_confirmation_cleanup(conn, *, token: str, timestamp: str) -> int | None:
@@ -134,6 +255,15 @@ def reorganized_source_evidence(source_id: str, *, conn=None) -> list[dict]:
     return rows
 
 
+def can_verify_reorganized_request(row: dict) -> bool:
+    """显式纠正仍须核实整棵目录；不接管只下载、从未执行整理的任务。"""
+    from app.repositories.download_requests import download_organize_was_skipped
+
+    status, started = row['organize_status'], int(row.get('organize_started') or 0)
+    return (status in ('failed', 'partial') or download_organize_was_skipped(row)
+            or (status in ('completed', 'requires_manual') and started < 0))
+
+
 def _recover_reorganized_request(conn, recovery: dict, *, source_ids: list[str]) -> bool:
     """仅接受人工写入后的远端全量核验；请求和成员在同一事务内再次 CAS。"""
     expected = recovery['request']
@@ -145,8 +275,7 @@ def _recover_reorganized_request(conn, recovery: dict, *, source_ids: list[str])
         return False
     row = owners[0]
     # 不放宽后台 _eligible：只有此显式纠偏入口可恢复失败，取消/未知删除仍冻结。
-    if (row['organize_status'] not in ('failed', 'partial', 'completed', 'requires_manual')
-            or (row['organize_status'] not in ('failed', 'partial') and int(row['organize_started']) >= 0)
+    if (not can_verify_reorganized_request(row)
             or not _eligible({**row, 'organize_started': 1, 'organize_status': 'completed'})):
         return False
     evidence = reorganized_source_evidence(source_id, conn=conn)

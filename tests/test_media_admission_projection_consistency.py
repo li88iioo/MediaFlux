@@ -14,6 +14,67 @@ from tests.support import isolated_test_database
 
 
 class MediaAdmissionProjectionConsistencyTests(unittest.TestCase):
+    def test_skipped_archive_and_mixed_review_block_only_the_original_download_scope(self):
+        for episode, (local, organize, cleanup, reason) in enumerate((
+            ("", "skipped", "completed", ""),
+            ("", "skipped", "retained", "同名冲突"),
+            ("failed", "stopped", "", "需核对已移动文件"),
+            ("requires_manual", "failed", "", "选择本地作品"),
+        ), 400):
+            with self.subTest(local=local, organize=organize, cleanup=cleanup):
+                target = "both" if local else "guangya"
+                request, admission, key = self.seed(
+                    episode, admission_target=target, status="completed", targets=target,
+                    qb_status="completed" if local else "", gy_status="completed", organize_status="queued",
+                )
+                row = download_requests_repo.get_download_request(request)
+                assert row is not None
+                saved = download_requests_repo.apply_download_tracker_update(
+                    row, organize_started=-1, organize_status=organize, strm_status="skipped",
+                    organize_error=reason if organize == "stopped" else "",
+                    local_import_status=local, local_import_error=reason if local == "requires_manual" else "",
+                    gy_staging_cleanup_status=cleanup, gy_staging_cleanup_error=reason if cleanup else "",
+                )
+                assert saved is not None
+                media_subscriptions_repo.reconcile_startup_media_download_admissions()
+                media_subscriptions_repo.reconcile_media_download_admissions(self.subscription, set(), expected_revision=1)
+                other = seed_media_subscription_candidates(
+                    self.subscription, key, season=1, episode=episode,
+                    candidates=[{"result_id": f"alternative-{episode}", "title": key}], expires_at="2099-01-01 00:00:00",
+                )[0]
+                self.assertIsNone(media_subscriptions_repo.claim_media_download_admission(
+                    media_key=key, tmdb_id="1", media_type="tv", subscription_id=self.subscription,
+                    candidate_id=other, season=1, episode=episode, subscription_revision=1, automatic_target=target,
+                ))
+                status, error, finished = self.view(admission)
+                self.assertEqual((status, finished), ("processing", None))
+                if local:
+                    self.assertIn(reason, error)
+                else:
+                    summary = download_requests_repo.download_request_public_summary(saved)
+                    self.assertEqual([item["key"] for item in summary["postprocess_issues"]],
+                                     ["staging_cleanup"] if reason else [])
+                    if reason:
+                        self.assertIn(reason, summary["error"])
+                    else:
+                        self.assertEqual(summary["error"], "")
+                media_subscriptions_repo.reconcile_media_download_admissions(self.subscription, {key}, expected_revision=1)
+                self.assertEqual(self.view(admission)[0], "processing" if local else "completed")
+
+    def test_one_failed_postprocess_cannot_release_the_other_backend_before_its_receipt(self):
+        request, admission, _ = self.seed(
+            admission_target="both", status="completed", targets="both", qb_status="completed", gy_status="completed",
+            local_import_status="failed", local_import_error="目录不可写", organize_status="running",
+        )
+        media_subscriptions_repo.sync_media_download_admission_for_request(request)
+        for state in ("running", "completed", "failed"):
+            with self.subTest(organize=state):
+                download_requests_repo.update_download_request_and_sync_media_admission(request, organize_status=state)
+                status, error, finished = self.view(admission)
+                self.assertEqual(status, "failed" if state == "failed" else "processing")
+                self.assertEqual(bool(finished), state == "failed")
+                self.assertIn("目录不可写", error)
+
     def test_persisted_failure_labels_do_not_follow_display_label_changes(self):
         cases = (
             ("guangya", "organize", "自动整理"),

@@ -284,39 +284,60 @@ def reset_notification_rule(
         return cur.rowcount == 1
 
 
-def obsolete_candidate_notice(conn: sqlite3.Connection, notification_id: int) -> bool:
-    """两级队列都只撤下已失效的操作提示，保留提交、处理中及需核对回执。"""
-    row = conn.execute(
-        "SELECT subscription_id,subscription_revision,payload_json "
-        "FROM media_subscription_notification_outbox WHERE id=? AND event_type='missing'",
-        (notification_id,),
-    ).fetchone()
-    if row is None:
-        return False
+def _notice_payload(row: sqlite3.Row) -> dict[str, Any]:
     try:
         payload = json.loads(row["payload_json"])
     except (TypeError, ValueError):
-        return False
-    if not isinstance(payload, dict):
-        return False
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _current_candidate_count(conn: sqlite3.Connection, row: sqlite3.Row, payload: dict) -> int | None:
+    """只重算原候选提示。None 保留本次巡检回执，0 撤下已经失效的操作。"""
+    if row["event_type"] != "missing":
+        return None
     try:
         if int(payload.get("candidate_count") or 0) <= 0 or any(
             int(payload.get(key) or 0) > 0
             for key in ("auto_submitted", "auto_existing", "auto_pending", "auto_review")
         ):
-            return False
+            return None
     except (ValueError, TypeError, OverflowError):
-        # 损坏的历史计数沿用逐条投递异常处理，不当作已过期。
-        return False
-    # 新通知仅由本次发布的候选支撑，旧记录没有编号时仍核对订阅与有效期。
-    return conn.execute(
-        "SELECT 1 FROM media_subscriptions s JOIN media_subscription_candidates c ON c.subscription_id=s.id "
-        "WHERE s.id=? AND s.revision=? AND s.deleted_at IS NULL AND s.enabled=1 "
-        "AND (? OR c.id IN (SELECT value FROM json_each(?, '$.candidate_ids'))) "
-        "AND c.status='available' AND datetime(c.expires_at)>datetime('now','localtime') LIMIT 1",
-        (row["subscription_id"], row["subscription_revision"],
-         not payload.get("candidate_ids"), row["payload_json"]),
-    ).fetchone() is None
+        return None
+    from app.repositories.media_subscriptions import current_subscription_candidate_ids
+
+    ids = payload.get("candidate_ids")
+    live = current_subscription_candidate_ids(
+        row["subscription_id"], row["subscription_revision"], ids if isinstance(ids, list) and ids else None,
+        connection=conn,
+    )
+    if not live:
+        return 0
+    # 旧通知没有成员编号，不能把其它轮次的资源计入本轮。
+    return len(live) if isinstance(ids, list) and ids else None
+
+
+def refresh_candidate_publication(conn: sqlite3.Connection, notification_id: int, original: str) -> str | None:
+    row = conn.execute(
+        "SELECT subscription_id,subscription_revision,event_type,payload_json "
+        "FROM media_subscription_notification_outbox WHERE id=? AND event_type='missing'",
+        (notification_id,),
+    ).fetchone()
+    if row is None:
+        return original
+    payload = _notice_payload(row)
+    count = _current_candidate_count(conn, row, payload)
+    if count is None:
+        return original
+    if not count:
+        return None
+    payload["candidate_count"] = count
+
+    from app.modules.media_subscription_notifications import subscription_event
+    from app.modules.telegram_notification_center import serialize_notification_event
+
+    event, _ = subscription_event({"event_type": row["event_type"], "payload": payload})
+    return serialize_notification_event(event)
 
 
 def claim_due_notifications(*, limit: int = 20) -> list[dict[str, Any]]:
@@ -339,12 +360,16 @@ def claim_due_notifications(*, limit: int = 20) -> list[dict[str, Any]]:
             (stamp, max(1, min(limit, 50))),
         ).fetchall()
         for row in rows:
-            if row["event_type"] == "missing" and obsolete_candidate_notice(conn, row["id"]):
+            payload = _notice_payload(row)
+            count = _current_candidate_count(conn, row, payload)
+            if count == 0:
                 conn.execute(
                     "UPDATE media_subscription_notification_outbox SET status='discarded',"
                     "last_error='CandidatesExpired',updated_at=? WHERE id=?", (stamp, row["id"]),
                 )
                 continue
+            if count is not None:
+                payload["candidate_count"] = count
             generation = int(row["lease_generation"] or 0)
             cur = conn.execute(
                 "UPDATE media_subscription_notification_outbox SET status='sending',"
@@ -357,15 +382,11 @@ def claim_due_notifications(*, limit: int = 20) -> list[dict[str, Any]]:
             )
             if cur.rowcount != 1:
                 continue
-            try:
-                payload = json.loads(str(row["payload_json"] or "{}"))
-            except (TypeError, ValueError):
-                payload = {}
             claimed.append({
                 "id": int(row["id"]),
                 "event_key": str(row["event_key"]),
                 "event_type": str(row["event_type"]),
-                "payload": payload if isinstance(payload, dict) else {},
+                "payload": payload,
                 "attempts": int(row["attempts"] or 0),
                 "lease_generation": generation + 1,
             })

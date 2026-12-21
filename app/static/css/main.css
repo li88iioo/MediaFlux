@@ -7297,25 +7297,24 @@ html[data-subscription-initial-tab="runs"] #subscriptionPanelRuns { display: blo
     overscroll-behavior: contain !important;
 }
 .subscription-candidate-row {
-    min-width: 0 !important;
-    display: grid !important;
-    grid-template-columns: minmax(0, 1fr) auto !important;
-    align-items: center !important;
-    gap: 16px !important;
-    padding: 14px 20px !important;
-    background: transparent !important;
-    border: none !important;
-    border-bottom: 1px solid var(--border-soft) !important;
-    border-radius: 0 !important;
-    transition: background-color .15s ease !important;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 16px;
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--border-soft);
+    transition: background-color .15s ease;
 }
 .subscription-candidate-row:hover {
-    background: color-mix(in srgb, var(--accent-soft) 28%, transparent) !important;
+    background: color-mix(in srgb, var(--accent-soft) 28%, transparent);
 }
-.subscription-candidate-row:last-child { border-bottom: none !important; }
+.subscription-candidate-row:last-child { border-bottom: none; }
+.subscription-candidate-history > summary { cursor: pointer; color: var(--text-secondary); }
+.subscription-candidate-history > summary:focus-visible { outline-offset: -2px; }
 .subscription-candidate-body { min-width: 0; display: grid; gap: 6px; }
 .subscription-candidate-body > strong { color: var(--text-primary); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
-.subscription-candidate-top { display: flex; align-items: center; gap: 7px; }
+.subscription-candidate-top { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .subscription-position,
 .subscription-candidate-site { min-height: 20px; display: inline-flex; align-items: center; padding: 3px 6px; border-radius: 999px; font: 700 8px/1 "SFMono-Regular", Consolas, monospace; }
 .subscription-position { color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent-border); }
@@ -7439,9 +7438,10 @@ html[data-subscription-initial-tab="runs"] #subscriptionPanelRuns { display: blo
     .subscription-mapping-list { grid-template-columns: 1fr; }
     .subscription-modal { align-items: flex-start; padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); }
     .subscription-modal-card { max-height: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
-    .subscription-candidate-row { grid-template-columns: 1fr; }
+    article.subscription-candidate-row { grid-template-columns: minmax(0, 1fr); gap: 10px; }
     .subscription-candidate-actions { justify-content: stretch; }
-    .subscription-candidate-actions .rss-btn { flex: 1; }
+    .subscription-candidate-actions:empty { display: none; }
+    .subscription-candidate-actions .rss-btn { flex: 1; min-height: 44px; }
     .subscription-section-toolbar { gap: 10px; }
     .subscription-section-toolbar .subscription-rss-create { width: 38px; min-width: 38px; padding: 0; font-size: 0; }
     .subscription-section-toolbar .subscription-rss-create svg,

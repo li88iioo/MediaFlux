@@ -206,12 +206,15 @@ class SubscriptionReceiptBrowserTests(IsolatedDatabaseTestCase):
             self.page.locator("#appMessageClose").click()
 
     def test_download_receipts_keep_accepted_targets_and_refresh_candidates(self):
+        from app.indexers.runtime import get_indexer_service
         from app.modules.media_subscriptions import MediaSubscriptionError, MediaSubscriptionService
         from playwright.sync_api import expect
+        from tests.test_indexer_service import item
 
+        result_id = get_indexer_service().result_store.put(item("nyaa", "回执候选"))
         candidate_id = seed_media_subscription_candidates(
             self.subscription_id, "tmdb:86034:movie", season=None, episode=None,
-            candidates=[{"result_id": "receipt-candidate", "title": "回执候选", "download_state": "ready"}],
+            candidates=[{"result_id": result_id, "title": "回执候选", "download_state": "ready"}],
             expires_at="2099-01-01 00:00:00",
         )[0]
         cases = (
@@ -264,44 +267,68 @@ class SubscriptionReceiptBrowserTests(IsolatedDatabaseTestCase):
                 self.assertIn(("GET", "/api/subscriptions/stats"), sent)
                 self.page.locator('[data-media-candidate-close]').click()
 
-    def test_candidate_terminal_states_and_existing_download_center_recovery(self):
+    def _submitted_candidate(self, *, result_id="delivery-candidate", title="状态候选"):
         from app.repositories import download_requests as downloads_repo
-        from playwright.sync_api import expect
 
+        revision = assert_present(media_subscriptions_repo.get_media_subscription(self.subscription_id))["revision"]
         candidate_id = seed_media_subscription_candidates(
             self.subscription_id, "tmdb:86034:movie", season=None, episode=None,
-            candidates=[{"result_id": "delivery-candidate", "title": "状态候选", "download_state": "ready"}],
+            candidates=[{
+                "result_id": result_id, "title": title, "download_state": "ready",
+                "match_reasons": ["季集匹配：unknown", "已取得下载入口", "可在提交前解析下载地址", "可直接提交下载"],
+            }],
             expires_at="2099-01-01 00:00:00",
         )[0]
         admission_id = media_subscriptions_repo.claim_media_download_admission(
             media_key="tmdb:86034:movie", tmdb_id="86034", media_type="movie",
             subscription_id=self.subscription_id, candidate_id=candidate_id,
-            season=None, episode=None, subscription_revision=1,
+            season=None, episode=None, subscription_revision=revision,
         )
         assert admission_id is not None
         self.assertTrue(media_subscriptions_repo.begin_media_download_dispatch(
-            admission_id, subscription_id=self.subscription_id, subscription_revision=1,
+            admission_id, subscription_id=self.subscription_id, subscription_revision=revision,
         ))
         request_id, _ = downloads_repo.create_download_request(
-            "delivery-projection", "magnet", title="状态候选", admission_id=admission_id,
+            result_id, "magnet", title=title, admission_id=admission_id,
         )
-        downloads_repo.add_download_log("qb", title="状态候选", request_id=request_id, status="success")
+        downloads_repo.add_download_log("guangya", title=title, request_id=request_id, status="success")
         media_subscriptions_repo.update_media_subscription_candidate(candidate_id, status="submitted", request_id=request_id)
+        return request_id, admission_id
+
+    def test_candidate_terminal_states_and_existing_download_center_recovery(self):
+        from playwright.sync_api import expect
+
+        from app.repositories import download_requests as downloads_repo
+
+        request_id, admission_id = self._submitted_candidate()
         with db.get_conn() as conn:
             conn.execute("UPDATE media_subscriptions SET status='missing',missing_count=1 WHERE id=?", (self.subscription_id,))
         cases = (
-            ("cancelled", "cancelled", "", "", "已停止跟踪", "", 1280),
-            ("failed", "failed", "", "", "下载失败", "issues", 390),
-            ("submitted", "outcome_unknown", "", "", "需要核验", "issues", 1280),
-            ("downloading", "cancelled", "downloading", "", "下载中", "", 1280),
-            ("completed", "completed", "", "failed", "处理失败", "logs", 1280),
+            ("cancelled", "cancelled", "", "", 0, "已停止跟踪", "", 1280),
+            ("failed", "failed", "", "", 0, "下载失败", "issues", 390),
+            ("submitted", "outcome_unknown", "", "", 0, "需要核验", "issues", 1280),
+            ("downloading", "cancelled", "downloading", "", 0, "下载中", "", 1280),
+            ("completed", "completed", "completed", "failed", -1, "处理失败", "logs", 1280),
+            ("completed", "completed", "completed", "requires_manual", -1, "需要人工确认", "logs", 390),
+            ("completed", "completed", "completed", "partial", -1, "请核对整理日志", "logs", 1280),
+            ("completed", "", "completed", "skipped", 1, "已跳过整理", "logs", 390),
+            ("completed", "", "completed", "skipped", -1, "等待入库", "", 390),
         )
-        for status, qb_status, gy_status, organize_status, label, request_view, width in cases:
+        notes = {
+            "requires_manual": "请选择需要归档的分集",
+            "partial": "已入库两集，另一集的确认已到期",
+            "skipped": "本次自动整理已跳过，文件保留在来源目录",
+        }
+        for status, qb_status, gy_status, organize_status, started, label, request_view, width in cases:
             with self.subTest(status=status, label=label):
+                target = "both" if qb_status and gy_status else "guangya" if gy_status else "qb"
                 downloads_repo.update_download_request(
-                    request_id, status=status, targets="both" if gy_status else "qb",
-                    qb_status=qb_status, gy_status=gy_status, organize_status=organize_status, error="",
+                    request_id, status=status, targets=target,
+                    qb_status=qb_status, gy_status=gy_status, organize_status=organize_status,
+                    organize_started=started, organize_error=notes.get(organize_status, ""), error="",
                 )
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE media_download_admissions SET target_scope=? WHERE id=?", (target, admission_id))
                 media_subscriptions_repo.update_media_download_admission(admission_id, status="submitted")
                 media_subscriptions_repo.sync_media_download_admission_for_request(request_id)
                 self.page.set_viewport_size({"width": width, "height": 900})
@@ -309,8 +336,20 @@ class SubscriptionReceiptBrowserTests(IsolatedDatabaseTestCase):
                 if status == "failed":
                     expect(self.page.locator(".media-subscription-summary")).to_contain_text("请在下载中心处理对应请求")
                 self.page.locator('[data-media-action="candidates"]').click()
+                history = self.page.locator(".subscription-candidate-history")
+                if label in {"已停止跟踪", "已跳过整理"}:
+                    expect(history.locator("summary")).to_have_text("历史记录（1）")
+                    expect(history.locator("article")).not_to_be_visible()
+                    history.locator("summary").click()
+                else:
+                    expect(history).to_have_count(0)
                 expect(self.page.locator(".subscription-candidate-delivery")).to_have_text(label)
                 expect(self.page.locator("[data-candidate-id]")).to_have_count(0)
+                row = self.page.locator("article.subscription-candidate-row")
+                expect(row).to_contain_text("季集匹配：未核实")
+                expect(row).not_to_contain_text(re.compile("unknown|已取得下载入口|可在提交前解析|可直接提交"))
+                if request_view == "logs" and organize_status in notes:
+                    expect(row).to_contain_text(notes[organize_status])
                 link = self.page.locator('.subscription-candidate-actions a')
                 expect(link).to_have_count(int(bool(request_view)))
                 if request_view:
@@ -320,14 +359,123 @@ class SubscriptionReceiptBrowserTests(IsolatedDatabaseTestCase):
                     if request_view == "logs":
                         logs = self.client.get("/api/downloads/logs").json()["items"]
                         record = next(item for item in logs if item["request_id"] == request_id)
-                        self.assertEqual(record["postprocess_issues"][0]["key"], "organize")
+                        expected = [] if organize_status == "skipped" else ["organize"]
+                        self.assertEqual([issue["key"] for issue in record["postprocess_issues"]], expected)
                         issues = self.client.get("/api/downloads/issues").json()["items"]
                         self.assertFalse(any(item["id"] == request_id for item in issues))
                 if status == "cancelled":
-                    expect(self.page.locator(".subscription-candidate-reason")).to_contain_text("不会自动重启")
-                    expect(self.page.locator(".subscription-candidate-reason")).to_contain_text("手动选择新资源")
+                    expect(row).to_contain_text("不会自动重启")
+                    expect(row).to_contain_text("手动选择新资源")
                 self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width)
                 self.page.locator('[data-media-candidate-close]').click()
+
+    def test_paused_subscription_keeps_confirmed_download_history_without_old_alert(self):
+        from playwright.sync_api import expect
+
+        from app.repositories import download_requests as downloads_repo
+
+        media_subscriptions_repo.update_media_subscription_config(self.subscription_id, download_target="guangya")
+        request_id, admission_id = self._submitted_candidate(
+            result_id="historical-review-candidate",
+            title="[GM-Team][国漫][光阴之外][Beyond Time's Gaze][2025][35][GB][4K HEVC 10Bit]",
+        )
+        old_notice = "旧下载回执需要人工核验"
+        downloads_repo.update_download_request(
+            request_id, status="manual_review", targets="guangya", gy_status="outcome_unknown", error=old_notice,
+        )
+        media_subscriptions_repo.update_media_download_admission(admission_id, status="completed", error=old_notice)
+        media_subscriptions_repo.update_media_subscription_config(self.subscription_id, enabled=False)
+        with db.get_conn() as conn:
+            conn.execute("UPDATE media_subscriptions SET result_json=? WHERE id=?",
+                         (json.dumps({"summary": old_notice, "review_request_ids": [request_id]}), self.subscription_id))
+        self.assertEqual(downloads_repo.clear_download_request_attentions([request_id])["cleared"], [request_id])
+
+        for width in (320, 390, 1280):
+            with self.subTest(width=width):
+                self.page.set_viewport_size({"width": width, "height": 900})
+                self._open()
+                card = self.page.locator(".media-subscription-card")
+                expect(card.locator(".subscription-status")).to_have_text("已暂停")
+                expect(card.locator(".media-subscription-summary")).to_have_text("订阅已暂停")
+                card.locator('[data-media-action="candidates"]').click()
+                history = self.page.locator(".subscription-candidate-history")
+                expect(history.locator("summary")).to_have_text("历史记录（1）")
+                row = history.locator("article")
+                expect(row).not_to_be_visible()
+                history.locator("summary").press("Enter")
+                expect(row).to_be_visible()
+                expect(row.locator(".subscription-candidate-delivery")).to_have_text("已入库")
+                expect(row).not_to_contain_text(old_notice)
+                expect(row).not_to_contain_text("季集匹配：未核实")
+                expect(row.locator("[data-candidate-id]")).to_have_count(0)
+                link = row.get_by_role("link", name=f"下载中心 · 请求 #{request_id}")
+                expect(link).to_have_attribute("href", "/downloads?view=logs")
+                if width <= 390:
+                    body = row.locator(".subscription-candidate-body")
+                    self.assertGreater(body.evaluate("n => n.clientWidth"), width * 0.7)
+                    self.assertGreaterEqual(link.evaluate("n => n.getBoundingClientRect().top"),
+                                            body.evaluate("n => n.getBoundingClientRect().bottom"))
+                self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width)
+                self.page.locator('[data-media-candidate-close]').click()
+        logs = self.client.get("/api/downloads/logs").json()["items"]
+        self.assertTrue(any(item["request_id"] == request_id for item in logs))
+
+    def test_candidates_put_resolved_history_after_actionable_and_unresolved_rows(self):
+        from playwright.sync_api import expect
+
+        from app.indexers.runtime import get_indexer_service
+        from app.repositories import download_requests as downloads_repo
+        from tests.test_indexer_service import item
+
+        media_subscriptions_repo.update_media_subscription_config(self.subscription_id, download_target="guangya")
+        skipped, admission_id = self._submitted_candidate(result_id="skip-87", title="已跳过整理的候选")
+        media_subscriptions_repo.update_media_download_admission(admission_id, status="failed", error="内部旧测试原因")
+        downloads_repo.update_download_request(skipped, status="manual_review")
+        self.assertEqual(downloads_repo.clear_download_request_attentions([skipped])["cleared"], [skipped])
+        downloads_repo.update_download_request(
+            skipped, status="completed", targets="guangya", gy_status="completed",
+            organize_started=1, organize_status="skipped", organize_error="本次已跳过整理，文件保留在来源目录",
+        )
+        cancelled, admission_id = self._submitted_candidate(result_id="stopped", title="已取消的候选")
+        media_subscriptions_repo.update_media_download_admission(admission_id, status="cancelled")
+        downloads_repo.update_download_request(cancelled, status="cancelled", targets="guangya", gy_status="cancelled")
+        failed, admission_id = self._submitted_candidate(result_id="stopped-with-error", title="取消后有独立失败的候选")
+        media_subscriptions_repo.update_media_download_admission(admission_id, status="cancelled")
+        downloads_repo.update_download_request(
+            failed, status="cancelled", targets="guangya", gy_status="cancelled",
+            strm_status="failed", strm_error="真实同步失败",
+        )
+        review, _ = self._submitted_candidate(result_id="still-needs-review", title="仍待核验的候选")
+        downloads_repo.update_download_request_and_sync_media_admission(
+            review, status="manual_review", targets="guangya", gy_status="outcome_unknown", error="提交结果仍待核验",
+        )
+        self.assertEqual(downloads_repo.clear_download_request_attentions([review])["cleared"], [review])
+        ready = get_indexer_service().result_store.put(item("nyaa", "可提交的新候选"))
+        seed_media_subscription_candidates(
+            self.subscription_id, "tmdb:86034:movie", season=None, episode=None,
+            candidates=[{"result_id": ready, "title": "可提交的新候选", "download_state": "ready"}],
+            expires_at="2099-01-01 00:00:00",
+        )
+
+        self.page.set_viewport_size({"width": 390, "height": 900})
+        self._open()
+        self.page.locator('[data-media-action="candidates"]').click()
+        current = self.page.locator("#mediaCandidateList > article")
+        expect(current).to_have_count(3)
+        expect(current.first).to_contain_text("可提交的新候选")
+        expect(current.filter(has_text="仍待核验的候选")).to_contain_text("需要核验")
+        expect(current.filter(has_text="取消后有独立失败的候选")).to_contain_text("真实同步失败")
+        history = self.page.locator("#mediaCandidateList > details:last-child")
+        expect(history.locator("summary")).to_have_text("历史记录（2）")
+        expect(history.locator("article").first).not_to_be_visible()
+        history.locator("summary").click()
+        skipped_row = history.locator("article").filter(has_text="已跳过整理的候选")
+        expect(skipped_row).to_be_visible()
+        expect(skipped_row).to_contain_text("文件保留在来源目录")
+        expect(skipped_row).not_to_contain_text(re.compile("内部旧测试原因|下载失败|已入库"))
+        expect(skipped_row.get_by_role("link")).to_have_attribute("href", "/downloads?view=logs")
+        expect(history.locator("article").filter(has_text="已取消的候选")).to_be_visible()
+        self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), 390)
 
     def test_run_history_uses_shared_chinese_statuses_and_preserves_legacy(self):
         from app.modules.media_subscriptions import MediaSubscriptionService
@@ -423,7 +571,7 @@ class SubscriptionAPITests(IsolatedDatabaseTestCase):
 
         with (
             patch.object(adapter, "resolve", side_effect=resolve_after_pause) as resolve,
-            patch.object(media_subscriptions, "get_indexer_service", return_value=indexer),
+            patch("app.indexers.runtime._service", indexer),
             patch.object(media_subscriptions, "_tmdb_detail", return_value={"release_date": "2020-01-01"}),
             patch.object(media_subscriptions, "inspect_media_identity_sources", return_value=[{"status": "not_found"}]),
             patch.object(download_dispatcher, "_submit_qb", return_value={"ok": True, "task_id": "offline-qb"}) as submit,
@@ -509,7 +657,7 @@ class SubscriptionAPITests(IsolatedDatabaseTestCase):
             )
 
         with (
-            patch.object(media_subscriptions, "get_indexer_service", return_value=indexer),
+            patch("app.indexers.runtime._service", indexer),
             patch.object(media_subscriptions, "_tmdb_detail", return_value={"release_date": "2020-01-01"}),
             patch.object(media_subscriptions, "inspect_media_identity_sources", return_value=[{"status": "not_found"}]),
             patch("app.modules.media_subscription_notifications.drain_media_subscription_notifications"),
@@ -560,7 +708,7 @@ class SubscriptionAPITests(IsolatedDatabaseTestCase):
         )
         old_sites = ["1lou", "mikan", "NYAA"]
         with (
-            patch.object(media_subscriptions, "get_indexer_service", return_value=indexer),
+            patch("app.indexers.runtime._service", indexer),
             patch.object(media_subscriptions, "_tmdb_detail", return_value={"release_date": "2020-01-01"}),
             patch.object(media_subscriptions, "inspect_media_identity_sources", return_value=[{"status": "not_found"}]),
             patch.object(media_subscriptions, "inspect_series_episode_sources", return_value=[{"status": "not_found"}]),
@@ -1261,7 +1409,7 @@ class SubscriptionAPITests(IsolatedDatabaseTestCase):
         self.assertIn("const target = subscription.download_target || 'guangya'", scripts)
         self.assertIn("target === 'both' ? '同时发送到 qB + 光鸭'", scripts)
         self.assertNotIn("[['guangya', '光鸭'], ['qb', 'qB']]", scripts)
-        self.assertIn('candidateDeliveryView(item)', scripts)
+        self.assertIn('id="mediaCandidateList"', html)
         self.assertIn('mediaWorkflowSummary(item, result)', scripts)
         self.assertIn('item.candidate_count ?? workflow.candidate_count', scripts)
         self.assertIn('已推送至 ${target}，等待下载', scripts)

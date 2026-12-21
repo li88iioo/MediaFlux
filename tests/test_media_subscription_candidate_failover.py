@@ -25,6 +25,7 @@ from app.indexers.service import IndexerService
 from app.modules import download_dispatcher, media_subscriptions
 from app.modules import telegram_notification_center as notification_center
 from app.modules import telegram_notification_policy as notification_policy
+from app.modules.media_subscription_notifications import drain_media_subscription_notifications
 from app.modules.media_subscriptions import (
     MediaSubscriptionError,
     MediaSubscriptionService,
@@ -174,6 +175,96 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
         self.assertEqual(len(json.loads(row["missing_json"])), missing)
         self.assertEqual(row["last_error"], "")
         return payload
+
+    def _pending_search(self):
+        from app.indexers import runtime
+        from app.modules import media_subscription_notifications as notices
+
+        sid, source, indexer, backend = self.scenario("tv", failures=())
+        self.enterContext(patch.object(runtime, "_service", indexer))
+        self.enterContext(media_subscriptions_repo.bind_candidate_results(runtime.indexer_result_available))
+        service = MediaSubscriptionService()
+        service.update_subscription(sid, {"action": "confirm"})
+        self.capture_notifications(sid)
+        with patch.object(notices, "drain_media_subscription_notifications"):
+            asyncio.run(service.check_subscription(sid))
+        self.assertEqual(len(service.list_candidates(sid)), 2)
+        backend.assert_not_called()
+        return sid, service, source, indexer.result_store
+
+    def test_indexer_reload_retires_pending_candidates_and_first_queue_notice(self):
+        from app.indexers import runtime
+        from app.repositories import media_experience
+
+        sid, service, _, _ = self._pending_search()
+        old = service.list_candidates(sid)[0]
+        with patch.object(runtime, "run_indexer_awaitable_sync", side_effect=lambda coro, **_: asyncio.run(coro)), patch(
+            "app.modules.telegram_resource_search.shutdown_telegram_indexer_worker", return_value=True,
+        ):
+            self.assertTrue(runtime.refresh_indexer_configuration()["web"])
+        self.assertEqual(media_experience.claim_due_notifications(), [])
+        self.assertEqual(service.get_subscription(sid)["workflow"]["available_candidate_count"], 0)
+        self.assertEqual(service.list_candidates(sid), [])
+        self.assertEqual(media_subscriptions_repo.get_media_subscription_stats()["candidate_total"], 0)
+        with self.assertRaises(MediaSubscriptionError) as raised:
+            asyncio.run(service.download_candidate(old["id"], "qb"))
+        self.assertEqual((raised.exception.status_code, raised.exception.code), (410, "candidate_expired"))
+
+    def test_capacity_eviction_filters_agent_page_and_pending_telegram_notice(self):
+        from app.modules import media_subscription_notifications as notices
+        from app.repositories import telegram_notifications as telegram
+
+        sid, service, source, store = self._pending_search()
+        with patch.object(notification_center._dispatch_stop, "is_set", return_value=True):
+            self.assertTrue(notices.drain_media_subscription_notifications())
+        with db.get_conn() as conn:
+            key = conn.execute("SELECT event_key FROM telegram_notification_outbox "
+                               "WHERE topic='media_subscription' AND status='pending'").fetchone()[0]
+        store.max_entries = 2
+        store.put(source.items[0])
+        page = service.list_candidate_page(sid, limit=1, offset=0)
+        self.assertEqual(len(page["items"]), 1)
+        self.assertFalse(page["has_more"])
+        self.assertEqual(service.get_subscription(sid)["workflow"]["available_candidate_count"], 1)
+        with db.get_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM media_subscription_candidates "
+                                         "WHERE subscription_id=? AND status='available'", (sid,)).fetchone()[0], 2)
+        self.assertEqual(len(service.list_candidates(sid)), 1)
+        store.put(source.items[1])
+        self.assertEqual(telegram.claim_due_notifications(event_key=key), [])
+        self.assertEqual(service.list_candidates(sid), [])
+
+    def test_check_counts_only_usable_candidates_when_next_episode_displaces_first(self):
+        from app.indexers import runtime
+
+        sid, source, indexer, backend = self.scenario("tv", episode_count=2, failures=())
+        self.enterContext(patch.object(runtime, "_service", indexer))
+        self.enterContext(media_subscriptions_repo.bind_candidate_results(runtime.indexer_result_available))
+        indexer.result_store.max_entries = len(source.items)
+        service = MediaSubscriptionService()
+        service.update_subscription(sid, {"action": "confirm"})
+        checked = asyncio.run(service.check_subscription(sid))
+        current = service.list_candidates(sid)
+        self.assertEqual([row["episode"] for row in current], [2, 2])
+        self.assertEqual(checked["subscription"]["candidate_count"], len(current))
+        self.assertEqual(checked["result"]["candidate_count"], len(current))
+        self.assert_check_persisted(sid, candidates=2, submitted=0, missing=2)
+        self.assertEqual(source.resolve_titles, [])
+        backend.assert_not_called()
+
+    def test_failed_indexer_shutdown_cannot_keep_unusable_candidates_actionable(self):
+        from app.indexers import runtime
+        from app.repositories import media_experience
+
+        sid, service, _, _ = self._pending_search()
+        indexer = runtime.get_indexer_service()
+        with patch.object(indexer.registry, "aclose", side_effect=OSError("offline fixture")):
+            with self.assertRaises(OSError):
+                asyncio.run(runtime.shutdown_indexer_service())
+        self.assertIs(runtime.get_indexer_service(), indexer)
+        self.assertEqual(service.list_candidates(sid), [])
+        self.assertEqual(media_experience.claim_due_notifications(), [])
+        asyncio.run(runtime.shutdown_indexer_service())
 
     def test_movie_resolver_failure_tries_healthy_candidate_and_persists_run(self):
         subscription_id, source, _indexer, backend = self.scenario()
@@ -332,9 +423,70 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
         self.assertEqual(len(self.admissions(subscription_id)), 1)
         self.assertEqual(len(media_subscriptions_repo.list_active_media_download_admissions(subscription_id)), 1)
 
+    def test_later_episode_rejection_keeps_accepted_count_on_failed_run_and_notice(self):
+        subscription_id, source, _indexer, backend = self.scenario("tv", episode_count=3, failures=())
+        send = self.capture_notifications(subscription_id)
+        backend.side_effect = [
+            {"ok": True, "task_id": "offline-qb"},
+            {"ok": False, "error": "definite backend rejection"},
+        ]
+        service = MediaSubscriptionService()
+        with self.assertRaises(MediaSubscriptionError) as raised:
+            asyncio.run(service.check_subscription(subscription_id))
+        self.assertEqual(raised.exception.code, "download_failed")
+        self.assertEqual(source.resolve_titles, [source.items[0].title, source.items[2].title])
+        self.assertEqual([(row["episode"], row["status"]) for row in self.admissions(subscription_id)],
+                         [(1, "submitted"), (2, "failed")])
+        run = service.list_runs(subscription_id=subscription_id)[0]
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["payload"].get("auto_submitted"), 1)
+        self.assertEqual(service.get_subscription(subscription_id)["result"], {})
+        send.assert_called_once()
+        self.assertIn(("已提交", "1 项"), send.call_args.args[0].fields)
+        self.assertEqual(backend.call_count, 2)
+
+    def test_restart_between_episodes_preserves_only_confirmed_download_progress(self):
+        subscription_id, _source, _indexer, backend = self.scenario("tv", episode_count=3, failures=())
+        send = self.capture_notifications(subscription_id)
+        service = MediaSubscriptionService()
+        search = media_subscriptions._subscription_search_request
+
+        class Interrupted(BaseException):
+            pass
+
+        def stop_at_second_episode(*args, **kwargs):
+            if kwargs.get("episode") == 2:
+                raise Interrupted
+            return search(*args, **kwargs)
+
+        with (
+            patch.object(media_subscriptions, "_subscription_search_request", stop_at_second_episode),
+            self.assertRaises(Interrupted),
+        ):
+            asyncio.run(service.check_subscription(subscription_id))
+        backend.assert_called_once()
+        send.assert_not_called()
+        with db.get_conn() as conn:
+            conn.execute("UPDATE media_subscriptions SET updated_at='2000-01-01 00:00:00' WHERE id=?", (subscription_id,))
+        db.init_db()
+        self.assertEqual(media_subscriptions_repo.recover_stale_media_subscription_checks(), 1)
+        self.assertTrue(drain_media_subscription_notifications())
+        send.assert_called_once()
+        self.assertIn(("已提交", "1 项"), send.call_args.args[0].fields)
+        run = service.list_runs(subscription_id=subscription_id)[0]
+        self.assertEqual((run["status"], run["payload"]["auto_submitted"]), ("failed", 1))
+        self.assertNotIn("missing_count", run["payload"])
+        self.assertEqual(self.request_count(), 1)
+
     def test_bound_backend_rejection_does_not_try_next_candidate_or_episode(self):
-        subscription_id, source, _indexer, backend = self.scenario("tv", episode_count=2, failures=())
-        backend.return_value = {"ok": False, "error": "definite backend rejection"}
+        subscription_id, source, _indexer, backend = self.scenario(
+            "tv", episode_count=13, failures=tuple(range(4, 26)),
+        )
+        backend.side_effect = lambda row, **_: (
+            {"ok": False, "error": "definite backend rejection"}
+            if row["source_value"] == source.items[0].magnet
+            else {"ok": True, "task_id": "offline-qb"}
+        )
         admissions = self.assert_failure_stops_round(subscription_id, source, backend, submitted=True)
         self.assertEqual(len(admissions), 1)
         self.assertEqual(admissions[0]["status"], "failed")
@@ -342,6 +494,25 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
         request = download_requests_repo.get_download_request(admissions[0]["request_id"])
         assert request is not None
         self.assertEqual((request["status"], request["qb_status"]), ("failed", "failed"))
+        self.assertEqual(MediaSubscriptionService().get_subscription(subscription_id)["result"], {})
+
+        # 下一轮应从实际查过的第一集之后继续，覆盖到本轮根本未搜索的第二集。
+        self.assertEqual(media_subscriptions_repo.list_due_media_subscriptions(), [])
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE media_subscriptions SET next_check_at=datetime('now','localtime','-1 minute') WHERE id=?",
+                (subscription_id,),
+            )
+        source.resolve_titles.clear()
+        backend.reset_mock()
+        checked = asyncio.run(MediaSubscriptionService().check_subscription(subscription_id, trigger="scheduler"))
+        self.assertEqual(checked["result"]["auto_submitted"], 1)
+        self.assertEqual(source.resolve_titles[0], source.items[2].title)
+        backend.assert_called_once()
+        self.assertEqual(
+            [(row["episode"], row["status"]) for row in self.admissions(subscription_id)[:2]],
+            [(1, "failed"), (2, "submitted")],
+        )
 
     def test_unknown_receipt_keeps_bound_admission_and_never_switches_candidate(self):
         subscription_id, source, _indexer, backend = self.scenario(failures=())
@@ -401,6 +572,77 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
         body = render_event(sender.call_args.args[0])
         self.assertIn("追更已有下载请求", body)
         self.assertNotIn("已自动提交下载", body)
+
+    def test_cancelled_earlier_episode_does_not_stop_auto_submission_for_the_next_episode(self):
+        subscription_id, source, _indexer, backend = self.scenario("tv", episode_count=2, failures=())
+        previous = download_dispatcher.create_request(
+            download_dispatcher.normalize_download_url(source.items[0].magnet),
+            "", "", origin="indexer:nyaa",
+        )
+        request_id = int(previous["id"])
+        task_hash = f"{1:040x}"
+        download_requests_repo.update_download_request(
+            request_id, targets="qb", status="submitted", qb_status="submitted", qb_task_id=task_hash,
+        )
+        self.assertEqual(download_requests_repo.cancel_qb_download_tracking([task_hash]), [request_id])
+
+        service = MediaSubscriptionService()
+        result = asyncio.run(service.check_subscription(subscription_id))["result"]
+
+        self.assertEqual(result["auto_submitted"], 1)
+        backend.assert_called_once()
+        self.assertEqual(source.resolve_titles, [source.items[0].title, source.items[2].title])
+        original = download_requests_repo.get_download_request(request_id)
+        assert original is not None
+        self.assertEqual(original["status"], "cancelled")
+        active, = media_subscriptions_repo.list_active_media_download_admissions(subscription_id)
+        self.assertEqual((active["season"], active["episode"], active["request_status"]), (1, 2, "submitted"))
+        repeated = asyncio.run(service.check_subscription(subscription_id))["result"]
+        self.assertEqual((repeated["auto_submitted"], repeated["inflight_count"]), (0, 1))
+        self.assertEqual([item["episode"] for item in repeated["missing"]], [1])
+        backend.assert_called_once()
+        self.assertEqual(self.request_count(), 2)
+        runs = media_subscriptions_repo.list_media_subscription_runs(subscription_id=subscription_id)
+        self.assertEqual([run["status"] for run in runs], ["missing", "missing"])
+
+    def test_selected_season_check_excludes_previous_season_delivery(self):
+        subscription_id, _source, _indexer, backend = self.scenario("tv", failures=())
+        self.enterContext(patch.object(media_subscriptions, "_tmdb_detail", return_value={
+            "name": "Candidate Series", "original_name": "Candidate Series",
+            "seasons": [{"season_number": 1}, {"season_number": 2}],
+        }))
+        self.enterContext(patch.object(media_subscriptions, "inspect_series_episode_sources", return_value=[{
+            "server_type": "jellyfin", "status": "ready", "episodes": [(2, 1)],
+        }]))
+        service = MediaSubscriptionService()
+        service.update_subscription(subscription_id, {"monitor_mode": "selected", "seasons": [1, 2]})
+        first = asyncio.run(service.check_subscription(subscription_id))["result"]
+        self.assertEqual((first["expected_count"], first["local_count"], first["auto_submitted"]), (2, 1, 1))
+        active, = media_subscriptions_repo.list_active_media_download_admissions(subscription_id)
+        request_id = int(active["request_id"])
+        self.assertEqual(active["season"], 1)
+        service.update_subscription(subscription_id, {"seasons": [2]})
+
+        for status in ("downloading", "manual_review"):
+            with self.subTest(status=status):
+                download_requests_repo.update_download_request(request_id, status=status, qb_status=status)
+                preview = asyncio.run(service.preview_subscription_updates(subscription_id))
+                checked = asyncio.run(service.check_subscription(subscription_id))["result"]
+                for result in (preview, checked):
+                    self.assertEqual((result["expected_count"], result["local_count"], result["missing_count"]), (1, 1, 0))
+                    self.assertEqual((result["status"], result["inflight_count"], result.get("review_request_ids", [])),
+                                     ("satisfied", 0, []))
+                still_active, = media_subscriptions_repo.list_active_media_download_admissions(subscription_id)
+                self.assertEqual((still_active["request_id"], still_active["request_status"]), (request_id, status))
+
+        service.update_subscription(subscription_id, {"seasons": [1, 2]})
+        widened = asyncio.run(service.check_subscription(subscription_id))["result"]
+        self.assertEqual((widened["status"], widened["review_request_ids"]), ("inconclusive", [request_id]))
+        service.update_subscription(subscription_id, {"monitor_mode": "future", "seasons": []})
+        future = asyncio.run(service.check_subscription(subscription_id))["result"]
+        self.assertEqual((future["status"], future["expected_count"], future.get("review_request_ids", [])),
+                         ("satisfied", 0, []))
+        backend.assert_called_once()
 
     def test_reused_pending_request_counts_its_first_backend_submission(self):
         subscription_id, source, _indexer, backend = self.scenario(failures=())

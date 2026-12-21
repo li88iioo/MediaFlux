@@ -1869,10 +1869,12 @@ class OrganizeCorrectionService:
         )
         cleanup_directories, cleanup_protected, cleanup_warnings = ([], set(), [])
         source_dir_id = str(previous_log['source_dir_id'] or '')
+        from app.repositories.download_staging_reconcile import (
+            can_verify_reorganized_request,
+        )
+
         staging_request = self._staging_request_snapshot(source_dir_id)
-        request_snapshot = staging_request if staging_request and (
-            staging_request['organize_status'] in ('failed', 'partial') or int(staging_request['organize_started'] or 0) < 0
-        ) else None
+        request_snapshot = staging_request if staging_request and can_verify_reorganized_request(staging_request) else None
         parent_path = str(previous_log["original_path"] or "") if previous_log else ""
         match = preview["match"]
         release_parse = self._decode_release_parse(before["log"].get("release_parse_json")) or {}

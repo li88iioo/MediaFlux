@@ -901,13 +901,15 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
             )
             for episode in range(1, 25)
         ]
-        first, first_cursor = _rotated_missing_targets(
+        first_cursor = {"revision": 3, "season": 1, "episode": 12}
+        second_cursor = {"revision": 3, "season": 1, "episode": 24}
+        first = _rotated_missing_targets(
             missing, None, revision=3, limit=12
         )
-        second, second_cursor = _rotated_missing_targets(
+        second = _rotated_missing_targets(
             missing, first_cursor, revision=3, limit=12
         )
-        wrapped, _ = _rotated_missing_targets(
+        wrapped = _rotated_missing_targets(
             missing, second_cursor, revision=3, limit=12
         )
 
@@ -916,12 +918,12 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
         self.assertEqual([item.episode for item in wrapped], list(range(1, 13)))
 
         without_cursor_item = [item for item in missing if item.episode != 12]
-        after_disappeared_cursor, _ = _rotated_missing_targets(
+        after_disappeared_cursor = _rotated_missing_targets(
             without_cursor_item, first_cursor, revision=3, limit=3
         )
         self.assertEqual([item.episode for item in after_disappeared_cursor], [13, 14, 15])
 
-        reset_after_revision, _ = _rotated_missing_targets(
+        reset_after_revision = _rotated_missing_targets(
             missing, first_cursor, revision=4, limit=3
         )
         self.assertEqual([item.episode for item in reset_after_revision], [1, 2, 3])
@@ -1197,12 +1199,14 @@ class MediaSubscriptionTests(IsolatedDatabaseTestCase):
             interval_minutes=60,
             error="旧检查失败",
             subscription_revision=old_revision,
+            last_search={"revision": old_revision, "season": 1, "episode": 3},
         )
         self.assertFalse(committed)
         current = media_subscriptions_repo.get_media_subscription(subscription_id)
         assert current is not None
         self.assertEqual(current["action"], "notify")
         self.assertEqual(current["status"], "new")
+        self.assertEqual(current["result_json"], "{}")
         with db.get_conn() as conn:
             run = conn.execute(
                 "SELECT status FROM media_subscription_runs WHERE id=?", (run_id,)

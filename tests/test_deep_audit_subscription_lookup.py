@@ -96,6 +96,18 @@ class SubscriptionCandidateLookupTests(unittest.TestCase):
         assert get_media_subscription_candidate_result_2 is not None
         self.assertEqual(get_media_subscription_candidate_result_2["status"], "expired")
 
+    def test_restart_expires_only_unavailable_results_without_changing_receipts(self):
+        live, lost, submitted = self.seed(3)
+        repository.update_media_subscription_candidate(submitted, status="submitted")
+        with repository.bind_candidate_results({"result-1"}.__contains__) as expired:
+            self.assertEqual(expired, 1)
+            self.assertEqual(repository.expire_media_subscription_candidates(), 0)
+        for key, expected in ((live, "available"), (lost, "expired"), (submitted, "submitted")):
+            record = repository.get_media_subscription_candidate(key)
+            assert record is not None
+            self.assertEqual(record["status"], expected)
+            self.assertEqual(record["download_state"] == "result_expired", key == lost)
+
     def test_repeated_expired_lookup_preserves_submitted_history(self):
         expired, submitted = self.seed(2, expired=True)
         repository.update_media_subscription_candidate(submitted, status="submitted")

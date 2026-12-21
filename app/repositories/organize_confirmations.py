@@ -1027,7 +1027,7 @@ def cancel_organize_confirmation(
     expected_log_ids: Iterable[int] = (),
 ) -> sqlite3.Row:
     """原子取消待确认任务、结算原日志并写入可选终态回执。"""
-    from app.repositories.organize_history import settle_terminal_confirmation_logs
+    from app.repositories.organize_history import settle_terminal_confirmations
 
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1070,7 +1070,7 @@ def cancel_organize_confirmation(
             if cursor.rowcount != 1:
                 raise ValueError("该确认操作已处理")
             if resolution in {"skipped", "deferred"}:
-                settle_terminal_confirmation_logs(conn, token=token)
+                settle_terminal_confirmations(conn, token=token)
             cancelled = conn.execute(
                 "SELECT * FROM organize_confirmations WHERE id=?", (int(row["id"]),)
             ).fetchone()
@@ -1113,7 +1113,7 @@ def list_due_pending_organize_confirmations(
 def _expire_pending_confirmation(conn: sqlite3.Connection, token: str, *, timestamp: str) -> sqlite3.Row | None:
     """在持有写事务时一起结算到期状态、原日志和原消息回执。"""
     from app.modules.organize_confirmations import enqueue_expired_confirmation_delivery
-    from app.repositories.organize_history import settle_terminal_confirmation_logs
+    from app.repositories.organize_history import settle_terminal_confirmations
 
     expired = conn.execute(
         "UPDATE organize_confirmations SET status='expired',selected_index=NULL,"
@@ -1127,7 +1127,7 @@ def _expire_pending_confirmation(conn: sqlite3.Connection, token: str, *, timest
         (json.dumps({"resolution": "expired"}, ensure_ascii=False), timestamp, timestamp, timestamp, token, timestamp),
     ).fetchone()
     if expired is not None:
-        settle_terminal_confirmation_logs(conn, token=token)
+        settle_terminal_confirmations(conn, token=token)
         enqueue_expired_confirmation_delivery(conn, expired, timestamp=timestamp)
     return expired
 
@@ -1394,9 +1394,9 @@ def complete_organize_confirmation_with_delivery(
         from app.repositories.download_staging_reconcile import (
             enqueue_confirmation_cleanup,
         )
-        from app.repositories.organize_history import settle_terminal_confirmation_logs
+        from app.repositories.organize_history import settle_terminal_confirmations
 
-        settle_terminal_confirmation_logs(conn, token=token)
+        settle_terminal_confirmations(conn, token=token)
         enqueue_confirmation_cleanup(conn, token=token, timestamp=timestamp)
         if enqueue_delivery:
             telegram_notifications._enqueue_confirmation_delivery(
@@ -1421,7 +1421,7 @@ def fail_organize_confirmation_with_delivery(
     retry: tuple[str, dict, str] | None = None,
 ) -> None:
     """原子保存失败状态、后续确认票及回执，或将原票退回待人工选季。"""
-    from app.repositories.organize_history import settle_terminal_confirmation_logs
+    from app.repositories.organize_history import settle_terminal_confirmations
 
     timestamp = db.now()
     with db.get_conn() as conn:
@@ -1481,7 +1481,7 @@ def fail_organize_confirmation_with_delivery(
                 error="" if RETRY_SELECTED_INDEX_KEY in retry_payload else error, conn=conn,
             )
         elif not season_correction_expires_at:
-            settle_terminal_confirmation_logs(conn, token=token)
+            settle_terminal_confirmations(conn, token=token)
         if enqueue_delivery:
             telegram_notifications._enqueue_confirmation_delivery(
                 conn,

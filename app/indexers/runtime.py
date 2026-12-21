@@ -526,6 +526,12 @@ def get_indexer_service() -> IndexerService:
     return _service
 
 
+def indexer_result_available(result_id: str) -> bool:
+    """只读当前服务，冷启动和热更新间隙均不新建索引器。"""
+    service = _service
+    return service is not None and service.result_available(result_id)
+
+
 async def shutdown_indexer_service() -> None:
     global _service
     with _lock:

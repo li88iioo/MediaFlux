@@ -12,7 +12,7 @@ from app.repositories import media_experience as repository
 from app.agent.public_safety import sanitize_public_text
 from app.logger import get_logger
 from app.modules.telegram_notification_policy import NotificationImportance
-from app.notifier import NOTIFICATION_SECTION_BREAK, NotificationEvent
+from app.notifier import NOTIFICATION_SECTION_BREAK, NotificationEvent, safe_int
 from app.repositories.media_experience import (
     claim_due_notifications,
     mark_notification_sent,
@@ -23,17 +23,25 @@ from app.repositories.media_experience import (
 logger = get_logger(__name__)
 
 
-def _event(item: dict) -> tuple[NotificationEvent, NotificationImportance]:
+def subscription_event(item: dict) -> tuple[NotificationEvent, NotificationImportance]:
     payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
     title = sanitize_public_text(payload.get("title"), limit=120) or "媒体订阅"
     event_type = str(item.get("event_type") or "")
+    submitted, existing, pending, review = (
+        safe_int(payload.get(key), 0, minimum=0)
+        for key in ("auto_submitted", "auto_existing", "auto_pending", "auto_review")
+    )
+    receipts = [
+        (label, f"{count} 项")
+        for label, count in (
+            ("已提交", submitted), ("已有下载请求", existing),
+            ("提交处理中", pending), ("需处理", review),
+        )
+        if count
+    ]
     if event_type == "missing":
         missing = max(0, int(payload.get("missing_count") or 0))
         candidates = max(0, int(payload.get("candidate_count") or 0))
-        submitted = max(0, int(payload.get("auto_submitted") or 0))
-        existing = max(0, int(payload.get("auto_existing") or 0))
-        pending = max(0, int(payload.get("auto_pending") or 0))
-        review = max(0, int(payload.get("auto_review") or 0))
         action = str(payload.get("action") or "notify").strip().lower()
         fields = [
             ("目标媒体", title),
@@ -49,14 +57,7 @@ def _event(item: dict) -> tuple[NotificationEvent, NotificationImportance]:
             fields.append(("候选", f"{candidates} 个"))
             if scope == "partial":
                 fields.append(("检索范围", "仅部分结果已核实"))
-        fields.extend(
-            (label, f"{count} 项")
-            for label, count in (
-                ("已提交", submitted), ("已有下载请求", existing),
-                ("提交处理中", pending), ("需处理", review),
-            )
-            if count
-        )
+        fields.extend(receipts)
         if review:
             heading = "⚠️ 追更下载需要处理"
             footer = "请在下载中心查看待处理事项。"
@@ -131,8 +132,8 @@ def _event(item: dict) -> tuple[NotificationEvent, NotificationImportance]:
         ), NotificationImportance.ERROR
     return NotificationEvent(
         "⚠️ 追更检查异常",
-        fields=(("目标媒体", title),),
-        footer="本轮检查未能完成，可稍后重试。",
+        fields=(("目标媒体", title), *receipts),
+        footer="本轮检查未能完成。请先核对下载记录，避免重复提交。" if receipts else "本轮检查未能完成，可稍后重试。",
         layout="relaxed",
     ), NotificationImportance.ERROR
 
@@ -161,7 +162,7 @@ def drain_media_subscription_notifications(*, limit: int = 20) -> bool:
         generation = int(item["lease_generation"])
         try:
             event_type = str(item.get("event_type") or "")
-            event, importance = _event(item)
+            event, importance = subscription_event(item)
             outcome = publish_notification_event(
                 f"media-subscription:{item['id']}:{event_type}",
                 event,

@@ -73,6 +73,12 @@ class IndexerResultStore:
             self._expired_ids.pop(token, None)
         return token
 
+    def contains(self, result_id: str) -> bool:
+        """只检查指定结果的寿命，查询候选时无需复制资源详情或全部编号。"""
+        with self._lock:
+            entry = self._entries.get(result_id)
+            return entry is not None and entry.expires_at > self._clock()
+
     def get(self, result_id: str) -> IndexerItem:
         token = (result_id or "").strip()
         if not token:

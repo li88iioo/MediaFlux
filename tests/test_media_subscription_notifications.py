@@ -63,6 +63,7 @@ class MediaSubscriptionNotificationTests(IsolatedDatabaseTestCase):
         self, *, status: str = "missing", missing_count: int = 1,
         payload: dict | None = None, summary: str = "检查完成",
         expected_count: int = 10, local_count: int | None = None,
+        candidate_ids: tuple[int, ...] = (),
     ) -> int:
         run_id = media_subscriptions_repo.claim_media_subscription_check_run(self.sid, "manual")
         assert (run_id) is not None
@@ -83,6 +84,7 @@ class MediaSubscriptionNotificationTests(IsolatedDatabaseTestCase):
             missing_json="[]",
             result_json="{}",
             subscription_revision=revision,
+            notification_candidate_ids=candidate_ids,
         )
         self.assertTrue(committed)
         return run_id
@@ -168,6 +170,53 @@ class MediaSubscriptionNotificationTests(IsolatedDatabaseTestCase):
         self.assertEqual(row["event_type"], "error")
         self.assertNotIn("PRIVATE traceback", row["payload_json"])
         self.assertNotIn("SECRET", row["payload_json"])
+
+    def test_recovered_check_notifies_once_and_new_check_can_claim(self) -> None:
+        self._enable_rule(notify_on_error=True)
+        with patch.object(media_subscriptions_repo, "now", return_value="2000-01-01 00:00:00"):
+            self._finalize(status="satisfied", missing_count=0)
+        last_completed = media_subscriptions_repo.get_media_subscription(self.sid)
+        assert last_completed is not None
+        interrupted = media_subscriptions_repo.claim_media_subscription_check_run(self.sid, "manual")
+        assert interrupted is not None
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE media_subscriptions SET updated_at=datetime('now','localtime','-31 minutes') WHERE id=?",
+                (self.sid,),
+            )
+
+        self.assertEqual(media_subscriptions_repo.recover_stale_media_subscription_checks(), 1)
+        recovered = media_subscriptions_repo.get_media_subscription(self.sid)
+        assert recovered is not None
+        self.assertEqual(recovered["status"], "error")
+        self.assertEqual(recovered["last_checked_at"], last_completed["last_checked_at"])
+        self.assertEqual(recovered["local_count"], last_completed["local_count"])
+        replacement = media_subscriptions_repo.claim_media_subscription_check_run(self.sid, "scheduler")
+        self.assertIsNotNone(replacement)
+        self.assertNotEqual(interrupted, replacement)
+        self.assertEqual(media_subscriptions_repo.recover_stale_media_subscription_checks(), 0)
+        self.assertFalse(media_subscriptions_repo.fail_media_subscription_check(
+            self.sid, interrupted, interval_minutes=60, error="迟到的旧检查", subscription_revision=recovered["revision"],
+        ))
+        runs = media_subscriptions_repo.list_media_subscription_runs(subscription_id=self.sid)
+        self.assertEqual([(row["id"], row["status"]) for row in runs[:2]], [
+            (replacement, "running"), (interrupted, "failed"),
+        ])
+
+        with patch(
+            "app.modules.telegram_notification_center.notification_target_chat_id", return_value="100",
+        ), patch(
+            "app.modules.telegram_notification_center.send_event_result",
+            return_value=TelegramSendResult(ok=True, message_id=51),
+        ) as send:
+            self.assertTrue(drain_media_subscription_notifications())
+            self.assertTrue(drain_media_subscription_notifications())
+        send.assert_called_once()
+        event, = list_notification_outbox()
+        self.assertEqual((event["run_id"], event["event_type"], event["status"]), (interrupted, "error", "sent"))
+        body = render_event(send.call_args.args[0])
+        self.assertIn("追更检查异常", body)
+        self.assertIn("安全追更标题", body)
 
     def test_drain_success_is_idempotent_and_safe(self) -> None:
         self._enable_rule(notify_on_missing=True)
@@ -385,6 +434,46 @@ class MediaSubscriptionNotificationTests(IsolatedDatabaseTestCase):
         row = telegram.get_notification(key)
         assert row is not None
         self.assertEqual(row["status"], "suppressed")
+
+    def test_candidate_count_tracks_original_group_through_handoff_and_telegram_retry(self):
+        from app.modules import telegram_notification_center as center
+        from app.repositories import telegram_notifications as telegram
+
+        self._enable_rule(notify_on_missing=True)
+        ids = seed_media_subscription_candidates(
+            self.sid, "tmdb:54321:tv:S01E01", season=1, episode=1,
+            candidates=[{"result_id": f"r{i}", "title": f"资源{i}"} for i in range(5)],
+            expires_at="2099-01-01 00:00:00",
+        )
+        # 最后一项来自其它检索，不能抵消本轮失效的候选。
+        self._finalize(payload={"action": "confirm", "candidate_count": 4}, candidate_ids=tuple(ids[:4]))
+        media_subscriptions_repo.update_media_subscription_candidate(ids[0], status="dismissed")
+        with patch.object(center, "notification_target_chat_id", return_value="100"), patch.object(
+            center._dispatch_stop, "is_set", return_value=True,
+        ):
+            self.assertTrue(drain_media_subscription_notifications())
+        with db.get_conn() as conn:
+            queued = conn.execute("SELECT * FROM telegram_notification_outbox WHERE topic='media_subscription'").fetchone()
+            conn.execute("UPDATE media_subscription_candidates SET expires_at='2000-01-01' WHERE id=?", (ids[1],))
+        key = queued["event_key"]
+        with patch.object(center, "send_event_result", side_effect=[
+            TelegramSendResult(ok=False, error="rate limited", status_code=429, retry_after_seconds=60),
+            TelegramSendResult(ok=True, message_id=77),
+        ]) as send:
+            self.assertFalse(center.drain_telegram_notifications(event_key=key))
+            media_subscriptions_repo.update_media_subscription_candidate(ids[2], status="submitted")
+            self.assertFalse(center.drain_telegram_notifications(event_key=key))
+            send.assert_called_once()
+            with db.get_conn() as conn:
+                conn.execute("UPDATE telegram_notification_outbox SET next_attempt_at=? WHERE event_key=?", (db.now(), key))
+            self.assertTrue(center.drain_telegram_notifications(event_key=key))
+        events = [center.deserialize_notification_event(queued["event_json"]), *(call.args[0] for call in send.call_args_list)]
+        self.assertEqual([dict(event.fields)["候选"] for event in events], ["3 个", "2 个", "1 个"])
+        delivered = telegram.get_notification(key)
+        assert delivered is not None
+        self.assertEqual((delivered["status"], delivered["message_id"], delivered["chat_id"]), ("sent", 77, "100"))
+        self.assertEqual(delivered["revision"], delivered["delivered_revision"])
+        self.assertEqual(json.loads(list_notification_outbox()[0]["payload_json"])["candidate_count"], 4)
 
     def test_missing_confirm_candidates_are_reported_as_actionable(self) -> None:
         self._pending_candidates()

@@ -190,6 +190,8 @@ class Fixture:
 
     def use_source(self, source):
         service = IndexerService(registry=IndexerRegistry({"nyaa": source}), result_store=IndexerResultStore())
+        # 真实 Web 的候选、两级通知与下载必须看到同一结果库；重开 Web 后释放旧库。
+        self.web.enter_context(patch("app.indexers.runtime._service", service))
         self.stack.callback(lambda: asyncio.run(service.aclose()))
         return service
 
@@ -316,6 +318,37 @@ def test_automatic_entries_share_same_episode_target_after_database_recovery(run
         assert conn.execute("SELECT COUNT(*) FROM download_requests").fetchone()[0] == 1
     request = download_requests.get_download_request(runtime.calls[0]["id"])
     assert request is not None and request["qb_status"] == "submitted"
+
+
+@pytest.mark.parametrize("target", ["guangya", "qb", "both"])
+def test_postprocess_review_is_not_an_active_download_or_a_satisfied_subscription(runtime, target):
+    runtime.register(522, "Harbor Review", episodes=(2,))
+    sid = runtime.subscribe(522, target=target)
+    source = Source(lambda _: [release("Harbor Review (2024) S01E02 1080p WEB-DL", 522)])
+    with patch.object(media_subscriptions, "get_indexer_service", return_value=runtime.use_source(source)):
+        assert runtime.check(sid)["auto_submitted"] == 1
+        request_id = runtime.calls[0]["id"]
+        fields = {}
+        if target != "qb":
+            fields.update(gy_status="completed", organize_started=-1, organize_status="stopped", strm_status="skipped")
+        if target != "guangya":
+            fields.update(qb_status="completed", local_import_status="failed" if target == "both" else "requires_manual")
+        download_requests.update_download_request_and_sync_media_admission(request_id, status="completed", **fields)
+        db.init_db()
+        runtime.open_web()
+        repeated = runtime.check(sid)
+        assert repeated["status"] == "inconclusive" and repeated["inflight_count"] == 0
+        assert repeated["review_request_ids"] == [request_id] and "后处理" in repeated["summary"]
+        assert repeated["auto_submitted"] == 0 and repeated["missing_count"] == 0
+        if target != "qb":
+            fields.update(organize_started=1, organize_status="completed")
+        if target != "guangya":
+            fields.update(local_import_status="completed")
+        download_requests.update_download_request_and_sync_media_admission(request_id, **fields)
+        runtime.inventory["522"] = [(1, 2)]
+        completed = runtime.check(sid)
+        assert completed["status"] == "satisfied" and not completed.get("review_request_ids")
+        assert len(runtime.calls) == (2 if target == "both" else 1)
 
 
 def test_unknown_receipt_remains_visible_on_recheck_with_original_request(runtime):
@@ -964,23 +997,39 @@ def test_single_target_subscription_ignores_other_target_unknown_on_shared_rss_r
 
 
 def test_cold_indexer_result_invalidates_subscription_candidate_before_next_use(runtime):
+    from app.modules import media_subscription_notifications as notices
+    from app.repositories import media_experience
+
     runtime.register(634, "Slate Window", episodes=(2,))
     sid = runtime.subscribe(634)
     runtime.request("PUT", f"/api/subscriptions/media/{sid}", json={"action": "confirm"})
+    rule = media_experience.get_notification_rule(sid)
+    assert rule is not None
+    assert media_experience.set_notification_rule(
+        sid, expected_rule_revision=rule["revision"], expected_subscription_revision=rule["subscription_revision"],
+        updates={"enabled": True, "notify_on_missing": True},
+    )
     source = Source(lambda _: [release("Slate Window (2024) S01E02 1080p WEB-DL", 6341)])
-    with patch.object(media_subscriptions, "get_indexer_service", return_value=runtime.use_source(source)):
+    with patch.object(media_subscriptions, "get_indexer_service", return_value=runtime.use_source(source)), \
+            patch.object(notices, "drain_media_subscription_notifications"):
         assert runtime.check(sid)["candidate_count"] == 1
     candidates_path = f"/api/subscriptions/media/{sid}/candidates"
     download_path = f"/api/subscriptions/media/{sid}/download"
     old, = runtime.request("GET", candidates_path)
+    assert media_experience.list_notification_outbox()[0]["status"] == "pending"
     db.init_db()
     runtime.open_web()
+    assert media_experience.claim_due_notifications() == []
+    assert media_experience.list_notification_outbox()[0]["status"] == "discarded"
+    assert runtime.request("GET", candidates_path) == []
     cold = runtime.use_source(source)
-    with patch.object(media_subscriptions, "get_indexer_service", return_value=cold):
+    with patch.object(media_subscriptions, "get_indexer_service", return_value=cold), \
+            patch.object(notices, "drain_media_subscription_notifications"):
         response = runtime.request("POST", download_path, status=410, json={"candidate_id": old["id"]})
         assert response["code"] == "candidate_expired"
         assert runtime.request("GET", candidates_path) == [] and not source.resolve_calls and not runtime.calls
         assert runtime.check(sid)["candidate_count"] == 1
+        assert len(media_experience.claim_due_notifications()) == 1
         fresh, = runtime.request("GET", candidates_path)
         assert fresh["id"] != old["id"] and fresh["title"] == old["title"]
         accepted = runtime.request("POST", download_path, json={"candidate_id": fresh["id"]})

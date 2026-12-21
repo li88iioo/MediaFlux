@@ -457,6 +457,7 @@ function renderLogs(data) {
                     ${parsed.tags.length ? `<div class="dl-task-tags">${parsed.tags.map(t=>`<span class="dl-task-tag">${esc(t)}</span>`).join('')}</div>` : ''}
                     ${meta ? `<div style="font-size:10px;color:var(--text-muted);margin-top:2px;">${esc(meta)}</div>` : ''}
                     ${r.local_import_status==='cancelled'?'<div class="download-attention-meta">本地自动入库已停止</div>':''}
+                    ${r.organize_notice?`<div class="text-muted">${esc(r.organize_notice)}</div>`:''}
                     ${postprocess.length?`<div class="download-attention-meta">${postprocess.map(issue=>`${esc(issue.label)}：${esc(issue.error)}`).join('；')}</div>`:''}
                     ${r.retry_local_import&&requestId?`<button type="button" class="rss-btn download-attention-action" data-issue-local-retry data-request-id="${requestId}" onclick="retryLocalImport(${requestId})" ${localBusy?'disabled':''} aria-busy="${issueActionBusy.has(requestId)?'true':'false'}" title="仅重试本地整理，不会重新下载"><i data-lucide="folder-sync"></i><span>重试本地整理</span></button>`:''}
                     <div class="download-log-mobile-details">
