@@ -15,9 +15,10 @@ from typing import Any
 
 from app import config
 from app import database as db
+from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
 from app.clients.guangya import GuangYaFile
-from app.clients.qbittorrent import TorrentTask, close_qbittorrent_client, is_qb_torrent_complete
+from app.clients.qbittorrent import QBFileSelection, TorrentTask, close_qbittorrent_client, is_qb_torrent_complete
 from app.logger import get_logger
 from app.modules.directory_media import (
     DirectoryInspection,
@@ -44,6 +45,7 @@ from app.modules.local_media_models import (
     LocalMediaTask,
     canonical_local_media_content_path,
     local_media_paths_overlap,
+    qb_endpoint_fingerprint,
     qb_torrent_identity,
 )
 from app.modules.local_media_outcomes import (
@@ -2215,21 +2217,45 @@ class LocalMediaService:
             close_qbittorrent_client(client)
 
     @staticmethod
-    def _qb_manifest(qb_client, torrent: TorrentTask, *, completed_only: bool = False) -> set[tuple[str, ...]]:
+    def _qb_manifest(
+        qb_client, torrent: TorrentTask, *, owner_task: LocalMediaTask | None = None,
+    ) -> set[tuple[str, ...]]:
         files = qb_client.get_torrent_files(torrent.hash)
         if not isinstance(files, list) or not files:
             raise PathMappingError("qB 文件清单为空或无效")
-        relatives = set()
+        # 保护其他种子时保留其全部引用。只有当前种子能按已确认范围筛选。
+        paths = {
+            qb_file_relative_to_content(torrent.save_path, torrent.content_path, entry.name): entry
+            for entry in files
+        }
+        if owner_task is None:
+            return set(paths)
+        if len(paths) != len(files):
+            raise PathMappingError("qB 文件路径重复")
         for entry in files:
-            relative = qb_file_relative_to_content(torrent.save_path, torrent.content_path, entry.name)
-            if not completed_only or entry.progress == 1.0:
-                relatives.add(relative)
+            if entry.priority is not None and (type(entry.priority) is not int or entry.priority not in {0, 1, 6, 7}):
+                raise PathMappingError("qB 文件优先级无效")
+        selection = download_requests_repo.local_task_qb_selection(owner_task.id)
+        if selection is None:
+            return {path for path, entry in paths.items() if entry.priority != 0 and entry.progress == 1.0}
+        identities = {file.index: (file.name, file.size) for file in files}
+        if len(identities) != len(files):
+            raise PathMappingError("qB 文件索引重复")
+        selected = QBFileSelection(**selection).indexes(identities)
+        if any(file.priority is None or (file.index in selected) != (file.priority > 0) for file in files):
+            raise PathMappingError("qB 选集与当前下载优先级不一致")
+        relatives = {path for path, entry in paths.items() if entry.index in selected}
+        for relative in relatives:
+            entry = paths[relative]
+            path = Path(owner_task.content_path).joinpath(*relative)
+            if entry.progress != 1.0 or LocalFilesystemAdapter.regular_file_identity(path)[0] != entry.size:
+                raise PathMappingError("qB 选集文件未完成或大小已变化")
         return relatives
 
     @classmethod
     def _qb_owned_files(cls, qb_client, task: LocalMediaTask, torrent: TorrentTask) -> _QBOwnedFiles:
         try:
-            relatives = cls._qb_manifest(qb_client, torrent, completed_only=True)
+            relatives = cls._qb_manifest(qb_client, torrent, owner_task=task)
             if not relatives:
                 raise PathMappingError("qB 文件清单中没有已下载完成的文件")
         except Exception as exc:
@@ -2456,8 +2482,7 @@ class LocalMediaService:
 
     @staticmethod
     def _qb_endpoint_fingerprint(qb_client) -> str:
-        url = getattr(qb_client, "url", "")
-        return hashlib.sha256(url.strip().rstrip("/").encode()).hexdigest() if isinstance(url, str) and url else ""
+        return qb_endpoint_fingerprint(getattr(qb_client, "url", ""))
 
     def _archived_qb_snapshot(
         self, qb_client, task: LocalMediaTask, source: LocalMediaSource, *,

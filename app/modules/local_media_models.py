@@ -7,7 +7,7 @@ import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Mapping, NamedTuple
 
 if TYPE_CHECKING:
     from app.clients.qbittorrent import TorrentTask
@@ -22,6 +22,38 @@ def qb_torrent_identity(torrent: TorrentTask, downloader_url: object) -> str:
         return ""
     evidence = json.dumps((url, torrent_hash, content_path, torrent.added_on), ensure_ascii=False)
     return hashlib.sha256(evidence.encode("utf-8")).hexdigest()
+
+
+def qb_endpoint_fingerprint(downloader_url: object) -> str:
+    url = downloader_url.strip().rstrip("/") if isinstance(downloader_url, str) else ""
+    return hashlib.sha256(url.encode()).hexdigest() if url else ""
+
+
+class QBTrackingIdentities(NamedTuple):
+    endpoint: str = ""
+    instance: str = ""
+    full: str = ""
+
+    @property
+    def strongest(self) -> str:
+        return self.full or self.instance or self.endpoint
+
+
+def qb_tracking_identities(torrent: TorrentTask | None, downloader_url: str) -> QBTrackingIdentities:
+    """按证据强度绑定投递端、种子实例和稳定内容路径。跟踪只能强化已有绑定。"""
+    fingerprint = qb_endpoint_fingerprint(downloader_url)
+    if not fingerprint:
+        return QBTrackingIdentities()
+    endpoint = "endpoint:" + fingerprint
+    if torrent is None or type(getattr(torrent, "added_on", None)) is not int or torrent.added_on <= 0:
+        return QBTrackingIdentities(endpoint)
+    instance = json.dumps((fingerprint, torrent.hash.strip().lower(), torrent.added_on))
+    instance_id = "instance:" + hashlib.sha256(instance.encode()).hexdigest()
+    # 获取磁力元数据时 qB 可能暂以哈希作为文件名。
+    if not getattr(torrent, "content_path", "") or str(getattr(torrent, "state", "")).casefold() in {"metadl", "forcedmetadl"}:
+        return QBTrackingIdentities(endpoint, instance_id)
+    return QBTrackingIdentities(endpoint, instance_id, qb_torrent_identity(torrent, downloader_url))
+
 
 LocalTaskStatus = Literal[
     "waiting_stable",

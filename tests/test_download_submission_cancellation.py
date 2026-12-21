@@ -21,7 +21,8 @@ from app.clients.qbittorrent import QBittorrentClient, TorrentAddResult, Torrent
 from app.indexers.downloads import submit_download_input
 from app.modules import download_dispatcher as dispatcher
 from app.modules import offline
-from app.modules.download_tracker import DownloadTracker
+from app.modules.download_tracker import DownloadTracker, _QBTaskIndex
+from app.modules.local_media_models import qb_torrent_identity
 from app.modules.process_lock import CrossProcessLock
 from app.modules.qb_control import qb_control_write_lease, remove_qb_tasks
 from app.modules.rss import RSSEngine
@@ -695,13 +696,15 @@ class DownloadSubmissionCancellationTests(unittest.TestCase):
                     state="uploading" if progress == 1.0 else "downloading",
                     save_path="/downloads", content_path="/downloads/Tracked.mkv",
                     size=100, downloaded=int(100 * progress), dlspeed=0, upspeed=0,
-                    eta=0, ratio=0.0, category="", added_on=0,
+                    eta=0, ratio=0.0, category="", added_on=1700000000,
                 )
                 current = download_requests_repo.get_download_request(request_id)
                 assert current is not None
-                tracker._update_request(current, [task], [], gy_available=False)
+                snapshot = _QBTaskIndex([task], downloader_url="http://qb.invalid")
+                tracker._update_request(current, snapshot, [], gy_available=False)
                 current = download_requests_repo.get_download_request(request_id)
                 assert current is not None
+                self.assertEqual(current["qb_completion_identity"], qb_torrent_identity(task, snapshot.downloader_url))
                 observed.append((current["status"], current["qb_status"], current["gy_status"]))
             return {"ok": True, "task_id": "cloud-after-tracking"}
 

@@ -1919,7 +1919,10 @@ class Downloads:
         if not isinstance(torrent_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", torrent_hash.strip()):
             raise ValueError("torrent_hash 必须是40或64位真实任务hash")
         with _qb_client() as client:
-            return {"items": [asdict(item) for item in client.get_torrent_files(torrent_hash.strip().lower())]}
+            return {"items": [
+                {"index": item.index, "name": item.name, "size": item.size, "progress": item.progress}
+                for item in client.get_torrent_files(torrent_hash.strip().lower())
+            ]}
 
     @staticmethod
     @sdk_method('write')

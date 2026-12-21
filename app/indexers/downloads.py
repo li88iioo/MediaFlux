@@ -11,7 +11,7 @@ import threading
 import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any, TypedDict
 from urllib.parse import urlsplit
@@ -21,9 +21,11 @@ from app.repositories import download_requests as download_requests_repo
 from app.repositories import agent_download_verification as agent_download_verification_repo
 from app.clients.guangya import GuangYaClient, close_guangya_client
 from app.clients.http import HttpError, HttpInvalidResponse, HttpResponseTooLarge
+from app.clients.qbittorrent import QBFileSelection
 from app.indexers.config import AIPAN_URL, DYGANG_URL, YS5266_URL, SENSITIVE_INDEXER_SITE_IDS
 from app.indexers.errors import IndexerResultExpired, IndexerResultNotFound, IndexerUnavailable, IndexerValidationError
 from app.indexers.models import ResolvedDownload
+from app.indexers.providers.base import magnet_infohash
 from app.logger import get_logger
 from app.modules import episode_audit
 from app.modules.media_identity import normalize_episode_verification
@@ -216,12 +218,14 @@ class _DownloadDestination(TypedDict, total=False):
 class _DirectDispatchOptions(TypedDict, total=False):
     guangya_credential_generation: int
     offline_selection: OfflineFileSelection
+    qb_selection: QBFileSelection
 
 
 class _RequestOptions(TypedDict, total=False):
     admission_id: int
     verification_targets: list[dict]
     verification_owner: str
+    user_id: str
 
 
 def indexer_download_destination(item: Any, target: str) -> _DownloadDestination:
@@ -903,9 +907,17 @@ def direct_download_details(item: DownloadInput) -> dict:
     return details
 
 
-def preview_direct_download(item: DownloadInput, target: str) -> tuple[dict, dict]:
+def preview_direct_download(
+    item: DownloadInput, target: str, *, nsfw_source_id: str | None = None,
+) -> tuple[dict, dict]:
     """直接链接或种子的只读预检；共享协议身份与后端就绪事实，不创建请求。"""
-    if item.offline_selection is not None and target != "guangya":
+    if item.qb_selection is not None:
+        if item.kind != "magnet" or not magnet_infohash(item.source_value):
+            raise DirectDownloadPreconditionError("qBittorrent 选集需要可核验的磁力链接")
+        selection_target = "both" if item.offline_selection is not None else "qb"
+        if target != selection_target:
+            raise DirectDownloadPreconditionError("选择文件时，请为每个下载目标同时确认选集")
+    elif item.offline_selection is not None and target != "guangya":
         raise DirectDownloadPreconditionError("指定离线文件索引时请选择光鸭目标")
     readiness = require_download_target_ready(target)
     preview = {
@@ -922,16 +934,25 @@ def preview_direct_download(item: DownloadInput, target: str) -> tuple[dict, dic
     if target in {"guangya", "both"}:
         snapshot["guangya_credential_generation"] = guangya_download_credential_generation()
     if item.offline_selection is not None:
-        snapshot["offline_selection"] = asdict(item.offline_selection)
-        snapshot["offline_destination"] = download_target_destination(item, target)
+        indexes = item.offline_selection.file_indexes
+        snapshot["offline_selection"] = {
+            "file_indexes": list(indexes) if item.qb_selection is not None else indexes,
+            "manifest_digest": item.offline_selection.manifest_digest,
+        }
+    if item.qb_selection is not None:
+        snapshot["qb_selection"] = {"files": [list(file) for file in item.qb_selection.files]}
+    if item.offline_selection is not None or nsfw_source_id is not None:
+        snapshot["offline_destination"] = download_target_destination(item, target, nsfw_source_id=nsfw_source_id)
     return preview, snapshot
 
 
 def submit_direct_download(item: DownloadInput, target: str, *, origin: str,
                            expected_snapshot: dict | None = None,
+                           expected_previous_id: int | None = None,
                            check_cancelled: Callable[[], None] | None = None,
                            nsfw_source_id: str | None = None,
-                           expected_gy_target_dir: str | None = None) -> dict:
+                           expected_gy_target_dir: str | None = None,
+                           chat_id: str = "", user_id: str = "") -> dict:
     """直接链接或种子只准入首次提交；已有活跃请求不会隐式补投失败后端。
 
     nsfw_source_id 与 TG 的 NSFW 目标一致：只用于光鸭，按当前配置解析为专用整理来源目录。
@@ -940,22 +961,29 @@ def submit_direct_download(item: DownloadInput, target: str, *, origin: str,
         item, target, nsfw_source_id=nsfw_source_id, expected_gy_target_dir=expected_gy_target_dir,
     )
     try:
-        preview, snapshot = preview_direct_download(item, target)
+        preview, snapshot = preview_direct_download(item, target, nsfw_source_id=nsfw_source_id)
     except ValueError as exc:
         raise DirectDownloadPreconditionError(str(exc)) from exc
     if expected_snapshot is not None and snapshot != expected_snapshot:
         raise DownloadSnapshotChanged()
-    if item.offline_selection is not None:
+    if item.offline_selection is not None or nsfw_source_id is not None:
         if snapshot["offline_destination"] != destination:
             raise DownloadSnapshotChanged()
+    if item.offline_selection is not None:
         # 同一 HTTP 种子的内容等价 key 在创建请求前建立，与默认入口全局去重。
         item = prepare_download_input(item, target)
     if check_cancelled is not None:
         check_cancelled()
-    created = create_request(item, "", "", origin=origin)
+    request_options: _RequestOptions = {"user_id": user_id} if user_id else {}
+    created = create_request(
+        item, chat_id, "", origin=origin, expected_previous_id=expected_previous_id,
+        **request_options,
+    )
     request_id = int(created["id"])
     try:
-        if item.offline_selection is not None and not created["created"]:
+        if not created["created"] and (
+            expected_previous_id is not None or item.offline_selection is not None or item.qb_selection is not None
+        ):
             dispatch = {"duplicate": True, "existing_status": created["status"]}
         else:
             options: _DirectDispatchOptions = {}
@@ -963,6 +991,8 @@ def submit_direct_download(item: DownloadInput, target: str, *, origin: str,
                 options["guangya_credential_generation"] = snapshot["guangya_credential_generation"]
             if item.offline_selection is not None:
                 options["offline_selection"] = item.offline_selection
+            if item.qb_selection is not None:
+                options["qb_selection"] = item.qb_selection
             dispatch = dispatch_request(
                 request_id, target, check_cancelled=check_cancelled, **destination, **options,
             )
@@ -981,25 +1011,30 @@ def submit_direct_download(item: DownloadInput, target: str, *, origin: str,
             "summary": f"下载请求 #{request_id} {message}"}
 
 
-def inspect_offline_download(source: str | DownloadInput, *, selection: OfflineFileSelection | None = None) -> dict:
+def inspect_offline_download(
+    source: str | DownloadInput, *, selection: OfflineFileSelection | None = None,
+    file_identities: dict[int, tuple[str, int]] | None = None,
+) -> dict:
     item = source if isinstance(source, DownloadInput) else direct_url_input(source)
     return inspect_offline_resource(
-        item.source_value, item.title, torrent_data=item.torrent_data, selection=selection,
+        item.source_value, item.title, torrent_data=item.torrent_data, selection=selection, file_identities=file_identities,
     )
 
 
 def preview_download_url(
     url: str, target: str, *, offline_selection: OfflineFileSelection | None = None,
+    qb_selection: QBFileSelection | None = None,
 ) -> tuple[dict, dict]:
-    item = replace(direct_url_input(url), offline_selection=offline_selection)
+    item = replace(direct_url_input(url), offline_selection=offline_selection, qb_selection=qb_selection)
     return preview_direct_download(item, target)
 
 
 def submit_download_url(url: str, target: str, *, origin: str,
                         expected_snapshot: dict | None = None,
                         check_cancelled: Callable[[], None] | None = None,
-                        offline_selection: OfflineFileSelection | None = None) -> dict:
-    item = replace(direct_url_input(url), offline_selection=offline_selection)
+                        offline_selection: OfflineFileSelection | None = None,
+                        qb_selection: QBFileSelection | None = None) -> dict:
+    item = replace(direct_url_input(url), offline_selection=offline_selection, qb_selection=qb_selection)
     return submit_direct_download(item, target, origin=origin,
                                   expected_snapshot=expected_snapshot, check_cancelled=check_cancelled)
 

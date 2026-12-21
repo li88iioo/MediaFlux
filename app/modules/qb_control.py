@@ -11,7 +11,7 @@ from app.repositories import download_requests as download_requests_repo
 from app.repositories import local_media as local_media_repo
 from app.clients.qbittorrent import QBittorrentClient, close_qbittorrent_client
 from app.logger import get_logger
-from app.modules.local_media_models import qb_torrent_identity
+from app.modules.local_media_models import qb_tracking_identities
 from app.modules.process_lock import CrossProcessLock
 from app.modules.web_secret import signed_context_fingerprint
 
@@ -259,7 +259,7 @@ def remove_qb_tasks(client, hashes: Iterable[str], *, observed_tasks: list[Any] 
         if observed_tasks is not None:
             url = getattr(client, "url", "")
             identities = {
-                task.hash.strip().lower(): qb_torrent_identity(task, url) if url and hasattr(task, "content_path") else ""
+                task.hash.strip().lower(): qb_tracking_identities(task, url)
                 for task in observed_tasks
             }
         try:

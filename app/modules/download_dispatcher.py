@@ -18,13 +18,16 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from app.repositories import download_requests as download_requests_repo
 from app.clients.guangya import GuangYaClient, close_guangya_client
 from app.clients.qbittorrent import (
+    QBFileSelection,
     QBittorrentClient,
     QBTorrentExportError,
+    TorrentTask,
     close_qbittorrent_client,
 )
 from app.config import get
 from app.indexers.providers.base import augment_public_magnet, magnet_infohash
 from app.logger import get_logger
+from app.modules.local_media_models import qb_tracking_identities
 from app.modules.offline import OfflineFileSelection, analyze_offline_url, detect_protocol, submit_offline
 from app.modules.qb_control import qb_control_write_lease, qb_submission_write_lease
 from app.repositories.download_requests import (
@@ -80,6 +83,7 @@ class DownloadInput:
     offline_selection: OfflineFileSelection | None = None
     # 会话附件身份只用于确认绑定，持久下载请求仍保存种子的内容身份和原字节。
     artifact_id: str = ""
+    qb_selection: QBFileSelection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,8 +379,16 @@ def request_key(item: DownloadInput) -> str:
     return request_keys(item)[0]
 
 
-def _offline_selection_json(selection: OfflineFileSelection | None) -> str:
-    return json.dumps(asdict(selection)) if selection is not None else ""
+def _download_selection_json(
+    offline_selection: OfflineFileSelection | None, qb_selection: QBFileSelection | None,
+) -> str:
+    guangya = asdict(offline_selection) if offline_selection is not None else None
+    if qb_selection is None:
+        return json.dumps(guangya) if guangya is not None else ""
+    selection: dict[str, dict] = {"qb": asdict(qb_selection)}
+    if guangya is not None:
+        selection["guangya"] = guangya
+    return json.dumps(selection)
 
 
 def create_request(
@@ -386,6 +398,7 @@ def create_request(
     origin: str = "telegram",
     *,
     user_id: str | int = "",
+    expected_previous_id: int | None = None,
     supersede_request_id: int | None = None,
     admission_id: int | None = None,
     initial_targets: str = "",
@@ -401,6 +414,7 @@ def create_request(
         keys[0], item.kind, title=item.title, display_title=item.display_title,
         source_value=item.source_value, torrent_data=item.torrent_data, content_type=item.content_type,
         chat_id=str(chat_id), user_id=str(user_id), message_id=str(message_id), origin=origin,
+        expected_previous_id=expected_previous_id,
         supersede_request_id=supersede_request_id,
         alternate_request_keys=keys[1:],
         source_alias_key=request_source_alias_key(item),
@@ -411,13 +425,23 @@ def create_request(
         retry_source_status=retry_source_status,
         retry_allow_completed=retry_allow_completed,
         verification_targets=verification_targets, verification_owner=verification_owner,
-        gy_offline_selection=_offline_selection_json(item.offline_selection),
+        gy_offline_selection=_download_selection_json(item.offline_selection, item.qb_selection),
     )
     row = download_requests_repo.get_download_request(req_id)
     return {"id": req_id, "created": created, "status": row["status"] if row else ""}
 
 
 _ACTIVE_BACKEND_STATUSES = {"submitting", "submitted", "downloading", "outcome_unknown"}
+_QB_SELECTION_ERRORS = {
+    "qb_selection_source_invalid": "qBittorrent 选集需要可核验的磁力链接",
+    "qb_selection_unsupported": "qBittorrent 选集需要 Web API 2.11.9 或更高版本",
+    "qb_selection_existing": "qBittorrent 已有相同任务，未修改原任务",
+    "qb_selection_merge_trackers": "qBittorrent 选集要求关闭重复种子的 Tracker 合并",
+    "qb_selection_metadata_unavailable": "qBittorrent 暂未取得种子元数据，未创建下载任务",
+    "qb_selection_manifest_unverified": "qBittorrent 元数据未能核对选集，未创建下载任务",
+    "qb_selection_verification_failed": "qBittorrent 选集复验未通过，已移除本次临时任务",
+    "qb_selection_outcome_unknown": "qBittorrent 选集任务待核对，请核对任务状态和文件优先级",
+}
 
 
 def _guangya_outcome_unknown(result: dict[str, Any]) -> bool:
@@ -436,6 +460,9 @@ def _guangya_outcome_unknown(result: dict[str, Any]) -> bool:
 def _backend_submission_status(source: str, result: dict[str, Any]) -> str:
     if result.get("ok"):
         return "submitted"
+    if source == "qb" and result.get("failure_code") == "qb_selection_outcome_unknown":
+        # 仅凭 infohash 找到任务，无法证明其归属或优先级已正确设置。
+        return "manual_review"
     if source == "qb" and result.get("failure_code") == "qb_outcome_unknown":
         return "outcome_unknown"
     if source == "guangya" and _guangya_outcome_unknown(result):
@@ -448,7 +475,7 @@ def _submission_unknown_targets(results: Any) -> list[str]:
         return []
     return [source for source in ("qb", "guangya")
             if isinstance(receipt := results.get(source), dict) and receipt.get("ok") is False
-            and _backend_submission_status(source, receipt) == "outcome_unknown"]
+            and _backend_submission_status(source, receipt) in {"outcome_unknown", "manual_review"}]
 
 
 def _commit_accepted_guangya_receipt(
@@ -629,6 +656,12 @@ def public_dispatch_summary(result: dict[str, Any]) -> dict[str, Any]:
         review_required=review_required,
         error=result.get("error"),
     )
+    receipts = result.get("results")
+    qb_receipt = receipts.get("qb") if isinstance(receipts, dict) else None
+    if not duplicate and not review_required and "qb" in failed and isinstance(qb_receipt, dict):
+        qb_error = _QB_SELECTION_ERRORS.get(str(qb_receipt.get("failure_code") or ""))
+        if qb_error:
+            error = f"{error}。{qb_error}" if succeeded or failed != ["qb"] else qb_error
 
     summary = {
         "ok": status in {"submitted", "partial"},
@@ -891,10 +924,13 @@ def download_resubmit_capabilities(
             gy_enabled = False
             gy_reason = "qBittorrent 任务仍在处理或提交结果待确认，不能接管原下载请求"
 
-    selected_offline = bool(dict(row).get("gy_offline_selection"))
-    if selected_offline:
+    selection_targets = download_requests_repo.download_selection_targets(row)
+    if "qb" not in selection_targets:
         qb_enabled = False
-        qb_reason = "该请求选择了光鸭离线文件，仅可重试光鸭"
+        qb_reason = "该请求选择了光鸭离线文件，仅可重试光鸭" if selection_targets else "下载选集无法读取"
+    if "guangya" not in selection_targets:
+        gy_enabled = False
+        gy_reason = "该请求选择了 qBittorrent 文件，仅可重试 qBittorrent" if selection_targets else "下载选集无法读取"
     chain_targets = [
         target for target, enabled, status in (("qb", qb_enabled, qb_status), ("guangya", gy_enabled, gy_status))
         # 双端提交时，先返回的一端可能已结算，仍需确认两端是否归属同一请求。
@@ -911,8 +947,8 @@ def download_resubmit_capabilities(
     both_enabled = qb_enabled and gy_enabled
     if gy_batch_reason:
         both_reason = gy_batch_reason
-    elif selected_offline:
-        both_reason = qb_reason
+    elif len(selection_targets) != 2:
+        both_reason = qb_reason if "qb" not in selection_targets else gy_reason
     elif both_enabled:
         both_reason = ""
     elif chain_blocked:
@@ -1361,14 +1397,18 @@ def dispatch_request(
     check_cancelled: Callable[[], None] | None = None,
     guangya_credential_generation: int | None = None,
     offline_selection: OfflineFileSelection | None = None,
+    qb_selection: QBFileSelection | None = None,
 ) -> dict[str, Any]:
     if targets not in DOWNLOAD_TARGETS:
         return {"ok": False, "error": "下载目标无效"}
     row = download_requests_repo.get_download_request(request_id)
     if not row:
         return {"ok": False, "error": "下载请求不存在"}
-    if ((dict(row).get("gy_offline_selection") or "") != _offline_selection_json(offline_selection)
-            or (offline_selection is not None and targets != "guangya")):
+    selection = _download_selection_json(offline_selection, qb_selection)
+    desired = frozenset(download_requests_repo.download_target_backends(targets))
+    if (dict(row).get("gy_offline_selection") or "") != selection or (
+        selection and download_requests_repo.download_selection_targets(row) != desired
+    ):
         return {"ok": False, "duplicate": True, "error": "该请求已经绑定下载选集"}
     if check_cancelled is not None:
         check_cancelled()
@@ -1407,6 +1447,9 @@ def _dispatch_claimed_targets(
     request_id = int(row["id"])
     title = download_display_title(row)
     source_value = str(row["source_value"] or "")
+    has_qb_selection = bool(dict(row).get("gy_offline_selection")) and (
+        "qb" in download_requests_repo.download_selection_targets(row)
+    )
     results: dict[str, dict[str, Any]] = {}
     qb_options: _QBSubmissionOptions = {}
     if qb_category is not None:
@@ -1451,6 +1494,15 @@ def _dispatch_claimed_targets(
 
     if check_cancelled is not None:
         qb_options["can_proceed"] = guangya_options["can_proceed"] = before_submission
+    if has_qb_selection:
+        def before_qb_selection_write() -> bool:
+            if not before_submission():
+                return False
+            current = download_requests_repo.get_download_request(request_id)
+            return (current is not None and current["qb_status"] == "submitting"
+                    and current["status"] not in {"cancelled", "resubmitted"})
+
+        qb_options["can_proceed"] = before_qb_selection_write
     for source in claimed_targets:
         # 远端任务从出现到身份落盘必须与用户移除串行；不能只保护 add，
         # 也不能为等待另一后端的回执长期占用 qB 控制 writer。
@@ -1473,7 +1525,8 @@ def _dispatch_claimed_targets(
                                request_id, source, type(exc).__name__)
                 result = {
                     "ok": False, "outcome_unknown": True,
-                    "failure_code": f"{source}_outcome_unknown",
+                    "failure_code": ("qb_selection_outcome_unknown" if source == "qb" and has_qb_selection
+                                     else f"{source}_outcome_unknown"),
                     "error": "下载提交回执无法确认，请先核对下载器，勿重复提交",
                 }
             results[source] = result
@@ -1486,6 +1539,9 @@ def _dispatch_claimed_targets(
                 result["error"] = "操作已取消，未提交下载后端"
             elif source == "qb":
                 updates["qb_status"] = backend_status
+                binding = result.pop("_qb_binding", "")
+                if binding and backend_status in {"submitted", "outcome_unknown"}:
+                    updates["qb_completion_identity"] = binding
                 updates["qb_task_id"] = result.get("task_id") or (
                     torrent_identity(row) if updates["qb_status"] == "outcome_unknown" else ""
                 )
@@ -1850,6 +1906,11 @@ def _submit_qb(
     task_id_hint: str = "",
     can_proceed: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
+    try:
+        selection_payload = download_requests_repo.download_selection_payload(dict(row).get("gy_offline_selection") or "")
+        selection = QBFileSelection(**selection_payload["qb"]) if selection_payload else None
+    except (KeyError, TypeError, ValueError):
+        return {"ok": False, "error": "qBittorrent 选集无法读取，请重新预览"}
     runtime = runtime_config if isinstance(runtime_config, dict) else None
     options = _qb_client_options(runtime)
     if not options["url"].strip():
@@ -1867,17 +1928,23 @@ def _submit_qb(
     if not torrents and public_title is not None:
         urls = augment_public_magnet(urls, public_title)
     try:
-        result = client.add_torrent_detailed(
-            urls=urls,
-            save_path=save_path,
-            category=resolved_category,
-            torrents=torrents,
-            can_proceed=can_proceed,
-        )
+        if selection is not None:
+            if row["kind"] != "magnet":
+                return {"ok": False, "error": _QB_SELECTION_ERRORS["qb_selection_source_invalid"]}
+            _namespace, infohash, _xt = _magnet_request_identity(str(row["source_value"] or ""))
+            result = client.add_selected_magnet_detailed(
+                urls, infohash=infohash, selection=selection, save_path=save_path,
+                category=resolved_category, can_proceed=can_proceed,
+            )
+        else:
+            result = client.add_torrent_detailed(
+                urls=urls, save_path=save_path, category=resolved_category,
+                torrents=torrents, can_proceed=can_proceed,
+            )
         failure_code = (result.failure_code or "")
         error = ""
         if not result.ok:
-            error = (
+            error = _QB_SELECTION_ERRORS.get(failure_code) or (
                 "qB 已接收请求的结果无法确认，请等待系统核验，勿直接重复提交"
                 if failure_code == "qb_outcome_unknown"
                 else "qB 提交失败"
@@ -1887,13 +1954,15 @@ def _submit_qb(
             normalized_hint
         ):
             normalized_hint = ""
+        task_id = result.task_ids[0] if result.task_ids else ""
+        if selection is None and not task_id:
+            task_id = torrent_identity(row) or normalized_hint
+        observed = getattr(result, "observed", None)
+        bindings = qb_tracking_identities(observed if isinstance(observed, TorrentTask) else None, options["url"])
         return {
             "ok": result.ok,
-            "task_id": (
-                result.task_ids[0]
-                if result.task_ids
-                else torrent_identity(row) or normalized_hint
-            ),
+            "_qb_binding": bindings.strongest,
+            "task_id": task_id,
             "task_ids": list(result.task_ids),
             "failure_code": failure_code,
             "retryable": result.retryable,
@@ -1915,8 +1984,9 @@ def _submit_guangya(
     selection = None
     if saved.get("gy_offline_selection"):
         try:
-            selection = OfflineFileSelection.from_args(**json.loads(saved["gy_offline_selection"]))
-        except (TypeError, ValueError):
+            payload = download_requests_repo.download_selection_payload(saved["gy_offline_selection"])
+            selection = OfflineFileSelection.from_args(**payload["guangya"])
+        except (KeyError, TypeError, ValueError):
             pass
         if selection is None:
             return {"ok": False, "error": "光鸭离线选集无法读取，请重新解析并选择"}

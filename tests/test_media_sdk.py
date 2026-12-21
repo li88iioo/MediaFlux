@@ -724,7 +724,7 @@ def test_download_tasks_empty_and_failures_remain_distinct(qb_session, payload, 
 @pytest.mark.parametrize("length", [40, 64])
 def test_download_files_keep_full_manifest_and_real_hash(qb_session, length):
     files = [{"index": i, "name": f"Season 01/E{i:03}.mkv", "size": 1000 + i, "progress": 0.5} for i in range(201)]
-    qb_session.get.return_value = _qb_response(files)
+    qb_session.get.return_value = _qb_response([{**files[0], "priority": 0}, *files[1:]])
     assert sdk.downloads.files(" " + "A" * length + " ") == {"items": files}
     assert qb_session.get.call_args.kwargs["params"] == {"hash": "a" * length}
     qb_session.close.assert_called_once()

@@ -434,6 +434,7 @@ def _offline_manifest_digest(
 
 def inspect_offline_resource(
     url: str, title: str, *, torrent_data: bytes | None = None, selection: OfflineFileSelection | None = None,
+    file_identities: dict[int, tuple[str, int]] | None = None,
 ) -> dict:
     """用正式离线解析器读取文件索引及规则默认选择，不创建下载请求或目录。"""
     from app.repositories.download_requests import safe_download_text
@@ -463,6 +464,11 @@ def inspect_offline_resource(
     digest = _offline_manifest_digest(prepared_url, resolution, attached_torrent=attached_torrent)
     if selection is not None:
         choices = selection.files(choices, digest)
+    if file_identities is not None:
+        # 仅供宿主跨下载器核验。公开名称可能已脱敏、截断或合并空白，不能据此匹配文件。
+        file_identities.update({
+            item["index"]: (item["name"], item["size"]) for item in choices if not item["locked"]
+        })
     return {
         "decision": {key: value for key, value in decision.as_dict().items() if key != "matched_keyword"},
         "single_file": resolution.single_file,

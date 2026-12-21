@@ -33,7 +33,7 @@ from app.defaults import (
     MAX_DOWNLOAD_TORRENT_RETENTION_DAYS,
 )
 from app.logger import get_logger, log_throttled
-from app.modules.local_media_models import linked_local_media_task_id, qb_torrent_identity
+from app.modules.local_media_models import linked_local_media_task_id, qb_torrent_identity, qb_tracking_identities
 from app.modules.download_staging_cleanup import require_disposable_staging
 from app.modules.download_staging_snapshot import (
     STAGING_SETTLE_MAX_ATTEMPTS,
@@ -395,12 +395,20 @@ class DownloadTracker:
         tracking_completed_qb = qb_status == "completed" and local_import_pending
         if qb_available and (qb_status in {"submitted", "downloading", "outcome_unknown"} or tracking_completed_qb):
             matched_qb_task = self._match_qb(row, qb_tasks)
-            if task := matched_qb_task:
+            bindings = qb_tracking_identities(matched_qb_task, qb_tasks.downloader_url)
+            frozen = str(row_value(row, "qb_completion_identity", "") or "")
+            if not tracking_completed_qb and matched_qb_task and frozen and frozen not in bindings:
+                matched_qb_task = None
+                qb_error = "qB 下载器、种子添加时间或内容路径已变化或缺失，已停止跟踪，请核对原任务"
+                updates.update(qb_status="manual_review", error=qb_error)
+            elif task := matched_qb_task:
                 qb_progress = max(0.0, min(float(task.progress or 0), 1.0))
                 state = (task.state or "").strip().lower()
                 updates["qb_task_id"] = task.hash
                 updates["qb_task_missing_since"] = None
                 if not tracking_completed_qb:
+                    if bindings.strongest and bindings.strongest != frozen:
+                        updates["qb_completion_identity"] = bindings.strongest
                     if state in _QB_FAILURE_REASONS:
                         updates["qb_status"] = "failed"
                     else:
@@ -599,11 +607,9 @@ class DownloadTracker:
         qb_available: bool, local_import_enabled: bool, local_import_pending: bool,
     ) -> bool:
         observed_identity = qb_torrent_identity(task, qb_url) if task is not None and qb_url else ""
-        frozen_identity = str(row_value(row, "qb_completion_identity", "") or "")
-        if updates.get("qb_status") == "completed" and task is not None and not frozen_identity:
-            # 与第一次完成一起落盘。已完成的历史请求不从当前同哈希种子补认身份。
-            frozen_identity = observed_identity
-            updates["qb_completion_identity"] = frozen_identity
+        frozen_identity = updates.get("qb_completion_identity") or row_value(row, "qb_completion_identity", "")
+        if updates.get("qb_status") == "completed" and task is not None:
+            # 身份由跟踪阶段校验并固定。完成和重试时不从当前同哈希任务重新认领。
             updates["qb_content_path"] = (task.content_path or "").strip()
         if not local_import_pending:
             return False

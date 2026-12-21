@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app import database as db
+from app.clients.qbittorrent import TorrentTask
+from app.modules.local_media_models import qb_torrent_identity
 from app.repositories import download_requests as download_requests_repo
 from app.modules.download_tracker import DownloadTracker
 from app.modules.qb_control import (
@@ -40,6 +42,21 @@ class QbRemovalTrackingTests(unittest.TestCase):
             progress=1 if qb == "completed" else 0.1,
         )
         return request_id
+
+    def test_removing_new_instance_does_not_cancel_request_bound_to_earlier_instance(self):
+        client = Mock(url="http://qb.invalid")
+        task = TorrentTask.from_info({
+            "hash": "a" * 40, "name": "Film", "added_on": 101, "content_path": "/download/Film",
+        })
+        first = self.request(qb_completion_identity=qb_torrent_identity(task, client.url))
+        task.added_on = 102
+        second = self.request(qb_completion_identity=qb_torrent_identity(task, client.url))
+        self.assertTrue(remove_qb_tasks(client, [task.hash], observed_tasks=[task]))
+        for rid, status in [(first, "downloading"), (second, "cancelled")]:
+            row = download_requests_repo.get_download_request(rid)
+            assert row is not None
+            self.assertEqual(row["qb_status"], status)
+        client.delete_torrents.assert_called_once_with(task.hash, delete_files=False)
 
     def test_cancel_is_durable_before_remote_request_and_after_restart(self):
         request_id = self.request()

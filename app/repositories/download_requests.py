@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from typing import Any, TypedDict
 
 from app.logger import get_logger, redact_sensitive_text
-from app.modules.local_media_models import LOCAL_TASK_STATUSES
+from app.modules.local_media_models import LOCAL_TASK_STATUSES, QBTrackingIdentities
 from app import database as db
 from app.repositories import local_media as local_media_repo
 
@@ -38,6 +38,47 @@ def download_target_backends(target: str) -> tuple[str, ...]:
     if target == "both":
         return ("qb", "guangya")
     return (target,) if target in DOWNLOAD_TARGETS else ()
+
+
+def download_selection_payload(raw: str) -> dict[str, dict]:
+    """选集使用同一持久字段，旧记录直接保存光鸭参数。"""
+    if not raw:
+        return {}
+    payload = json.loads(raw)
+    if isinstance(payload, dict):
+        if payload.keys() == {"file_indexes", "manifest_digest"}:
+            return {"guangya": payload}
+        if payload.keys() in ({"qb"}, {"qb", "guangya"}) and all(
+            isinstance(selection, dict) for selection in payload.values()
+        ):
+            return payload
+    raise ValueError("下载选集无法读取")
+
+
+def download_selection_targets(row) -> frozenset[str]:
+    raw = db.row_value(row, "gy_offline_selection", "") or ""
+    if not raw:
+        return frozenset(_DOWNLOAD_BACKEND_STATUS_FIELDS)
+    try:
+        targets = frozenset(download_selection_payload(raw))
+    except (TypeError, ValueError):
+        return frozenset()
+    # 单目标重试的后继记录只认领本次选择的目标，另一端仍由原请求负责。
+    existing = download_target_backends(db.row_value(row, "targets", "") or "")
+    return targets.intersection(existing) if existing else targets
+
+
+def local_task_qb_selection(task_id: int) -> dict | None:
+    """只读已关联下载单的原选集，不加载种子正文。多个请求的授权范围必须一致。"""
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT gy_offline_selection FROM download_requests WHERE local_import_target=?",
+            (f"local-media-task:{task_id}",),
+        ).fetchall()
+    selections = [download_selection_payload(row[0])["qb"] if row[0] else None for row in rows]
+    if any(item != selections[0] for item in selections):
+        raise ValueError("同一 qB 任务关联的下载选集不一致")
+    return selections[0] if selections else None
 
 
 def guangya_batch_retry_block_reason(row) -> str:
@@ -846,6 +887,7 @@ def create_download_request(request_key: str, kind: str, title: str = "",
                             source_value: str = "", torrent_data: bytes | None = None,
                             chat_id: str = "", user_id: str = "", message_id: str = "",
                             origin: str = "telegram", *,
+                            expected_previous_id: int | None = None,
                             supersede_request_id: int | None = None,
                             alternate_request_keys: Iterable[str] | None = None,
                             source_alias_key: str = "",
@@ -988,8 +1030,15 @@ def create_download_request(request_key: str, kind: str, title: str = "",
         rows = _request_rows_for_keys(
             conn,
             keys,
-            columns="id,status,kind,request_key",
+            columns="id,status,kind,request_key,qb_status,gy_status",
         )
+        if expected_previous_id is not None:
+            # 批选只能取代预览时已明确失败/取消的那次请求。并发完成也要去重。
+            for row in rows:
+                if row["id"] != expected_previous_id or not can_replace_magnet_request(row):
+                    return int(row["id"]), False
+            if expected_previous_id and not rows:
+                raise DownloadRequestRetryFenceError("原请求已变化，请重新预览")
         if not rows:
             return finish(insert_request(), True)
 
@@ -1436,6 +1485,26 @@ def get_download_request_status_snapshot(
         return row, logs
 
 
+def can_replace_magnet_request(row) -> bool:
+    """批量导入不能重投已受理或结果未知的目标，即使整单状态为失败。"""
+    return row["status"] in {"failed", "cancelled"} and all(
+        (row[field] or "") in {"", "failed", "cancelled"} for field in ("qb_status", "gy_status")
+    )
+
+
+def magnet_request_history(keys: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """一次按协议身份（含种子别名）读取本批当前请求，不返回磁力或种子内容。"""
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT k.request_key,r.id,r.status,r.title,r.display_title,r.qb_status,r.gy_status "
+            "FROM download_request_keys k "
+            "JOIN download_requests r ON r.id=k.request_id "
+            "WHERE k.request_key IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(keys)),),
+        )
+        return {row["request_key"]: dict(row) for row in rows}
+
+
 def get_download_request_by_request_key(request_key: str):
     """按 canonical key 读取当前活动/最新下载请求。"""
     key = (request_key or "").strip()
@@ -1466,6 +1535,8 @@ def unsubmitted_download_targets(row, target: str, *, retry_failed: bool = True)
     """给提交预判和写事务使用同一目标边界。"""
     values = dict(row)
     desired = download_target_backends(target)
+    if not set(desired).issubset(download_selection_targets(values)):
+        return ()
     statuses = {"qb": values.get("qb_status") or "", "guangya": values.get("gy_status") or ""}
     if values.get("status") == "manual_review":
         # 只有原请求明确限于待核验的一端时，空白的另一端才表示从未提交。
@@ -1493,8 +1564,6 @@ def claim_download_request_targets(request_id: int, targets: str, *, qb_save_pat
         if not row or str(row["status"] or "") in {
             "pending", "completed", "failed", "cancelled", "resubmitted",
         }:
-            return ()
-        if row["gy_offline_selection"] and targets != "guangya":
             return ()
         active_existing = any(
             (row[field] or "") not in {"", "failed"} for field in ("qb_status", "gy_status")
@@ -1997,7 +2066,7 @@ class QBRemovalIdentityUnavailable(RuntimeError):
 
 
 def cancel_qb_download_tracking(
-    hashes: Iterable[str], *, observed_identities: Mapping[str, str] | None = None,
+    hashes: Iterable[str], *, observed_identities: Mapping[str, QBTrackingIdentities] | None = None,
 ) -> list[int]:
     """持久化用户移除意图，停止精确绑定的下载或尚可重试的入库分支。
 
@@ -2018,7 +2087,7 @@ def cancel_qb_download_tracking(
     changed: list[int] = []
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        # 只认请求当前绑定的 hash；历史日志可能属于上一次尝试，不用它或标题猜测身份。
+        # 先按当前 hash 筛选，再核对已取得的实例证据。历史日志可能属于上一次尝试。
         # 失败和待确认的入库仍可由用户启动，需要一并停止匹配原种子身份的任务。
         candidates = conn.execute(
             "SELECT * FROM download_requests WHERE status!='cancelled' "
@@ -2031,19 +2100,22 @@ def cancel_qb_download_tracking(
         ).fetchall()
         rows = []
         for row in candidates:
+            qb_hash = str(row["qb_task_id"]).strip().lower()
+            bindings = observed_identities.get(qb_hash) if observed_identities is not None else None
+            frozen = row["qb_completion_identity"]
             if row["qb_status"] == "completed":
-                qb_hash = str(row["qb_task_id"]).strip().lower()
-                if observed_identities is None or observed_identities.get(qb_hash) == "":
+                if observed_identities is None or (bindings is not None and not bindings.full):
                     raise QBRemovalIdentityUnavailable("无法核对待入库的原 qB 种子，尚未执行移除")
-                identity = observed_identities.get(qb_hash)
-                if not identity or (row["qb_completion_identity"] and row["qb_completion_identity"] != identity):
+                if bindings is None or (frozen and frozen != bindings.full):
                     continue
                 target = str(row["local_import_target"] or "")
                 if target.strip() and not local_media_repo.retire_prewrite_qb_import_conn(
-                    conn, target, qb_hash, identity,
+                    conn, target, qb_hash, bindings.full,
                     allow_missing=row["local_import_status"] not in {"failed", "requires_manual"},
                 ):
                     continue
+            elif bindings and frozen and frozen not in bindings:
+                continue
             rows.append(row)
         from app.repositories.telegram_notifications import (
             invalidate_pending_download_notifications_conn,
