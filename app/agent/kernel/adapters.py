@@ -9,6 +9,8 @@ import json
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from datetime import datetime
+from math import isfinite
 from typing import Any
 
 from .events import AgentEvent, AgentEventType, terminal_turn_status
@@ -22,7 +24,45 @@ def _public_payload(event: AgentEvent) -> dict[str, Any]:
     payload = dict(event.payload)
     if "result" in payload:
         payload["result"] = _model_safe(payload["result"])
+    if retry := confirmation_retry_view(event.type, payload, event.occurred_at):
+        payload["confirmation_retry"] = retry
     return payload
+
+
+def confirmation_retry_details(payload: Mapping[str, Any]) -> dict[str, Any]:
+    if (payload.get("code") == "rate_limited" and payload.get("execution_started") is False
+            and isinstance(payload.get("plan_id"), str) and payload["plan_id"]
+            and isinstance(payload.get("rate_limit"), Mapping)):
+        return {key: deepcopy(payload[key]) for key in ("plan_id", "execution_started", "rate_limit")}
+    return {}
+
+
+def confirmation_retry_view(
+    event_type: AgentEventType | str, payload: Mapping[str, Any], occurred_at: Any,
+) -> dict[str, Any]:
+    """只投影领取前的额度拒绝。相对等待以原回执时间为基准。"""
+    if event_type == AgentEventType.TURN_COMPLETED and payload.get("status") == "approval_required":
+        origin = "automatic"
+    elif event_type == AgentEventType.TURN_FAILED:
+        origin = "manual"
+    else:
+        return {}
+    retry = confirmation_retry_details(payload)
+    if not retry:
+        return {}
+    limits = retry["rate_limit"]
+    epoch, delay = limits.get("retry_at_epoch"), limits.get("retry_after_seconds")
+    if type(epoch) not in (int, float) or not isfinite(epoch) or epoch <= 0:
+        epoch = None
+        if type(delay) in (int, float) and isfinite(delay) and delay > 0 and isinstance(occurred_at, str):
+            try:
+                stamp = datetime.fromisoformat(occurred_at)
+                if stamp.tzinfo is not None:
+                    epoch = stamp.timestamp() + delay
+            except (ValueError, OverflowError, OSError):
+                pass  # 无绝对时间的历史回执只提示稍后手动确认。
+    limits["retry_at_epoch"] = epoch
+    return {**retry, "origin": origin}
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +76,7 @@ class ApprovalView:
     result: Mapping[str, Any]
     expires_at: str
     confirmation: Mapping[str, Any] = field(default_factory=dict)
+    confirmation_retry: Mapping[str, Any] = field(default_factory=dict, kw_only=True)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -46,6 +87,7 @@ class ApprovalView:
             "result": deepcopy(dict(self.result)),
             "confirmation": deepcopy(dict(self.confirmation)),
             "expires_at": self.expires_at,
+            **({"confirmation_retry": deepcopy(dict(self.confirmation_retry))} if self.confirmation_retry else {}),
         }
 
 
@@ -67,6 +109,7 @@ class TurnView:
     candidate_view: Mapping[str, Any] | None = None
     task: Mapping[str, Any] | None = None
     lifecycle_id: str = field(default="", repr=False, compare=False, kw_only=True)
+    confirmation_retry: Mapping[str, Any] = field(default_factory=dict, kw_only=True)
 
     @property
     def terminal(self) -> bool:
@@ -95,6 +138,7 @@ class TurnView:
             "error": {
                 "code": self.error_code,
                 "message": self.error_message,
+                **deepcopy(dict(self.confirmation_retry)),
             }
             if self.error_code or self.error_message
             else None,
@@ -122,6 +166,7 @@ class TurnViewBuilder:
         self._effect_failed = False
         self._error_code = ""
         self._error_message = ""
+        self._confirmation_retry: dict[str, Any] = {}
         self._tool_calls: list[str] = []
         self._task: Mapping[str, Any] | None = None
 
@@ -210,10 +255,15 @@ class TurnViewBuilder:
                 # 泄漏成 API/TG 的终态错误。
                 self._error_code = ""
                 self._error_message = ""
+                retry = payload.get("confirmation_retry")
+                if self._approval is not None and isinstance(retry, dict) and retry.get("plan_id") == self._approval.plan_id:
+                    self._approval = replace(self._approval, confirmation_retry=retry)
+                    self._confirmation_retry = confirmation_retry_details(payload)
             elif event.type is AgentEventType.TURN_FAILED:
                 if not self._effect_failed:
                     self._error_code = str(payload.get("code") or "turn_failed")
                     self._error_message = str(payload.get("message") or "Agent 运行失败")
+                    self._confirmation_retry = confirmation_retry_details(payload)
             else:
                 self._error_code = "cancelled"
                 self._error_message = str(payload.get("reason") or "请求已取消")
@@ -237,6 +287,7 @@ class TurnViewBuilder:
             candidate_view=deepcopy(self._candidate_view),
             task=deepcopy(self._task),
             lifecycle_id=self._lifecycle_id,
+            confirmation_retry=deepcopy(self._confirmation_retry),
         )
 
 

@@ -367,11 +367,12 @@ def confirmation_receipt_notice(result: NotificationPublishResult, clicked_messa
     return "已取回原确认回执。"
 
 
-def _current_plan(runtime: Any, *, owner: str, session_id: str) -> ApprovalView | None:
+async def _current_plan(runtime: Any, *, owner: str, session_id: str) -> ApprovalView | None:
+    from app.agent.kernel.turn_display import pending_approval_view
     from app.bot.agent_adapter import _approval_from_delivery
 
-    plan = asyncio.run(runtime.session.pipeline.get_pending_plan(owner=owner, session_id=session_id))
-    return _approval_from_delivery(plan.public_approval_dict()) if plan is not None else None
+    plan = await runtime.session.pipeline.get_pending_plan(owner=owner, session_id=session_id)
+    return _approval_from_delivery(await pending_approval_view(runtime.store, plan)) if plan is not None else None
 
 
 def publish_current_plan(
@@ -404,7 +405,7 @@ def publish_current_plan(
 
     if page is None and (registered := registered_view()) is not None:
         return registered
-    approval = _current_plan(runtime, owner=owner, session_id=session_id)
+    approval = asyncio.run(_current_plan(runtime, owner=owner, session_id=session_id))
     if approval is None or (expected_plan_id and approval.plan_id != expected_plan_id):
         return registered_view() if page is None else None
 

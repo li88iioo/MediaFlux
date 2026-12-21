@@ -15,9 +15,13 @@ from sqlite3 import Connection
 from typing import Any, Protocol
 
 from app.agent.confirmation import ConfirmationExpiredError, ConfirmationStore
-from app.agent.errors import AgentToolError, ConfirmationClaimError, ToolPipelineError, ToolRateLimitError, _ReadPermitRejected
+from app.agent.errors import (
+    AgentToolError, ConfirmationClaimError, ToolPipelineError, ToolRateLimitError,
+    _ConfirmationPermitRejected, _ReadPermitRejected,
+)
 from app.agent.model_context_budget import compact_tool_content, decode_tool_content
 from app.agent.public_safety import sanitize_public_text
+from app.agent.rate_limit import RateLimitDecision
 from app.agent.schema import normalize_read_arguments
 from app.concurrency import CrossLoopAsyncLock
 from app.sensitive_data import contains_sensitive_credential, is_sensitive_key
@@ -41,6 +45,7 @@ _EDIT_SCHEMA_KEYS = frozenset({"type", "enum", "minimum", "maximum", "exclusiveM
                                "exclusiveMaximum", "multipleOf", "minLength", "maxLength",
                                "pattern", "minItems", "maxItems", "uniqueItems"})
 _EDIT_SCALAR_TYPES = ("string", "integer", "number", "boolean")
+_CONFIRMATION_EXPIRED = "确认计划或输入引用已过期，请重新观察后预检"
 
 
 def confirmation_editing(tool: KernelToolSpec, arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -506,20 +511,28 @@ class InMemoryRateLimiter:
         self, *, owner: str, tool_name: str, cost: float, arguments: Mapping[str, Any]
     ) -> None:
         del arguments
-        now = time.monotonic()
         key = (owner, tool_name)
         weighted_cost = max(0.1, float(cost or 1.0))
         async with self._lock:
+            now = time.monotonic()
             cutoff = now - self.window_seconds
             events = [
                 (stamp, weight)
                 for stamp, weight in self._events.get(key, ())
                 if stamp > cutoff
             ]
-            if sum(weight for _stamp, weight in events) + weighted_cost > self.limit:
-                raise ToolPipelineError(
-                    "工具调用过于频繁，请稍后重试", code="rate_limited"
-                )
+            used = sum(weight for _stamp, weight in events)
+            if used + weighted_cost > self.limit:
+                remaining = max(0.0, self.limit - used)
+                delay = None
+                if weighted_cost <= self.limit:
+                    delay = events[-1][0] + self.window_seconds - now
+                    for stamp, weight in events:
+                        used -= weight
+                        if used + weighted_cost <= self.limit:
+                            delay = stamp + self.window_seconds - now
+                            break
+                raise ToolRateLimitError(RateLimitDecision(False, self.limit, weighted_cost, remaining, delay, None, "quota"))
             events.append((now, weighted_cost))
             self._events[key] = events
 
@@ -862,8 +875,12 @@ class EffectExecutor:
             owner=state.owner, session_id=state.session_id, generation=generation, plan_id=state.pending_effect_plan_id)
         if plan is None:
             return None
+        return await self._with_reference_deadline(plan, owner=state.owner, session_id=state.session_id)
+
+
+    async def _with_reference_deadline(self, plan: EffectPlan, *, owner: str, session_id: str) -> EffectPlan | None:
         try:
-            deadline = await self._reference_deadline(plan.arguments, owner=state.owner, session_id=state.session_id)
+            deadline = await self._reference_deadline(plan.arguments, owner=owner, session_id=session_id)
         except ReferenceError:
             return None
         if deadline is None:
@@ -908,6 +925,30 @@ class EffectExecutor:
             return await self._execute_confirmed_scoped(plan_id, context=context)
 
 
+    async def _admit_pending_effect(
+        self, plan: EffectPlan, current: SessionState, *, context: ToolCallContext,
+    ) -> dict[str, Any]:
+        if plan.expires_at <= self.pending_guard(current, plan).clock():
+            raise ToolPipelineError(_CONFIRMATION_EXPIRED, code="confirmation_stale")
+        tool = self._confirmed_tool(plan)
+        resolved = await self._authorize(tool, dict(plan.arguments), replace(context, active_effect_plan=plan),
+                                         confirmation=True)
+        try:
+            await self._acquire_call_permit(tool.name, resolved, context, cost=tool.cost, confirmation=True)
+        except ToolRateLimitError as exc:
+            context.cancellation.raise_if_cancelled()
+            latest = await self.state_store.load(owner=context.owner, session_id=context.session_id)
+            if (latest.generation, latest.lifecycle_id) != (current.generation, current.lifecycle_id):
+                raise StalePublicationError("turn lost publication authority") from exc
+            active = await self.get_pending_plan_from_state(latest)
+            if (active is not None and active.plan_id == plan.plan_id
+                    and active.owner_generation == plan.owner_generation):
+                raise _ConfirmationPermitRejected(exc) from exc
+            # /stop 或票据到期可能发生在等待额度期间，沿原领取守卫收束失效卡。
+            raise ToolPipelineError(_CONFIRMATION_EXPIRED, code="confirmation_stale") from exc
+        return resolved
+
+
     async def _execute_confirmed_scoped(
         self,
         plan_id: str,
@@ -917,7 +958,8 @@ class EffectExecutor:
         started = time.monotonic()
         context.cancellation.raise_if_cancelled()
         current = await self.state_store.load(owner=context.owner, session_id=context.session_id)
-        if current.generation != context.lease.generation:
+        if ((context.owner, context.session_id, current.generation)
+                != (context.lease.owner, context.lease.session_id, context.lease.generation)):
             raise StalePublicationError("turn lost publication authority")
         pending = await asyncio.to_thread(self.pending_effect_evidence, current)
         if pending is None or pending.plan_id != plan_id:
@@ -926,13 +968,22 @@ class EffectExecutor:
 
         def check_pending(conn: Connection | None) -> None:
             # /stop 可在会话忙时独立记录。以实际领取事务为界，已开始的写入照常收尾。
+            context.cancellation.raise_if_cancelled()
             state = self.state_store.load_existing_session(owner=context.owner, session_id=context.session_id, conn=conn)
-            if (state is None or state.generation != context.lease.generation
+            if (state is None or state.generation != context.lease.generation or state.lifecycle_id != current.lifecycle_id
                     or state.pending_effect_plan_id != plan_id or self._pending_generation(state) != pending.generation):
                 raise ConfirmationClaimError()
 
+        resolved_arguments = None
         rejection = None
         try:
+            try:
+                resolved_arguments = await self._admit_pending_effect(pending, current, context=context)
+            except _ConfirmationPermitRejected:
+                raise
+            except ToolPipelineError as exc:
+                # 授权、引用等确认拒绝仍走既有一次性收束；只有真实本地限流保留原卡。
+                rejection = exc
             plan = await asyncio.to_thread(
                 self.effect_store.claim,
                 owner=context.owner,
@@ -947,7 +998,7 @@ class EffectExecutor:
         except EffectPlanExpiredError as exc:
             # 存储已原子注销过期票据；只登记失败并恢复只读复验，绝不进入 handler。
             plan = exc.plan
-            rejection = ToolPipelineError("确认计划或输入引用已过期，请重新观察后预检", code="confirmation_stale")
+            rejection = ToolPipelineError(_CONFIRMATION_EXPIRED, code="confirmation_stale")
         except ToolPipelineError:
             raise
         except Exception as exc:
@@ -991,30 +1042,21 @@ class EffectExecutor:
             await context.report_progress({
                 "plan_id": plan_id, "kind": "confirmed_effect", "tool": plan.tool_name,
             })
-            try:
-                from .batch_progress import restored_effect_tool
-                tool = restored_effect_tool(self.catalog, plan.tool_name, plan.arguments)
-            except KeyError as exc:
-                raise ToolPipelineError(
-                    "确认计划对应工具不存在", code="tool_not_found"
-                ) from exc
-            if tool.effect is ToolEffect.READ or tool.effect is not plan.effect:
-                raise ToolPipelineError(
-                    "确认计划风险类型不匹配", code="confirmation_invalid"
-                )
-            if tool.execute_confirmed is None:  # pragma: no cover - KernelToolSpec 已校验
-                raise ToolPipelineError(
-                    "工具不支持确认执行", code="confirmation_not_supported"
-                )
             completion_scope = EffectCompletionScope(
                 store=self.state_store, lease=context.lease,
                 plan_id=plan.plan_id, channel=context.channel,
                 origin=effect_origin(current, context, plan),
             )
-            context = replace(context, completion_scope=completion_scope)
+            context = replace(context, completion_scope=completion_scope, active_effect_plan=plan)
             if rejection is not None:
                 raise rejection
-            value = await self._run_effect(plan, context=context)
+            assert resolved_arguments is not None
+            # 票据期限以原子领取为界；输入引用和工具风险仍在写入前复核。
+            if await self._with_reference_deadline(plan, owner=context.owner, session_id=context.session_id) is None:
+                raise ToolPipelineError(_CONFIRMATION_EXPIRED, code="confirmation_stale")
+            await self._require_call_current(context)
+            tool = self._confirmed_tool(plan)
+            value = await self._invoke_effect(tool, plan, resolved_arguments, context=context)
         except ToolPipelineError as exc:
             exc.mark_execution_started(False)
             self._notify_effect(
@@ -1062,21 +1104,39 @@ class EffectExecutor:
         )
 
 
-    async def _run_effect(self, plan: EffectPlan, *, context: ToolCallContext):
+    def _confirmed_tool(self, plan: EffectPlan) -> KernelToolSpec:
+        from .batch_progress import restored_effect_tool
+
         try:
-            from .batch_progress import restored_effect_tool
             tool = restored_effect_tool(self.catalog, plan.tool_name, plan.arguments)
-            if tool.effect is ToolEffect.READ or tool.effect is not plan.effect:
-                raise ToolPipelineError("确认计划风险类型不匹配", code="confirmation_invalid")
-            context = replace(context, active_effect_plan=plan)
+        except KeyError as exc:
+            raise ToolPipelineError("确认计划对应工具不存在", code="tool_not_found") from exc
+        if tool.effect is ToolEffect.READ or tool.effect is not plan.effect:
+            raise ToolPipelineError("确认计划风险类型不匹配", code="confirmation_invalid")
+        if tool.execute_confirmed is None:  # pragma: no cover - KernelToolSpec 已校验
+            raise ToolPipelineError("工具不支持确认执行", code="confirmation_not_supported")
+        return tool
+
+
+    async def _run_effect(self, plan: EffectPlan, *, context: ToolCallContext):
+        """已领取组合的子项与续行仍各自执行鉴权、限流和验证。"""
+        context = replace(context, active_effect_plan=plan)
+        try:
+            tool = self._confirmed_tool(plan)
             resolved_arguments = await self._authorize(tool, dict(plan.arguments), context, confirmation=True)
             await self.admit_call(tool.name, resolved_arguments, context,
                                   effect=tool.effect, cost=tool.cost, confirmation=True)
-            if context.scoped_trust:
-                await self.scoped_trust.consume(plan, context=context)
         except ToolPipelineError as exc:
             exc.mark_execution_started(False)
             raise
+        return await self._invoke_effect(tool, plan, resolved_arguments, context=context)
+
+
+    async def _invoke_effect(
+        self, tool: KernelToolSpec, plan: EffectPlan, resolved_arguments: dict[str, Any], *, context: ToolCallContext,
+    ):
+        if context.scoped_trust:
+            await self.scoped_trust.consume(plan, context=context)
         # Invalidate old READ materials before the admitted handler can change
         # anything, including cancellation/unknown outcomes without a receipt.
         if context.task_effect_receipt is not None:
@@ -1162,10 +1222,7 @@ class EffectExecutor:
     ) -> None:
         """实际调用前领取一次额度，并在等待后复核取消与回合有效性。"""
         try:
-            await self.rate_limiter.acquire(
-                owner=context.owner, tool_name=f"confirm:{name}" if confirmation else name,
-                cost=max(1.0, cost) if confirmation else cost, arguments=arguments,
-            )
+            await self._acquire_call_permit(name, arguments, context, cost=cost, confirmation=confirmation)
         except ToolRateLimitError as exc:
             if not confirmation and effect is ToolEffect.READ and not name.startswith("agent."):
                 raise _ReadPermitRejected(exc, name) from exc
@@ -1176,11 +1233,25 @@ class EffectExecutor:
         scope = (session_scope_guard(context.owner, context.session_id)
                  if not confirmation and effect is not ToolEffect.READ else nullcontext())
         with scope:
-            if context.lease.continuation_id:
-                # Same-connection fence check linearizes handler start after acquire.
-                await self.state_store.commit(context.lease)
-            elif not await self.state_store.is_current(context.lease):
-                raise StalePublicationError("turn revoked before handler")
+            await self._require_call_current(context)
+
+
+    async def _acquire_call_permit(
+        self, name: str, arguments: dict[str, Any], context: ToolCallContext, *, cost: float, confirmation: bool,
+    ) -> None:
+        await self.rate_limiter.acquire(
+            owner=context.owner, tool_name=f"confirm:{name}" if confirmation else name,
+            cost=max(1.0, cost) if confirmation else cost, arguments=arguments,
+        )
+
+
+    async def _require_call_current(self, context: ToolCallContext) -> None:
+        context.cancellation.raise_if_cancelled()
+        if context.lease.continuation_id:
+            # Same-connection fence check linearizes handler start after acquire.
+            await self.state_store.commit(context.lease)
+        elif not await self.state_store.is_current(context.lease):
+            raise StalePublicationError("turn revoked before handler")
 
 
     async def _reference_deadline(self, value: Any, *, owner: str, session_id: str) -> float | None:

@@ -31,7 +31,7 @@ from app.agent.kernel.continuation import ACTIVE as READ_WAIT_ACTIVE
 from app.agent.kernel.state_types import SelectionInvalidError, SessionBusyError
 from app.agent.kernel.task_recovery import REQUEST_ID_MAX_LENGTH, TASK_ID_MAX_LENGTH
 from app.agent.kernel.task_state import task_projection
-from app.agent.kernel.turn_display import active_turn_view, last_turn_view
+from app.agent.kernel.turn_display import active_turn_view, last_turn_view, pending_approval_view
 from app.agent.kernel.ux_display import next_actions_view, session_display_patch
 from app.agent.owner_routes import (
     SESSION_ID_RE, current_web_main_session_id, telegram_channel_owners, web_kernel_owner, web_main_session_id,
@@ -821,7 +821,7 @@ async def get_session(request: Request, session_id: str):
         if not (active_turn and active_turn["protected"]) and (
             plan := await runtime.session.pipeline.get_pending_plan_from_state(state)
         ) is not None:
-            pending_approval = plan.public_approval_dict()
+            pending_approval = await pending_approval_view(runtime.store, plan)
             preview = next((row for row in reversed(state.conversation)
                             if row.get("role") == "tool" and row.get("effect_plan_id") == plan.plan_id), {})
             activities = public_activities(preview.get("activities"))

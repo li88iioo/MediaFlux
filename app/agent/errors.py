@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import ceil, isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -68,6 +69,21 @@ class _ReadPermitRejected(ToolRateLimitError):
         ToolPipelineError.__init__(self, str(error), code=error.code)
         self._rate_limit = error.rate_limit
         self.tool_name = tool_name
+
+class _ConfirmationPermitRejected(ToolRateLimitError):
+    """确认票据仍有效，执行额度在领取前被本地限流拒绝。"""
+
+    def __init__(self, error: ToolRateLimitError) -> None:
+        self._rate_limit = error.rate_limit
+        delay = self.rate_limit["retry_after_seconds"]
+        wait = (f"请等待 {max(1, ceil(delay))} 秒后" if isinstance(delay, (int, float))
+                and isfinite(delay) and delay >= 0 else "请稍后")
+        ToolPipelineError.__init__(self, f"确认频率已达上限，本次未执行业务操作。{wait}在有效期内再次点击原确认卡。",
+                                   code=error.code)
+        self.execution_started = False
+
+    def retry_payload(self) -> dict[str, Any]:
+        return {"code": self.code, "message": str(self), "execution_started": False, "rate_limit": dict(self.rate_limit)}
 
 class ConfirmationClaimError(ToolPipelineError):
     """未认领票据的请求错误，不代表一次已确认操作的业务终态。"""

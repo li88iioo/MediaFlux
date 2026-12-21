@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from app import sdk
-from app.agent.errors import ToolPipelineError, ToolRateLimitError, _ReadPermitRejected
+from app.agent.errors import ToolPipelineError, ToolRateLimitError, _ConfirmationPermitRejected, _ReadPermitRejected
 from app.agent.public_safety import (
     public_tool_label,
     sanitize_public_text,
@@ -657,20 +657,23 @@ class _SDKRequests:
                     await self.flush_task_observations()
                     prepared = await self.effects.prepare(method, normalized, context=self.context)
                     if prepared.effect_plan is not None and prepared.tool.metadata.get("confirmation_required") is False:
-                        # 免确认写仍复用冻结、一次领取和持久回执；不终止脚本或生成用户卡片。
+                        # 免确认写复用冻结、一次领取和持久回执；本地限流时交还原冻结卡。
                         self.material_write_generation += 1
                         try:
                             # Preparation can await while an older READ finishes.
                             # Freeze its receipt before the admitted write; reads
                             # still in flight now fail the local generation gate.
                             await self.flush_task_observations()
-                            prepared = await self.effects.execute_confirmed(prepared.effect_plan.plan_id, context=self.context)
-                            assert prepared.effect_plan is not None
-                            self.settled_confirmations.append(prepared.effect_plan.plan_id)
+                            executed = await self.effects.execute_confirmed(prepared.effect_plan.plan_id, context=self.context)
+                        except _ConfirmationPermitRejected as exc:
+                            prepared = replace(prepared, confirmation_retry=exc)
+                        else:
+                            assert executed.effect_plan is not None
+                            self.settled_confirmations.append(executed.effect_plan.plan_id)
+                            prepared = replace(executed, effect_plan=None)
                         finally:
                             await self.effects.state_store.commit(self.context.lease, updates=(_PublicationUnprotected("", None),))
                             await self.refresh_task_context()
-                        prepared = replace(prepared, effect_plan=None)
                     if prepared.effect_plan is not None:
                         self.proposal = prepared
                         self.proposal_request = name
@@ -1085,7 +1088,8 @@ async def run_code(pipeline: ToolPipeline, arguments: dict[str, Any], context: T
     if data.get("error"):
         status, summary = "failed", data["error"]["message"]
     elif proposal:
-        status, summary = "approval_required", "脚本已在确认处结束，确认后执行预览中的操作；后续命令可读取原工作文件。"
+        status = "approval_required"
+        summary = "脚本已在确认处结束，确认后执行预览中的操作；后续命令可读取原工作文件。"
     elif rpc.quota_stop_request is not None:
         status, summary = "rate_limited", "读取受到本地额度限制，脚本已停止。已保留停止前的输出和回执。"
         data["stopped_by"] = "read_quota"
@@ -1121,6 +1125,7 @@ async def run_code(pipeline: ToolPipeline, arguments: dict[str, Any], context: T
     return PipelineResult(tool=pipeline.catalog.get(tool_calls.RUN_CODE_TOOL), arguments=arguments,
                           outcome=outcome, task_patch=patch,
                           effect_plan=proposal.effect_plan if proposal else None,
+                          confirmation_retry=proposal.confirmation_retry if proposal else None,
                           sdk_read_retry=retry)
 
 

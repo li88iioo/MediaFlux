@@ -1443,6 +1443,12 @@
         toggle.setAttribute('aria-label', expanded ? '收起处理过程' : '展开处理过程');
     }
 
+    function setReasoningExpanded(toggle, expanded) {
+        toggle.setAttribute('aria-expanded', String(expanded));
+        toggle.textContent = expanded ? '收起摘要' : '展开摘要';
+        toggle.closest('.agent-process-item').querySelector('.agent-activity-summary').hidden = !expanded;
+    }
+
     function updateTurnActivity(turn, activity) {
         if (!activity || typeof activity.id !== 'string' || !activity.id.trim()) return;
         const reasoning = activity.kind === 'reasoning';
@@ -1481,7 +1487,17 @@
             const summary = element('p', 'agent-activity-summary');
             heading.append(label, status);
             node.append(heading, summary);
-            record = {node, label, status, summary, text: ''};
+            const reasoningToggle = reasoning ? element('button', 'agent-reasoning-toggle') : null;
+            if (reasoningToggle) {
+                summary.id = createId('reasoning');
+                reasoningToggle.type = 'button';
+                reasoningToggle.setAttribute('aria-controls', summary.id);
+                reasoningToggle.addEventListener('click', () => setReasoningExpanded(
+                    reasoningToggle, reasoningToggle.getAttribute('aria-expanded') !== 'true',
+                ));
+                heading.append(reasoningToggle);
+            }
+            record = {node, label, status, summary, reasoningToggle, text: ''};
             turn.activities.set(key, record);
             process.firstElementChild.append(node);
             if (turn.activities.size > MAX_TURN_ACTIVITIES) {
@@ -1500,6 +1516,11 @@
         record.text = text;
         record.status.hidden = reasoning;
         record.summary.hidden = !text;
+        if (record.reasoningToggle) {
+            const shortened = text.length > 360 || text.split('\n', 6).length > 5;
+            record.reasoningToggle.hidden = !shortened;
+            if (shortened) setReasoningExpanded(record.reasoningToggle, record.reasoningToggle.getAttribute('aria-expanded') === 'true');
+        }
         record.node.dataset.status = reasoning ? '' : activity.status;
         turn.toggle.hidden = false;
     }
@@ -1826,7 +1847,8 @@
         const reset = () => {
             if (busy || card.classList.contains('is-expired')) return;
             controls.forEach(({input, initial}) => { input.value = initial; });
-            confirm.disabled = false;
+            card.dataset.confirmationChanged = 'false';
+            confirm.disabled = approvalCooling(card);
             card.querySelectorAll('[data-trust-grant]').forEach(button => { button.disabled = false; });
             feedback.textContent = '修改后需重新预检，新卡仍需确认；有效期不延长。';
             details.open = false;
@@ -1837,7 +1859,8 @@
             if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); reset(); }
         });
         form.addEventListener('input', () => {
-            confirm.disabled = changed();
+            card.dataset.confirmationChanged = String(changed());
+            confirm.disabled = changed() || approvalCooling(card);
             card.querySelectorAll('[data-trust-grant]').forEach(button => { button.disabled = changed(); });
             feedback.textContent = changed() ? '参数已修改，请重新预检后确认。' : '修改后需重新预检，新卡仍需确认；有效期不延长。';
         });
@@ -2016,6 +2039,7 @@
             card.classList.add('is-risk-danger');
         }
         card.dataset.planId = approval.plan_id || '';
+        card.dataset.expiresAt = Number.isFinite(approval.expires_at) ? approval.expires_at * 1000 : Date.parse(approval.expires_at);
         const head = element('div', 'agent-confirmation-head');
         const heading = element('div', 'agent-confirmation-heading');
         const title = element('div', 'agent-confirmation-title');
@@ -2080,8 +2104,52 @@
         if (currentApprovalDiscard(card.dataset.planId)) {
             card.querySelectorAll('button, input, select, textarea').forEach(control => { control.disabled = true; });
         }
+        renderConfirmationWait(card, approval.confirmation_retry);
         renderIcons(card);
         return card;
+    }
+
+    function approvalCooling(card) {
+        const now = Date.now();
+        const wait = card._confirmationWait;
+        return Boolean(wait && (wait.deadline > now || Number(card.dataset.expiresAt) <= now));
+    }
+
+    function isConfirmationWait(retry, planId) {
+        return retry?.execution_started === false && retry.plan_id === planId
+            && ['automatic', 'manual'].includes(retry.origin);
+    }
+
+    function renderConfirmationWait(card, retry) {
+        if (!card || !isConfirmationWait(retry, card.dataset.planId)) return;
+        const planId = card.dataset.planId;
+        const epoch = retry.rate_limit?.retry_at_epoch;
+        const wait = {deadline: Number.isFinite(epoch) ? epoch * 1000 : 0};
+        card._confirmationWait = wait;
+        const expiresAt = Number(card.dataset.expiresAt);
+        const confirm = card.querySelector('[data-effect-confirm]');
+        const preflight = card.querySelector('.agent-confirmation-preflight span');
+        const reason = retry.origin === 'automatic' ? '自动执行受限，未执行' : '确认受限，未执行';
+        function tick(initial = false) {
+            if ((!initial && !card.isConnected) || card._confirmationWait !== wait || card.classList.contains('is-expired')
+                || currentApprovalDiscard(planId) || card.querySelector('.agent-confirmation-executing, form[aria-busy="true"]')
+                || (activeRequest?.kind === 'pending_approval' && activeRequest.pendingCard === card)) return;
+            const now = Date.now();
+            const remaining = Math.max(0, wait.deadline - now);
+            confirm.disabled = approvalCooling(card) || card.dataset.confirmationChanged === 'true';
+            if (retry.origin === 'manual') confirm.textContent = '重试确认';
+            const expired = expiresAt <= now;
+            const expiresBeforeRetry = expiresAt <= wait.deadline;
+            const text = expired ? '确认已过期' : expiresBeforeRetry ? '原卡将先过期，可取消'
+                : remaining ? `${Math.ceil(remaining / 1000)} 秒后可手动确认`
+                : wait.deadline ? '可手动确认或取消' : '请稍后手动确认，也可取消';
+            if (preflight.textContent !== `${reason} · ${text}`) preflight.textContent = `${reason} · ${text}`;
+            if (expired) return;
+            const updateIn = Math.min(remaining && !expiresBeforeRetry ? Math.min(1000, remaining) : Infinity,
+                expiresAt > now ? expiresAt - now : Infinity);
+            if (Number.isFinite(updateIn)) setTimeout(tick, Math.min(updateIn, 2_147_483_647));
+        }
+        tick(true);
     }
 
     function showApproval(turn, approval) {
@@ -2350,7 +2418,10 @@
             const status = String(payload.status || '').toLowerCase();
             turn.completionStatus = status || 'success';
             turn.waiting = status === 'waiting';
-            if (status === 'approval_required') break;
+            if (status === 'approval_required') {
+                renderConfirmationWait(turn.approvalNode, payload.confirmation_retry);
+                break;
+            }
             const answer = typeof payload.answer === 'string' ? payload.answer : '';
             if (status === 'effect_completed' && !answer.trim()) finalizeError(turn, `${unconfirmedEffectMessage}服务端未提供最终答复。`);
             else finalizeAnswer(turn, answer);
@@ -2671,10 +2742,12 @@
         if (!isCurrentActiveRequest(active) || !sameActiveTurn(lastTurn, active)) return;
         clearActiveObservation(active);
         active.controller?.abort();
-        renderSessionSnapshot(payload, {active, terminalTurn: lastTurn, preserveScroll: true});
+        const {pendingCard} = renderSessionSnapshot(payload, {active, terminalTurn: lastTurn, preserveScroll: true});
         setBusy(false);
         resizePrompt();
-        announce(responseStatus, turnNotice(lastTurn.status));
+        const waitNotice = isConfirmationWait(lastTurn.confirmation_retry, pendingCard?.dataset.planId)
+            ? pendingCard.querySelector('.agent-confirmation-preflight span')?.textContent : '';
+        announce(responseStatus, waitNotice || turnNotice(lastTurn.status));
         refreshSessions({quiet: true});
         if (Number(payload.pending_effect_count) > 0) {
             startReceiptObservation(active, payload);
@@ -3289,14 +3362,17 @@
     }
 
     async function confirmEffect(button) {
-        if (busy) return;
+        if (busy || button.disabled) return;
         const card = button.closest('.agent-confirmation-card');
         const planId = button.dataset.effectConfirm || '';
-        if (!card || !planId) return;
+        if (!card || !planId || approvalCooling(card)) return;
         const turn = approvalTurnForCard(card);
         if (!turn || turn.completedPlanIds?.has(String(planId))) return;
         clearReceiptObserverForNewRequest();
-        card.querySelectorAll('button').forEach(item => { item.disabled = true; });
+        const controls = [...card.querySelectorAll('button, input, select, textarea')].map(item => [item, item.disabled]);
+        const actions = card.querySelector('.agent-confirmation-actions');
+        const originalActions = [...actions.childNodes];
+        controls.forEach(([item]) => { item.disabled = true; });
         turn.activePlanId = planId;
         turn.confirmationRequested = true;
         turn.startedAt = Date.now();
@@ -3316,6 +3392,8 @@
         activeRequest = active;
         setBusy(true);
         announce(responseStatus, 'Media Agent 正在执行已确认计划');
+        const limitedBeforeExecution = event => event.type === 'turn.failed' && event.request_id === requestId
+            && isConfirmationWait(event.payload?.confirmation_retry, planId);
         try {
             const response = await fetch('/api/agent/actions/confirm', {
                 method: 'POST',
@@ -3329,11 +3407,27 @@
                 if (event.request_id && String(event.request_id) !== active.requestId) return;
                 active.turnId = active.turnId || String(event.turn_id || '');
                 if (active.cancelAccepted && isTerminalEvent(event)) return;
-                applyEvent(turn, event);
+                if (!limitedBeforeExecution(event)) applyEvent(turn, event);
             });
             if (!isCurrentActiveRequest(active)) return;
             if (!terminalEvent || active.cancelAccepted) {
                 startActiveObservation(active);
+                return;
+            }
+            if (limitedBeforeExecution(terminalEvent) && card.isConnected && !card.classList.contains('is-expired')) {
+                actions.replaceChildren(...originalActions);
+                controls.forEach(([item, disabled]) => { item.disabled = disabled; });
+                cancelTurnMarkdownRender(turn);
+                if (turn.processView) {
+                    card.before(turn.processView);
+                    turn.processView.hidden = !turn.activities?.size;
+                }
+                if (turn.card !== card) turn.card.remove();
+                Object.assign(turn, {card, approvalNode: card, approvalContainer: null, confirmationRequested: false, finishedAt: Date.now()});
+                turn.item?.classList.add('is-confirmation');
+                setTurnStatus(turn, '等待确认', 'circle-pause');
+                renderConfirmationWait(card, terminalEvent.payload.confirmation_retry);
+                announce(responseStatus, card.querySelector('.agent-confirmation-preflight span').textContent);
                 return;
             }
             if (terminalEvent.type === 'turn.failed' && terminalEvent.request_id === requestId
@@ -3711,7 +3805,9 @@
                 const process = view.querySelector('.agent-process');
                 if (!process) return;
                 const state = {expanded: !process.hidden, scrollTop: process.scrollTop,
-                    focused: document.activeElement === view.querySelector('.agent-process-toggle')};
+                    focused: document.activeElement === view.querySelector('.agent-process-toggle'),
+                    reasoning: new Set([...process.querySelectorAll('.agent-reasoning-toggle[aria-expanded="true"]')]
+                        .map(toggle => toggle.closest('.agent-process-item').dataset.activityKey))};
                 process.querySelectorAll('.agent-process-item').forEach(item => processStates.set(item.dataset.activityKey, state));
             });
         }
@@ -3743,13 +3839,15 @@
         const candidateGroup = candidateRef ? candidateGroups.get(candidateRef) : null;
 
         let pendingCard = null;
+        let waitingForConfirmation = false;
         if (payload.pending_approval && !currentApprovalDiscard(payload.pending_approval.plan_id)?.settled) {
-            payload.pending_approval = {...payload.pending_approval, scoped_trust: payload.scoped_trust};
-            const data = payload.pending_approval.preview?.data;
+            const approval = {...payload.pending_approval, scoped_trust: payload.scoped_trust};
+            waitingForConfirmation = isConfirmationWait(terminalTurn?.confirmation_retry, approval.plan_id);
+            const data = approval.preview?.data;
             if (candidateGroup && data?.source_type === 'resource_candidates') {
-                pendingCard = buildApproval(payload.pending_approval);
+                pendingCard = buildApproval(approval);
                 candidateGroup._candidateState.output.append(pendingCard);
-            } else pendingCard = renderRecoveredApproval(payload.pending_approval, placement);
+            } else pendingCard = renderRecoveredApproval(approval, placement);
         }
 
         if (active && isCurrentActiveRequest(active) && payload.active_turn && sameActiveTurn(payload.active_turn, active)) {
@@ -3782,7 +3880,7 @@
             updateActiveProgress(active, payload.active_turn);
         }
 
-        if (terminalTurn && ['failed', 'cancelled', 'interrupted'].includes(terminalTurn.status)) {
+        if (terminalTurn && !waitingForConfirmation && ['failed', 'cancelled', 'interrupted'].includes(terminalTurn.status)) {
             const existingAnswer = [...(payload.messages || [])].reverse().find(message => message.role === 'assistant')?.content;
             const message = String(terminalTurn.message || (terminalTurn.status === 'cancelled'
                 ? '本轮处理已停止。' : '任务未能完成，请核对会话状态。'));
@@ -3807,6 +3905,9 @@
             const state = [...view.querySelectorAll('.agent-process-item')].map(item => processStates.get(item.dataset.activityKey)).find(Boolean);
             if (!process || !state) return;
             setProcessExpanded(view, state.expanded);
+            process.querySelectorAll('.agent-reasoning-toggle:not([hidden])').forEach(toggle => {
+                if (state.reasoning.has(toggle.closest('.agent-process-item').dataset.activityKey)) setReasoningExpanded(toggle, true);
+            });
             process.scrollTop = state.scrollTop;
             if (state.focused) view.querySelector('.agent-process-toggle').focus({preventScroll: true});
         });
@@ -4402,8 +4503,9 @@
                     } else state.output.replaceChildren(notice);
                 } else if (event.type === 'turn.cancelled') {
                     state.output.replaceChildren(element('p', 'agent-candidates-note', '本次预检已停止。'));
-                } else if (event.type === 'turn.completed' && payload.status !== 'approval_required') {
-                    state.output.replaceChildren(element('p', 'agent-candidates-note', payload.answer || '未生成可执行计划，请检查目标与资源状态。'));
+                } else if (event.type === 'turn.completed') {
+                    if (payload.status === 'approval_required') renderConfirmationWait(active.pendingCard, payload.confirmation_retry);
+                    else state.output.replaceChildren(element('p', 'agent-candidates-note', payload.answer || '未生成可执行计划，请检查目标与资源状态。'));
                 }
             });
             if (!isCurrentActiveRequest(active)) return;

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from app.agent.errors import ToolPipelineError, _ReadPermitRejected
+from app.agent.errors import ToolPipelineError, _ConfirmationPermitRejected, _ReadPermitRejected
 from app.agent.kernel.conversation_state import retain_conversation
 from app.agent.kernel.state_types import StalePublicationError, _CancelledReadInline
 from app.agent.kernel.tool_calls import PipelineResult, ToolCallContext
@@ -316,8 +316,9 @@ async def execute_calls(turn: AgentTurn, reply: _ModelRound, round_task: Mapping
             turn.model_context["has_task"] = True
         if result.effect_plan is not None:
             plan = result.effect_plan
+            confirmation_retry = result.confirmation_retry
             try:
-                trusted = await turn.session.pipeline.scoped_trust.allows(plan, context=turn.tool_context)
+                trusted = confirmation_retry is None and await turn.session.pipeline.scoped_trust.allows(plan, context=turn.tool_context)
                 if trusted:
                     turn.scope.enter_context(session_scope_guard(lease.owner, lease.session_id, kind="effect"))
                     trusted = await turn.session.pipeline.scoped_trust.allows(plan, context=turn.tool_context)
@@ -331,11 +332,18 @@ async def execute_calls(turn: AgentTurn, reply: _ModelRound, round_task: Mapping
                 await turn.discard_unpublished_plan(plan, context=call_context)
                 raise
             if trusted:
+                previous_plan_id = turn.plan_id
                 turn.plan_id, turn.confirming = plan.plan_id, True
                 turn.last_user = turn.state.metadata.get("pending_effect_goal") or {"role": "user", "content": turn.agent_input.message}
-                if not await turn.confirm_effect(scoped_trust=True):
-                    return True
-                continue
+                try:
+                    if not await turn.confirm_effect(scoped_trust=True):
+                        return True
+                    continue
+                except _ConfirmationPermitRejected as exc:
+                    turn.plan_id, turn.confirming = previous_plan_id, False
+                    await turn.session.coordinator.unprotect(lease, turn.tool_context.cancellation)
+                    turn.scope.close()
+                    confirmation_retry = exc
             await turn.publish_tool_result(canonical_call, result, context=call_context)
             # Provider 已被要求禁止并行工具，但兼容服务仍可能
             # 违规一次返回多个调用。写操作在此暂停等待人工确认，
@@ -358,6 +366,7 @@ async def execute_calls(turn: AgentTurn, reply: _ModelRound, round_task: Mapping
                     "usage": turn.total_usage,
                     "model_calls": turn.model_calls,
                     "tool_calls": turn.total_tool_calls,
+                    **(confirmation_retry.retry_payload() if confirmation_retry is not None else {}),
                 },
             )
             return True

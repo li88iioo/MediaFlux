@@ -122,12 +122,13 @@ class FakeStore:
     async def load(self, *, owner, session_id):
         return self.state
 
-    async def list_events(self, *, owner, session_id, limit=200, request_id="", turn_id=""):
+    async def list_events(self, *, owner, session_id, limit=200, request_id="", turn_id="", confirmation_retry_plan_id=""):
         self.event_calls.append((owner, session_id, limit, request_id, turn_id) if request_id else (owner, session_id, limit))
         scoped = [
             event for event_owner, event_session, event in self.events
             if event_owner == owner and event_session == session_id
             and (not request_id or event.get("request_id") == request_id)
+            and (not confirmation_retry_plan_id or event.get("payload", {}).get("plan_id") == confirmation_retry_plan_id)
         ]
         if turn_id:
             return sorted((event for event in scoped if event.get("turn_id") == turn_id),
@@ -156,6 +157,8 @@ class FakeApprovalPlan:
     def __init__(self, payload):
         self.payload = payload
         self.arguments = {}
+        self.owner = "webk:v1:" + "a" * 64
+        self.session_id = "session_1234567890"
         self.plan_id = payload["plan_id"]
         self.tool_name = payload.get("tool_name", "")
 

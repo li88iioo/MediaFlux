@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from contextvars import ContextVar, copy_context
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from app import config
@@ -703,7 +704,24 @@ def _approval_from_delivery(value: Mapping[str, Any]) -> ApprovalView:
         effect=str(value["effect"]), preview=dict(value.get("preview") or {}),
         result=dict(value.get("result") or {}), expires_at=str(value.get("expires_at") or ""),
         confirmation=dict(value.get("confirmation") or {}),
+        confirmation_retry=dict(value.get("confirmation_retry") or {}),
     )
+
+
+def _approval_wait_notice(approval: ApprovalView, *, expires_at: float) -> str:
+    retry = approval.confirmation_retry
+    if retry.get("plan_id") != approval.plan_id or retry.get("execution_started") is not False:
+        return ""
+    headline = ("自动执行频率已达上限，尚未执行业务操作。" if retry.get("origin") == "automatic"
+                else "确认频率已达上限，本次未执行业务操作。")
+    deadline = (retry.get("rate_limit") or {}).get("retry_at_epoch")
+    if deadline is None:
+        return headline + "请稍后在有效期内手动确认，也可取消。"
+    if deadline >= expires_at:
+        return headline + "此卡将在额度恢复前过期，可先取消。"
+    # Outbox 可能晚于原回合送达或重发。显示绝对时间，避免把旧等待当成新倒计时。
+    label = datetime.fromtimestamp(deadline, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return headline + f"预计 {label} 后可在有效期内手动确认，也可取消。"
 
 
 def prepare_agent_continuation_delivery(
@@ -811,6 +829,8 @@ def _send_agent_continuation_part(
                     return TelegramSendResult(False, error="AgentPlanThreadChanged", status_code=403)
 
                 if approval is not None:
+                    if notice := _approval_wait_notice(approval, expires_at=plan.expires_at):
+                        body += "\n\n" + html.escape(notice)
                     markup = _approval_markup(
                         telebot, approval, owner=owner, session_id=session_id,
                         message_thread_id=route.get("message_thread_id"), bind_session=True,
@@ -1316,7 +1336,12 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
             progress.dismiss()
         # 原卡属于唯一受理的终态。并行重复点击和原请求重放都不能写进度或拒绝提示。
         if not view.effect_result and view.approval is None:
-            if view.error_code in {"effect_in_progress", "confirmation_invalid", "confirmation_stale", "stale_generation"}:
+            if view.error_code == "rate_limited" and view.confirmation_retry:
+                notice = html.escape(
+                    sanitize_public_text(view.error_message, limit=240)
+                    or "确认频率已达上限，本次未执行。请稍后在有效期内再次点击原确认卡。"
+                ) + "也可在原卡取消。"
+            elif view.error_code in {"effect_in_progress", "confirmation_invalid", "confirmation_stale", "stale_generation"}:
                 notice = "⚠️ 这次确认未被接受\n" + _render_turn(view)
                 notice += "\n\n请先查询任务状态；若尚未执行，请重新生成预览后确认。"
             else:

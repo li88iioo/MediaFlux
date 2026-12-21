@@ -5,6 +5,7 @@ import json
 import os
 import re
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -486,3 +487,83 @@ def test_late_preview_cancels_its_token_without_replacing_current_review(pages):
     expect(page.get_by_text("当前预览", exact=True)).to_be_visible()
     assert cancelled == ["first"]
     assert API + "submit" not in posted
+
+
+def test_confirmation_wait_keeps_card_and_requires_another_click(pages):
+    from playwright.sync_api import expect
+
+    plan_id = "plan_wait_fixture_00000001"
+    clock_start = "2026-12-21T00:00:00Z"
+    approval = {"plan_id": plan_id, "effect": "WRITE", "confirmation": {"action": "设置收藏"}, "preview": {},
+                "expires_at": "2026-12-21T00:01:00+00:00"}
+    retry_details = {"execution_started": False, "plan_id": plan_id,
+                     "rate_limit": {"retry_after_seconds": 10, "retry_at_epoch": datetime.fromisoformat(clock_start).timestamp() + 10}}
+    confirmation_retry = {**retry_details, "origin": "manual"}
+    retry = {**retry_details, "code": "rate_limited", "message": "本次未执行业务操作。", "confirmation_retry": confirmation_retry}
+    attempts = []
+    snapshot = {}
+
+    def stream(route, events):
+        body = route.request.post_data_json
+        for event in events:
+            event.update(request_id=body["request_id"], session_id=body["session_id"], turn_id="turn-" + body["request_id"])
+        route.fulfill(body="\n".join(json.dumps(event) for event in events) + "\n", content_type="application/x-ndjson")
+
+    def serve(route, path):
+        if path == "/api/agent/query":
+            stream(route, [
+                harness._event(1, "turn.started", {"kind": "query"}),
+                harness._event(2, "model.reasoning_summary.delta", {"round": 1, "delta": "核对离线夹具。" * 80}),
+                harness._event(3, "effect.approval_required", {"plan": approval}),
+                harness._event(4, "turn.completed", {"status": "approval_required"}),
+            ])
+        elif path == "/api/agent/actions/confirm":
+            body = route.request.post_data_json
+            attempts.append(body)
+            if len(attempts) == 1:
+                snapshot.update(
+                    session_id=body["session_id"], messages=[],
+                    pending_approval={**approval, "confirmation_retry": confirmation_retry},
+                    last_turn={"request_id": body["request_id"], "turn_id": "turn-" + body["request_id"], "status": "failed", **retry},
+                )
+                stream(route, [harness._event(1, "turn.started", {"kind": "confirmation"}),
+                               harness._event(2, "turn.failed", retry)])
+            else:
+                stream(route, [harness._event(1, "turn.completed", {"status": "success", "answer": "收藏执行完成"})])
+        elif snapshot and path == "/api/agent/sessions/" + snapshot["session_id"]:
+            route.fulfill(json=snapshot)
+        else:
+            return False
+        return True
+
+    page, posted = pages("/agent", 390, serve)
+    page.clock.install(time=clock_start)
+    page.locator("#agentPrompt").fill("确认收藏离线样片")
+    page.locator("#agentPrompt").press("Enter")
+    card = page.locator(".agent-confirmation-card")
+    expect(card).to_be_visible()
+    page.locator(".agent-process-toggle").click()
+    summary = page.locator(".agent-activity-summary")
+    expect(summary).to_be_hidden()
+    reveal = page.get_by_role("button", name="展开摘要")
+    reveal.click()
+    expect(summary).to_be_visible()
+    card.evaluate("card => card.dataset.fixtureBefore = 'retained'")
+    card.get_by_role("button", name="确认执行").click()
+    expect(card).to_have_attribute("data-fixture-before", "retained")
+    expect(card.get_by_role("button", name="重试确认")).to_be_disabled()
+    expect(card.get_by_role("button", name="取消", exact=True)).to_be_enabled()
+    expect(card).to_contain_text("秒后可手动确认")
+    expect(summary).to_be_visible()
+    assert len(attempts) == 1
+    page.reload()
+    expect(card.get_by_role("button", name="重试确认")).to_be_disabled()
+    expect(card).to_contain_text("秒后可手动确认")
+    page.clock.fast_forward(10001)
+    expect(card.get_by_role("button", name="重试确认")).to_be_enabled()
+    assert len(attempts) == 1
+    card.get_by_role("button", name="重试确认").click()
+    expect(page.get_by_text("收藏执行完成", exact=True)).to_be_visible()
+    assert attempts[0]["plan_id"] == attempts[1]["plan_id"] == plan_id
+    assert attempts[0]["request_id"] != attempts[1]["request_id"]
+    assert posted.count("/api/agent/actions/confirm") == 2

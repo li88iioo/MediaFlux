@@ -1532,6 +1532,15 @@ body.agent-page-body::after { display: none; }
 .agent-process-item:is([data-status="partial"], [data-status="approval_required"]) .agent-activity-status { color: var(--warning); }
 .agent-activity-summary { margin: 3px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .agent-process-item[data-kind="reasoning"] .agent-activity-summary { color: var(--text-muted); }
+.agent-reasoning-toggle {
+    padding: 2px 6px;
+    color: var(--text-secondary);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    font: inherit;
+}
 .agent-stream-text {
     min-height: 22px;
     margin: 8px 0 0;

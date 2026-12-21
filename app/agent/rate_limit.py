@@ -158,8 +158,8 @@ class RateLimitDecision:
 
     allowed: bool
     limit: int
-    cost: int
-    remaining: int
+    cost: int | float
+    remaining: int | float
     retry_after_seconds: float | None
     retry_at_epoch: float | None
     reason: str

@@ -387,6 +387,7 @@ class SQLiteKernelStore:
         request_id: str = "",
         turn_id: str = "",
         confirmed_plan_id: str = "",
+        confirmation_retry_plan_id: str = "",
     ) -> list[dict[str, Any]]:
         if turn_id and not request_id:
             raise ValueError("event turn scope requires request_id")
@@ -398,6 +399,7 @@ class SQLiteKernelStore:
             request_id,
             turn_id,
             confirmed_plan_id,
+            confirmation_retry_plan_id,
         )
 
     async def list_sessions(
@@ -1255,7 +1257,7 @@ class SQLiteKernelStore:
 
     def _list_events_sync(
         self, owner: str, session_id: str, limit: int, request_id: str = "", turn_id: str = "",
-        confirmed_plan_id: str = "",
+        confirmed_plan_id: str = "", confirmation_retry_plan_id: str = "",
     ) -> list[dict[str, Any]]:
         owner_digest, session_digest = self._scope(owner, session_id)
         scope = {column: value for column, value in (("request_id", request_id), ("turn_id", turn_id)) if value}
@@ -1266,6 +1268,15 @@ class SQLiteKernelStore:
             query += (" AND event_type=? AND CASE WHEN json_valid(event_json)"
                       " THEN json_extract(event_json,'$.payload.plan_id') END=?")
             params += (AgentEventType.TOOL_STARTED.value, confirmed_plan_id)
+        if confirmation_retry_plan_id:
+            query += (
+                " AND event_type IN ('turn.failed','turn.completed') AND CASE WHEN json_valid(event_json) THEN"
+                " json_extract(event_json,'$.payload.plan_id')=?"
+                " AND json_extract(event_json,'$.payload.code')='rate_limited'"
+                " AND json_type(event_json,'$.payload.execution_started')='false'"
+                " AND (event_type='turn.failed' OR json_extract(event_json,'$.payload.status')='approval_required') END"
+            )
+            params += (confirmation_retry_plan_id,)
         with db.get_conn() as conn:
             if turn_id:
                 rows = conn.execute(query + " ORDER BY sequence", params).fetchall()

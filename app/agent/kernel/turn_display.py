@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .adapters import confirmation_retry_details, confirmation_retry_view
 from .events import AgentEventType, terminal_turn_status
+
+if TYPE_CHECKING:
+    from .persistence import SQLiteKernelStore
+    from .tool_calls import EffectPlan
 
 _ACTIVE_PHASE_DETAILS = {
     "turn.started": "正在启动本轮任务",
@@ -42,6 +47,19 @@ def _matches_turn(event: Any, turn: dict[str, Any]) -> bool:
     )
 
 
+async def pending_approval_view(store: SQLiteKernelStore, plan: EffectPlan) -> dict[str, Any]:
+    """恢复已核对的票据及其最近的签名限流回执，独立于最近一轮。"""
+    approval = plan.public_approval_dict()
+    events = await store.list_events(owner=plan.owner, session_id=plan.session_id,
+                                     confirmation_retry_plan_id=plan.plan_id, limit=4)
+    for event in reversed(events):
+        retry = confirmation_retry_view(event["type"], event["payload"], event.get("occurred_at"))
+        if retry and retry["plan_id"] == plan.plan_id:
+            approval["confirmation_retry"] = retry
+            break
+    return approval
+
+
 def active_turn_view(
     activity: Any, events: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
@@ -68,7 +86,7 @@ def active_turn_view(
 
 def last_turn_view(
     events: list[dict[str, Any]], active_turn: dict[str, Any] | None
-) -> dict[str, str] | None:
+) -> dict[str, Any] | None:
     if not events:
         return None
     event = events[-1]
@@ -79,8 +97,9 @@ def last_turn_view(
     turn_id = event.get("turn_id")
     if not isinstance(request_id, str) or not isinstance(turn_id, str):
         return None
-    payload = event.get("payload")
-    status = terminal_turn_status(event_type, payload if isinstance(payload, Mapping) else {})
+    raw_payload = event.get("payload")
+    payload = raw_payload if isinstance(raw_payload, Mapping) else {}
+    status = terminal_turn_status(event_type, payload)
     if status is not None:
         if event_type == AgentEventType.TURN_COMPLETED and status != "waiting":
             status = "completed"
@@ -92,9 +111,14 @@ def last_turn_view(
         status, message = "interrupted", "本轮执行状态未确认，请核对已保存的结果；不会自动重放。"
     else:
         return None
+    retry = confirmation_retry_view(event_type, payload, event.get("occurred_at"))
+    if retry:
+        message = ("自动执行达到频率上限，尚未执行，等待手动确认。" if retry["origin"] == "automatic"
+                   else str(payload.get("message") or message))
     return {
         "request_id": request_id,
         "turn_id": turn_id,
         "status": status,
         "message": message,
+        **({"code": "rate_limited", **confirmation_retry_details(payload), "confirmation_retry": retry} if retry else {}),
     }

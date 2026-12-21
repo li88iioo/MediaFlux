@@ -14,7 +14,7 @@ from functools import partial
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from app.agent.errors import ConfirmationClaimError, ToolPipelineError
+from app.agent.errors import ConfirmationClaimError, ToolPipelineError, _ConfirmationPermitRejected
 from app.agent.feature_gate import is_agent_llm_enabled
 from app.agent.kernel.conversation_state import historical_user_sources
 from app.agent.kernel.session_state import (
@@ -133,6 +133,7 @@ class AgentTurn:
         self.scope = ExitStack()
         self.execution_scope = ExitStack()
         self.confirming = self.plan_id is not None
+        self.confirmation_rate_limited = False
         self.explaining = self.explain_plan_id is not None
         self.explanation_plan: EffectPlan | None = None
         self.selected_tools: tuple[KernelToolSpec, ...] = ()
@@ -277,7 +278,7 @@ class AgentTurn:
                         try:
                             if hasattr(self, "tool_context"):
                                 await self.reserve_budget(stop=True)
-                            if (not self.lease.continuation_id
+                            if not self.confirmation_rate_limited and (not self.lease.continuation_id
                                     or continuation_record(self.state, self.lease.continuation_id, self.lease.continuation_kind).get("state") in {"claimed", "running"}):
                                 update = _ContinuationAction("", {
                                     "operation": "finish", "reason": "turn_ended",
@@ -645,6 +646,14 @@ class AgentTurn:
             else:
                 result = await self.session.pipeline.execute_confirmed(plan_id, context=self.tool_context)
             public_result = dict(result.outcome.public_content)
+        except _ConfirmationPermitRejected as exc:
+            if scoped_trust:
+                raise  # 自动执行尚未领票，沿调用方的人工确认卡出口返回。
+            self.confirmation_rate_limited = True
+            if not await self.session.turn_admission.is_current(self.admission_token, self.agent_input):
+                raise StalePublicationError("confirmation admission revoked") from exc
+            await self.publish(AgentEventType.TURN_FAILED, {**exc.retry_payload(), "plan_id": plan_id})
+            return False
         except (asyncio.CancelledError, StalePublicationError):
             raise
         except ConfirmationClaimError as exc:

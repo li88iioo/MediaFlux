@@ -93,6 +93,7 @@ class ToolPipeline(EffectExecutor):
         patch = value.task_patch if isinstance(value, PipelineResult) else value if isinstance(value, TaskPatch) else None
         plan = value.effect_plan if isinstance(value, PipelineResult) else None
         sdk_read_retry = value.sdk_read_retry if isinstance(value, PipelineResult) else None
+        confirmation_retry = value.confirmation_retry if isinstance(value, PipelineResult) else None
         if isinstance(value, PipelineResult):
             value = value.outcome
         if tool.observe is not None and context.current_task is not None:
@@ -153,4 +154,5 @@ class ToolPipeline(EffectExecutor):
             task_patch=patch,
             effect_plan=plan,
             sdk_read_retry=sdk_read_retry,
+            confirmation_retry=confirmation_retry,
         )

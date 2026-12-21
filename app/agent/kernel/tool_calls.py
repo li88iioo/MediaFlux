@@ -17,7 +17,7 @@ from .projection import _arguments_safe
 
 if TYPE_CHECKING:
     from asyncio import Timeout
-    from app.agent.errors import ToolPipelineError, _ReadPermitRejected
+    from app.agent.errors import ToolPipelineError, _ConfirmationPermitRejected, _ReadPermitRejected
     from app.agent.kernel.state_types import CancellationToken, PublicationLease
 
     from .capabilities import KernelToolSpec
@@ -188,6 +188,7 @@ class PipelineResult:
     task_patch: TaskPatch | None = None
     prepared_effect: PreparedEffect | None = None
     sdk_read_retry: SDKReadRetry | None = None
+    confirmation_retry: _ConfirmationPermitRejected | None = None
 
 
 def independent_read(tool, task=None) -> bool:

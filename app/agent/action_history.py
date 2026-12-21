@@ -602,6 +602,7 @@ _STATUS_LABELS = {
     "environment_override": "环境变量覆盖",
     "unavailable": "暂时不可用",
     "confirmation_stale": "确认已失效",
+    "rate_limited": "调用频率受限",
     "busy": "正在执行",
     "review_required": "需人工核对",
     "executing": "执行中",
@@ -611,6 +612,7 @@ _STATUS_LABELS = {
 _SAFE_ERROR_CODES = {
     "outcome_unknown",
     "confirmation_stale",
+    "rate_limited",
     "confirmation_not_supported",
     "tool_not_found",
     "execution_interrupted",
@@ -1054,7 +1056,7 @@ def record_confirmation_error(
     confirmation_id: str = "",
     owner_generation: int = 0,
 ) -> None:
-    """记录票据已消费、但在执行前因稳定确认错误码终止的动作。"""
+    """结清已领取票据对应的失败审计。"""
     stable_code = _safe_error_code(code) or "confirmation_stale"
     safe_tool = _safe_tool_name(tool_name)
     started_at, finished_at = _timestamps(elapsed_ms)

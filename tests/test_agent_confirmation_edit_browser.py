@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import unittest
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from playwright.sync_api import Browser
@@ -63,6 +66,155 @@ class ConfirmationEditBrowserTests(unittest.TestCase):
         page.locator('.agent-confirmation-card').wait_for()
         page.evaluate(ACTION_FETCH, action or {})
         return page
+
+    def test_quota_card_keeps_cancel_and_requires_a_manual_click_after_cold_restore(self):
+        import pytest
+        from fastapi.testclient import TestClient
+        from playwright.sync_api import expect
+
+        from app import config
+        from app.agent import rate_limit
+        from app.agent.kernel.model import ModelEvent, ModelEventType
+        from app.agent.owner_routes import web_kernel_owner
+        from app.agent.transports import WebKernelTransport
+        from app.main import create_app
+        from app.repositories.discovery import get_media_watchlist
+        from tests.support import initialized_web_runtime
+        from tests.test_agent_confirmation_rate_limit import ConfirmationQuotaRig
+        from tests.test_agent_page import AgentPageTests
+
+        self.enterContext(initialized_web_runtime())
+        monkeypatch = self.enterContext(pytest.MonkeyPatch.context())
+        rig = ConfirmationQuotaRig()
+        rig.watchlist(monkeypatch, "101", "102", "103")
+        rig.model.rounds.append([ModelEvent(ModelEventType.TEXT_DELTA, text="收藏回执已保存。"),
+                                 ModelEvent(ModelEventType.FINISH, finish_reason="stop")])
+        monkeypatch.setattr(rate_limit, "agent_rate_limiter", rate_limit.AgentRateLimiter(
+            shared=True, wall_clock=lambda: rig.now))
+        username, password = config.web_credentials()
+        scope = {"owner": web_kernel_owner(username), "session_id": support.SESSION_ID}
+        session = rig.session()
+
+        def runtime_for(current):
+            return SimpleNamespace(session=current, web=WebKernelTransport(current), store=current.state_store)
+
+        runtime = runtime_for(session)
+        monkeypatch.setattr("app.routes.agent_api.get_agent_kernel_runtime", lambda: runtime)
+        client = self.enterContext(TestClient(create_app(start_background=False)))
+        login = client.get("/login")
+        authenticated = client.post("/login", data={"csrf_token": AgentPageTests._csrf_token(login),
+            "username": username, "password": password}, follow_redirects=False)
+        self.assertEqual(authenticated.status_code, 302)
+        csrf = {"x-csrf-token": AgentPageTests._csrf_token(client.get("/agent"))}
+        initial = client.post("/api/agent/query", headers=csrf, json={"session_id": scope["session_id"],
+            "message": "先预览测试收藏 101", "stream": False})
+        self.assertEqual(initial.status_code, 200, initial.text)
+        authorized = client.post("/api/agent/actions/trust", headers=csrf, json={"session_id": scope["session_id"],
+            "operation": "grant", "plan_id": initial.json()["approval"]["plan_id"], "tool_name": rig.tool.name,
+            "scope": {"provider": "tmdb", "media_type": "tv"}, "max_actions": 5, "ttl_seconds": 300})
+        self.assertEqual(authorized.status_code, 200, authorized.text)
+        self.assertTrue(authorized.json()["active"])
+        rig.exhaust_confirmed_bucket(scope["owner"])
+
+        requests = []
+        context = self.browser.new_context(viewport={"width": 390, "height": 844}, service_workers="block")
+        self.addCleanup(context.close)
+
+        def relay(route):
+            request = route.request
+            url = urlsplit(request.url)
+            if url.netloc != "testserver":
+                route.abort()
+                return
+            if request.method == "POST":
+                requests.append((url.path, request.post_data_json))
+            response = client.request(request.method, url.path + (f"?{url.query}" if url.query else ""),
+                headers={k: v for k, v in request.headers.items() if k in {"content-type", "x-csrf-token", "x-agent-request-id"}},
+                content=request.post_data_buffer, follow_redirects=False)
+            route.fulfill(status=response.status_code, content_type=response.headers.get("content-type"), body=response.content)
+
+        context.route("**/*", relay)
+        context.route_web_socket("**/*", lambda websocket: websocket.close())
+        context.add_init_script(f"""(() => {{
+            const readClock = Date.now, start = readClock();
+            localStorage.setItem('mediaflux.agent.kernel.session.v1', {json.dumps(scope['session_id'])});
+            Date.now = () => Number(localStorage.getItem('quota-test-clock') || {rig.now * 1000}) + readClock() - start;
+        }})()""")
+        page = context.new_page()
+        page.goto("http://testserver/agent")
+        prompt = page.locator("#agentPrompt")
+        card = page.locator(".agent-confirmation-card:not(.is-expired)")
+        confirm = card.locator("[data-effect-confirm]")
+        cancel = card.locator("[data-effect-cancel]")
+        wait = card.locator(".agent-confirmation-preflight")
+        confirm_path = "/api/agent/actions/confirm"
+
+        def advance(seconds):
+            rig.now += seconds
+            page.evaluate("now => localStorage.setItem('quota-test-clock', String(now))", rig.now * 1000)
+
+        def remaining_seconds():
+            match = re.search(r"(\d+) 秒后", wait.inner_text())
+            assert match is not None
+            return int(match[1])
+
+        prompt.fill("把测试收藏 102 加入探索收藏")
+        page.locator("#agentSend").click()
+        expect(wait).to_have_text(re.compile(r"自动执行受限，未执行 · \d+ 秒后可手动确认"))
+        first_seconds = remaining_seconds()
+        auto_plan = confirm.get_attribute("data-effect-confirm")
+        expect(confirm).to_be_disabled()
+        expect(cancel).to_be_enabled()
+        self.assertIsNone(get_media_watchlist("tmdb", "102", "tv"))
+
+        advance(30)
+        runtime = runtime_for(rig.session())
+        page.set_viewport_size({"width": 320, "height": 844})
+        page.reload()
+        expect(wait).to_contain_text("自动执行受限，未执行")
+        self.assertEqual(confirm.get_attribute("data-effect-confirm"), auto_plan)
+        self.assertLess(remaining_seconds(), first_seconds - 20)
+        expect(confirm).to_be_disabled()
+        expect(cancel).to_be_enabled()
+        self.assertTrue(page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+        cancel.click()
+        expect(page.get_by_text("本次计划已取消，没有执行任何写操作。", exact=True)).to_be_visible()
+        self.assertIsNone(get_media_watchlist("tmdb", "102", "tv"))
+        self.assertFalse(any(url == confirm_path for url, _ in requests))
+
+        revoke = page.get_by_role("button", name="撤销预授权", exact=True)
+        revoke.click()
+        expect(revoke).to_have_count(0)
+        prompt.fill("把测试收藏 103 加入探索收藏")
+        page.locator("#agentSend").click()
+        expect(confirm).to_be_enabled()
+        manual_plan = confirm.get_attribute("data-effect-confirm")
+        self.assertNotEqual(manual_plan, auto_plan)
+        confirm.click()
+        expect(wait).to_have_text(re.compile(r"确认受限，未执行 · \d+ 秒后可手动确认"))
+        expect(confirm).to_be_disabled()
+        expect(cancel).to_be_enabled()
+        self.assertIsNone(get_media_watchlist("tmdb", "103", "tv"))
+
+        runtime = runtime_for(rig.session())
+        page.reload()
+        expect(wait).to_contain_text("确认受限，未执行")
+        self.assertEqual(confirm.get_attribute("data-effect-confirm"), manual_plan)
+        expect(page.locator(".agent-result-card.is-error")).to_have_count(0)
+        controls = card.locator(".agent-confirmation-actions")
+        before = controls.bounding_box()
+        advance(46)
+        expect(confirm).to_be_enabled()
+        expect(cancel).to_be_enabled()
+        after = controls.bounding_box()
+        assert before is not None and after is not None
+        self.assertEqual((after["width"], after["height"]), (before["width"], before["height"]))
+        self.assertEqual([payload["plan_id"] for url, payload in requests if url == confirm_path], [manual_plan])
+        self.assertIsNone(get_media_watchlist("tmdb", "103", "tv"))
+        confirm.click()
+        expect(page.get_by_text("收藏回执已保存。", exact=True)).to_be_visible()
+        self.assertIsNotNone(get_media_watchlist("tmdb", "103", "tv"))
+        self.assertEqual([payload["plan_id"] for url, payload in requests if url == confirm_path], [manual_plan, manual_plan])
 
     def test_keyboard_cancel_editor_and_trust_never_send_or_leave_dirty_confirm(self):
         page = self.page()
