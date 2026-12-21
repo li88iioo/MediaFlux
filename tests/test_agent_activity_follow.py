@@ -193,6 +193,92 @@ class ActivityFollowTests(IsolatedDatabaseTestCase):
             self.assertEqual(send.call_args.kwargs['chat_id'], '123')
         self.assertTrue(saved['ok'])
 
+    def test_retry_ignores_previous_failed_run_and_sends_one_terminal_after_restart(self):
+        from app.modules import telegram_notification_center as center
+        from app.notifier import TelegramSendResult
+
+        self.save()
+        request_id = self.identifier
+        download_requests_repo.update_download_request(
+            request_id, targets='guangya', status='completed', gy_status='completed', organize_status='queued',
+        )
+        self.assertTrue(download_requests_repo.claim_download_request_organize(request_id))
+        failed_run = db.add_task_run('guangya_organize', 'download')
+        self.assertTrue(download_requests_repo.update_claimed_download_organize(
+            request_id, staging=None, organize_status='running',
+            organize_task_id='old-attempt', organize_run_id=failed_run,
+        ))
+        db.finish_task_run(failed_run, 'failed', error='上次整理线程启动失败')
+        self.assertTrue(download_requests_repo.update_claimed_download_organize(
+            request_id, staging=None, failed_task_id='old-attempt', organize_started=0,
+            organize_status='queued', organize_error='等待下一次整理', strm_status='pending',
+        ))
+        db.init_db()
+        now = datetime.now().astimezone() + timedelta(seconds=1)
+        with (
+            patch('app.modules.telegram_notification_policy.notifications_enabled', return_value=True),
+            patch('app.modules.telegram_notification_policy.notification_level', return_value='standard'),
+            patch.object(center, 'wake_telegram_notification_dispatcher'),
+            patch.object(center, 'send_event_result', return_value=TelegramSendResult(True, message_id=37)) as send,
+        ):
+            self.assertEqual(drain_automation_rules(now=now), 1)
+            self.assertTrue(follows(owner=self.context.owner)['data']['items'][0]['enabled'])
+            self.assertEqual(center.drain_telegram_notifications(), 0)
+            send.assert_not_called()
+            timeline = timeline_snapshot('download', request_id)
+            self.assertEqual(timeline['status'], 'in_progress')
+            self.assertTrue(any(stage.get('historical') and stage['reason'] == '上次整理线程启动失败'
+                                for stage in timeline['data']['stages']))
+
+            successful_run = db.add_task_run('guangya_organize', 'download')
+            db.finish_task_run(successful_run, 'success')
+            download_requests_repo.update_download_request(
+                request_id, organize_started=1, organize_status='completed', organize_error='',
+                organize_run_id=successful_run, strm_status='skipped',
+            )
+            # 模拟终态已入 outbox、规则尚未来得及停用的退出点。
+            with patch.object(rules, 'finish_rule', return_value=False):
+                self.assertEqual(drain_automation_rules(now=now + timedelta(minutes=6)), 0)
+            db.init_db()
+            self.assertEqual(drain_automation_rules(now=now + timedelta(minutes=12)), 1)
+            self.assertEqual(center.drain_telegram_notifications(), 1)
+            self.assertEqual(send.call_args.args[0].title, '活动跟踪结束')
+            self.assertEqual(drain_automation_rules(now=now + timedelta(minutes=18)), 0)
+            self.assertEqual(center.drain_telegram_notifications(), 0)
+            send.assert_called_once()
+
+    def test_completed_archive_with_unresolved_staging_sends_attention_after_restart(self):
+        from app.repositories.download_staging import (
+            get_staging_cleanup_request,
+            update_staging_cleanup,
+        )
+
+        reason = '暂存目录仍有不属于本次归档的文件'
+        for cleanup_status in ('retained', 'failed'):
+            with self.subTest(cleanup_status=cleanup_status):
+                self.save()
+                download_requests_repo.update_download_request(
+                    self.identifier, targets='guangya', status='completed', gy_status='completed',
+                    gy_isolated=1, gy_target_dir='activity-staging', gy_staging_parent_dir='parent',
+                    gy_staging_name='隔离目录', gy_staging_cleanup_status='pending',
+                    organize_started=1, organize_status='completed', strm_status='skipped',
+                )
+                staging = get_staging_cleanup_request(self.identifier)
+                assert staging is not None
+                self.assertTrue(update_staging_cleanup(staging, status=cleanup_status, error=reason))
+                db.init_db()
+                now = datetime.now().astimezone() + timedelta(seconds=1)
+                with patch('app.modules.media_automation_rules.publish_notification_event', return_value=Mock(status='queued')) as send:
+                    self.assertEqual(drain_automation_rules(now=now), 1)
+                    event = send.call_args.args[1]
+                    self.assertEqual(event.title, '活动跟踪需要关注')
+                    self.assertIn(reason, dict(event.fields)['状态'])
+                    self.assertEqual(drain_automation_rules(now=now + timedelta(minutes=6)), 0)
+                    send.assert_called_once()
+                timeline = timeline_snapshot('download', self.identifier)
+                self.assertEqual((timeline['status'], timeline['data']['terminal']), ('attention', True))
+                self.assertEqual(timeline['data']['request']['organize_status'], 'completed')
+
     def test_follow_reports_finished_postprocess_issues_once_even_after_restart(self):
         for stage, status, reason in (
             ('organize', 'partial', '整理仍有部分未完成'),

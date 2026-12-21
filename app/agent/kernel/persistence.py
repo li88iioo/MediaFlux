@@ -642,10 +642,14 @@ class SQLiteKernelStore:
             self._events_since_global_prune = 0
             return True
 
-    def load_existing_session(self, *, owner: str, session_id: str) -> SessionState | None:
-        """实际投递只接受物理存在且通过签名校验的会话，不创建默认状态。"""
-        with db.get_conn() as conn:
+    def load_existing_session(
+        self, *, owner: str, session_id: str, conn: sqlite3.Connection | None = None,
+    ) -> SessionState | None:
+        """确认领取复用原事务，投递独立读取；两者均不创建默认会话。"""
+        if conn is not None:
             return self._load_existing_row(conn, owner, session_id)
+        with db.get_conn() as connection:
+            return self._load_existing_row(connection, owner, session_id)
 
     def _load_row(self, conn: Any, owner: str, session_id: str) -> SessionState:
         state = self._load_existing_row(conn, owner, session_id)

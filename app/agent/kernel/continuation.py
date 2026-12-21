@@ -366,6 +366,10 @@ def claim(state: SessionState, candidate, now, binding, conn=None, *, pending_ef
                    and record["budget"]["wait_segments"] == candidate.get("budget", {}).get("wait_segments"))
     if not same_candidate and not reclaimable:
         return None
+    if state.metadata.get("stop_requested_generation") == state.generation:
+        # /stop 可在会话锁繁忙时只登记意图；同代等待不得靠领取新代绕过它。
+        record.update(state="cancelled", terminal_reason="cancelled")
+        return None
     confirmed = state.metadata.get("confirmed_publication") or {}
     marker = state.metadata.get("active_publication") or {}
     settled = ("sdk_read" in record and not marker.get("protected")
@@ -554,7 +558,7 @@ def claim_effect(state, candidate, now, binding, conn=None, *, pending_effect_ev
         return None
     try:
         payload = effect_payload(state, record)
-        record_budget(state, record)
+        budget = record_budget(state, record)
         # Confirmation has its own request ID within the same user generation.
         # Only a newer publication supersedes the frozen tail authorization.
         if payload["origin"].get("batch_plan") and state.generation != record["publication_generation"]:
@@ -570,6 +574,9 @@ def claim_effect(state, candidate, now, binding, conn=None, *, pending_effect_ev
         return None
     if pending_plan_id:
         state.apply((_PendingEffectTransition("pending_effect_plan_id", pending_plan_id, mode="clear_if_equals"),))
+    if not record.get("budget_task_id") and (since := budget.get("active_since")) is not None:
+        # 原执行者已退出，独立计时器只结算到最后一次持久扣账，保留未核实的 Token 预扣。
+        reserve_budget_values(budget, {"stop": True}, since)
     state.generation += 1
     record.update(state="claimed", claim_id=secrets.token_urlsafe(18), claim_until=now + CLAIM_SECONDS,
         resume_turn_id=secrets.token_urlsafe(12), publication_generation=state.generation, last_checked_at=now)

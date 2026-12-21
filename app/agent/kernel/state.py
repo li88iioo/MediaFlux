@@ -58,6 +58,10 @@ def _discard_pending_effect(
     state.apply((_PendingEffectTransition(
         "pending_effect_plan_id", plan_id, mode="clear_if_equals", cancelled=cancelled,
     ),))
+    candidate = state.metadata.get("ux_candidate_plan")
+    if not cancelled and isinstance(candidate, dict) and candidate.get("plan_id") == plan_id:
+        # 确认领取会原子清除待确认指针，不会经过此撤回路径。
+        candidate["withdrawn"] = True
     if cancelled:
         receipts = state.metadata.get("effect_cancellations", [])
         state.metadata["effect_cancellations"] = [*receipts[-31:], [plan_id, lease.request_id]]
@@ -386,8 +390,11 @@ class InMemorySessionStateStore:
 
     async def request_stop_generation(self, *, owner: str, session_id: str, generation: int) -> bool:
         async with self._lock:
-            state = self._states.get((owner, session_id))
-            return _record_stop_request(state, generation) if state is not None else False
+            state = self.load_existing_session(owner=owner, session_id=session_id)
+            if state is None or not _record_stop_request(state, generation):
+                return False
+            self._states[(owner, session_id)] = state
+            return True
 
     async def claim_continuation(self, candidate, binding, *, pending_effect_evidence: PendingEffectLookup | None = None):
         from .continuation import claim
@@ -428,13 +435,16 @@ class InMemorySessionStateStore:
             due.sort(key=lambda item: (item[0], item[1]))
             return [item[2] for item in due[:maximum]]
 
+    def load_existing_session(
+        self, *, owner: str, session_id: str, conn: Connection | None = None,
+    ) -> SessionState | None:
+        state = self._states.get((owner, session_id))
+        return state.clone() if state else None
+
     async def load(self, *, owner: str, session_id: str) -> SessionState:
         async with self._lock:
-            state = self._states.get((owner, session_id))
-            return (
-                state.clone()
-                if state
-                else SessionState(owner=owner, session_id=session_id, lifecycle_id="")
+            return self.load_existing_session(owner=owner, session_id=session_id) or SessionState(
+                owner=owner, session_id=session_id, lifecycle_id=""
             )
 
 

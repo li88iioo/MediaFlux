@@ -1026,6 +1026,21 @@ def resource_download_tool() -> KernelToolSpec:
     def fingerprint(snapshot, verifications):
         return _fingerprint({"download": snapshot, "verification_targets": verifications} if verifications else snapshot)
 
+    def restore_frozen_resources(service, plan):
+        # 私有候选随原计划持久化；恢复缓存后仍走正常业务预检。
+        for identity, raw in zip(plan.arguments["result_ids"], plan.metadata["resource_items"], strict=True):
+            try:
+                current = service.result_store.get(identity)
+            except (IndexerResultNotFound, IndexerResultExpired):
+                item = _deserialize_private_item(raw, expected_result_id=identity)
+                if item is None:
+                    raise ToolPipelineError("确认资源快照无效，请重新预检", code="confirmation_stale")
+                service.result_store.restore(identity, item)
+            else:
+                if any(getattr(current, key) != raw.get(key)
+                       for key in ("site_id", "title", "detail_url", "magnet", "torrent_url")):
+                    raise ToolPipelineError("资源内容已变化，请重新选择并预检", code="confirmation_stale")
+
     def prepare(arguments, context):
         try:
             with confirmation_runtime(context) as prefix:
@@ -1036,6 +1051,9 @@ def resource_download_tool() -> KernelToolSpec:
                 arguments = {key: value for key, value in arguments.items() if not key.startswith("_")}
                 arguments["target"] = target
                 service = get_indexer_service()
+                editing = context.editing_effect_plan
+                if editing is not None:
+                    restore_frozen_resources(service, editing)
                 preview, snapshot = preflight(service, arguments)
                 verifications = downloads.prepare_download_verifications(
                     service, arguments["result_ids"], arguments.get("verification_targets") or [], scope="agent",
@@ -1048,8 +1066,9 @@ def resource_download_tool() -> KernelToolSpec:
                     preview.data["verification_targets"] = verifications
                     preview.data["verification_count"] = sum(map(len, verifications.values()))
                 snapshot_fingerprint = prefix + fingerprint(snapshot, verifications)
-                private_items = [_serialize_private_item(identity, service.result_store.get(identity))
-                                 for identity in arguments["result_ids"]]
+                private_items = (editing.metadata["resource_items"] if editing is not None else [
+                    _serialize_private_item(identity, service.result_store.get(identity)) for identity in arguments["result_ids"]
+                ])
         except (AgentRuntimeDisabled, RuntimeFenceError) as exc:
             raise ToolPipelineError("Media Agent 授权或运行状态已变化", code="agent_disabled") from exc
         except ValueError as exc:
@@ -1076,15 +1095,7 @@ def resource_download_tool() -> KernelToolSpec:
                     raise ToolPipelineError("确认缺少冻结下载目标，请重新预检", code="confirmation_stale")
                 service = get_indexer_service()
                 assert context.active_effect_plan is not None
-                # 私有候选随原计划持久化；只恢复缺失或过期缓存，不覆盖有效候选或绕过下方业务复验。
-                for identity, raw in zip(arguments["result_ids"], context.active_effect_plan.metadata["resource_items"], strict=True):
-                    try:
-                        service.result_store.get(identity)
-                    except (IndexerResultNotFound, IndexerResultExpired):
-                        item = _deserialize_private_item(raw, expected_result_id=identity)
-                        if item is None:
-                            raise ToolPipelineError("确认资源快照无效，请重新预检", code="confirmation_stale")
-                        service.result_store.restore(identity, item)
+                restore_frozen_resources(service, context.active_effect_plan)
                 _, snapshot = preflight(service, arguments)
                 verifications = context.active_effect_plan.metadata.get("verification_targets") or {}
                 if arguments.get("verification_targets") and not verifications:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import asdict
 from types import SimpleNamespace
 
@@ -36,6 +37,18 @@ def frozen_workflow():
                               reference=asdict(reference), request_id=request_id)
 
 
+def _settle_episode(request_id, episode, *, status="visible"):
+    target = {**_VERIFICATION, "episode": episode}
+    assert agent_download_verification_repo.enqueue_agent_download_verification(
+        request_id, targets=[target], owner="owner",
+    ) == "queued"
+    job = agent_download_verification_repo.claim_due_agent_download_verification()
+    assert job is not None and job["request_id"] == request_id
+    result = "visible" if status == "visible" else "missing"
+    job["targets"][0]["result"] = result
+    DownloadLibraryVerificationScheduler()._finish(job, status=status, result=result, attempts=1, current=db.now())
+
+
 @pytest.mark.parametrize("rescan_at", ["confirmation", "submitted", "verification_pending"])
 @pytest.mark.parametrize("rescans", [1, 3])
 def test_rescan_preserves_actual_submission_until_real_scheduler_completion(frozen_workflow, rescan_at, rescans):
@@ -62,11 +75,7 @@ def test_rescan_preserves_actual_submission_until_real_scheduler_completion(froz
         assert row["state"] == rescan_at
         assert row["download_request_id"] == case.request_id
     download_requests_repo.update_download_request(case.request_id, targets="qb", status="completed", qb_status="completed")
-    assert agent_download_verification_repo.enqueue_agent_download_verification(case.request_id, targets=[{**_VERIFICATION}], owner='owner') == "queued"
-    job = agent_download_verification_repo.claim_due_agent_download_verification(current_time="2099-01-01 00:00:00")
-    assert job is not None
-    job["targets"] = [{**target, "result": "visible"} for target in job["targets"]]
-    DownloadLibraryVerificationScheduler()._finish(job, status="visible", result="visible", attempts=1, current=db.now())
+    _settle_episode(case.request_id, _VERIFICATION["episode"])
     verification = agent_download_verification_repo.get_agent_download_verification(case.request_id)
     assert verification is not None and verification["status"] == "visible"
     old = next(row for row in cold.list_for_owner(owner="owner") if row["workflow_id"] == case.workflow_id)
@@ -92,8 +101,7 @@ def test_rescan_refreshes_mixed_season_without_losing_accepted_or_terminal_items
         request, _ = download_requests_repo.create_download_request("mixed-season", "magnet", title=f"The.Show.S02E{accepted_episode:02d}", origin="agent")
         assert repository.attach_submission(workflow_ref=asdict(selected), request_id=request, verification_enqueued=True)
         if accepted_state != "verification_pending":
-            assert repository.finish_verification(request_id=request, status=accepted_state,
-                                                  result="visible" if accepted_state == "visible" else "missing", targets=[{**_VERIFICATION, "episode": accepted_episode, "result": 'visible' if accepted_state == 'visible' else 'missing'}])
+            _settle_episode(request, accepted_episode, status=accepted_state)
         repository.capture_search(owner="owner", **_search_result(candidate=False))
         old = {row["episode"]: row for row in repository.list_for_owner(owner="owner") if row["workflow_id"] == original}
         assert old[accepted_episode]["item_state"] == accepted_state
@@ -108,7 +116,7 @@ def test_rescan_refreshes_mixed_season_without_losing_accepted_or_terminal_items
         assert public["attention"] == (1 if accepted_state == "verification_pending" else 2)
         if accepted_state == "verification_pending":
             cold = SQLiteMissingMediaWorkflowRepository()
-            assert cold.finish_verification(request_id=request, status="visible", result="visible", targets=[{**_VERIFICATION, "episode": accepted_episode, "result": 'visible'}])
+            _settle_episode(request, accepted_episode)
             public = query_workflows(cold, owner="owner", limit=10)
             public_old = next(flow for flow in public["workflows"] if len(flow["items"]) == 2)
             assert public_old["state"] == "stale"
@@ -129,7 +137,7 @@ def test_season_is_publicly_visible_only_when_every_episode_is_visible():
             assert reference is not None
             request, _ = download_requests_repo.create_download_request(f"all-visible-{episode}", "magnet", origin="agent")
             assert repository.attach_submission(workflow_ref=asdict(reference), request_id=request, verification_enqueued=True)
-            assert repository.finish_verification(request_id=request, status="visible", result="visible", targets=[{**_VERIFICATION, "episode": episode, "result": 'visible'}])
+            _settle_episode(request, episode)
         public = query_workflows(repository, owner="owner", limit=10)
         assert public["status"] == "healthy"
         assert public["attention"] == 0
@@ -212,8 +220,7 @@ def test_accepted_task_survives_search_capacity_pressure_and_cold_completion(fro
     assert item is not None and item["download_request_id"] == case.request_id
     assert item["state"] == ("verification_pending" if verification_enqueued else "submitted")
     assert count is not None and count[0] == 50
-    cold = SQLiteMissingMediaWorkflowRepository()
-    assert cold.finish_verification(request_id=case.request_id, status="visible", result="visible", targets=[{**_VERIFICATION, "result": 'visible'}])
+    _settle_episode(case.request_id, _VERIFICATION["episode"])
     with db.get_conn() as conn:
         final = conn.execute(
             "SELECT w.state,i.state AS item_state FROM agent_missing_media_workflows w "
@@ -221,3 +228,77 @@ def test_accepted_task_survives_search_capacity_pressure_and_cold_completion(fro
             (case.reference["item_id"],),
         ).fetchone()
     assert final is not None and final["state"] == final["item_state"] == "visible"
+
+
+def test_verification_commits_with_workflow_and_reconciles_old_interruption(frozen_workflow):
+    case = frozen_workflow
+    request = case.request_id
+    assert case.repository.attach_submission(workflow_ref=case.reference, request_id=request, verification_enqueued=True)
+    assert agent_download_verification_repo.enqueue_agent_download_verification(
+        request, targets=[_VERIFICATION], owner="owner",
+    ) == "queued"
+    job = agent_download_verification_repo.claim_due_agent_download_verification()
+    assert job is not None
+    from app.modules.agent_download_verification_notifications import dump_download_verification_payload
+
+    results = [{**target, "result": "visible"} for target in job["targets"]]
+    payload = dump_download_verification_payload(targets=results, status="visible", result="visible", attempts=1)
+    def finish():
+        return agent_download_verification_repo.finish_agent_download_verification(
+            request, status="visible", result="visible", attempts=1, next_check_at=db.now(),
+            expected_lease_generation=job["lease_generation"], payload_json=payload, targets=results,
+        )
+
+    with db.get_conn() as conn:
+        conn.execute("CREATE TRIGGER interrupt_rollup BEFORE UPDATE ON agent_missing_media_workflows "
+                     "BEGIN SELECT RAISE(ABORT,'rollup interrupted'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="rollup interrupted"):
+        finish()
+    assert agent_download_verification_repo.get_agent_download_verification(request) == job
+    assert agent_download_verification_repo.list_agent_download_verification_notifications() == []
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER interrupt_rollup")
+    assert finish()
+    cold = SQLiteMissingMediaWorkflowRepository()
+    row, = cold.list_for_owner(owner="owner")
+    assert row["state"] == row["item_state"] == "visible"
+
+    # 旧实例在终态提交后、补库进度写入前退出。重启修复进度，不重建通知。
+    with db.get_conn() as conn:
+        conn.execute("UPDATE agent_missing_media_workflow_items SET state='verification_pending' WHERE download_request_id=?", (request,))
+        conn.execute("UPDATE agent_missing_media_workflows SET state='verification_pending' WHERE workflow_id=?", (case.workflow_id,))
+    db.init_db()
+    repaired, = cold.list_for_owner(owner="owner")
+    assert repaired["state"] == repaired["item_state"] == "visible"
+    db.init_db()
+    assert [dict(item) for item in cold.list_for_owner(owner="owner")] == [dict(repaired)]
+    assert len(agent_download_verification_repo.list_agent_download_verification_notifications()) == 1
+
+
+def test_more_libraries_invalidate_old_workflow_visibility(frozen_workflow):
+    case = frozen_workflow
+    request = case.request_id
+    assert case.repository.attach_submission(workflow_ref=case.reference, request_id=request, verification_enqueued=True)
+    assert agent_download_verification_repo.enqueue_agent_download_verification(
+        request, targets=[{**_VERIFICATION, "library_name": "动漫"}], owner="owner",
+    ) == "queued"
+    job = agent_download_verification_repo.claim_due_agent_download_verification()
+    assert job is not None
+    job["targets"][0]["result"] = "visible"
+    DownloadLibraryVerificationScheduler()._finish(job, status="visible", result="visible", attempts=1, current=db.now())
+    before, = case.repository.list_for_owner(owner="owner")
+    assert before["item_state"] == "visible"
+    agent_download_verification_repo.enqueue_agent_download_verification(
+        request, targets=[{**_VERIFICATION, "library_name": "归档"}], owner="owner",
+    )
+    after, = case.repository.list_for_owner(owner="owner")
+    assert after["state"] == after["item_state"] == "verification_pending"
+    DownloadLibraryVerificationScheduler()._finish(job, status="visible", result="visible", attempts=1, current=db.now())
+    assert dict(case.repository.list_for_owner(owner="owner")[0]) == dict(after)
+    fresh = agent_download_verification_repo.claim_due_agent_download_verification()
+    assert fresh is not None
+    fresh["targets"][0]["result"] = "visible"
+    fresh["targets"][1]["result"] = "missing"
+    DownloadLibraryVerificationScheduler()._finish(fresh, status="attention", result="missing", attempts=1, current=db.now())
+    checked, = case.repository.list_for_owner(owner="owner")
+    assert checked["state"] == checked["item_state"] == "attention"

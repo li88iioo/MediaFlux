@@ -68,6 +68,7 @@ def enqueue_agent_download_verification(
                 "lease_generation=lease_generation+1,next_check_at=?,last_checked_at=NULL,updated_at=? WHERE request_id=?",
                 (json.dumps(merged, ensure_ascii=False, separators=(",", ":")), timestamp, timestamp, request_id),
             )
+            _sync_verification_workflows(connection, request_id, None, timestamp)
             # 一条 outbox 随同一 job 更新；旧发送者不能完成新目标的通知。
             connection.execute(
                 "UPDATE agent_download_verification_notification_outbox SET status='discarded',payload_json='',"
@@ -175,15 +176,18 @@ def _update_verification(
         not current or any(target.get("result") != "visible" for target in current)
     ):
         return False
+    timestamp = db.now()
     if status in {"visible", "attention"}:
         current = [{**target, "title": ""} for target in current]
     cur = conn.execute(
         "UPDATE agent_download_verifications SET status=?,targets_json=?,result=?,attempts=?,"
         "next_check_at=?,last_checked_at=?,updated_at=? WHERE request_id=? AND lease_generation=? AND status='running'",
         (status, json.dumps(current, ensure_ascii=False, separators=(",", ":")), result,
-         max(0, min(attempts, 100)), next_check_at or db.now(), last_checked_at, db.now(), request_id,
+         max(0, min(attempts, 100)), next_check_at or timestamp, last_checked_at, timestamp, request_id,
          expected_lease_generation),
     )
+    if cur.rowcount and status in {"visible", "attention"}:
+        _sync_verification_workflows(conn, request_id, current, timestamp)
     return cur.rowcount == 1
 
 
@@ -392,6 +396,25 @@ def _recover_after_restart(conn, timestamp: str) -> None:
         (timestamp, timestamp),
     )
 
+    # 旧版本会在通知提交后另写工作流。只修复已有下载关联的状态，不重发通知。
+    jobs = conn.execute(
+        "SELECT v.request_id,v.status,v.targets_json FROM agent_download_verifications v "
+        "JOIN agent_missing_media_workflow_items i ON i.download_request_id=v.request_id "
+        "WHERE (v.status IN ('visible','attention') AND i.state IN ('submitted','verification_pending')) "
+        "OR (v.status IN ('pending','running','retry_wait') AND i.state IN ('visible','attention')) "
+        "GROUP BY v.request_id"
+    ).fetchall()
+    for job in jobs:
+        targets = None
+        if job["status"] in {"visible", "attention"}:
+            try:
+                targets = json.loads(job["targets_json"])
+            except ValueError:
+                continue
+            if not isinstance(targets, list) or not all(isinstance(t, dict) for t in targets):
+                continue
+        _sync_verification_workflows(conn, job["request_id"], targets, timestamp)
+
 
 _STATES = {
     "search_ready",
@@ -449,10 +472,6 @@ class MissingMediaWorkflowRepository(Protocol):
         workflow_ref: dict[str, Any],
         request_id: int,
         verification_enqueued: bool,
-    ) -> bool: ...
-
-    def finish_verification(
-        self, *, request_id: int, status: str, result: str, targets: list[dict]
     ) -> bool: ...
 
     def release_confirmation(
@@ -514,7 +533,7 @@ class SQLiteMissingMediaWorkflowRepository:
                     "AND state IN ('search_ready','selection_required','confirmation_required')",
                     (now, row["workflow_id"]),
                 )
-                self._refresh_workflow(conn, workflow_id=row["workflow_id"], updated_at=now)
+                _refresh_workflow(conn, workflow_id=row["workflow_id"], updated_at=now)
             conn.execute(
                 "INSERT INTO agent_missing_media_workflows("
                 "workflow_id,owner_digest,source_tool,title,tmdb_id,season,as_of,state,"
@@ -668,40 +687,8 @@ class SQLiteMissingMediaWorkflowRepository:
             )
             if cursor.rowcount != 1:
                 return False
-            self._refresh_workflow(conn, workflow_id=ref.workflow_id, updated_at=now)
+            _refresh_workflow(conn, workflow_id=ref.workflow_id, updated_at=now)
             return True
-
-    def finish_verification(self, *, request_id: int, status: str, result: str, targets: list[dict]) -> bool:
-        request = _positive_int(request_id, maximum=2_147_483_647)
-        safe_status = (status or "").strip().lower()
-        safe_result = (result or "").strip().lower()
-        if request is None or safe_status not in {"visible", "attention"} or safe_result not in {"", "visible", "missing", "inconclusive"}:
-            return False
-        now = db.now()
-        with db.get_conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute(
-                "SELECT item_id,workflow_id,tmdb_id,season,episode,state,last_error_code FROM agent_missing_media_workflow_items "
-                "WHERE download_request_id=? AND state IN "
-                "('submitted','verification_pending','attention','visible')",
-                (request,),
-            ).fetchall()
-            if not rows:
-                return False
-            changed = set()
-            for row in rows:
-                item_state = _verification_item_state(row, targets)
-                error_code = "" if item_state == "visible" else "verification_attention"
-                if (row["state"], row["last_error_code"]) == (item_state, error_code):
-                    continue
-                conn.execute(
-                    "UPDATE agent_missing_media_workflow_items SET state=?,last_error_code=?,revision=revision+1,updated_at=? WHERE item_id=?",
-                    (item_state, error_code, now, row["item_id"]),
-                )
-                changed.add(str(row["workflow_id"]))
-            for workflow_id in changed:
-                self._refresh_workflow(conn, workflow_id=workflow_id, updated_at=now)
-            return bool(changed)
 
     def release_confirmation(self, *, owner: str, workflow_ref: dict[str, Any], conn: sqlite3.Connection | None = None) -> bool:
         owner_digest = self._owner_digest(owner)
@@ -722,7 +709,7 @@ class SQLiteMissingMediaWorkflowRepository:
             )
             if cursor.rowcount != 1:
                 return False
-            self._refresh_workflow(connection, workflow_id=ref.workflow_id, updated_at=now)
+            _refresh_workflow(connection, workflow_id=ref.workflow_id, updated_at=now)
             return True
 
     def reconcile_confirmations(
@@ -766,7 +753,7 @@ class SQLiteMissingMediaWorkflowRepository:
                     released += 1
                     touched.add(key[0])
             for workflow_id in touched:
-                self._refresh_workflow(conn, workflow_id=workflow_id, updated_at=now)
+                _refresh_workflow(conn, workflow_id=workflow_id, updated_at=now)
         return released
 
     def list_for_owner(self, *, owner: str, limit: int = 10, offset: int = 0, conn: sqlite3.Connection | None = None) -> tuple[Any, ...]:
@@ -800,24 +787,6 @@ class SQLiteMissingMediaWorkflowRepository:
         with (nullcontext(conn) if conn is not None else db.get_conn()) as connection:
             return int(connection.execute("SELECT COUNT(*) FROM agent_missing_media_workflows WHERE owner_digest=?",
                                     (self._owner_digest(owner),)).fetchone()[0])
-
-    @staticmethod
-    def _refresh_workflow(conn: Any, *, workflow_id: str, updated_at: str) -> None:
-        states = tuple(
-            str(row["state"])
-            for row in conn.execute(
-                "SELECT state FROM agent_missing_media_workflow_items "
-                "WHERE workflow_id=? ORDER BY episode",
-                (workflow_id,),
-            ).fetchall()
-        )
-        if not states:
-            return
-        conn.execute(
-            "UPDATE agent_missing_media_workflows SET state=?,revision=revision+1,updated_at=? "
-            "WHERE workflow_id=?",
-            (_rollup_state(states), updated_at, workflow_id),
-        )
 
     @staticmethod
     def _bound_owner_rows(conn: Any, *, owner_digest: str) -> None:
@@ -956,12 +925,53 @@ def _workflow_ref_dict(value: Any) -> dict[str, Any] | None:
     return {"workflow_id": workflow_id, "item_id": item_id, "revision": revision}
 
 
+def _refresh_workflow(conn: Any, *, workflow_id: str, updated_at: str) -> None:
+    states = tuple(
+        str(row["state"])
+        for row in conn.execute(
+            "SELECT state FROM agent_missing_media_workflow_items "
+            "WHERE workflow_id=? ORDER BY episode",
+            (workflow_id,),
+        ).fetchall()
+    )
+    if not states:
+        return
+    conn.execute(
+        "UPDATE agent_missing_media_workflows SET state=?,revision=revision+1,updated_at=? "
+        "WHERE workflow_id=?",
+        (_rollup_state(states), updated_at, workflow_id),
+    )
+
+def _sync_verification_workflows(
+    conn: sqlite3.Connection, request_id: int, targets: list[dict] | None, now: str,
+) -> None:
+    """复核终态与追加目标均在下载单的写事务内更新已关联的补库项。"""
+    rows = conn.execute(
+        "SELECT item_id,workflow_id,tmdb_id,season,episode,state,last_error_code FROM agent_missing_media_workflow_items "
+        "WHERE download_request_id=? AND state IN ('submitted','verification_pending','attention','visible')",
+        (request_id,),
+    ).fetchall()
+    changed = set()
+    for row in rows:
+        state = _verification_item_state(row, targets) if targets is not None else "verification_pending"
+        error = "verification_attention" if state == "attention" else ""
+        if (row["state"], row["last_error_code"]) == (state, error):
+            continue
+        conn.execute(
+            "UPDATE agent_missing_media_workflow_items SET state=?,last_error_code=?,revision=revision+1,updated_at=? WHERE item_id=?",
+            (state, error, now, row["item_id"]),
+        )
+        changed.add(str(row["workflow_id"]))
+    for workflow_id in changed:
+        _refresh_workflow(conn, workflow_id=workflow_id, updated_at=now)
+
+
 def _verification_item_state(item: Any, targets: list[dict]) -> str:
     if item is None:
         return "attention"
     identity = (item["tmdb_id"], item["season"], item["episode"])
     matches = [target for target in targets if
-               (target["tmdb_id"], target["season"], target["episode"]) == identity]
+               (target.get("tmdb_id"), target.get("season"), target.get("episode")) == identity]
     # 工作流不区分媒体库；同一集在所有指定库中均已核实，才投影为可见。
     return "visible" if matches and all(target.get("result") == "visible" for target in matches) else "attention"
 

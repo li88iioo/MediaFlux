@@ -213,6 +213,12 @@ def terminal(_runtime, view, *, owner, session_id, delivery_route, progress,
 
 
 class AgentKernelTelegramAdapterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # 进度消息会读写待收尾记录，不能在其它 Web 用例的首次安装目录创建空库。
+        cls.enterClassContext(isolated_test_database())
+
     def setUp(self):
         # 本组隔离终态持久交付边界，聚焦事件呈现/入口与进度；真实分段 outbox、
         # 重启恢复和票据复验由 test_agent_foreground_delivery 覆盖。

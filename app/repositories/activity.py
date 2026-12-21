@@ -611,7 +611,7 @@ def timeline_snapshot(kind: str, identifier: int) -> dict[str, Any]:
                 )
         if "guangya" in targets and not (row.get("organize_status") or row.get("organize_run_id")):
             gaps.append("未记录本单的光鸭整理阶段，是否归档未知。")
-        if "guangya" in targets and row.get("organize_status") == "skipped":
+        if "guangya" in targets and row.get("organize_status") in {"completed", "skipped"}:
             for issue in stored["request"]["postprocess_issues"]:
                 if issue["key"] == "staging_cleanup":
                     stages.append(_stage(issue["label"], "attention", stamp=row.get("organize_finished_at"), error=issue["error"]))
@@ -684,18 +684,22 @@ def timeline_snapshot(kind: str, identifier: int) -> dict[str, Any]:
         else:
             gaps.append("未建立媒体库可见性复核记录；是否已入库未知，当前记录既不能证明已入库，也不能证明未入库。")
         for run in stored["runs"]:
+            request_states = {
+                row.get(prefix + "_status") for prefix in ("organize", "strm")
+                if row.get(prefix + "_run_id") == run["id"]
+            }
+            # 重新排队和业务结算都可能保留旧运行号；旧失败只供回查。
+            historical = "resubmitted" in request_states or (
+                run["status"] in _FAILED
+                and bool(request_states & {"pending", "queued", "starting", "completed", "skipped"})
+            )
             stages.append(
                 _stage(
                     "关联运行 · " + public_text(run["task_name"], 40),
                     run["status"],
                     stamp=run.get("finished_at") or run["started_at"],
                     error=run.get("error"),
-                    historical=any(
-                        (row.get(prefix + "_status") == "resubmitted"
-                         or (run["status"] == "partial" and row.get(prefix + "_status") in {"completed", "skipped"}))
-                        and row.get(prefix + "_run_id") == run["id"]
-                        for prefix in ("organize", "strm")
-                    ),
+                    historical=historical,
                 )
             )
     elif kind == "organize":

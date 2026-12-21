@@ -981,7 +981,9 @@ async def _execute(root: Path, arguments: dict, context: ToolCallContext, effect
             io_error = (io_error or cleanup_error) if supervisor_exited else cleanup_error
         context.cancellation.raise_if_cancelled()
         exit_code = process.returncode if process is not None and supervisor_exited else None
-        data: dict[str, Any] = {"exit_code": exit_code, "timed_out": not watchdog_expired and exit_code == 124,
+        # 每次执行前都会清空 run。只有监督器的本轮标记能说明 124 代表超时。
+        timed_out = not watchdog_expired and exit_code == 124 and (root / "run" / "timed-out").is_file()
+        data: dict[str, Any] = {"exit_code": exit_code, "timed_out": timed_out,
                 "working_directory": "/work", "sdk_calls": rpc.calls}
         for stream, path in paths.items():
             preview, truncated, output_path = "", False, None
@@ -1007,6 +1009,8 @@ async def _execute(root: Path, arguments: dict, context: ToolCallContext, effect
             data["error"] = {"code": "workspace_storage_limit", "message": storage_issue}
         elif io_error is not None:
             data["error"] = {"code": "workspace_io_error", "message": redact_sensitive_text(str(io_error))}
+        elif timed_out:
+            data["error"] = {"code": "workspace_timeout", "message": "工作区命令执行超时，已保留停止前的输出和回执。"}
         return data, rpc
     except BaseException as exc:
         if rpc.proposal is not None:

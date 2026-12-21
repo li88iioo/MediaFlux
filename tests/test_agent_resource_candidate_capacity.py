@@ -7,12 +7,14 @@ import json
 import shutil
 import socket
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from app.agent.confirmation import SQLiteConfirmationStore
 from app.agent.domains.library.missing_workflow_runtime import (
     MissingMediaWorkflowRuntime,
 )
@@ -20,16 +22,20 @@ from tests.resource_presentation_test_harness import new_resource_search_id, saf
 from app.agent.domains.resources.selection import (
     current_candidate_view,
 )
+from app.agent.errors import ToolPipelineError
+from app.agent.kernel.effects import ConfirmationEffectPlanStore
 from app.agent.kernel.events import AgentEventType
 from app.agent.kernel.model import ModelEvent, ModelEventType, ModelToolCall
+from app.agent.kernel.persistence import SQLiteKernelStore
 from app.agent.kernel.state_types import AgentInput
 from app.agent.models import ToolReference, ToolResult
 from app.agent.public_view import candidate_result_lines
 from app.agent.transports import QueryEnvelope
 from app.indexers.models import IndexerItem
 from app.indexers.result_store import IndexerResultStore
+from tests.resource_presentation_test_harness import present
 from tests import test_agent_ux_backend as ux
-from tests.support import _prepare_batch
+from tests.support import _prepare_batch, isolated_indexer_results
 
 
 @pytest.fixture(autouse=True)
@@ -124,6 +130,109 @@ def test_full_batch_is_frozen_in_one_plan_and_only_dispatched_once_after_confirm
             await ux._events(session.confirm(owner=ux.OWNER, session_id=ux.SESSION, plan_id=plan_id))
             execute.assert_called_once()
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("replacement", [[], ["capacity-resource-002"]], ids=["withdrawn", "replaced"])
+def test_change_pending_download_target_after_restart_keeps_original_cross_page_choices(store, replacement):
+    class ReceiptModel:
+        async def stream(self, request, *, cancellation):
+            yield ModelEvent(ModelEventType.TEXT_DELTA, text="下载已提交。")
+            yield ModelEvent(ModelEventType.FINISH, finish_reason="stop")
+
+    def runtime(states, **kwargs):
+        session, pipeline, _ = ux._runtime(states, model=ReceiptModel(), **kwargs)
+        pipeline.effect_store = ConfirmationEffectPlanStore(SQLiteConfirmationStore())
+        return session, pipeline
+
+    async def exercise():
+        scope = {"owner": ux.OWNER, "session_id": ux.SESSION}
+        session, pipeline = runtime(store, resource_result=_resources(20))
+        view, context = await ux._publish_candidates(pipeline, store)
+        positions = [1, 20]
+        ids = ["capacity-resource-001", "capacity-resource-020"]
+        events = await ux._events(session.run(QueryEnvelope(
+            **scope, message="把首尾两个候选推送光鸭", selection=ux._selection(view, positions),
+        ).to_agent_input()))
+        original_id = next(e.payload["plan"]["plan_id"] for e in events if e.type is AgentEventType.EFFECT_APPROVAL_REQUIRED)
+        original = await pipeline.get_pending_plan(**scope)
+        assert original is not None and original.arguments["result_ids"] == ids
+        lease, _ = await store.begin_turn(**scope, request_id="browse-more",
+            pending_guard=pipeline.pending_guard(await store.load(**scope), original))
+        await present(pipeline, replace(context, lease=lease, turn_id=lease.turn_id), replacement)
+
+        with isolated_indexer_results() as cold_indexers:
+            cold, cold_pipeline = runtime(SQLiteKernelStore(secret_provider=lambda: ux.SECRET))
+            assert not any(cold_indexers.result_store.contains(identity) for identity in ids)
+            restored = await cold_pipeline.get_pending_plan(**scope)
+            assert restored is not None and restored.plan_id == original_id
+            edited = (await cold.edit_confirmation(**scope, plan_id=original_id, arguments={"target": "qb"})).effect_plan
+            assert edited is not None and edited.plan_id != original_id
+            assert edited.metadata["confirmation_deadline"] == original.expires_at
+            assert edited.arguments["result_ids"] == ids and edited.arguments["target"] == "qb"
+            assert [item["position"] for item in edited.preview["data"]["resources"]] == positions
+            await ux._events(cold.confirm(**scope, plan_id=original_id, request_id="stale-click"))
+            submit.assert_not_called()
+
+        with isolated_indexer_results():
+            resumed, _ = runtime(SQLiteKernelStore(secret_provider=lambda: ux.SECRET))
+            events = await ux._events(resumed.confirm(**scope, plan_id=edited.plan_id, request_id="confirm-new"))
+            receipt = next(e.payload["result"] for e in events if e.type is AgentEventType.EFFECT_COMPLETED)
+            assert [(item["position"], item["target"]) for item in receipt["data"]["items"]] == [(1, "qb"), (20, "qb")]
+            await ux._events(resumed.confirm(**scope, plan_id=edited.plan_id, request_id="confirm-new"))
+            submit.assert_awaited_once()
+            assert submit.call_args.args[1:3] == (ids, "qb")
+
+    async def accept(_service, result_ids, target, **_kwargs):
+        return {"ok": True, "status": "accepted", "summary": "整批处理完毕", "error": "", "target": target,
+                "total": len(result_ids), "succeeded": len(result_ids), "failed": 0,
+                "items": [{"result_id": identity, "status": "submitted", "request_id": position}
+                          for position, identity in enumerate(result_ids, 1)]}
+
+    with (patch("app.indexers.downloads.download_target_readiness", side_effect=lambda target: {
+              name: True for name in ("qb", "guangya") if target in (name, "both")}),
+          patch("app.indexers.downloads.guangya_download_credential_generation", return_value=1),
+          patch("app.indexers.downloads.submit_indexer_download_batch", side_effect=accept) as submit):
+        asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("when", ["before_edit", "before_confirmation", "original_confirmation"])
+def test_plan_never_reuses_verification_for_a_replaced_cached_release(store, when):
+    from app.indexers.runtime import get_indexer_service
+
+    identity = "ux-resource-result-001"
+    proof = {"result_id": identity, "query": "Example", "tmdb_id": "12345", "season": 1, "episode": 1}
+
+    async def exercise():
+        scope = {"owner": ux.OWNER, "session_id": ux.SESSION}
+        session, pipeline, states = ux._runtime(store)
+        _, context = await ux._publish_candidates(pipeline, states)
+        original = (await pipeline.prepare("resources.download", {"result_ids": [identity], "target": "guangya",
+            "verification_targets": [proof]}, context=context)).effect_plan
+        assert original is not None and original.metadata["verification_targets"][identity]
+        edited = None
+        if when == "before_confirmation":
+            edited = (await session.edit_confirmation(**scope, plan_id=original.plan_id, arguments={"target": "qb"})).effect_plan
+            assert edited is not None and edited.metadata["verification_targets"][identity]
+        cache = get_indexer_service().result_store
+        # 标题与站点相同，但同一 ID 现在指向另一个种子。
+        cache.restore(identity, replace(cache.get(identity), magnet="magnet:?xt=urn:btih:" + "b" * 40))
+        if when == "before_edit":
+            with pytest.raises(ToolPipelineError) as refused:
+                await session.edit_confirmation(**scope, plan_id=original.plan_id, arguments={"target": "qb"})
+            assert refused.value.code == "confirmation_stale"
+        else:
+            events = await ux._events(session.confirm(**scope, plan_id=(edited or original).plan_id))
+            assert any(event.type is AgentEventType.EFFECT_FAILED for event in events)
+        assert await pipeline.get_pending_plan(**scope) is None
+        await ux._events(session.confirm(**scope, plan_id=original.plan_id))
+        assert verify.call_count == (1 if edited is None else 2)
+        submit.assert_not_called()
+
+    with (patch("app.indexers.downloads.download_target_readiness", side_effect=lambda target: {target: True}),
+          patch("app.indexers.downloads.guangya_download_credential_generation", return_value=1),
+          patch("app.indexers.downloads.prepare_download_verifications", return_value={identity: [proof]}) as verify,
+          patch("app.indexers.downloads.submit_indexer_download_batch") as submit):
+        asyncio.run(exercise())
 
 
 def test_lifecycle_matches_tail_verification_by_id_after_receipt_reordering():

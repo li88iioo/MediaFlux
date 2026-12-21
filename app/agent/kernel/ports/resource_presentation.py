@@ -171,7 +171,8 @@ class ResourceSelection:
         selection = candidate = tool = None
         if "selection" in agent_input.metadata:
             state = await state_store.load(owner=agent_input.owner, session_id=agent_input.session_id)
-            selection = await validate_selection(agent_input.metadata["selection"], state=state, store=reference_store)
+            selection = await validate_selection(agent_input.metadata["selection"], state=state, store=reference_store,
+                draft_handle=agent_input.metadata.get("candidate_draft_handle", ""))
             try:
                 tool = catalog.get("resources.download")
                 if tool.effect is ToolEffect.READ:
@@ -185,7 +186,7 @@ class ResourceSelection:
                 raise SelectionInvalidError("回复的搜索批次已过期或被新搜索替代，请基于当前候选选择。")
             candidate = await validate_selection({"ref": view["selection_ref"],
                 "positions": [view["items"][0]["position"]], "target": "guangya"},
-                state=state, store=reference_store, for_preview=False)
+                state=state, store=reference_store)
         return selection, candidate, tool
 
     def validate_call(self, tool, arguments, context):
@@ -204,6 +205,15 @@ class ResourceSelection:
         from app.agent.errors import ToolPipelineError
 
         if tool.name != "resources.download" or context.active_effect_plan is not None:
+            return
+        if (plan := context.editing_effect_plan) is not None:
+            # 改目标继续采用原确认卡上的资源编号与复核目标。
+            if arguments["result_ids"] != plan.arguments["result_ids"]:
+                raise ToolPipelineError("确认卡的资源选择已变化，请重新预检。", code="selection_mismatch")
+            if binding := plan.metadata.get("resource_selection"):
+                resolved["_resource_selection"] = binding
+            if goals := plan.arguments.get("verification_targets"):
+                resolved["verification_targets"] = goals
             return
         state = await state_store.load(owner=context.owner, session_id=context.session_id)
         view = state.metadata.get(CANDIDATE_VIEW_KEY) or {}

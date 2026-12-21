@@ -207,7 +207,7 @@ class ValidatedSelection:
 
 
 async def validate_selection(
-    value: Any, *, state: SessionState, store: ReferenceStore, for_preview: bool = True,
+    value: Any, *, state: SessionState, store: ReferenceStore, draft_handle: str = "",
 ) -> ValidatedSelection:
     selection = normalize_selection(value)
     view = state.metadata.get(CANDIDATE_VIEW_KEY)
@@ -215,7 +215,7 @@ async def validate_selection(
         if not isinstance(view, dict):
             raise SelectionInvalidError()
         guard = CandidateSelectionGuard(
-            state.generation, view["ref"], view["expires_at"], batch_generation=view["generation"],
+            state.generation, view["ref"], view["expires_at"], batch_generation=view["generation"], draft_handle=draft_handle,
         )
         guard.check(state)
         items = view.get("items")
@@ -240,12 +240,6 @@ async def validate_selection(
             {item["position"] for item in snapshot["candidates"]}
         ):
             raise SelectionInvalidError()
-        pending = state.metadata.get("ux_candidate_plan")
-        if (
-            for_preview and state.pending_effect_plan_id and isinstance(pending, dict)
-            and pending.get("plan_id") == state.pending_effect_plan_id and pending.get("ref") == guard.ref
-        ):
-            raise SelectionInvalidError("已有这批资源的待确认计划，请先确认或取消后再改选。")
         guard.check(state)
         return ValidatedSelection(guard, resource_download_arguments(
             snapshot, selection["positions"], selection["target"],
@@ -264,7 +258,7 @@ async def current_candidate_view(
         await validate_selection({
             "ref": view.get("selection_ref"),
             "positions": [item["position"] for item in view["items"]], "target": "guangya",
-        }, state=state, store=store, for_preview=False)
+        }, state=state, store=store)
         public = {key: deepcopy(view[key]) for key in (
             "ref", "selection_ref", "expires_at", "turn_id", "coverage_notice",
         ) if key in view}

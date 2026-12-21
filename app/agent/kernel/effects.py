@@ -120,6 +120,7 @@ class EffectPlanStore(Protocol):
         session_id: str,
         generation: int,
         plan_id: str,
+        before_claim: Callable[[Connection | None], None] | None = None,
     ) -> EffectPlan: ...
 
     def cancel(
@@ -288,6 +289,7 @@ class ConfirmationEffectPlanStore:
         session_id: str,
         generation: int,
         plan_id: str,
+        before_claim: Callable[[Connection | None], None] | None = None,
     ) -> EffectPlan:
         scoped_owner = self._scoped_owner(owner, session_id)
         # 先只读校验 generation/contract，再做一次性原子领取。旧回合不能
@@ -307,6 +309,7 @@ class ConfirmationEffectPlanStore:
                 confirmation_id=plan_id,
                 record_execution=self.record_actions,
                 execution_owner=owner,
+                before_claim=before_claim,
             )
         except ConfirmationExpiredError as exc:
             raise EffectPlanExpiredError(self._restore_plan(
@@ -800,16 +803,22 @@ class EffectExecutor:
 
 
     @staticmethod
-    def _pending_generation(state: SessionState) -> int | None:
+    def _pending_generation(state: SessionState, *, for_discard: bool = False) -> int | None:
         binding = state.metadata.get("pending_effect_binding")
         if binding is None:
-            return state.generation
-        if (isinstance(binding, Mapping) and set(binding) == {"plan_id", "plan_generation"}
-                and binding.get("plan_id") == state.pending_effect_plan_id
-                and type(binding.get("plan_generation")) is int
-                and 0 < binding["plan_generation"] <= state.generation):
-            return binding["plan_generation"]
-        return None
+            generation = state.generation
+        elif (isinstance(binding, Mapping) and set(binding) == {"plan_id", "plan_generation"}
+              and binding.get("plan_id") == state.pending_effect_plan_id
+              and type(binding.get("plan_generation")) is int
+              and 0 < binding["plan_generation"] <= state.generation):
+            generation = binding["plan_generation"]
+        else:
+            return None
+        # /stop 遇到会话锁竞争只持久化停止代；旧票据仍需走原撤销链路。
+        stopped = state.metadata.get("stop_requested_generation")
+        if not for_discard and type(stopped) is int and generation <= stopped <= state.generation:
+            return None
+        return generation
 
 
     async def edit_confirmation(
@@ -830,6 +839,7 @@ class EffectExecutor:
                 editable = confirmation_editing(tool, original)["schema"]["properties"]
                 if not isinstance(patch, Mapping) or not patch or not set(patch) <= editable.keys():
                     raise ToolPipelineError("只能修改卡片允许的字段，请重新预检。", code="confirmation_edit_invalid")
+                context = replace(context, editing_effect_plan=plan)
                 # 仍走完整 Schema、validator、鉴权、限流、原 prepare 与冻结链路。
                 return await self.prepare(tool.name, {**original, **patch}, context=context,
                                           confirmation_deadline=plan.expires_at)
@@ -909,12 +919,18 @@ class EffectExecutor:
         current = await self.state_store.load(owner=context.owner, session_id=context.session_id)
         if current.generation != context.lease.generation:
             raise StalePublicationError("turn lost publication authority")
-        pending = await self.get_confirmation_evidence(owner=context.owner, session_id=context.session_id, scoped=True)
+        pending = await asyncio.to_thread(self.pending_effect_evidence, current)
         if pending is None or pending.plan_id != plan_id:
-            await self._commit_updates(context.lease, (
-                _PendingEffectTransition("pending_effect_plan_id", plan_id, mode="clear_if_equals"),
-            ))
+            await self._cancel_effect_scoped(plan_id, lease=context.lease)
             raise ConfirmationClaimError()
+
+        def check_pending(conn: Connection | None) -> None:
+            # /stop 可在会话忙时独立记录。以实际领取事务为界，已开始的写入照常收尾。
+            state = self.state_store.load_existing_session(owner=context.owner, session_id=context.session_id, conn=conn)
+            if (state is None or state.generation != context.lease.generation
+                    or state.pending_effect_plan_id != plan_id or self._pending_generation(state) != pending.generation):
+                raise ConfirmationClaimError()
+
         rejection = None
         try:
             plan = await asyncio.to_thread(
@@ -923,7 +939,11 @@ class EffectExecutor:
                 session_id=context.session_id,
                 generation=pending.generation,
                 plan_id=plan_id,
+                before_claim=check_pending,
             )
+        except ConfirmationClaimError:
+            await self._cancel_effect_scoped(plan_id, lease=context.lease)
+            raise
         except EffectPlanExpiredError as exc:
             # 存储已原子注销过期票据；只登记失败并恢复只读复验，绝不进入 handler。
             plan = exc.plan
@@ -1104,7 +1124,8 @@ class EffectExecutor:
             try:
                 plan = self.effect_store.cancel(
                     owner=lease.owner, session_id=lease.session_id,
-                    generation=self._pending_generation(state) or state.generation, plan_id=plan_id, conn=conn,
+                    generation=self._pending_generation(state, for_discard=True) or state.generation,
+                    plan_id=plan_id, conn=conn,
                     release=self.effect_lifecycle.release_reservations,
                 )
             except EffectPlanExpiredError as exc:

@@ -694,8 +694,14 @@ def test_telegram_redelivered_task_resume_reports_original_acceptance(rig, nativ
     assert asyncio.run(cold.load(**scope)) == snapshot and len(model.requests) == 1
 
 
-@pytest.mark.parametrize("grant", [False, True])
-def test_telegram_resume_shows_known_budget_rejection_after_settings_change(rig, monkeypatch, grant):
+@pytest.mark.parametrize(("change", "expected"), [
+    ("increase", "当前任务不可再追加额度"),
+    ("decrease", "原任务累计额度已耗尽"),
+    ("missing", "原任务缺少可恢复的预算记录"),
+    ("unbound", "当前任务恢复运行时不可用"),
+])
+def test_telegram_resume_shows_known_budget_rejection_after_settings_change(rig, monkeypatch, change, expected):
+    grant = change == "increase"
     clock = _prepare_confirmation(rig, monkeypatch)
     assert rig.send(_GOAL).status == "approval_required"
     plan = rig.pending()
@@ -709,16 +715,26 @@ def test_telegram_resume_shows_known_budget_rejection_after_settings_change(rig,
     agent_recovery.handle_agent_task(rig.bot, _message("/agent_task", 51006), telebot)
     card = list(rig.bot.visible.values())[-1]
     callback = Call(cases.button_data(card, prefix="agk:t:", action="g" if grant else "r"), card)
+    if change == "missing":
+        state = rig.load()
+        state.metadata.pop("read_wait")
+        with db.get_conn() as conn:
+            rig.session.state_store._write_state(conn, state)
+    if change == "unbound":
+        rig.session.continuation_binding = None
     before, rows_before = rig.load(), outbox_rows()
 
     rig.session.limits = normal if grant else tightened
     agent_adapter.handle_agent_callback(rig.bot, callback, telebot)
 
     result = list(rig.bot.visible.values())[-1]
-    expected = "当前任务不可再追加额度" if grant else "原任务累计额度已耗尽"
     assert result.message_thread_id == 9 and expected in result.text
     assert "/agent_task" in result.text
     assert rig.load() == before and outbox_rows() == rows_before and model.requests == []
+    if change in {"missing", "unbound"}:
+        agent_recovery.handle_agent_task(rig.bot, _message("/agent_task", 51009), telebot)
+        updated = list(rig.bot.visible.values())[-1]
+        assert expected in updated.text and not updated.reply_markup
 
 
 def test_telegram_resume_refuses_a_still_valid_button_while_the_session_is_answering(rig, monkeypatch):

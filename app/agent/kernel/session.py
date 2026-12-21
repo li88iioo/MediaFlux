@@ -222,7 +222,7 @@ class AgentSession:
     async def task_recovery_from_state(self, state: SessionState, *, own_turn_id: str = "") -> dict:
         confirmation = await self.task_confirmation_status(state)
         return recovery_view(state, self.state_store._clock(), self.limits.budget(), confirmation=confirmation,
-                             own_turn_id=own_turn_id)
+                             own_turn_id=own_turn_id, runtime_available=self.continuation_binding is not None)
 
     async def task_confirmation_status(self, state: SessionState) -> TaskConfirmationStatus:
         if not state.pending_effect_plan_id:

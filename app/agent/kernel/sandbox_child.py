@@ -204,7 +204,11 @@ def supervise(args):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("descendants did not terminate; cleanup incomplete")
                 time.sleep(0.01)
-    return 143 if reason == "cancelled" else 124 if reason == "timeout" else rc
+    if reason == "timeout":
+        # /run 对脚本只读。实际超时由监督器记录，脚本也可以自行退出 124。
+        (root / "run" / "timed-out").touch()
+        return 124
+    return 143 if reason == "cancelled" else rc
 
 
 if __name__ == "__main__":

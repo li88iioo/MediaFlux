@@ -1378,6 +1378,30 @@ class DownloadLibraryVerificationSchedulerTests(IsolatedDatabaseTestCase):
         self.assertEqual(row["next_check_at"], "2026-08-03 12:00:30")
         self.assertNotIn("SECRET-TOKEN", "\n".join(captured.output))
 
+    def test_restart_after_last_verification_debit_does_not_repeat_audit(self):
+        class Interrupted(BaseException):
+            pass
+
+        request_id = self._request("interrupted-at-audit-limit")
+        executor = Mock(side_effect=Interrupted)
+        scheduler = DownloadLibraryVerificationScheduler(clock=self.clock, max_attempts=1, audit_executor=executor)
+        self.assertEqual(scheduler.run_once(), 1)
+        self.clock.value = datetime(2026, 8, 3, 12, 0, 31)
+        with self.assertRaises(Interrupted):
+            scheduler.run_once()
+        self.assertEqual(executor.call_count, 1)
+        db.init_db()
+        self.clock.value = datetime(2099, 1, 1)
+        resumed = Mock(return_value=(_audit_missing(), 1))
+        cold = DownloadLibraryVerificationScheduler(clock=self.clock, max_attempts=1, audit_executor=resumed)
+        self.assertEqual(cold.run_once(limit=1), 1)
+        resumed.assert_not_called()
+        row = agent_download_verification_repo.get_agent_download_verification(request_id)
+        assert row is not None
+        self.assertEqual((row["status"], row["result"], row["attempts"]), ("attention", "inconclusive", 1))
+        self.assertEqual(row["targets"][0]["result"], "inconclusive")
+        self.assertEqual(len(agent_download_verification_repo.list_agent_download_verification_notifications()), 1)
+
     def test_stale_running_job_is_reclaimed_without_restart(self):
         request_id = self._request("stale-auto-verify", phase="downloading")
         claimed = agent_download_verification_repo.claim_due_agent_download_verification(

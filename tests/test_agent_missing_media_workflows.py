@@ -289,21 +289,17 @@ class MissingMediaWorkflowTests(IsolatedDatabaseTestCase):
         self.assertEqual(row["state"], "verification_pending")
         self.assertEqual(row["item_state"], "verification_pending")
         self.assertEqual(row["download_request_id"], request_id)
-        self.assertTrue(restarted.finish_verification(
-            request_id=request_id,
-            status="visible",
-            result="visible",
-            targets=[{**_VERIFICATION, "result": "visible"}],
-        ))
+        job = agent_download_verification_repo.claim_due_agent_download_verification()
+        assert job is not None
+        receipt = dict(status="visible", result="visible", attempts=1, next_check_at=db.now(),
+                       expected_lease_generation=job["lease_generation"],
+                       targets=[{**target, "result": "visible"} for target in job["targets"]])
+        self.assertTrue(agent_download_verification_repo.update_agent_download_verification(request_id, **receipt))
         final_row = restarted.list_for_owner(owner="session-a")[0]
         self.assertEqual(final_row["state"], "visible")
         self.assertEqual(final_row["item_state"], "visible")
-        self.assertFalse(restarted.finish_verification(
-            request_id=request_id,
-            status="visible",
-            result="visible",
-            targets=[{**_VERIFICATION, "result": "visible"}],
-        ))
+        self.assertFalse(agent_download_verification_repo.update_agent_download_verification(request_id, **receipt))
+        self.assertEqual(dict(restarted.list_for_owner(owner="session-a")[0]), dict(final_row))
 
     def test_pack_verification_projects_each_episode_including_late_attachment(self):
         targets = [{**_VERIFICATION, "episode": episode} for episode in (3, 4)]
@@ -326,11 +322,15 @@ class MissingMediaWorkflowTests(IsolatedDatabaseTestCase):
             expected_lease_generation=job["lease_generation"], targets=results,
         ))
         cold = SQLiteMissingMediaWorkflowRepository(secret_provider=lambda: "workflow-test-secret")
-        self.assertTrue(cold.finish_verification(request_id=request, status="attention", result="missing", targets=results))
+        attached = next(row for row in cold.list_for_owner(owner="session-a") if row["episode"] == 3)
+        self.assertEqual(attached["item_state"], "visible")
         self.assertTrue(cold.attach_submission(workflow_ref=refs[1], request_id=request, verification_enqueued=True))
         states = {row["episode"]: row["item_state"] for row in cold.list_for_owner(owner="session-a")}
         self.assertEqual(states, {3: "visible", 4: "attention"})
-        self.assertFalse(cold.finish_verification(request_id=request, status="attention", result="missing", targets=results))
+        self.assertFalse(agent_download_verification_repo.update_agent_download_verification(
+            request, status="attention", result="missing", attempts=3, next_check_at=db.now(),
+            expected_lease_generation=job["lease_generation"], targets=results,
+        ))
 
     def test_cancel_or_expiry_releases_confirmation_for_reselection(self):
         self.repository.capture_search(owner="session-a", **_search_result())

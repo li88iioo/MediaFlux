@@ -12,7 +12,10 @@ import telebot
 from app.agent.feature_gate import initialize_runtime_fence
 from app.agent.kernel.bootstrap import _capture_creation_binding
 from app.agent.kernel.model import ModelEvent, ModelEventType
+from app.agent.kernel.persistence import SQLiteKernelStore
+from app.agent.kernel.session import AgentSession
 from app.agent.kernel.session_service import SessionService
+from app.agent.transports import WebKernelTransport
 from app.bot import agent_adapter, agent_delivery, agent_recovery
 from app.routes import agent_api
 from tests import test_agent_candidate_reply_recovery as cases
@@ -175,6 +178,57 @@ def test_telegram_expired_confirmation_exposes_working_resume_button(rig, monkey
     before_old_click = rig.load()
     assert "已处理或被替代" in rig.click(old_card, prefix="agk:x:")
     assert rig.load() == before_old_click and len(model.requests) == 1
+
+
+def test_web_expired_preview_can_reselect_the_same_batch_after_cold_start(rig, native, monkeypatch):
+    def query(request_id, **data):
+        response = rig.client.post("/api/agent/query", json={
+            "session_id": _SESSION, "request_id": request_id, "stream": False, **data,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    published = query("candidate-search", message=f"查找 {cases.A} 并展示候选")
+    candidate = published["candidate_view"]
+    assert candidate, published
+
+    def choose(request_id, position):
+        return query(request_id, message=f"预览第 {position} 项", selection={
+            "ref": candidate["selection_ref"], "positions": [position], "target": "guangya",
+        })
+
+    first = choose("candidate-first", 1)
+    assert first["status"] == "approval_required", first
+    owner = agent_api.web_kernel_owner("isolated-review")
+    scope = {"owner": owner, "session_id": _SESSION}
+    old = rig.pending(owner=owner, sid=_SESSION)
+    assert old.plan_id == first["approval"]["plan_id"]
+    assert time.time() < old.expires_at < candidate["expires_at"]
+
+    store = SQLiteKernelStore(secret_provider=lambda: cases.resource_tests.SECRET)
+    pipeline = native.pipeline(store)
+    clock = [time.time()]
+    monkeypatch.setattr(pipeline.effect_store.store, "_clock", lambda: clock[0])
+    model = ContinueModel()
+    session = AgentSession(model=model, catalog=pipeline.catalog, pipeline=pipeline, state_store=store, journal=store)
+    runtime = cases.NS(store=store, session=session, web=WebKernelTransport(session))
+    monkeypatch.setattr(agent_api, "get_agent_kernel_runtime", lambda: runtime)
+
+    before = asyncio.run(store.load(**scope))
+    still_pending = choose("candidate-before-expiry", 2)
+    assert still_pending["error"]["code"] == "selection_invalid"
+    assert asyncio.run(store.load(**scope)) == before and rig.preview.call_count == 1
+
+    clock[0] = old.expires_at + 1
+    restored = rig.client.get(f"/api/agent/sessions/{_SESSION}").json()
+    assert restored["pending_approval"] is None
+    assert asyncio.run(store.load(**scope)) == before
+    retried = choose("candidate-after-expiry", 2)
+    assert retried["status"] == "approval_required", retried
+    replacement = asyncio.run(pipeline.get_pending_plan(**scope))
+    assert replacement.plan_id != old.plan_id
+    assert replacement.arguments["result_ids"] == [cases.candidate_id(candidate, 2)]
+    assert not model.requests and rig.preview.call_count == 2
 
 
 def test_telegram_candidate_recovery_command_reaches_native_sdk_and_model(rig, monkeypatch):

@@ -1,21 +1,28 @@
 """真实 TG 入口与 SQLite outbox 的候选、确认卡恢复。"""
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import requests
 import telebot
 
 from app import database as db
+from app.agent.kernel.effects import ConfirmationEffectPlanStore
 from app.agent.kernel.persistence import SQLiteKernelStore
 from app.agent.kernel.session import AgentSession
+from app.agent.kernel.state_types import PublicationLease, StateUpdate
 from app.agent.transports import TelegramKernelTransport, TransportInputError
 from app.bot import agent_adapter, agent_delivery
+from app.indexers import downloads
 from app.modules import telegram_notification_center as center
 from app.repositories.telegram_notifications import get_notification
 from tests import test_agent_candidate_reply_recovery as cases
@@ -65,6 +72,263 @@ def set_due(row):
 def candidate_messages(bot):
     return [message for message in bot.visible.values()
             if message.reply_markup and "批选" in message.text]
+
+
+@pytest.mark.parametrize("plan_frozen", [False, True])
+def test_interrupted_telegram_batch_preview_recovers_original_selection(rig, native, monkeypatch, plan_frozen):
+    published = rig.send("展示本次搜索的候选", model=cases.presenter(cases.A))
+    view = published.candidate_view
+    original = rig.card_for(published, field="candidate_ref")
+    assert rig.click(original, "e") == "选择已更新"
+    assert rig.click(original, "i2") == "选择已更新"
+    assert rig.click(original, "n") == "选择已更新"
+    assert rig.click(original, "i9") == "选择已更新"
+    assert rig.click(original, "tboth") == "选择已更新"
+    selection = [cases.candidate_id(view, pos) for pos in (2, 9)]
+    preview_button = cases.button_data(original, action="p")
+    query = agent_adapter.get_agent_kernel_runtime().telegram.query
+    delayed = []
+
+    async def lose_preview_response(envelope, **kwargs):
+        delayed.append(envelope)
+        if plan_frozen:
+            result = await query(envelope, **kwargs)
+            assert result.approval
+        raise OSError("isolated process interruption before draft settlement")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(agent_adapter.get_agent_kernel_runtime().telegram, "query", lose_preview_response)
+        assert rig.click(original, "p") == "正在预检，尚未下载"
+    draft = rig.load().metadata["ux_candidate_draft"]
+    assert (draft["phase"], draft["positions"], draft["target"]) == ("previewing", [2, 9], "both")
+    assert rig.preview.call_count == int(plan_frozen)
+
+    scope, model = reopen(native, monkeypatch)
+    runtime = agent_adapter.get_agent_kernel_runtime()
+    command = source("/agent_plan candidates")
+    expired = None
+    if plan_frozen:
+        old = asyncio.run(runtime.session.pipeline.get_pending_plan(**scope))
+        assert old and old.arguments["result_ids"] == selection and old.arguments["target"] == "both"
+        agent_delivery.handle_agent_plan(rig.bot, source("/agent_plan candidates"), telebot)
+        assert candidate_messages(rig.bot) == [original]
+        agent_delivery.handle_agent_plan(rig.bot, source("/agent_plan"), telebot)
+        recovered_plan = next(message for message in rig.bot.visible.values() if message.reply_markup and
+                              any(button.callback_data.endswith(":" + old.plan_id)
+                                  for row in message.reply_markup.inline_keyboard for button in row))
+        old_confirm = cases.button_data(recovered_plan, prefix="agk:c:")
+        expired = (old.plan_id, recovered_plan, old_confirm)
+        plans = runtime.session.pipeline.effect_store
+        assert isinstance(plans, ConfirmationEffectPlanStore)
+        monkeypatch.setattr(plans.store, "_clock", lambda: old.expires_at + 1)
+        agent_delivery.handle_agent_plan(rig.bot, command, telebot)
+        before = rig.load()
+        late = asyncio.run(runtime.telegram.query(delayed[0]))
+    else:
+        guard = runtime.session.pipeline.selection
+        assert guard is not None
+        admit = guard.admit
+        recovered_state = []
+
+        async def recover_after_selection_validation(*args, **kwargs):
+            selection = await admit(*args, **kwargs)
+            await asyncio.to_thread(agent_delivery.handle_agent_plan, rig.bot, command, telebot)
+            recovered_state.append(await runtime.store.load(**scope))
+            return selection
+
+        with monkeypatch.context() as race:
+            race.setattr(guard, "admit", recover_after_selection_validation)
+            late = asyncio.run(runtime.telegram.query(delayed[0]))
+        (before,) = recovered_state
+    assert late.error_code == "selection_invalid" and late.approval is None
+    assert rig.load() == before
+    new_cards = [message for message in candidate_messages(rig.bot) if message.message_id != original.message_id]
+    assert len(new_cards) == 1, rig.bot.replies[-1][0]
+    recovered = new_cards[0]
+    restored = rig.load().metadata["ux_candidate_draft"]
+    assert (restored["phase"], restored["positions"], restored["target"]) == ("select", [2, 9], "both")
+    assert "已选 2 项 · 目标：both" in recovered.text
+    assert "正在预检" not in rig.click(original, data=preview_button)
+    assert rig.load() == before
+    assert rig.preview.call_count == int(plan_frozen)
+    assert rig.click(recovered, "p") == "正在预检，尚未下载"
+    replacement = asyncio.run(runtime.session.pipeline.get_pending_plan(**scope))
+    assert replacement and replacement.arguments["result_ids"] == selection and replacement.arguments["target"] == "both"
+    if expired is not None:
+        old_plan_id, recovered_plan, old_confirm = expired
+        assert replacement.plan_id != old_plan_id
+        assert "已处理或被替代" in rig.click(recovered_plan, data=old_confirm)
+        current_plan = asyncio.run(runtime.session.pipeline.get_pending_plan(**scope))
+        assert current_plan and current_plan.plan_id == replacement.plan_id
+    assert rig.preview.call_count == 1 + int(plan_frozen)
+    model.stream.assert_not_called()
+
+    submit = AsyncMock(return_value={"ok": True, "status": "success", "summary": "模拟提交完成", "error": "",
+        "target": "both", "items": [{"result_id": item, "status": "submitted", "request_id": index}
+                                      for index, item in enumerate(selection, 1)]})
+    monkeypatch.setattr(downloads, "submit_indexer_download_batch", submit)
+    runtime.session.model = NativeModel()
+    confirm = cases.button_data(recovered, prefix="agk:c:")
+    rig.click(recovered, data=confirm)
+    submit.assert_awaited_once()
+    assert submit.await_args_list[0].args[1:3] == (selection, "both")
+    assert asyncio.run(runtime.session.pipeline.get_pending_plan(**scope)) is None
+    rig.click(recovered, data=confirm)
+    submit.assert_awaited_once()
+
+
+def test_telegram_candidate_recovery_does_not_take_over_live_preview(rig, monkeypatch):
+    published = rig.send("展示本次搜索的候选", model=cases.presenter(cases.A))
+    card = rig.card_for(published, field="candidate_ref")
+    assert rig.click(card, "e") == "选择已更新"
+    assert rig.click(card, "i2") == "选择已更新"
+    pipeline = rig.session.pipeline
+    execute = pipeline.execute
+    attempted = []
+
+    async def recover_while_preparing(*args, **kwargs):
+        context = kwargs["context"]
+        scope = {"owner": context.owner, "session_id": context.session_id}
+        before = await pipeline.state_store.load(**scope)
+        await asyncio.to_thread(agent_delivery.handle_agent_plan, rig.bot, source("/agent_plan candidates"), telebot)
+        attempted.append(before.metadata["ux_candidate_draft"]["handle"])
+        assert await pipeline.state_store.load(**scope) == before
+        assert candidate_messages(rig.bot) == [card]
+        return await execute(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "execute", recover_while_preparing)
+    assert rig.click(card, "p") == "正在预检，尚未下载"
+    assert len(attempted) == 1 and rig.pending().arguments["result_ids"] == [cases.candidate_id(published.candidate_view, 2)]
+    rig.preview.assert_called_once()
+
+
+def test_stop_before_freezing_a_telegram_preview_keeps_the_original_selection(rig, native, monkeypatch):
+    published = rig.send("展示本次搜索的候选", model=cases.presenter(cases.A))
+    card = rig.card_for(published, field="candidate_ref")
+    assert rig.click(card, "e") == "选择已更新"
+    assert rig.click(card, "i2") == "选择已更新"
+    assert rig.click(card, "n") == "选择已更新"
+    assert rig.click(card, "i9") == "选择已更新"
+    assert rig.click(card, "tboth") == "选择已更新"
+    old_button = cases.button_data(card, action="p")
+    entered, release = Event(), Event()
+    execute = rig.session.pipeline.execute
+
+    async def pause_before_preparing(*args, **kwargs):
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 8)
+        return await execute(*args, **kwargs)
+
+    with monkeypatch.context() as timing, ThreadPoolExecutor(max_workers=1) as workers:
+        timing.setattr(rig.session.pipeline, "execute", pause_before_preparing)
+        clicking = workers.submit(rig.click, card, data=old_button)
+        try:
+            assert entered.wait(8)
+            agent_adapter.handle_agent_stop(rig.bot, source("/stop"))
+        finally:
+            release.set()
+        assert clicking.result(timeout=8) == "正在预检，尚未下载"
+    assert rig.observed[-1].status == "cancelled" and rig.observed[-1].approval is None
+    assert "已停止本轮处理" in card.text and card.reply_markup is None
+    assert rig.pending() is None
+    rig.preview.assert_not_called()
+
+    _, model = reopen(native, monkeypatch)
+    agent_delivery.handle_agent_plan(rig.bot, source("/agent_plan candidates"), telebot)
+    assert len(candidate_messages(rig.bot)) == 1, rig.bot.replies[-1][0]
+    (recovered,) = candidate_messages(rig.bot)
+    assert "第 2/2" in recovered.text and "已选 2 项 · 目标：both" in recovered.text
+    assert "正在预检" not in rig.click(card, data=old_button)
+    assert rig.click(recovered, "p") == "正在预检，尚未下载"
+    plan = rig.pending()
+    assert plan.arguments["result_ids"] == [cases.candidate_id(published.candidate_view, pos) for pos in (2, 9)]
+    assert plan.arguments["target"] == "both"
+    rig.preview.assert_called_once()
+    model.stream.assert_not_called()
+
+
+def test_corrupt_telegram_draft_rejects_late_preview_and_leaves_new_card_unchanged(rig, monkeypatch):
+    published = rig.send("展示原候选批次", model=cases.presenter(cases.A))
+    old_card = rig.card_for(published, field="candidate_ref")
+    assert rig.click(old_card, "e") == "选择已更新"
+    assert rig.click(old_card, "i2") == "选择已更新"
+    old_button = cases.button_data(old_card, action="p")
+    runtime = agent_adapter.get_agent_kernel_runtime()
+    delayed = []
+
+    async def interrupted(envelope, **kwargs):
+        delayed.append(envelope)
+        raise OSError("isolated interrupted preview")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(runtime.telegram, "query", interrupted)
+        assert rig.click(old_card, "p") == "正在预检，尚未下载"
+    state = rig.load()
+    lease = PublicationLease(state.owner, state.session_id, state.generation, "test-draft", "test-draft")
+    damaged = asyncio.run(runtime.store.commit(lease, updates=(StateUpdate("metadata.ux_candidate_draft", ["invalid"]),)))
+    agent_delivery.handle_agent_plan(rig.bot, source("/agent_plan candidates"), telebot)
+    assert "当前没有可重显的资源候选卡" in rig.bot.replies[-1][0]
+    assert asyncio.run(runtime.telegram.query(delayed[0])).error_code == "selection_invalid"
+    assert rig.load() == damaged
+
+    replacement = rig.send("展示另一批候选", model=cases.presenter(cases.B))
+    new_card = rig.card_for(replacement, field="candidate_ref")
+    assert rig.click(new_card, "e") == "选择已更新"
+    assert rig.click(new_card, "i3") == "选择已更新"
+    current = rig.load()
+    assert "正在预检" not in rig.click(old_card, data=old_button)
+    assert asyncio.run(runtime.telegram.query(delayed[0])).error_code == "selection_invalid"
+    assert rig.load() == current
+    rig.preview.assert_not_called()
+    assert rig.click(new_card, "p") == "正在预检，尚未下载"
+    assert rig.pending().arguments["result_ids"] == [cases.candidate_id(replacement.candidate_view, 3)]
+
+
+@pytest.mark.parametrize("followup", [False, True])
+def test_telegram_expired_preview_reopens_still_valid_candidates_after_restart(rig, native, monkeypatch, followup):
+    published = rig.send("展示本次搜索的候选", model=cases.presenter(cases.A))
+    view = published.candidate_view
+    assert view is not None
+    original = rig.card_for(published, field="candidate_ref")
+    assert rig.click(original, "e") == "选择已更新"
+    assert rig.click(original, "i1") == "选择已更新"
+    assert rig.click(original, "p") == "正在预检，尚未下载"
+    old = rig.pending()
+    assert time.time() < old.expires_at < view["expires_at"]
+    old_confirm = cases.button_data(original, prefix="agk:c:")
+
+    scope, model = reopen(native, monkeypatch)
+    runtime = agent_adapter.get_agent_kernel_runtime()
+    clock = [time.time()]
+    plans = runtime.session.pipeline.effect_store
+    assert isinstance(plans, ConfirmationEffectPlanStore)
+    monkeypatch.setattr(plans.store, "_clock", lambda: clock[0])
+    agent_delivery.handle_agent_plan(rig.bot, source("/agent_plan candidates"), telebot)
+    assert not candidate_messages(rig.bot) and rig.load().pending_effect_plan_id == old.plan_id
+
+    clock[0] = old.expires_at + 1
+    assert asyncio.run(runtime.session.pipeline.get_pending_plan(**scope)) is None
+    if followup:
+        runtime.session.model = discussion = NativeModel()
+        assert agent_adapter.handle_agent_message(rig.bot, telebot, source("继续聊这部作品，先不下载。"))
+        assert len(discussion.requests) == 1
+        assert not rig.load().pending_effect_plan_id
+        runtime.session.model = model
+    agent_delivery.handle_agent_plan(rig.bot, source("/agent_plan candidates"), telebot)
+    (recovered,) = candidate_messages(rig.bot)
+    assert recovered.message_thread_id == 9 and recovered.message_id != original.message_id
+    assert rig.load().metadata["ux_candidate_view"]["expires_at"] == view["expires_at"]
+    assert rig.load().metadata["ux_candidate_draft"]["positions"] == []
+    assert rig.click(recovered, "i2") == "选择已更新"
+    assert rig.click(recovered, "p") == "正在预检，尚未下载"
+    replacement = asyncio.run(runtime.session.pipeline.get_pending_plan(**scope))
+    assert replacement is not None
+    assert replacement.plan_id != old.plan_id
+    assert replacement.arguments["result_ids"] == [cases.candidate_id(view, 2)]
+    assert "已处理或被替代" in rig.click(original, data=old_confirm)
+    assert rig.load().pending_effect_plan_id == replacement.plan_id
+    assert rig.preview.call_count == 2
+    model.stream.assert_not_called()
 
 
 def test_cancel_same_turn_preview_recovers_the_original_candidates(rig, native, monkeypatch):
@@ -187,6 +451,54 @@ def test_cancel_candidate_button_preview_reopens_current_batch(rig, native, monk
     assert replacement is not None and replacement.plan_id != first.plan_id
     assert replacement.arguments["result_ids"] == [cases.candidate_id(view, 2)]
     assert rig.preview.call_count == 2
+    model.stream.assert_not_called()
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT count(*) FROM download_requests").fetchone()[0] == 0
+
+
+def test_cancel_replacement_preview_reopens_the_original_button_selected_batch(rig, native, monkeypatch):
+    search = rig.send("展示搜索结果", model=cases.presenter(cases.A))
+    candidate = search.candidate_view
+    original = rig.card_for(search, field="candidate_ref")
+    assert rig.click(original, "e") == "选择已更新"
+    assert rig.click(original, "i2") == "选择已更新"
+    assert rig.click(original, "p") == "正在预检，尚未下载"
+    first = rig.pending()
+    assert first.arguments["result_ids"] == [cases.candidate_id(candidate, 2)]
+    first_confirm = cases.button_data(original, prefix="agk:c:")
+
+    selected = cases.candidate_id(candidate, 3)
+    replacement = rig.send("改成第 3 个版本，还是先预览光鸭，不要立即下载。", model=NativeModel([
+        f"print(mf.resources.download([{selected!r}], target='guangya'))",
+    ]))
+    assert replacement.approval and replacement.approval.plan_id != first.plan_id
+    assert rig.pending().arguments["result_ids"] == [selected]
+    revised_card = rig.card_for(replacement, field="approval")
+    revised_confirm = cases.button_data(revised_card, prefix="agk:c:")
+    assert "没有执行" in original.text and original.reply_markup is None
+    agent_delivery.handle_agent_plan(rig.bot, source("/agent_plan candidates"), telebot)
+    assert not candidate_messages(rig.bot) and rig.pending().plan_id == replacement.approval.plan_id
+    assert rig.click(revised_card, prefix="agk:x:") == "已取消"
+    assert "没有执行" in revised_card.text and revised_card.reply_markup is None
+
+    _, model = reopen(native, monkeypatch)
+    assert "已处理或被替代" in rig.click(original, data=first_confirm)
+    assert "已处理或被替代" in rig.click(revised_card, data=revised_confirm)
+    assert rig.pending() is None
+    request = source("/agent_plan candidates")
+    agent_delivery.handle_agent_plan(rig.bot, request, telebot)
+    assert len(candidate_messages(rig.bot)) == 1, rig.bot.replies[-1][0]
+    (recovered,) = candidate_messages(rig.bot)
+    state = rig.load()
+    assert state.metadata["ux_candidate_view"]["expires_at"] == candidate["expires_at"]
+    assert state.metadata["ux_candidate_draft"]["candidate_ref"] == candidate["ref"]
+    assert recovered.message_id not in (original.message_id, revised_card.message_id)
+    agent_delivery.handle_agent_plan(rig.bot, request, telebot)
+    assert candidate_messages(rig.bot) == [recovered]
+    assert rig.click(recovered, "i4") == "选择已更新"
+    assert rig.click(recovered, "p") == "正在预检，尚未下载"
+    assert rig.pending().arguments["result_ids"] == [cases.candidate_id(candidate, 4)]
+    assert rig.preview.call_count == 3
     model.stream.assert_not_called()
     with db.get_conn() as conn:
         assert conn.execute("SELECT count(*) FROM download_requests").fetchone()[0] == 0

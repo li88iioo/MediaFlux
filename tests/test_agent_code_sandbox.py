@@ -1435,9 +1435,23 @@ with ThreadPoolExecutor(4) as pool:
         code = ('from mf import library\nlibrary.episodes("before-stop")\nimport subprocess, time\n'
                 f'p = subprocess.Popen(["python", "-c", "import time; time.sleep(30)", {self.directory.name!r}])\n'
                 'print(p.pid, flush=True)\ntime.sleep(30)')
-        timed = await self.execute(code, timeout=1)
+        result = await self.pipeline.execute(RUN_CODE_TOOL, {"code": code, "timeout_seconds": 1}, context=self.context)
+        receipt = json.loads(result.outcome.full_model_content or result.outcome.model_content)
+        timed = receipt["data"]
         self.assertEqual(timed["exit_code"], 124, timed)
         self.assertTrue(timed["timed_out"])
+        self.assertTrue(timed["stdout"].strip().isdigit())
+        with self.subTest(command="supervisor timeout"):
+            self.assertEqual((receipt["ok"], receipt["status"]), (False, "failed"))
+            self.assertIn("超时", receipt["summary"])
+            self.assertEqual(result.outcome.public_content["status"], "failed")
+        with self.subTest(command="script exits with 124"):
+            exited = await self.execute('from pathlib import Path\n'
+                                        f'print(Path({timed["stdout_path"]!r}).read_text(), end="")\n'
+                                        'raise SystemExit(124)')
+            self.assertEqual(exited["exit_code"], 124)
+            self.assertFalse(exited["timed_out"])
+            self.assertEqual(exited["stdout"], timed["stdout"])
         workspace, _ = sandbox._workspace_location(self.context.owner, self.context.session_id)
         self.assertEqual(json.loads((workspace / timed["sdk_calls"][0]["response_path"].lstrip("/")).read_text())["result"]["query"], "before-stop")
         self.assertFalse(self.background_processes())

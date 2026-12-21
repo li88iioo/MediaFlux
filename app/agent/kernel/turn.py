@@ -415,14 +415,17 @@ class AgentTurn:
                             selection_guard = self.candidate_context.guard
                         if selection_guard is not None:
                             selection_guard.check(pending_state)
-                        pending_plan = await self.session.pipeline.get_pending_plan(
-                            owner=self.agent_input.owner, session_id=self.agent_input.session_id,
-                        ) if pending_state.pending_effect_plan_id else None
+                        pending_plan = await self.session.pipeline.get_pending_plan_from_state(pending_state)
                         if self.explaining:
                             if pending_plan is None or pending_plan.plan_id != self.explain_plan_id:
                                 raise ConfirmationClaimError()
                             self.explanation_plan = pending_plan
                         if pending_plan is not None:
+                            binding = pending_state.metadata.get("ux_candidate_plan")
+                            if (self.validated_selection is not None and isinstance(binding, dict)
+                                    and binding.get("plan_id") == pending_plan.plan_id
+                                    and binding.get("ref") == self.validated_selection.guard.ref):
+                                raise SelectionInvalidError("已有这批资源的待确认计划，请先确认或取消后再改选。")
                             pending_guard = self.session.pipeline.pending_guard(pending_state, pending_plan)
                     if pending_state.pending_effect_plan_id and pending_guard is None:
                         try:

@@ -270,10 +270,7 @@ def handle_task_callback(bot: Any, call: Any, telebot: Any, *, owner: str, messa
 
         view = asyncio.run(observer.consume(resume()))
         if (view.status == "failed" and not view.lifecycle_id and view.event_count == 1
-                and view.error_code in {"task_resume_stale", "task_confirmation_pending",
-                                        "task_confirmation_unavailable", "task_checkpoint_write_unavailable",
-                                        "task_resume_already_applied", "task_budget_exceeded",
-                                        "task_grant_unavailable", "task_resume_in_progress", "effect_in_progress"}):
+                and (view.error_code.startswith("task_") or view.error_code == "effect_in_progress")):
             if view.error_code == "task_resume_already_applied":
                 current = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
                 if current.lifecycle_id == state.lifecycle_id and (receipt := _accepted_resume(current, snapshot, request_id)):

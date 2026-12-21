@@ -213,13 +213,14 @@ def publish_foreground_turn(
     from app.modules.telegram_notification_center import NotificationPublishResult
 
     state = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
-    # 准入拒绝发生在 begin_turn 之前，刻意没有持久会话或发布租约。
-    # 只收尾这次请求的无副作用错误，不为它伪造生命周期或可靠投递回执。
-    if (not view.lifecycle_id and not state.lifecycle_id and view.status == "failed" and view.event_count == 1
+    # 正在执行的确认有自己的生命周期，新请求被拒绝时只结束它自己的进度。
+    rejected_before_admission = view.error_code == "effect_in_progress" or (
+        not state.lifecycle_id and view.error_code in {"workspace_unavailable", "model_not_configured", "selection_invalid"}
+    )
+    if (rejected_before_admission and not view.lifecycle_id and view.status == "failed" and view.event_count == 1
             and not view.approval and not view.effect_result and view.task is None
             and not view.candidate_view and not view.tool_calls and not view.answer
             and progress is not None
-            and view.error_code in {"workspace_unavailable", "model_not_configured", "selection_invalid"}
             and (state.owner, state.session_id) == (owner, session_id)
             and view.session_id == session_id):
         route = normalize_delivery_route(delivery_route, owner=owner)
@@ -548,26 +549,52 @@ def publish_plan_settlement(
     return None
 
 
-def can_redisplay_candidate_draft(state: SessionState, draft: Mapping[str, Any]) -> bool:
+async def recoverable_candidate_plans(runtime: Any, state: SessionState, candidate_ref: str) -> set[str]:
+    plans = _cancelled_effect_plan_ids(state)
+    binding = state.metadata.get("ux_candidate_plan")
+    if isinstance(binding, dict) and binding.get("ref") == candidate_ref:
+        plan_id = binding.get("plan_id")
+        if not isinstance(plan_id, str) or not plan_id:
+            return plans
+        if binding.get("withdrawn") is True or (
+            state.pending_effect_plan_id == plan_id
+            and await runtime.session.pipeline.get_pending_plan_from_state(state) is None
+        ):
+            plans.add(plan_id)
+    return plans
+
+
+def can_redisplay_candidate_draft(state: SessionState, draft: Mapping[str, Any], recoverable: set[str]) -> bool:
     phase = draft.get("phase")
     if phase == "select":
         return True
-    if phase not in {"approval", "result"} or state.pending_effect_plan_id:
+    if state.pending_effect_plan_id and state.pending_effect_plan_id not in recoverable:
+        return False
+    if phase == "preview_cancelled":
+        return True
+    if phase == "previewing":
+        from app.agent.kernel.session_guard import publication_execution_active
+
+        active = state.metadata.get("active_publication") or {}
+        request_id = draft.get("preview_request_id")
+        return bool(request_id and active.get("request_id") != request_id) or not publication_execution_active(state)
+    if phase not in {"approval", "result"}:
         return False
     binding = state.metadata.get("ux_candidate_plan")
     if not isinstance(binding, dict) or binding.get("ref") != draft.get("candidate_ref"):
         return False
     plan_id = binding.get("plan_id")
-    # 兼容已结算的原卡，以及取消已入库但卡片结算被中断的草稿。
+    draft_plan_id = draft.get("plan_id")
+    # 用户可在对话里替换预检。重显时同时核对原草稿和同批最新计划均已撤下。
     return (isinstance(plan_id, str) and bool(plan_id)
-            and (phase == "result" or draft.get("plan_id") == plan_id)
-            and plan_id in _cancelled_effect_plan_ids(state))
+            and plan_id in recoverable
+            and (phase == "result" or (isinstance(draft_plan_id, str) and draft_plan_id in recoverable)))
 
 
 def candidate_recovery_source(
-    state: SessionState, view: Mapping[str, Any], route: Mapping[str, Any], *, delivery_id: str = "",
+    state: SessionState, view: Mapping[str, Any], route: Mapping[str, Any], recoverable: set[str], *, delivery_id: str = "",
 ) -> str:
-    """核验从未发送的候选段，或同一回合已取消的确认卡。"""
+    """核验从未发送的候选段，或同一回合已撤回或失效的确认卡。"""
     from app.repositories.telegram_notifications import (
         get_agent_continuation_group,
         latest_agent_delivery,
@@ -580,10 +607,9 @@ def candidate_recovery_source(
         return source
 
     turn_id = view.get("turn_id")
-    if state.pending_effect_plan_id or not isinstance(turn_id, str) or not turn_id:
+    if (state.pending_effect_plan_id and state.pending_effect_plan_id not in recoverable) or not isinstance(turn_id, str) or not turn_id:
         return ""
-    cancelled_plans = _cancelled_effect_plan_ids(state)
-    if not cancelled_plans:
+    if not recoverable:
         return ""
     # 同轮生成确认时只登记确认卡。用签名取消回执与原投递组绑定候选来源。
     rows = (get_agent_continuation_group(group_key) if group_key else
@@ -591,7 +617,7 @@ def candidate_recovery_source(
     for row in rows:
         part = json.loads(row["event_json"])["_agent_continuation_delivery"]
         approval, source = part.get("approval"), part.get("delivery_id")
-        if (isinstance(approval, dict) and approval.get("plan_id") in cancelled_plans
+        if (isinstance(approval, dict) and approval.get("plan_id") in recoverable
                 and isinstance(source, str) and source.endswith(f":{turn_id}")
                 and (not delivery_id or source == delivery_id) and part.get("delivery_route") == route
                 and all(part.get(key) == value for key, value in scope.items())):
@@ -615,10 +641,13 @@ def publish_current_candidates(
     view = asyncio.run(current_candidate_view(state=state, store=runtime.store))
     if not view or (bound_ref and bound_ref != view["ref"]):
         return None
-    draft = state.metadata.get("ux_candidate_draft") or {}
+    draft = state.metadata.get("ux_candidate_draft")
+    if not isinstance(draft, dict):
+        draft = {}
     has_draft = draft.get("candidate_ref") == view["ref"]
     predecessor = draft.get("delivery_id") if has_draft else ""
-    if has_draft and (not predecessor or not can_redisplay_candidate_draft(state, draft)):
+    recoverable = asyncio.run(recoverable_candidate_plans(runtime, state, view["ref"]))
+    if has_draft and (not predecessor or not can_redisplay_candidate_draft(state, draft, recoverable)):
         return None
 
     def candidate_part(delivery_id: str):
@@ -641,7 +670,7 @@ def publish_current_candidates(
         if original["status"] in {"pending", "retry_wait", "sending"}:
             return deliver_agent_continuation_group(original["event_key"])
     else:
-        predecessor = candidate_recovery_source(state, view, route)
+        predecessor = candidate_recovery_source(state, view, route, recoverable)
     if not predecessor:
         return None
     return publish_payload({

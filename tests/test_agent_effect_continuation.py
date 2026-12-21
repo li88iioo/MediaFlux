@@ -114,7 +114,7 @@ def _session(store, script, client, reads, *, stack):
 
 
 @asynccontextmanager
-async def _ready_case(tmp_path, *, channel='web', route=None, fail_write=False, runtime_settings=None, active_seconds=900, source_script=None):
+async def _ready_case(tmp_path, *, channel='web', route=None, fail_write=False, runtime_settings=None, source_script=None):
     class RefusingClient(_OfflineClient):
         def rename(self, *_args, **_kwargs):
             raise RuntimeError('offline Provider refused rename')
@@ -128,7 +128,6 @@ async def _ready_case(tmp_path, *, channel='web', route=None, fail_write=False, 
         client = sdk_effects.GuangYaClient()
         store, reads, first = SQLiteKernelStore(), [], source_script or FollowScript()
         session = _session(store, first, client, reads, stack=stack)
-        session.limits = replace(session.limits, max_active_seconds=active_seconds)
         events = [e async for e in session.run(AgentInput(message=GOAL, owner=OWNER, session_id=SID, channel=channel))]
         assert events[-1].payload['status'] == 'approval_required'
         plan_id = (await store.load(owner=OWNER, session_id=SID)).pending_effect_plan_id
@@ -644,24 +643,38 @@ def test_expired_running_lease_can_resume_without_replaying_confirmed_write(agen
             EFFECT_ACTIVE_SECONDS,
             _ContinuationAction,
         )
-        async with _ready_case(tmp_path, active_seconds=3600) as (store, candidate, client, reads, stack, _users):
+        async with _ready_case(tmp_path) as (store, candidate, client, reads, stack, _users):
             binding = _capture_creation_binding()
             old_lease, _ = await store.claim_continuation(candidate, binding)
-            await store.commit(old_lease, updates=(_ContinuationAction('', {
+            interrupted = await store.commit(old_lease, updates=(_ContinuationAction('', {
                 'operation': 'reserve', 'model_limit': 8, 'tool_limit': 10,
-                'model_spent': 1, 'tool_spent': 0,
+                'model_spent': 1, 'token_spent': 137,
+                'token_reservation': {'id': 'interrupted-at-wire', 'tokens': 137},
             }, binding=binding),))
-            cold = SQLiteKernelStore(clock=lambda: store._clock() + EFFECT_ACTIVE_SECONDS + CLAIM_SECONDS + 1)
+            plan_id = candidate['wait_id']
+            prepaid = interrupted.metadata['effect_waits'][plan_id]['continuation']['budget']
+            clock = [store._clock() + EFFECT_ACTIVE_SECONDS + CLAIM_SECONDS + 1]
+            cold = SQLiteKernelStore(clock=lambda: clock[0])
             candidates = await cold.due_continuations()
             assert len(candidates) == 1 and candidates[0]['state'] == 'running'
-            session = _session(cold, FollowScript(resume=True), client, reads, stack=stack)
-            session.limits = replace(session.limits, max_active_seconds=3600)
+
+            class TimedFollow(FollowScript):
+                async def respond(self, request):
+                    clock[0] += 2
+                    return await super().respond(request)
+
+            follow = TimedFollow(resume=True, usage={'prompt_tokens': 20, 'completion_tokens': 5, 'total_tokens': 25})
+            session = _session(cold, follow, client, reads, stack=stack)
             assert await session.resume_wait(candidate=candidates[0])
             assert not await cold.is_current(old_lease)
-            assert reads == ['admitted.mp4']
-            budget = (await cold.load(owner=OWNER, session_id=SID)).metadata['effect_waits'][candidate['wait_id']]['continuation']['budget']
-            assert budget['active_spent'] >= EFFECT_ACTIVE_SECONDS + CLAIM_SECONDS
-            assert budget['token_spent'] > candidate['budget']['token_spent']
+            assert (reads, len(follow.requests)) == (['admitted.mp4'], 2)
+            saved = (await cold.load(owner=OWNER, session_id=SID)).metadata['effect_waits'][plan_id]['continuation']
+            assert saved['state'] == 'terminal' and not await session.resume_wait(candidate=candidates[0])
+            budget = saved['budget']
+            assert budget['active_spent'] == pytest.approx(prepaid['active_spent'] + 4)
+            assert budget['token_spent'] == prepaid['token_spent'] + 50
+            assert budget['model_spent'] == prepaid['model_spent'] + 2
+            assert budget['active_since'] is None and 'token_reservation' not in budget
             with db.get_conn() as conn:
                 assert conn.execute('SELECT COUNT(*) FROM organize_operation_jobs').fetchone()[0] == 1
     asyncio.run(run())

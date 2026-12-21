@@ -365,6 +365,12 @@ class DownloadLibraryVerificationScheduler:
         if not self._runtime_allows(runtime_generation):
             self._release_verification_job(job, current=current)
             return
+        targets = [{**item, "result": "inconclusive"} for item in job["targets"]]
+        if attempts >= self.max_attempts:
+            # 最后一次审计已记账但在提交结果前中断，旧轮次的部分结果不能当成本次结论。
+            self._finish({**job, "targets": targets}, status="attention", result="inconclusive",
+                         attempts=attempts, current=current)
+            return
         attempts += 1
         # 在调用媒体服务前先持久化尝试次数；即使进程中止，重启后的
         # running 恢复也不会绕过最大尝试预算。
@@ -379,7 +385,6 @@ class DownloadLibraryVerificationScheduler:
         )
         if not claimed:
             return
-        targets = [{**item, "result": "inconclusive"} for item in job["targets"]]
         groups: dict[tuple, list[dict]] = {}
         for item in targets:
             key = tuple(item[name] for name in ("tmdb_id", "season", "as_of", "library_name"))
@@ -543,7 +548,7 @@ class DownloadLibraryVerificationScheduler:
             result=result,
             attempts=attempts,
         )
-        finished = agent_download_verification_repo.finish_agent_download_verification(
+        agent_download_verification_repo.finish_agent_download_verification(
             request_id,
             status=status,
             result=result,
@@ -554,25 +559,6 @@ class DownloadLibraryVerificationScheduler:
             payload_json=payload_json,
             targets=job["targets"],
         )
-        if not finished:
-            return
-        try:
-            from app.repositories.agent_download_verification import (
-                SQLiteMissingMediaWorkflowRepository,
-            )
-
-            SQLiteMissingMediaWorkflowRepository().finish_verification(
-                request_id=request_id,
-                status=status,
-                result=result,
-                targets=job["targets"],
-            )
-        except Exception as exc:
-            # 下载核验终态已原子落库；补库进度镜像失败不得破坏调度器语义。
-            logger.warning(
-                "Agent 补库工作流同步核验终态失败 type=%s",
-                type(exc).__name__,
-            )
 
     def dispatch_notification_once(
         self, *, runtime_generation: int | None = None

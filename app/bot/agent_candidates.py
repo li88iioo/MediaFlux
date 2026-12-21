@@ -7,13 +7,13 @@ import json
 import re
 import time
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from copy import deepcopy
 from typing import Any
 
 from app.agent.domains.resources.selection import current_candidate_view
 from app.agent.kernel.references import ReferenceError
-from app.agent.kernel.session_guard import delivery_lifecycle_guard
+from app.agent.kernel.session_guard import delivery_lifecycle_guard, session_scope_guard
 from app.agent.kernel.state_types import (
     PublicationLease,
     SelectionInvalidError,
@@ -117,38 +117,48 @@ async def delivery_draft(runtime: Any, payload: Mapping[str, Any], *, message_id
         # 已登记的旧 outbox 仍按冻结句柄通过同一原位卡渲染。
         return await load_draft(runtime, owner=owner, session_id=session_id,
                                 handle=payload["candidate_handle"], message_id=message_id)
-    state = await runtime.store.load(owner=owner, session_id=session_id)
-    view = await current_candidate_view(state=state, store=runtime.store)
-    if not view or view["ref"] != payload["candidate_ref"] or state.lifecycle_id != payload["lifecycle_id"]:
-        raise SelectionInvalidError()
-    draft = state.metadata.get("ux_candidate_draft") or {}
-    has_draft = draft.get("candidate_ref") == view["ref"]
-    if predecessor := payload.get("candidate_recovery_from"):
-        from app.bot.agent_delivery import can_redisplay_candidate_draft, candidate_recovery_source
-
-        if has_draft:
-            if not can_redisplay_candidate_draft(state, draft):
-                raise SelectionInvalidError()
-            if draft.get("delivery_id") == predecessor:
-                # 保留原批次和有效期，取消过的预检需要重新选项。
-                if draft.get("phase") != "select":
-                    draft.update(phase="select", plan_id="", result_html="", positions=[])
-                    draft.pop("preview_handle", None)
-                draft.pop("refresh_handle", None)
-                draft.update(delivery_id=payload["delivery_id"], message_id=None)
-                return view, await save_draft(runtime, owner=owner, session_id=session_id, view=view,
-                                              draft=draft, expected=draft["handle"])
-        else:
-            original = await asyncio.to_thread(
-                candidate_recovery_source, state, view, payload["delivery_route"], delivery_id=predecessor,
-            )
-            if original != predecessor:
-                raise SelectionInvalidError()
-    if has_draft:
-        if draft.get("delivery_id") != payload["delivery_id"] or draft.get("message_id") not in (None, message_id):
+    predecessor = payload.get("candidate_recovery_from")
+    # 重显时与预检准入互斥，核对活性和轮换草稿必须在同一窗口完成。
+    with session_scope_guard(owner, session_id) if predecessor else nullcontext():
+        state = await runtime.store.load(owner=owner, session_id=session_id)
+        view = await current_candidate_view(state=state, store=runtime.store)
+        if not view or view["ref"] != payload["candidate_ref"] or state.lifecycle_id != payload["lifecycle_id"]:
             raise SelectionInvalidError()
-        return view, draft
-    return view, await start_draft(runtime, owner=owner, session_id=session_id, view=view, delivery_id=payload["delivery_id"])
+        draft = state.metadata.get("ux_candidate_draft")
+        if not isinstance(draft, dict):
+            draft = {}
+        has_draft = draft.get("candidate_ref") == view["ref"]
+        if predecessor:
+            from app.bot.agent_delivery import can_redisplay_candidate_draft, candidate_recovery_source, recoverable_candidate_plans
+
+            recoverable = await recoverable_candidate_plans(runtime, state, view["ref"])
+            if has_draft:
+                if not can_redisplay_candidate_draft(state, draft, recoverable):
+                    raise SelectionInvalidError()
+                if draft.get("delivery_id") == predecessor:
+                    phase = draft.get("phase")
+                    if phase != "select":
+                        selected = set(draft["positions"]) if phase in {"previewing", "preview_cancelled"} else set()
+                        positions = sorted(selected - _handled_positions(view, draft["target"]))
+                        draft.update(phase="select", plan_id="", result_html="", positions=positions)
+                        draft.pop("preview_handle", None)
+                        draft.pop("preview_request_id", None)
+                    draft.pop("refresh_handle", None)
+                    draft.update(delivery_id=payload["delivery_id"], message_id=None)
+                    return view, await save_draft(runtime, owner=owner, session_id=session_id, view=view,
+                                                  draft=draft, expected=draft["handle"])
+            else:
+                original = await asyncio.to_thread(
+                    candidate_recovery_source, state, view, payload["delivery_route"], recoverable, delivery_id=predecessor,
+                )
+                if original != predecessor:
+                    raise SelectionInvalidError()
+        if has_draft:
+            if draft.get("delivery_id") != payload["delivery_id"] or draft.get("message_id") not in (None, message_id):
+                raise SelectionInvalidError()
+            return view, draft
+        return view, await start_draft(runtime, owner=owner, session_id=session_id, view=view,
+                                      delivery_id=payload["delivery_id"])
 
 
 def render(
@@ -160,7 +170,7 @@ def render(
     session_id: str = "",
     message_thread_id: object = None,
 ) -> tuple[str, Any]:
-    if draft.get("phase") == "result":
+    if draft.get("phase") in {"result", "preview_cancelled"}:
         return str(draft.get("result_html") or "本次处理已结束，请核对实际下载状态。"), None
     markup = telebot.types.InlineKeyboardMarkup(row_width=3)
     handle = draft["handle"]
@@ -374,13 +384,14 @@ def handle_callback(
         runtime = get_agent_kernel_runtime()
         handle = match.group("handle")
         action = match.group("action")
+        request_id = f"tgsel_{call.id}"[:150]
         scope = {"owner": owner, "session_id": session_id}
         with delivery_lifecycle_guard(owner, session_id):
             view, draft = asyncio.run(load_draft(runtime, **scope, handle=handle,
                                                 message_id=call.message.message_id, allow_refresh=True))
             if handle == draft.get("preview_handle") and draft["phase"] in {"previewing", "approval"}:
                 if draft["phase"] == "previewing":
-                    raise SelectionInvalidError("这批资源正在预检，请稍后查看确认卡。")
+                    raise SelectionInvalidError("预检尚未返回。用 /agent_plan 查看冻结计划，或用 /agent_plan candidates 重显原选择。")
                 plan = asyncio.run(runtime.session.pipeline.get_pending_plan(**scope))
                 if plan is not None and plan.plan_id == draft["plan_id"]:
                     raise SelectionInvalidError("这批资源的确认计划已冻结。请用 /agent_plan 查看或重发原确认卡。")
@@ -401,6 +412,7 @@ def handle_callback(
             else:
                 draft.pop("refresh_handle", None)
                 draft["preview_handle"] = handle
+                draft["preview_request_id"] = request_id
             draft = asyncio.run(save_draft(runtime, **scope, view=view, draft=draft, expected=handle))
             if action != "p":
                 notice, alert = _edit_card(bot, call, telebot, runtime, **edit_scope, draft=draft, previous=previous)
@@ -422,7 +434,7 @@ def handle_callback(
             owner=owner, session_id=session_id,
             message=f"预览候选 {','.join(str(pos) for pos in draft['positions'])}，目标 {draft['target']}。",
             selection={"ref": view["selection_ref"], "positions": draft["positions"], "target": draft["target"]},
-            request_id=f"tgsel_{call.id}"[:150], channel="telegram",
+            metadata={"candidate_draft_handle": draft["handle"]}, request_id=request_id, channel="telegram",
             delivery_route=_delivery_route(call, owner=owner),
         ), cancellation=AGENT_CANCELLATION.get()))
         if result.status == "failed" and not result.lifecycle_id and result.event_count == 1 and result.error_message:
@@ -440,12 +452,13 @@ def handle_callback(
                 bot.reply_to(call.message, "下载目标尚未就绪，选项已保留。若仍是旧按钮，请点击原按钮刷新。",
                              **_thread_kwargs(call.message))
             return
+        draft.pop("preview_request_id", None)
         if result.approval:
             draft.update(phase="approval", plan_id=result.approval.plan_id)
-            asyncio.run(save_draft(runtime, owner=owner, session_id=session_id, view=view, draft=draft, expected=draft["handle"]))
         else:
-            draft.update(phase="result", result_html=_render_turn(result))
-            asyncio.run(save_draft(runtime, owner=owner, session_id=session_id, view=view, draft=draft, expected=draft["handle"]))
+            draft.update(phase="preview_cancelled" if result.status == "cancelled" else "result",
+                         result_html=_render_turn(result))
+        asyncio.run(save_draft(runtime, **scope, view=view, draft=draft, expected=draft["handle"]))
         progress = _ExistingMessageProgress(bot, call.message)
         published = publish_foreground_turn(runtime, result, owner=owner, session_id=session_id,
             delivery_route=_delivery_route(call, owner=owner), progress=progress)
@@ -458,7 +471,8 @@ def handle_callback(
                 bot.reply_to(call.message, f"确认计划已冻结，{status}。请用 /agent_plan 查看或重发原确认卡。",
                              **_thread_kwargs(call.message))
     except Exception:  # noqa: BLE001 - 预检或投递中断，不把未知状态伪造成执行成功
-        bot.reply_to(call.message, "预检响应中断；尚未确认下载。请查询当前计划或重新发起选择。", **_thread_kwargs(call.message))
+        bot.reply_to(call.message, "预检响应中断，尚未确认下载。用 /agent_plan 查看冻结计划，或用 /agent_plan candidates 重显原选择。",
+                     **_thread_kwargs(call.message))
 
 
 async def settle_draft(runtime: Any, *, owner: str, session_id: str, plan_id: str, result_html: str, next_plan_id: str = "") -> None:

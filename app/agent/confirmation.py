@@ -287,11 +287,14 @@ class ConfirmationStore:
         record_execution: bool = False,
         execution_risk_for: Callable[[str], Any] | None = None,
         execution_owner: str = "",
+        before_claim: Callable[[sqlite3.Connection | None], None] | None = None,
     ) -> ConfirmationTicket:
         """原子领取一张票据并推进 owner epoch，撤销同会话其余票据。"""
         owner_key = (owner or "").strip()
         ticket_id = normalize_action_plan_id(confirmation_id)
         with self._lock:
+            if before_claim is not None:
+                before_claim(None)
             now = self._clock()
             self._prune_locked(now)
             ticket = self._tickets.get(ticket_id)
@@ -824,6 +827,7 @@ class SQLiteConfirmationStore(ConfirmationStore):
         record_execution: bool = False,
         execution_risk_for: Callable[[str], Any] | None = None,
         execution_owner: str = "",
+        before_claim: Callable[[sqlite3.Connection | None], None] | None = None,
     ) -> ConfirmationTicket:
         """在同一 SQLite 事务中领取票据、推进 epoch 并撤销同 owner 票据。"""
         from app import database as db
@@ -837,6 +841,8 @@ class SQLiteConfirmationStore(ConfirmationStore):
         invalid_payload = False
         with db.get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if before_claim is not None:
+                before_claim(conn)
             now = self._clock()
             self._prune(conn, now)
             row = conn.execute(

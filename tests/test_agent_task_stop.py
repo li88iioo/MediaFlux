@@ -5,7 +5,7 @@ import json
 import unittest
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -906,7 +906,54 @@ class SQLiteAgentTaskStopTests(unittest.IsolatedAsyncioTestCase):
         # 已存在的 pending seed 同样必须消费停止栅栏；仅保护晚到注册不足够。
         self.assertIsNone(await self.store.claim_continuation(candidate, self.binding))
         self.assertFalse(await self.runtime.session.resume_wait(candidate=candidate))
-        self.assertEqual(after.metadata["effect_waits"][plan_id]["continuation"]["state"], "pending")
+        settled = await self._cold_store().load(owner="owner", session_id="remote")
+        self.assertEqual(settled.generation, after.generation)
+        self.assertEqual(settled.metadata["effect_waits"][plan_id]["continuation"]["state"], "cancelled")
+        self.assertEqual(settled.metadata["effect_waits"][plan_id]["final_result"], after.metadata["effect_waits"][plan_id]["final_result"])
+
+
+def test_cold_parked_read_honors_stop_recorded_while_session_lock_is_busy(agent_llm_enabled):
+    from tests.test_agent_read_wait_lifecycle import OWNER, WaitScript, build_wait_runtime, parked_runtime
+
+    async def run():
+        timer = [100]
+        scope = {"owner": OWNER, "session_id": "wait-control"}
+        _, candidate = await parked_runtime(timer)
+        store = SQLiteKernelStore(clock=lambda: timer[0])
+        script = WaitScript(True)
+        cold = build_wait_runtime(model=script.adapter, store=store)
+        cold.session.continuation_binding = _capture_creation_binding()
+        reads = []
+
+        def read(arguments, _context):
+            reads.append(arguments)
+            return {"ok": True, "summary": "离线查询已执行"}
+
+        tool = cold.session.catalog.get("fixture.lookup")
+        cold.session.catalog._tools[tool.name] = replace(tool, read=read)
+        with session_scope_guard(**scope):
+            stop = await asyncio.create_task(stop_agent_session(cold, **scope))
+        assert stop["status"] == "critical_pending"
+        stopped = await store.load(**scope)
+        assert stopped.metadata["stop_requested_generation"] == stopped.generation
+
+        timer[0] = candidate["due_at"]
+        [persisted] = await store.due_continuations()
+        handled = await cold.session.resume_wait(candidate=persisted)
+        assert (handled, reads, len(script.requests)) == (False, [], 0)
+        after = await SQLiteKernelStore(clock=lambda: timer[0]).load(**scope)
+        assert after.generation == stopped.generation
+        assert after.metadata["read_wait"]["state"] == "cancelled"
+        assert after.metadata["read_wait"]["terminal_reason"] == "cancelled"
+        assert after.metadata["read_wait"]["budget"] == stopped.metadata["read_wait"]["budget"]
+        assert after.metadata["task"] == stopped.metadata["task"]
+        assert after.conversation == stopped.conversation
+        assert await store.due_continuations() == []
+        assert not await cold.session.resume_wait(candidate=persisted)
+        assert (await cold.session.task_recovery(**scope))["can_resume"]
+
+    with isolated_test_database():
+        asyncio.run(run())
 
 
 def test_native_completed_effect_stop_prevents_original_goal_resume(agent_llm_enabled, tmp_path):

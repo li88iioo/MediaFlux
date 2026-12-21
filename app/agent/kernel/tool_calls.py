@@ -154,6 +154,7 @@ class ToolCallContext:
     task_effect_receipt: Callable[[EffectPlan, Mapping[str, Any]], Awaitable[None]] | None = None
     read_execution: tuple[Timeout, ToolPipelineError] | None = None
     active_effect_plan: EffectPlan | None = None
+    editing_effect_plan: EffectPlan | None = field(default=None, repr=False)
     batch_progress: dict | None = None
     user_source: str = ""
     user_history: tuple[str, ...] = ()

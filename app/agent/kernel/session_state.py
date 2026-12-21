@@ -31,6 +31,7 @@ class CandidateSelectionGuard:
     ref: str
     expires_at: float
     batch_generation: int | None = None
+    draft_handle: str = ""
 
     def check(self, state: SessionState) -> None:
         view = state.metadata.get("ux_candidate_view")
@@ -42,6 +43,11 @@ class CandidateSelectionGuard:
             or view.get("generation") != (self.generation if self.batch_generation is None else self.batch_generation)
         ):
             raise SelectionInvalidError()
+        if self.draft_handle:
+            draft = state.metadata.get("ux_candidate_draft")
+            if (not isinstance(draft, dict) or draft.get("handle") != self.draft_handle
+                    or draft.get("phase") != "previewing" or draft.get("candidate_ref") != self.ref):
+                raise SelectionInvalidError("原预检选择已更新，请使用当前候选卡。")
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,12 +242,13 @@ class SessionState:
                 )
             elif key == "metadata.ux_candidate_draft" and update.mode == "compare_candidate":
                 value = update.value
-                current = self.metadata.get("ux_candidate_draft") or {}
+                current = self.metadata.get("ux_candidate_draft")
                 view = self.metadata.get("ux_candidate_view") or {}
                 if (
                     view.get("ref") != value["next"]["candidate_ref"]
                     or view.get("expires_at", 0) <= time.time()
-                    or (value["expected"] is not None and current.get("handle") != value["expected"])
+                    or (value["expected"] is not None
+                        and (not isinstance(current, dict) or current.get("handle") != value["expected"]))
                 ):
                     raise SelectionInvalidError("选择状态已更新，请使用当前消息中的按钮。")
                 self.metadata["ux_candidate_draft"] = deepcopy(value["next"])
