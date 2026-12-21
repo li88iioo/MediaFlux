@@ -890,6 +890,32 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.cloud.deleted, ["leaf"])
         self.assertIn("source", self.cloud.nodes)
 
+    def test_source_added_to_permanent_config_during_cleanup_is_preserved(self):
+        add_audit = db.add_organize_delete_audit
+
+        def configure_source_after_intent(**fields):
+            audit_id = add_audit(**fields)
+            if fields["trigger"] == "empty_dir_cleanup" and fields["file_id"] == "source":
+                self.permanent_sources.append({"id": "source", "name": "Synthetic source"})
+            return audit_id
+
+        with (
+            patch("app.modules.organize.get", side_effect=self._config),
+            patch.object(db, "add_organize_delete_audit", side_effect=configure_source_after_intent),
+        ):
+            result = self._reorganize()
+
+        self.assertTrue(result["success"])
+        self.assertEqual(self.cloud.nodes["video"].parent_id, result["target_dir_id"])
+        self.assertEqual(self.cloud.deleted, ["leaf"])
+        self.assertIn("source", self.cloud.nodes)
+        with db.get_conn() as conn:
+            audit = conn.execute(
+                "SELECT status FROM organize_delete_audit WHERE file_id='source'"
+            ).fetchone()
+        assert audit is not None
+        self.assertEqual(audit["status"], "blocked")
+
     def test_disabled_cleanup_retains_all_source_directories(self):
         self.rules.clean_empty = False
         self.assertTrue(self._reorganize()["success"])

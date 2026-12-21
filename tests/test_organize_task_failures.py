@@ -656,7 +656,9 @@ class ManualSourceRootCleanupTests(unittest.TestCase):
             [("temporary", 0, "", 0)],
             protected_source_ids={"0", "archive"},
             cancel_check=None,
+            source_dir_id="temporary",
             release_source_id="",
+            departed_targets={},
         )
         self.assertEqual(stats["source_dir_cleaned"], 1)
         self.assertEqual(stats["empty_dirs_cleaned"], 1)
@@ -1192,6 +1194,7 @@ class OrganizeTaskFailureTests(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(manager.task_status()["status"], "partial")
+        self.assertEqual(manager.task_status()["result"]["sources"][0].get("status"), "partial")
         finish.assert_called_once()
         receipt = finish.call_args.args[1]
         self.assertEqual(receipt["status"], "partial")
@@ -1222,6 +1225,7 @@ class OrganizeTaskFailureTests(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(manager.task_status()["status"], "partial")
+        self.assertEqual(manager.task_status()["result"]["sources"][0].get("status"), "partial")
         finish.assert_called_once()
         self.assertEqual(finish.call_args.args[1]["status"], "partial")
 
@@ -1247,6 +1251,7 @@ class OrganizeTaskFailureTests(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(manager.task_status()["status"], "partial")
+        self.assertEqual(manager.task_status()["result"]["sources"][0].get("status"), "partial")
         finish.assert_called_once()
         self.assertEqual(finish.call_args.args[1]["status"], "partial")
 

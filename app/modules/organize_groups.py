@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Sequence
 
+from app.clients.guangya import GuangYaFile
 from app.logger import get_logger
 from app.modules.organize_postprocess import media_extension
 from app.modules.organize_scan import filter_source_entries, record_protected_staging
@@ -80,6 +81,8 @@ class OrganizeGroupTask:
     trigger: str = "manual"
     # 根目录可被拆成多个独立媒体单元；空元组表示沿用历史的整层扫描。
     file_ids: tuple[str, ...] = ()
+    # 字幕归属仍使用拆组前的目录库存，避免前序组移动后改变精确匹配。
+    root_videos: tuple[GuangYaFile, ...] = field(default=(), repr=False, compare=False)
 
     @property
     def key(self) -> str:
@@ -391,6 +394,7 @@ def enumerate_group_tasks(
             ),
         ))
     elif root_units:
+        root_inventory = tuple(replace(item) for item in root_videos)
         for unit in root_units:
             file_ids = tuple(str(getattr(item, "file_id", "")) for item in unit)
             tasks.append(OrganizeGroupTask(
@@ -402,6 +406,7 @@ def enumerate_group_tasks(
                 is_root=True,
                 trigger=trigger,
                 file_ids=file_ids,
+                root_videos=root_inventory,
             ))
 
     seen_dirs: set[str] = set()
@@ -655,6 +660,7 @@ def resolve_group_status(stats: dict, *, error: str = "") -> str:
         or int((stats or {}).get("duplicate_cleanup_failed", 0) or 0)
         or int((stats or {}).get("audit_failures", 0) or 0)
         or int((stats or {}).get("empty_dir_cleanup_failed", 0) or 0)
+        or int((stats or {}).get("source_dir_cleanup_failed", 0) or 0)
     )
     if unsafe:
         return GROUP_STATUS_PARTIAL

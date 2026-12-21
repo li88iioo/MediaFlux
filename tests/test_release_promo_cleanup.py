@@ -1,15 +1,19 @@
 """已归档发行目录的推广残留收尾；使用临时 SQLite 与内存云盘。"""
 
+import json
+import socket
 from dataclasses import replace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 
 from app import database as db
 from app.clients.guangya import GuangYaClient, GuangYaFile
+from app.modules.directory_scrape import FixedMatchScraper
 from app.modules.organize import Organizer, OrganizeRules
 from app.modules.organize_confirmations import _cleanup_confirmed_source
-from app.modules.scraper import TMDBScraper
+from app.modules.scraper import MatchResult, TMDBScraper
 from tests.support import PagedDirectoryTestMixin, isolated_test_database
 
 
@@ -23,6 +27,7 @@ class ReleaseDrive(PagedDirectoryTestMixin):
     def __init__(self):
         self.live: dict[str, GuangYaFile] = {}
         self.recycled: list[str] = []
+        self.moves: list[tuple[str, str]] = []
         for directory in ("source", "archive", "other"):
             self.add(directory, "0", directory, is_dir=True)
 
@@ -41,6 +46,21 @@ class ReleaseDrive(PagedDirectoryTestMixin):
 
     def file_info(self, file_id):
         return replace(self.live[file_id]) if file_id in self.live else None
+
+    def create_dir(self, name, parent_id):
+        file_id = f"dir-{len(self.live)}"
+        self.add(file_id, parent_id, name, is_dir=True)
+        return file_id
+
+    def move(self, file_ids, parent_id):
+        for file_id in file_ids:
+            self.live[file_id].parent_id = parent_id
+            self.moves.append((file_id, parent_id))
+        return True
+
+    def rename(self, file_id, name):
+        self.live[file_id].name = name
+        return True
 
     def _recycle(self, file_id):
         item = self.live.pop(file_id)
@@ -185,8 +205,9 @@ def test_large_release_ads_require_exact_content_and_preserve_mixed_directories(
     assert drive.recycled == ["settled-clip", "settled"]
 
 
-@pytest.mark.parametrize("clean_empty", [True, False], ids=["last-confirmation", "duplicate-cleanup-disabled"])
-def test_confirmed_release_with_permanent_source_and_release_scoped_history(drive, organizer, monkeypatch, clean_empty):
+@pytest.mark.parametrize("clean_empty,stale", [(True, False), (True, True), (False, False)],
+                         ids=["last-confirmation", "stale-list", "duplicate-cleanup-disabled"])
+def test_confirmed_release_with_permanent_source_and_release_scoped_history(drive, organizer, monkeypatch, clean_empty, stale):
     monkeypatch.setenv("GY_ORGANIZE_SOURCE_DIRS", '[{"id":"source","name":"永久整理源"}]')
     drive.release("release")
     promo_ids = {item.file_id for item in drive.list_dir("release")}
@@ -201,9 +222,20 @@ def test_confirmed_release_with_permanent_source_and_release_scoped_history(driv
     assert first["source_dir_cleanup_not_empty"] == 1
     assert drive.recycled == []
 
+    old_video = replace(drive.live["episode-8"])
     record_episode(drive, "release", 8, source="release", operation_token="recognition-confirm:e08")
     if clean_empty:
-        stats = {"moved": 1}
+        stats = {"moved": 1, "strm_changes": [{"action": "upsert", "file_id": old_video.file_id, "parent_id": "archive"}]}
+        if stale:
+            listing = drive.list_dir
+            previous = [old_video]
+
+            def read_after_move(parent_id):
+                if parent_id == "release" and previous:
+                    return [*listing(parent_id), previous.pop()]
+                return listing(parent_id)
+
+            monkeypatch.setattr(drive, "list_dir", read_after_move)
     else:
         # 同一盘面已有两集成功记录，另一次同版回收只授权清理其原空父链。
         stats = {"moved": 0, "duplicate_recycled": 1, "duplicate_cleanup_parent_ids": ["release"]}
@@ -220,6 +252,109 @@ def test_confirmed_release_with_permanent_source_and_release_scoped_history(driv
         assert stats["source_dir_cleanup_not_empty"] == 1
         assert {item.file_id for item in drive.list_dir("release")} == promo_ids
         assert drive.recycled == []
+
+
+@pytest.mark.parametrize(
+    "relocate_ancestor,stale_parent", [(False, False), (True, False), (False, True)],
+    ids=["original-source", "other-source", "stale-parent-list"],
+)
+def test_confirmed_duplicate_cleanup_stays_in_original_source(drive, monkeypatch, relocate_ancestor, stale_parent):
+    from app.modules import organize_confirmations
+    from app.repositories import organize_confirmations as confirmations_repo
+
+    deny_network = Mock(side_effect=AssertionError("禁止外联"))
+    monkeypatch.setattr(socket.socket, "connect", deny_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
+    monkeypatch.setenv("GY_ORGANIZE_SOURCE_DIRS", '[{"id":"source","name":"来源 A"},{"id":"other","name":"来源 B"}]')
+    drive.add("wrapper", "source", "外层目录", is_dir=True)
+    drive.add("leaf", "wrapper", "Example Movie", is_dir=True)
+    name = "Example.Movie.2025.mkv"
+    drive.add("kept", "other", name, 700_000_000)
+    drive.add("duplicate", "leaf", name, 700_000_000)
+    drive.live["duplicate"].etag = drive.live["kept"].etag
+
+    delegate = TMDBScraper()
+    match = MatchResult(tmdb_id="1122", external_id="1122", provider="tmdb", title="Example Movie",
+                        year="2025", media_type="movie", confidence=1, status="matched", matched_by="manual")
+    detail = {"id": 1122, "title": match.title, "release_date": "2025-01-01"}
+    monkeypatch.setattr(delegate, "get_detail_with_credits", lambda *_: detail)
+    monkeypatch.setattr(delegate, "match_from_tmdb", lambda *_: replace(match))
+    monkeypatch.setattr(delegate, "confirm", Mock())
+    rules = OrganizeRules(target_dir_id="archive", clean_empty=False, recycle_duplicates_enabled=True,
+                          conflict_strategy=1, notify_enabled=False, link_strm=False)
+    monkeypatch.setattr(OrganizeRules, "from_config", lambda: rules)
+    monkeypatch.setattr(organize_confirmations, "GuangYaClient", lambda: drive)
+    monkeypatch.setattr(organize_confirmations, "TMDBScraper", lambda: delegate)
+    organizer = Organizer(client=cast(GuangYaClient, drive), scraper=FixedMatchScraper(delegate, match, detail))
+    try:
+        _, initial = organizer.organize("other", rules, dry_run=False, post_actions=False)
+    finally:
+        organizer.close()
+    assert initial["moved"] == 1
+    original_moves = list(drive.moves)
+    kept = replace(drive.live["kept"])
+
+    # 上级移动不会改变待清理目录的直属父级或版本。
+    add_audit = db.add_organize_delete_audit
+    leaf_audits = []
+    if stale_parent:
+        listing = drive.list_dir
+        previous = [drive.file_info("leaf")]
+
+        def read_with_delayed_child_removal(directory_id):
+            if directory_id == "wrapper" and "leaf" in drive.recycled and previous:
+                return [previous.pop()]
+            return listing(directory_id)
+
+        monkeypatch.setattr(drive, "list_dir", read_with_delayed_child_removal)
+
+    def audit_then_relocate(**fields):
+        audit_id = add_audit(**fields)
+        if fields["file_id"] == "leaf":
+            leaf_audits.append(audit_id)
+            if relocate_ancestor:
+                drive.live["wrapper"].parent_id = "other"
+        return audit_id
+
+    monkeypatch.setattr(db, "add_organize_delete_audit", audit_then_relocate)
+    source = drive.live["duplicate"]
+    candidate = {"tmdb_id": "1122", "title": match.title, "year": match.year, "media_type": "movie", "score": 0.9}
+    selection, *_ = organize_confirmations.create_confirmation_actions(
+        {"source_dir_id": "source", "source_parent_id": "leaf", "directory": "Example Movie",
+         "files": [{"file_id": source.file_id, "name": source.name, "parent_id": source.parent_id,
+                    "etag": source.etag, "size": source.size}],
+         "candidates": [candidate]},
+        rules, chat_id="42", notification_suppressed=True,
+    )
+    token = selection.callback_data.split(":")[1]
+    organize_confirmations.start_confirmation(token, 0, chat_id="42", dispatch=False)
+    claimed = confirmations_repo.claim_queued_organize_confirmation(token)
+    assert claimed is not None
+    payload, candidate, selected_index = organize_confirmations._selected_candidate(claimed)
+    result = organize_confirmations._execute_guangya_confirmation(
+        token, payload, candidate, selected_index=selected_index, chat_id="42",
+    )
+    assert result["stats"]["duplicate_recycled"] == 1, {
+        key: result["stats"].get(key) for key in ("moved", "failed", "skipped", "skip_reasons", "media_items")
+    }
+
+    db.init_db()
+    replay = organize_confirmations.start_confirmation(token, 0, chat_id="42", dispatch=False)
+    assert replay["replayed"]
+    assert len(leaf_audits) == 1
+    assert drive.moves == original_moves and drive.live["kept"] == kept
+    assert drive.recycled == (["duplicate"] if relocate_ancestor else ["duplicate", "leaf", "wrapper"])
+    row = confirmations_repo.get_organize_confirmation(token)
+    assert row is not None and row["status"] == "completed"
+    stats = json.loads(row["result_json"])
+    assert stats["duplicate_recycled"] == 1
+    assert stats["empty_dirs_cleaned"] == (0 if relocate_ancestor else 2)
+    assert stats.get("source_dir_cleanup_failed", 0) == int(relocate_ancestor)
+    audits = {entry["file_id"]: entry["status"] for entry in db.list_organize_delete_audits()}
+    assert audits["duplicate"] == "success"
+    assert audits["leaf"] == ("blocked" if relocate_ancestor else "success")
+    assert {"source", "other", "archive"} <= drive.live.keys()
+    deny_network.assert_not_called()
 
 
 @pytest.mark.parametrize("unknown", ["采访花絮.MKV", "www.Butailing.com.S01E01.MKV", f"{PROMO_STEM}.zip", "字幕.srt"])
@@ -305,6 +440,69 @@ def test_partial_recycle_resumes_from_live_members_without_replaying_success(dri
     assert report["promo_files_recycled"] == 2
     assert sorted(drive.recycled) == sorted(members | {"partial"})
     assert set(drive.live) == {"source", "archive", "other", "episode-1"}
+
+
+@pytest.mark.parametrize("observation", ["stale", "returned", "moved_elsewhere", "read_failed"])
+def test_organize_rechecks_stale_video_mixed_with_release_promos(drive, monkeypatch, observation):
+    deny_network = Mock(side_effect=AssertionError("禁止外联"))
+    monkeypatch.setattr(socket.socket, "connect", deny_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
+    drive.release("release")
+    drive.add("video", "release", "Example.Movie.2025.1080p.mkv", 700_000_000)
+    original = replace(drive.live["video"])
+    list_dir, file_info = drive.list_dir, drive.file_info
+    reads_after_move = 0
+
+    def listing(parent_id):
+        nonlocal reads_after_move
+        if parent_id == "release" and drive.moves:
+            reads_after_move += 1
+            if reads_after_move == 1:
+                if observation == "returned":
+                    drive.live["video"] = replace(original)
+                elif observation == "moved_elsewhere":
+                    drive.live["video"].parent_id = "other"
+            if reads_after_move <= 2 and observation != "returned":
+                return [*list_dir(parent_id), original]
+        return list_dir(parent_id)
+
+    def detail(file_id):
+        if observation == "read_failed" and file_id == "video" and reads_after_move:
+            raise TimeoutError("测试文件详情读取失败")
+        return file_info(file_id)
+
+    monkeypatch.setattr(drive, "list_dir", listing)
+    monkeypatch.setattr(drive, "file_info", detail)
+    delegate = TMDBScraper()
+    match = MatchResult(tmdb_id="1122", external_id="1122", provider="tmdb", title="Example Movie",
+                        year="2025", media_type="movie", confidence=1, status="matched", matched_by="manual")
+    scraper = FixedMatchScraper(delegate, match, {"id": 1122, "title": match.title, "release_date": "2025-01-01"})
+    organizer = Organizer(client=cast(GuangYaClient, drive), scraper=scraper)
+    rules = OrganizeRules(target_dir_id="archive", clean_empty=True, link_strm=False,
+                          notify_enabled=False, media_probe_enabled=False, media_info_enabled=False)
+    try:
+        _, stats = organizer.organize("source", rules, dry_run=False, post_actions=False)
+    finally:
+        organizer.close()
+        delegate.close()
+
+    deny_network.assert_not_called()
+    assert (stats["moved"], stats["failed"]) == (1, 0)
+    (file_id, target_id), = drive.moves
+    log, = db.list_organize_logs(limit=10)
+    assert (log["status"], log["file_id"], log["current_parent_id"]) == ("success", file_id, target_id)
+    audits = db.list_organize_delete_audits()
+    if observation == "stale":
+        assert drive.live[file_id].parent_id == target_id
+        assert (stats["promo_files_recycled"], stats["empty_dirs_cleaned"]) == (3, 1)
+        expected = sorted(["release", *(f"release-{ext}" for ext in PROMO_FILES)])
+        assert sorted(drive.recycled) == expected
+        assert sorted((row["file_id"], row["status"]) for row in audits) == [(item, "success") for item in expected]
+    else:
+        assert not drive.recycled and not audits
+        assert stats["empty_dirs_cleaned"] == 0 and "release" in drive.live
+        assert stats.get("empty_dir_cleanup_failed", 0) == int(observation == "read_failed")
+        assert stats.get("empty_dir_cleanup_not_empty", 0) == int(observation != "read_failed")
 
 
 @pytest.mark.parametrize("writer", [False, True], ids=["serial", "shared-writer"])

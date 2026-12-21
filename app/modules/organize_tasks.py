@@ -43,7 +43,8 @@ from app.modules.download_staging_snapshot import (
     staging_settle_delay,
 )
 from app.modules.media_probe import resolve_media_probe_workers
-from app.modules.organize import Organizer, OrganizeRules, resolve_organize_workers
+from app.modules.organize import Organizer, OrganizeRules, archived_file_targets, resolve_organize_workers
+from app.modules.organize_groups import GROUP_STATUS_PARTIAL, resolve_group_status
 from app.modules.organize_results import build_organize_result, organize_strm_error, read_organize_result
 from app.modules.organize_runtime import OrganizeTaskRuntime
 from app.modules.organize_models import OrganizeScanUnsafeError
@@ -384,7 +385,9 @@ def _cleanup_manual_source_root(
     *,
     trigger_type: str,
     cancel_check: Callable[[], bool] | None = None,
+    source_scope_id: str = "",
     release_source_id: str = "",
+    cleaned_child_id: str = "",
 ) -> None:
     """安全清理手动选择的临时空源根，永久配置根和归档根永不删除。"""
     stats.setdefault("source_dir_cleaned", 0)
@@ -463,11 +466,16 @@ def _cleanup_manual_source_root(
     cleanup = getattr(organizer, "_clean_empty_dirs_report", None)
     if not callable(cleanup):
         return
+    departed = archived_file_targets(stats)
+    if cleaned_child_id:
+        departed[cleaned_child_id] = None
     report = cleanup(
         [(source_id, 0, "", 0)],
         protected_source_ids=protected,
         cancel_check=cancel_check,
+        source_dir_id=source_scope_id or source_id,
         release_source_id=release_source_id,
+        departed_targets=departed,
     )
     if not isinstance(report, dict):
         return
@@ -2018,10 +2026,7 @@ class OrganizeTaskManager:
                             cancel_check=self._cancel_event.is_set,
                             release_source_id=source["id"],
                         )
-                    terminal = (
-                        "stopped" if self._cancel_event.is_set()
-                        else "partial" if stats.get("protected_staging_dirs") or stats.get("scan_errors") else "completed"
-                    )
+                    terminal = "stopped" if self._cancel_event.is_set() else resolve_group_status(stats)
                     _publish_source_runtime(index, status=terminal)
                     return index, source, stats, None
                 except Exception as exc:  # noqa: BLE001 - 来源级边界需保留同轮其他来源结果
@@ -2054,7 +2059,7 @@ class OrganizeTaskManager:
                 if stats is None:
                     return
                 completed[index] = {**source, "stats": stats}
-                if stats.get("protected_staging_dirs") or stats.get("scan_errors"):
+                if resolve_group_status(stats) == GROUP_STATUS_PARTIAL:
                     completed[index]["status"] = "partial"
                 _merge_source_stats(aggregate, stats)
                 with self._state_lock:
@@ -2158,16 +2163,7 @@ class OrganizeTaskManager:
                         for blocked in (source.get('stats') or {}).get('protected_staging_dirs', []):
                             blocked.update(updated_blocks[blocked['file_id']])
             aggregate["stopped"] = 1 if stopped else int(aggregate.get("stopped", 0) or 0)
-            partial = bool(
-                int(aggregate.get("failed", 0) or 0)
-                or aggregate.get("scan_errors")
-                or aggregate.get("protected_staging_dirs")
-                or int(aggregate.get("replacement_cleanup_failed", 0) or 0)
-                or int(aggregate.get("duplicate_cleanup_failed", 0) or 0)
-                or int(aggregate.get("empty_dir_cleanup_failed", 0) or 0)
-                or int(aggregate.get("source_dir_cleanup_failed", 0) or 0)
-                or int(aggregate.get("audit_failures", 0) or 0)
-            )
+            partial = resolve_group_status(aggregate) == GROUP_STATUS_PARTIAL
             pending_downloads: dict[int, int] = {}
             unresolved_downloads: dict[int, tuple[int, int, int]] = {}
             if not stopped:

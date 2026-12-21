@@ -139,6 +139,7 @@ class ScanRestriction:
     etag: str = ""
     updated_at: int = 0
     file_ids: frozenset[str] = frozenset()
+    root_videos: tuple[GuangYaFile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -289,6 +290,7 @@ class OrganizerScanner:
                     source_group_path=restriction.group_path,
                     files_only=True,
                     selected_file_ids=restriction.file_ids,
+                    root_videos=restriction.root_videos,
                 )
             else:
                 # 组根目录由枚举阶段发现，父级递归不会再登记它；这里显式
@@ -370,6 +372,7 @@ class OrganizerScanner:
         source_group_path: str,
         files_only: bool = False,
         selected_file_ids: frozenset[str] = frozenset(),
+        root_videos: tuple[GuangYaFile, ...] = (),
     ) -> bool:
         stats = accumulator.stats
         if context.cancelled():
@@ -406,18 +409,26 @@ class OrganizerScanner:
             accumulator.source_entries[dir_id] = tuple(files)
 
         # 显式选集沿用冻结时的识别和伴随规划；普通分组仍按清理规则筛选。
-        if rules.clean_empty and context.source_member_ids is None and context.source_snapshots is None:
+        exclude_promos = rules.clean_empty and context.source_member_ids is None and context.source_snapshots is None
+        if exclude_promos:
             files = [item for item in files if not is_release_promo_file(item)]
-        accumulator.video_files_by_path[rel] = [
+        videos = [
             item
             for item in files
             if not item.is_dir
             and media_extension(item.name) in accumulator.video_exts
             and (
-                not selected_file_ids
+                root_videos
+                or not selected_file_ids
                 or str(getattr(item, "file_id", "") or "") in selected_file_ids
             )
         ]
+        if root_videos:
+            inventory = {item.file_id: item for item in root_videos
+                         if not exclude_promos or not is_release_promo_file(item)}
+            inventory.update((item.file_id, item) for item in videos)
+            videos = list(inventory.values())
+        accumulator.video_files_by_path[rel] = videos
         metadata_here = [
             item
             for item in files

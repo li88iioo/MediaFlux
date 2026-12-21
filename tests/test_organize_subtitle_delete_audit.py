@@ -2287,6 +2287,33 @@ class DirectoryScrapeOrganizerSecretPersistenceTests(IsolatedDatabaseTestCase):
 
 
 class OrganizerSubtitleExecutionTests(unittest.TestCase):
+    def test_root_group_does_not_take_subtitles_owned_by_another_video_group(self):
+        video = cloud_file("video", "Variant.Movie.mkv", size=200 * 1024**2, etag="video")
+        client = _VariantTreeClient(video, cloud_file("placeholder", "placeholder.txt"))
+        client.tree["source"].extend([
+            cloud_file("english-cut", "Variant.Movie.en.mkv", etag="english-cut"),
+            cloud_file("english-sub", "Variant.Movie.en.srt", etag="english-sub"),
+            cloud_file("chinese-sub", "Variant.Movie.chs.srt", etag="chinese-sub"),
+            cloud_file("unmatched", "Extras.chs.srt", etag="unmatched"),
+        ])
+        rules = OrganizeRules(
+            target_dir_id="target", region_split=False, year_split=False,
+            small_file_mb=100, clean_empty=False, link_strm=False,
+            notify_enabled=False, library_notify=False, media_probe_enabled=False,
+        )
+
+        with isolated_test_database():
+            organizer = Organizer(client=cast(GuangYaClient, client), scraper=cast(TMDBScraper, _VariantScraper()))
+            try:
+                _, stats = organizer.organize("source", rules, dry_run=False, post_actions=False, planning_workers=1)
+            finally:
+                organizer.close()
+
+        self.assertEqual(stats["source_groups_total"], 2)
+        self.assertEqual((stats["moved"], stats["subtitle_moved"]), (1, 1))
+        self.assertEqual({item.file_id for item in client.list_dir("source")}, {"english-cut", "english-sub", "unmatched"})
+        self.assertIn((("chinese-sub",), "movie"), client.moves)
+
     def test_companion_names_agree_across_cloud_audit_inventory_and_strm(self):
         class SnapshotClient(_VariantTreeClient):
             def list_dir(self, parent_id="0"):

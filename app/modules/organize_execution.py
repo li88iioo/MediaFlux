@@ -930,6 +930,7 @@ def execute_organize_plans(
                             or retained.is_dir or retained.size <= 0 or not retained.etag):
                         raise DirectoryScrapeConflictError("未核实有效的同版本归档文件，来源文件已保留")
                     retained = replace(retained)
+                    target_parts = [part for part in plan.target_path.split("/") if part]
 
                     def verify_retained() -> None:
                         if cancel_event is not None and cancel_event.is_set():
@@ -952,6 +953,16 @@ def execute_organize_plans(
                         guard = getattr(organizer, "_before_plan_write", None)
                         if guard is not None:
                             guard(plan, "conflict", target_files=live_files)
+                        # 移动上级目录不改变文件的直属父 ID，须沿详情向上核实归档路径。
+                        directory_id = target_id
+                        for part in reversed(target_parts):
+                            directory = organizer.client.file_info(directory_id)
+                            if (directory is None or not directory.is_dir
+                                    or directory.file_id != directory_id or directory.name != part):
+                                raise DirectoryScrapeConflictError("归档目录位置或名称已变化，停止自动回收")
+                            directory_id = directory.parent_id or "0"
+                        if directory_id != rules.target_dir_id:
+                            raise DirectoryScrapeConflictError("保留版本已不在归档目标路径内，停止自动回收")
 
                     verify_retained()
                     detail = correction.detail(log_id)

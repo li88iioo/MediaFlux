@@ -371,11 +371,11 @@ class MediaIdentitySafetyTests(unittest.TestCase):
         )
         for extra in ("Trailer", "Interview"):
             with self.subTest(extra=extra):
-                self.assertFalse(organizer._same_media_identity(
+                self.assertEqual(organizer._compare_media_identity(
                     plan, GuangYaFile(
                         "extra", f"The.Interview.2026.{extra}.{{tmdb-123}}.mkv", False, 100,
                     ), OrganizeRules(),
-                ))
+                ), "unrelated")
 
     def test_ambiguous_movie_and_tv_identity_fail_closed(self):
         organizer = Organizer(client=Mock(), scraper=cast(TMDBScraper, _VariantScraper()))
@@ -388,11 +388,11 @@ class MediaIdentitySafetyTests(unittest.TestCase):
                 media_type="movie",
             ),
         )
-        self.assertFalse(organizer._same_media_identity(
+        self.assertEqual(organizer._compare_media_identity(
             movie,
             GuangYaFile("extra", "Behind.The.Scenes.2026.mkv", False),
             rules,
-        ))
+        ), "unrelated")
         for file_id, filename in (
             ("extras", "Extras.mkv"),
             ("interview", "Interview.mkv"),
@@ -400,12 +400,12 @@ class MediaIdentitySafetyTests(unittest.TestCase):
             ("unrelated", "Unrelated.Movie.2026.1080p.mkv"),
         ):
             with self.subTest(filename=filename):
-                self.assertFalse(organizer._same_media_identity(
+                self.assertEqual(organizer._compare_media_identity(
                     movie,
                     GuangYaFile(file_id, filename, False),
                     rules,
-                ))
-        self.assertFalse(organizer._same_media_identity(
+                ), "unrelated")
+        self.assertEqual(organizer._compare_media_identity(
             movie,
             GuangYaFile(
                 "wrong-tmdb",
@@ -413,8 +413,8 @@ class MediaIdentitySafetyTests(unittest.TestCase):
                 False,
             ),
             rules,
-        ))
-        self.assertTrue(organizer._same_media_identity(
+        ), "unrelated")
+        self.assertEqual(organizer._compare_media_identity(
             movie,
             GuangYaFile(
                 "same-tmdb",
@@ -422,8 +422,16 @@ class MediaIdentitySafetyTests(unittest.TestCase):
                 False,
             ),
             rules,
-        ))
-        self.assertFalse(organizer._same_media_identity(
+        ), "same")
+        for filename, identity in (
+            ("Main.Movie.2026{tmdb-999}.1080p.mkv", "unrelated"),
+            ("Alternate.Movie.2026{tmdb-123}.1080p.mkv", "same"),
+        ):
+            with self.subTest(filename=filename):
+                self.assertEqual(organizer._compare_media_identity(
+                    movie, GuangYaFile("adjacent-tmdb", filename, False), rules,
+                ), identity)
+        self.assertEqual(organizer._compare_media_identity(
             movie,
             GuangYaFile(
                 "same-id-wrong-type",
@@ -431,7 +439,7 @@ class MediaIdentitySafetyTests(unittest.TestCase):
                 False,
             ),
             rules,
-        ))
+        ), "unrelated")
 
         tv = OrganizePlan(
             file_id="new-tv", original_name="Unknown.Episode.mkv",
@@ -439,9 +447,9 @@ class MediaIdentitySafetyTests(unittest.TestCase):
             match=MatchResult(tmdb_id="456", title="Show", media_type="tv"),
             season=None, episode=None,
         )
-        self.assertFalse(organizer._same_media_identity(
+        self.assertEqual(organizer._compare_media_identity(
             tv, GuangYaFile("other", "Another.Unknown.mkv", False), rules,
-        ))
+        ), "unrelated")
 
     def test_tv_tmdb_marker_keeps_season_episode_identity(self):
         from app.modules.scraper import TMDBScraper
@@ -457,7 +465,7 @@ class MediaIdentitySafetyTests(unittest.TestCase):
             "existing", "Show.S01E02.{tmdb-456}.2160p.mkv", False
         )
 
-        self.assertTrue(organizer._same_media_identity(plan, existing, OrganizeRules()))
+        self.assertEqual(organizer._compare_media_identity(plan, existing, OrganizeRules()), "same")
 
 
 class DuplicateTargetDirectoryTests(unittest.TestCase):
@@ -1131,6 +1139,156 @@ class OrganizeMultiVersionExecutionTests(IsolatedDatabaseTestCase):
         self.addCleanup(organizer.close)
         return organizer, client
 
+    def _tv_version_fixture(self, existing_name, *, incoming_size=1000, filename_parser=True):
+        incoming = GuangYaFile(
+            "incoming", "Better.Show.2021.S03E09.1080p.WEB-DL.H264.AAC.mkv",
+            False, incoming_size, "incoming-etag",
+        )
+        existing = GuangYaFile("existing", existing_name, False, 2000, "existing-etag")
+        client = _TvVariantTreeClient(incoming, existing)
+        scraper = _TvVariantScraper()
+        if filename_parser:
+            parser = TMDBScraper(client=Mock())
+            self.addCleanup(parser.close)
+            self.enterContext(patch.object(scraper, "parse_existing_media", parser.parse_media, create=True))
+        organizer = Organizer(client=cast(GuangYaClient, client), scraper=cast(TMDBScraper, scraper))
+        self.addCleanup(organizer.close)
+        return organizer, client
+
+    def test_foreign_tv_versions_require_review_before_any_organize_write(self):
+        cases = (
+            ("Better.Show.2021.S03E09.{tmdb-850002}", False),
+            ("Better.Show.2021.S03E09.tmdb+850002", False),
+            ("Better.Show.2021.S03E09{tmdb-850002}", True),
+            ("Better.Show.2021.S03E09{tmdb-850002}.{tmdb-113256}", True),
+            ("Different.Show.2021.S03E09", True),
+            ("Better.Show.2022.S03E09", True),
+        )
+        for stem, filename_parser in cases:
+            for incoming_size in (1000, 3000):
+                with self.subTest(stem=stem, incoming_size=incoming_size):
+                    existing_name = f"{stem}.1080p.WEB-DL.H264.AAC.mkv"
+                    organizer, client = self._tv_version_fixture(
+                        existing_name, incoming_size=incoming_size, filename_parser=filename_parser,
+                    )
+                    rules = self._rules(recycle_duplicates_enabled=True)
+                    before = db.latest_organize_log_id()
+                    preview, preview_stats = organizer.organize(
+                        "source", rules, automatic=True, dry_run=True, post_actions=False,
+                    )
+                    self.assertEqual(db.list_organize_logs_after(before), [])
+                    plans, stats = organizer.organize(
+                        "source", rules, automatic=True, dry_run=False, post_actions=False,
+                        require_complete_scan=True,
+                    )
+                    self.assertEqual((client.moves, client.renames, client.deleted), ([], [], []))
+                    self.assertEqual(client._find("incoming")[0], "source")
+                    self.assertEqual(client._find("existing")[0], "season")
+                    self.assertEqual(client._find("existing")[1].name, existing_name)
+                    for plan, run_stats in ((preview[0], preview_stats), (plans[0], stats)):
+                        self.assertEqual(plan.action, "skip")
+                        self.assertEqual(plan.conflict_decision, "identity_blocked")
+                        self.assertIn("作品身份", plan.note)
+                        self.assertEqual((plan.conflict_existing_id, plan.conflict_existing_name), ("", ""))
+                        self.assertEqual((plan.season, plan.episode), (3, 9))
+                        self.assertTrue(plan.match and plan.match.need_confirm)
+                        self.assertEqual(
+                            (run_stats["moved"], run_stats["duplicate_recycled"], run_stats["need_confirm"]),
+                            (0, 0, 1),
+                        )
+                        (group,) = run_stats["confirmation_groups"]
+                        self.assertEqual([item["file_id"] for item in group["files"]], ["incoming"])
+                    (log,) = db.list_organize_logs_after(before)
+                    self.assertEqual(log["status"], "manual")
+                    self.assertEqual(db.list_organize_delete_audits(log["id"]), [])
+
+    def test_foreign_tv_episode_does_not_block_other_episodes_of_the_same_show(self):
+        organizer, client = self._tv_version_fixture(
+            "Better.Show.2021.S03E09.{tmdb-850002}.1080p.WEB-DL.H264.AAC.mkv",
+        )
+        client.tree["source"].append(GuangYaFile(
+            "unrelated-episode", "Better.Show.2021.S03E10.1080p.WEB-DL.H264.AAC.mkv",
+            False, 1000, "episode-10-etag", "source",
+        ))
+
+        plans, stats = organizer.organize("source", self._rules(), automatic=True, dry_run=False, post_actions=False)
+
+        self.assertEqual({plan.episode: plan.action for plan in plans}, {9: "skip", 10: "move"})
+        self.assertEqual((stats["moved"], stats["need_confirm"], stats["duplicate_recycled"]), (1, 1, 0))
+        self.assertEqual(client.moves, [(("unrelated-episode",), "season")])
+        self.assertEqual(client.deleted, [])
+        self.assertEqual(client._find("incoming")[0], "source")
+
+    def test_tv_versions_with_compatible_identity_keep_the_existing_version_policy(self):
+        cases = (
+            ("Localized.Show.2022.S03E09.{tmdb-113256}.1080p.WEB-DL.H264.AAC", "skip"),
+            ("Original.Show.2023.S03E09.1080p.WEB-DL.H264.AAC", "skip"),
+            ("S03E09.A.Long.Episode.Title.1080p.WEB-DL.H264.AAC", "skip"),
+            ("Better.Show.2021.S03E09.1080p.WEB-DL.H264.Atmos", "coexist"),
+            ("Different.Show.2021.S03E08.{tmdb-850002}.1080p.WEB-DL.H264.AAC", "new"),
+        )
+        detail = {
+            "id": 113256, "name": "Better Show", "original_name": "Original Show",
+            "first_air_date": "2021-01-01", "genres": [{"id": 16}], "origin_country": ["JP"],
+            "seasons": [{"season_number": 3, "episode_count": 12, "air_date": "2023-07-01"}],
+        }
+        for stem, decision in cases:
+            with self.subTest(stem=stem):
+                organizer, client = self._tv_version_fixture(f"{stem}.mkv")
+                rules = self._rules(recycle_duplicates_enabled=True)
+                before = db.latest_organize_log_id()
+                with patch.object(organizer.scraper, "get_detail", return_value=detail):
+                    preview, preview_stats = organizer.organize(
+                        "source", rules, automatic=True, dry_run=True, post_actions=False,
+                    )
+                    plans, stats = organizer.organize(
+                        "source", rules, automatic=True, dry_run=False, post_actions=False,
+                    )
+                self.assertEqual(preview[0].conflict_decision, decision)
+                self.assertEqual((preview_stats["need_confirm"], stats["need_confirm"]), (0, 0))
+                self.assertEqual(client._find("existing")[0], "season")
+                (log,) = db.list_organize_logs_after(before)
+                if decision == "skip":
+                    self.assertEqual(plans[0].action, "recycled")
+                    self.assertEqual(client.deleted, ["incoming"])
+                    self.assertEqual(log["status"], "deleted")
+                    (audit,) = db.list_organize_delete_audits(log["id"])
+                    self.assertEqual(
+                        (audit["trigger"], audit["status"], audit["replacement_file_id"]),
+                        ("duplicate_cleanup", "success", "existing"),
+                    )
+                else:
+                    self.assertEqual(plans[0].action, "move")
+                    self.assertEqual(client.deleted, [])
+                    self.assertEqual(client._find("incoming")[0], "season")
+                    self.assertEqual(db.list_organize_delete_audits(log["id"]), [])
+
+    def test_tv_version_conflict_is_rechecked_against_live_work_identity(self):
+        for incoming_size in (1000, 3000):
+            with self.subTest(incoming_size=incoming_size):
+                organizer, client = self._tv_version_fixture(
+                    "Better.Show.2021.S03E09.1080p.WEB-DL.H264.AAC-OLD.mkv",
+                    incoming_size=incoming_size,
+                )
+
+                def replace_target_name():
+                    client.tree["season"][0].name = "Better.Show.2021.S03E09.{tmdb-850002}.1080p.WEB-DL.H264.AAC.mkv"
+
+                before = db.latest_organize_log_id()
+                with patch.object(organizer, "_before_execute", side_effect=replace_target_name) as drift:
+                    _plans, stats = organizer.organize(
+                        "source", self._rules(recycle_duplicates_enabled=True),
+                        automatic=True, dry_run=False, post_actions=False,
+                    )
+                drift.assert_called_once()
+                self.assertEqual((client.moves, client.renames, client.deleted), ([], [], []))
+                self.assertEqual(client._find("incoming")[0], "source")
+                self.assertEqual(client._find("existing")[0], "season")
+                self.assertEqual((stats["moved"], stats["duplicate_recycled"]), (0, 0))
+                (log,) = db.list_organize_logs_after(before)
+                self.assertIn(log["status"], {"failed", "skipped"})
+                self.assertEqual(db.list_organize_delete_audits(log["id"]), [])
+
     def test_larger_tv_episode_reuses_existing_show_and_recycles_old_episode(self):
         incoming = GuangYaFile(
             "incoming",
@@ -1633,7 +1791,10 @@ class OrganizeMultiVersionExecutionTests(IsolatedDatabaseTestCase):
         from app.modules.organize_correction import OrganizeCorrectionService
 
         original_prepare = OrganizeCorrectionService._prepare_delete_group
-        for changed_file, change in (("existing", "removed"), ("existing", "etag"), ("incoming", "etag")):
+        for changed_file, change in (
+            ("existing", "removed"), ("existing", "etag"), ("incoming", "etag"),
+            ("movie", "renamed"), ("category", "moved"),
+        ):
             with self.subTest(changed_file=changed_file, change=change), isolated_test_database():
                 organizer, client = self._duplicate_fixture()
                 before = db.latest_organize_log_id()
@@ -1643,6 +1804,11 @@ class OrganizeMultiVersionExecutionTests(IsolatedDatabaseTestCase):
                     parent_id, item = client._find(changed_file)
                     if change == "removed":
                         client.tree[parent_id].remove(item)
+                    elif change == "renamed":
+                        client.rename(changed_file, "Renamed externally")
+                    elif change == "moved":
+                        unrelated_root = client.create_dir("Unrelated", "0")
+                        client.move([changed_file], unrelated_root)
                     else:
                         item.etag = "changed-after-preflight"
                     return ordered

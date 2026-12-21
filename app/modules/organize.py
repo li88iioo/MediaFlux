@@ -42,7 +42,7 @@ from app.repositories import media_probe as media_probe_repo
 from app.repositories.organize_history import has_settled_release_video
 from app.clients.guangya import (
     DirectorySnapshotChangedError, GuangYaClient, GuangYaFile, GuangYaLoginRequired,
-    close_guangya_client, guangya_login_required,
+    close_guangya_client, file_info_or_none, guangya_login_required,
 )
 from app.config import get, get_int
 from app.database import add_organize_log, add_organize_log_items
@@ -65,6 +65,7 @@ from app.modules.episode_mapping import (
     match_fractional_tmdb_special,
     season_episode_counts,
 )
+from app.modules.media_identity import tmdb_alias_values
 from app.modules.media_variant import (
     MediaVariant,
     classify_variant,
@@ -167,6 +168,7 @@ from app.modules.organize_scan import (
 from app.modules.recognition.resolver import (
     _has_explicit_tmdb_marker,
     _resolve_explicit_tmdb_marker,
+    _source_year_matches_tmdb,
 )
 from app.modules.recognition_policy import (
     automatic_match_confirmation_message,
@@ -179,6 +181,8 @@ from app.modules.scraper import (
     RecognitionContext,
     ReleaseParseResult,
     TMDBScraper,
+    _STRUCTURED_EPISODE_POSITION,
+    _low_information_query,
     extract_recognition_context,
     implicit_season_conflicts_with_candidate_title,
     parse_release_position,
@@ -246,6 +250,7 @@ _DIRECTORY_PACKAGE_IDENTITY_MIN_EPISODES = 12
 _DIRECTORY_PACKAGE_IDENTITY_MIN_BREAKDOWN_SCORE = 0.80
 _DIRECTORY_PACKAGE_IDENTITY_MIN_FILE_ANCHOR_SCORE = 0.82
 _DIRECTORY_PACKAGE_IDENTITY_MIN_FOLDER_ANCHOR_SCORE = 0.64
+_ARCHIVE_MARKER_BOUNDARIES = str.maketrans({"{": " {", "}": "} ", "(": " (", ")": ") "})
 
 
 # 媒体组流水线的来源级探测墙钟上限：每组各有独立预算，防止病态来源
@@ -370,6 +375,15 @@ class _DirectoryCandidate:
     source_id: str
     release: bool
     trigger: str
+
+
+def archived_file_targets(stats: Mapping[str, Any]) -> dict[str, str | None]:
+    """批量整理和确认后的清理都只使用本次归档写入返回的目标位置。"""
+    return {
+        change["file_id"]: change["parent_id"]
+        for change in stats.get("strm_changes") or ()
+        if change.get("action") == "upsert" and change.get("file_id") and change.get("parent_id")
+    }
 
 
 class Organizer:
@@ -2369,19 +2383,9 @@ class Organizer:
     ) -> OrganizePlanningResult:
         """在单写边界内完成确认分组、冲突仲裁与最终识别统计。"""
         plans = planning_result.plans
-        if context.dry_run:
-            for plan in plans:
-                plan.archive_episode_detail = None
-        elif target_inventory_loader is not None:
+        if not context.dry_run and target_inventory_loader is not None:
             self._reuse_archived_episodes(scan_result, plans, context, rules, stats, target_inventory_loader)
         self._apply_nsfw_multipart_policy(plans, rules)
-        stats["confirmation_groups"] = self._build_confirmation_groups(
-            plans,
-            scan_result.companion_files,
-            source_dir_id=context.source_dir_id,
-            source_name=scan_result.source_root_name,
-            rules=rules,
-        )
         # 在首次云盘写入前完成身份保护与同批版本仲裁。并行 planner 只生成
         # 无副作用计划；这里基于前序组已经产生的最新目标库存做最终裁决。
         conflict_started = time.monotonic()
@@ -2396,7 +2400,16 @@ class Organizer:
         stats["conflict_check_elapsed_seconds"] = round(
             time.monotonic() - conflict_started, 3
         )
+        stats["confirmation_groups"] = self._build_confirmation_groups(
+            plans,
+            scan_result.companion_files,
+            source_dir_id=context.source_dir_id,
+            source_name=scan_result.source_root_name,
+            rules=rules,
+        )
         for plan in plans:
+            if context.dry_run:
+                plan.archive_episode_detail = None
             if plan.action == "move" and plan.match and plan.match.tmdb_id:
                 stats["matched"] += 1
             elif plan.action == "conflict":
@@ -2774,10 +2787,9 @@ class Organizer:
                     cleanup_dirs,
                     protected_source_ids=cleanup_protected,
                     rechecks=rechecks,
-                    departed_ids={
-                        change["file_id"] for change in stats.get("strm_changes", [])
-                        if change.get("action") == "upsert" and change.get("file_id")
-                    } | {p.file_id for p in plans if p.action == "recycled" and p.file_id},
+                    departed_targets=archived_file_targets(stats) | {
+                        p.file_id: None for p in plans if p.action == "recycled" and p.file_id
+                    },
                     cancel_check=context.cancelled,
                     source_dir_id=source_dir_id,
                     release_source_id=(
@@ -3009,6 +3021,7 @@ class Organizer:
                 group_id=task.group_id or task.source_dir_id,
                 group_path=task.group_path or GROUP_ROOT_PATH,
                 file_ids=frozenset(task.file_ids),
+                root_videos=task.root_videos,
             )
         return ScanRestriction(
             dir_id=task.group_id,
@@ -6827,13 +6840,20 @@ class Organizer:
             return {}
 
     def _parse_existing_media_fields(self, name: str) -> dict[str, Any]:
-        parser = getattr(self._scraper, "parse_existing_media", None)
-        if callable(parser):
-            try:
-                return self._release_fields(parser(name))
-            except (AttributeError, TypeError, ValueError):
-                pass
-        return self._parse_media_fields(name)
+        scraper = self._scraper
+        if scraper is None:
+            return {}
+        parser = getattr(scraper, "parse_existing_media", None)
+        try:
+            parsed = parser(name) if callable(parser) else scraper.parse_media(name)
+            fields = self._release_fields(parsed)
+        except (AttributeError, TypeError, ValueError):
+            return self._parse_media_fields(name) if callable(parser) else {}
+        if fields["type"] == "tv":
+            # 独立文件名标题已去除发布组，保留原解析的位置与版本字段。
+            context = getattr(parsed, "context", None)
+            fields["title"] = getattr(context, "filename_title", "") or fields["title"]
+        return fields
 
     def _season_episode_inventory(
         self,
@@ -6862,19 +6882,22 @@ class Organizer:
             episodes.add(parsed_episode)
         return sorted(episodes)
 
-    def _same_media_identity(self, plan: OrganizePlan, candidate: GuangYaFile,
-                             rules: OrganizeRules, *, parsed_fields: dict | None = None) -> bool:
-        """目标媒体目录内按电影或剧集集号识别同一媒体，不比较技术规格。"""
-        if candidate.is_dir:
-            return False
+    def _compare_media_identity(
+        self, plan: OrganizePlan, candidate: GuangYaFile, rules: OrganizeRules,
+        *, parsed_fields: dict | None = None,
+    ) -> Literal["same", "unrelated", "conflict"]:
+        """同一剧集位置的明确作品矛盾阻止仲裁，其它位置不参与。"""
+        match = plan.match
         ext = candidate.name.rsplit(".", 1)[-1].lower() if "." in candidate.name else ""
-        if ext not in self.video_exts(rules):
-            return False
-        if not plan.match:
-            return False
-        if plan.match.media_type != "tv":
+        if match is None or candidate.is_dir or ext not in self.video_exts(rules):
+            return "unrelated"
+        is_tv = match.media_type == "tv"
+        if is_tv:
+            if plan.season is None or plan.episode is None:
+                return "unrelated"
+        else:
             # 片名本身可包含 Interview / Extras；仅在已知片名之外判断花絮标记。
-            title = build_context(title=plan.match.title, year=plan.match.year).title
+            title = build_context(title=match.title, year=match.year).title
             title_pattern = r"[ ._-]+".join(
                 re.escape(part) for part in re.split(r"[ ._-]+", title)
             )
@@ -6890,94 +6913,107 @@ class Organizer:
                 auxiliary_name,
             )
             if auxiliary:
-                return False
+                return "unrelated"
             from app.modules.naming import movie_part_position
 
-            candidate_part, ambiguous = movie_part_position(candidate.name, title=title, metadata=plan.match.metadata)
+            candidate_part, ambiguous = movie_part_position(candidate.name, title=title, metadata=match.metadata)
             if ambiguous or plan.multipart_ambiguous:
-                return False
+                return "unrelated"
             incoming_part = plan.multipart_index
             if incoming_part is None:
                 incoming_part, ambiguous = movie_part_position(
-                    plan.new_name or plan.original_name, title=title, metadata=plan.match.metadata,
+                    plan.new_name or plan.original_name, title=title, metadata=match.metadata,
                 )
                 if ambiguous:
-                    return False
+                    return "unrelated"
             if incoming_part != candidate_part:
-                return False
-            if self._match_provider(plan.match) in {"metatube", "clean_title"}:
+                return "unrelated"
+            if self._match_provider(match) in {"metatube", "clean_title"}:
                 # 成人媒体目录已由 provider + 番号身份隔离；目录内未分段视频
                 # 视为同一作品的版本候选，继续沿用现有冲突策略。
-                return True
-            candidate_fields = (
-                parsed_fields if parsed_fields is not None
-                else self._parse_existing_media_fields(candidate.name)
-            )
-            candidate_tmdb_id = str(candidate_fields.get("tmdb_id") or "")
-            if not candidate_tmdb_id:
-                tmdb_match = re.search(
-                    r"[\{\(]tmdb-(\d+)[\}\)]",
-                    candidate.name,
-                    re.IGNORECASE,
-                )
-                candidate_tmdb_id = tmdb_match.group(1) if tmdb_match else ""
-            if candidate_tmdb_id:
-                candidate_media_type = str(
-                    candidate_fields.get("type")
-                    or candidate_fields.get("media_type")
-                    or ""
-                ).lower()
-                planned_media_type = (plan.match.media_type or "movie").lower()
-                if (
-                    candidate_media_type in {"movie", "tv"}
-                    and candidate_media_type != planned_media_type
-                ):
-                    return False
-                return bool(
-                    plan.match.tmdb_id
-                    and candidate_tmdb_id == plan.match.tmdb_id
-                )
-            planned_fields = self._parse_media_fields(plan.new_name or plan.original_name)
-            candidate_title = str(candidate_fields.get("title") or "")
-            planned_title = str(
-                planned_fields.get("title") or plan.match.title or ""
-            )
-            candidate_year = str(candidate_fields.get("year") or "")
-            planned_year = str(
-                planned_fields.get("year") or plan.match.year or plan.year or ""
-            )
-            if not candidate_year:
-                year_match = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", candidate.name)
-                candidate_year = year_match.group(1) if year_match else ""
-            normalized_planned_title = normalized_stem(planned_title)
-            if candidate_title:
-                title_matches = (
-                    normalized_stem(candidate_title) == normalized_planned_title
-                )
-            else:
-                title_matches = bool(
-                    normalized_planned_title
-                    and normalized_stem(candidate.name).startswith(
-                        normalized_planned_title
-                    )
-                )
-            if not (title_matches and candidate_year and planned_year):
-                return False
-            return bool(
-                plan.match.tmdb_id
-                and candidate_year == planned_year
-            )
-        if plan.season is None or plan.episode is None:
-            return False
-        parsed = (parsed_fields if parsed_fields is not None
-                  else self._parse_existing_media_fields(candidate.name))
-        return (
-            parsed.get("season") is not None
-            and parsed.get("episode") is not None
-            and
-            parsed.get("season") == plan.season
-            and parsed.get("episode") == plan.episode
+                return "same"
+
+        fields = (
+            parsed_fields if parsed_fields is not None
+            else self._parse_existing_media_fields(candidate.name)
         )
+        if is_tv and (fields.get("season"), fields.get("episode")) != (plan.season, plan.episode):
+            return "unrelated"
+
+        # 归档命名模板允许作品标记紧贴年份或集号，例如 S03E09{tmdb-123}。
+        marker_id, marker_conflict = _resolve_explicit_tmdb_marker(
+            candidate.name.translate(_ARCHIVE_MARKER_BOUNDARIES)
+        )
+        parsed_id = str(fields.get("tmdb_id") or "").strip()
+        if marker_conflict or marker_id or parsed_id:
+            ids = {marker_id, parsed_id} - {""}
+            candidate_type = str(fields.get("type") or fields.get("media_type") or "").lower()
+            expected_type = (match.media_type or "movie").lower()
+            type_matches = candidate_type not in {"movie", "tv"} or candidate_type == expected_type
+            if not marker_conflict and ids == {match.tmdb_id} and type_matches:
+                return "same"
+            return "conflict" if is_tv else "unrelated"
+
+        if is_tv:
+            return "conflict" if self._tv_archive_identity_conflicts(plan, match, candidate.name, fields) else "same"
+
+        planned = self._parse_media_fields(plan.new_name or plan.original_name)
+        title = normalized_stem(str(planned.get("title") or match.title or ""))
+        candidate_title = str(fields.get("title") or "")
+        title_matches = (
+            normalized_stem(candidate_title) == title if candidate_title
+            else bool(title and normalized_stem(candidate.name).startswith(title))
+        )
+        year = str(fields.get("year") or "")
+        if not year:
+            year_match = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", candidate.name)
+            year = year_match.group(1) if year_match else ""
+        planned_year = str(planned.get("year") or match.year or plan.year or "")
+        return "same" if match.tmdb_id and title_matches and year and year == planned_year else "unrelated"
+
+    def _tv_archive_identity_conflicts(
+        self, plan: OrganizePlan, match: MatchResult, name: str, fields: dict,
+    ) -> bool:
+        """仅使用已解析的标题、年份和当前作品已有的详情，不发起额外识别。"""
+        detail = plan.archive_episode_detail or self._detail_cache.get((match.tmdb_id, "tv"), {})
+        if not match.tmdb_id or str(detail.get("id") or "") != match.tmdb_id:
+            detail = {}
+        year = str(fields.get("year") or "").strip()
+        planned_year = (match.year or plan.year or "").strip()
+        if (
+            year != planned_year
+            and re.fullmatch(r"(?:19|20)\d{2}", year)
+            and re.fullmatch(r"(?:19|20)\d{2}", planned_year)
+            and not _source_year_matches_tmdb(detail, "tv", year, target_season=plan.season)[0]
+        ):
+            return True
+
+        title = _normalize_media_identity(fields.get("title"))
+        if (
+            title == _normalize_media_identity(match.title) or title.isdigit()
+            or title in _GENERIC_FILENAME_IDENTITY_HINTS or _low_information_query(title)
+        ):
+            return False
+        # 某些旧文件以 SxxExx 开头，后面的分集名不能当成作品名。
+        position = _STRUCTURED_EPISODE_POSITION.search(name)
+        if position and title not in _normalize_media_identity(name[:position.start()]):
+            return False
+        titles = {
+            _normalize_media_identity(value)
+            for value in (
+                match.title, match.metadata.get("original_title"), match.metadata.get("original_name"),
+                detail.get("name"), detail.get("original_name"),
+                *tmdb_alias_values(match.metadata), *tmdb_alias_values(detail),
+            )
+            if value
+        }
+        for candidate in match.candidates:
+            if match.tmdb_id and candidate.tmdb_id == match.tmdb_id and candidate.media_type in {"", "tv"}:
+                titles.update(_normalize_media_identity(value) for value in (
+                    candidate.title, candidate.original_title, *candidate.aliases,
+                ) if value)
+        titles.discard("")
+        return bool(titles and title not in titles)
 
     def _best_same_variant(
         self,
@@ -7096,7 +7132,7 @@ class Organizer:
         evidence_names: dict[str, str] | None = None,
         *, identity_index: _ConflictIdentityIndex | None = None,
     ) -> tuple[GuangYaFile | None, str, str]:
-        """用同一判定供预览和执行选择新建、共存、替换或跳过。"""
+        """用同一判定仲裁版本，身份不一致时仅返回阻止继续写入的文件。"""
         incoming = GuangYaFile(
             file_id=plan.file_id,
             name=plan.original_name,
@@ -7116,10 +7152,15 @@ class Organizer:
                 and (candidate.file_id or "") == plan.file_id
             ):
                 continue
-            if not self._same_media_identity(
+            identity = self._compare_media_identity(
                 plan, candidate, rules,
                 parsed_fields=identity_index.fields.get(candidate.file_id, {}) if identity_index is not None else None,
-            ):
+            )
+            if identity == "conflict":
+                return candidate, "identity_blocked", (
+                    f"目标目录同季同集文件的作品身份与当前剧集冲突：{candidate.name}，请人工核对"
+                )
+            if identity == "unrelated":
                 continue
             existing_variant = self._existing_variant(
                 candidate,
@@ -7349,12 +7390,17 @@ class Organizer:
                     plan, target_files, rules, evidence_names,
                     identity_index=identity_indexes[inventory_key],
                 )
+                plan.conflict_decision = decision
+                plan.conflict_note = note
+                if decision == "identity_blocked":
+                    # 目标冲突只属于当前集，不能修改共享的作品识别结果。
+                    plan.match = copy.deepcopy(plan.match)
+                    plan.require_confirmation(note, constraint="target_episode_identity_conflict")
+                    continue
                 previous_plan = (
                     batch_plans_by_file_id.get(existing.file_id or "")
                     if existing is not None else None
                 )
-                plan.conflict_decision = decision
-                plan.conflict_note = note
                 if previous_plan is None:
                     plan.conflict_existing_id = (
                         existing.file_id if existing is not None else ""
@@ -7824,6 +7870,17 @@ class Organizer:
                 self._append_reason(report, "reasons", "任务已停止，已保留剩余空目录")
         return reports
 
+    def _confirm_cleanup_departure(self, item: GuangYaFile, target_id: str | None) -> bool:
+        live = file_info_or_none(self.client.file_info, item.file_id)
+        if target_id is None:
+            return live is None
+        return bool(
+            live and live.file_id == item.file_id and live.is_dir == item.is_dir
+            and live.parent_id == target_id and target_id != item.parent_id
+            and (not item.etag or live.etag == item.etag)
+            and (not item.size or live.size == item.size)
+        )
+
     def _clean_empty_dirs_report(
         self,
         scanned_dirs: list[tuple],
@@ -7835,7 +7892,7 @@ class Organizer:
         source_dir_id: str = "",
         release_source_id: str = "",
         rechecks: dict[str, _DirectoryCandidate] | None = None,
-        departed_ids: set[str] | None = None,
+        departed_targets: dict[str, str | None] | None = None,
     ) -> dict:
         """安全清理空目录，并返回不泄露目录标识的结构化保留原因。"""
         counts = Counter(cleaned=0, delete_failures=0, protected=0, not_empty=0, unavailable=0, unsupported=0)
@@ -7878,7 +7935,7 @@ class Organizer:
         parent_infos: dict[str, GuangYaFile] = {}
         failures: Counter[str] = Counter()
         pending: dict[str, _DirectoryCandidate] = {} if rechecks is None else rechecks
-        departed = set(departed_ids or ())
+        departed = dict(departed_targets or {})
 
         for dir_id in sorted(unique_dirs, key=unique_dirs.__getitem__, reverse=True):
             if dir_id in protected:
@@ -7894,19 +7951,31 @@ class Organizer:
                     if not cleanup_source_id or expected_locations is not None:
                         raise
                     files = None
-                # 只重查本轮已处理的旧成员，绝不据此忽略文件或再次回收。
-                waiting = files is None or bool(files and cleanup_source_id and all(
-                    f.parent_id == dir_id and (f.file_id in pending or f.file_id in departed) for f in files
-                ))
-                if files and not waiting and not (
+                possible_old = []
+                remaining = []
+                for file in files or ():
+                    if (cleanup_source_id and file.parent_id == dir_id
+                            and (file.file_id in pending or file.file_id in departed)):
+                        possible_old.append(file)
+                    else:
+                        remaining.append(file)
+                waiting = files is None or bool(possible_old and not remaining)
+                if remaining and not (
                     release_source_id and release_source_id != "0" and self._before_plan_write is None
                     and all(is_release_promo_file(f) and f.file_id and f.parent_id == dir_id
-                            and (f.etag or f.updated_at) for f in files)
+                            and (f.etag or f.updated_at) for f in remaining)
                 ):
                     counts["not_empty"] += 1
                     continue
-                if files and not waiting and not has_settled_release_video(dir_id, release_source_id):
+                if remaining and not has_settled_release_video(dir_id, release_source_id):
                     missing_release_receipt += 1
+                    continue
+                # 目录仍列出已处理成员时，只有详情吻合本轮写入回执才可继续推广清理。
+                if remaining and any(
+                    f.file_id not in departed or not self._confirm_cleanup_departure(f, departed[f.file_id])
+                    for f in possible_old
+                ):
+                    counts["not_empty"] += 1
                     continue
                 # 移动/改名会更新目录版本；删除前必须刷新快照，不能继续使用
                 # 扫描阶段的旧 etag/updated_at，否则空目录会被安全校验保留。
@@ -7923,13 +7992,13 @@ class Organizer:
                     continue
                 candidate = _DirectoryCandidate(
                     current.parent_id, current.name, frozenset(f.file_id for f in (files or ())),
-                    protected, cleanup_source_id, bool(files and not waiting), trigger,
+                    protected, cleanup_source_id, bool(remaining), trigger,
                 )
                 if waiting:
                     pending[dir_id] = candidate
                     continue
-                if files:
-                    for promo in files:
+                if remaining:
+                    for promo in remaining:
                         if cancel_check is not None and cancel_check():
                             raise OrganizeOperationCancelled("任务已停止，已保留剩余推广文件")
 
@@ -7957,7 +8026,7 @@ class Organizer:
                     continue
                 counts[outcome] += 1
                 if outcome == "cleaned":
-                    departed.add(dir_id)
+                    departed[dir_id] = None
             except OrganizeOperationCancelled:
                 counts["stopped"] = 1
                 break

@@ -3037,31 +3037,24 @@ def _cleanup_confirmed_source(payload: dict, organizer: Organizer, rules: Organi
                 stats, "empty_dir_cleanup_reasons", "下载隔离目录由下载收尾处理，未执行通用清理", limit=8,
             )
             return
-        # 先核实整条父链属于冻结来源，再从里向外删空；不能越过原来源边界。
-        parents: list[str] = []
-        current = parent_id
-        while current not in parents and len(parents) < 64:
-            parents.append(current)
-            if current == source_id:
-                break
-            if current == "0":
-                raise RuntimeError("原父目录已不在确认来源内，已保留空目录")
-            info = organizer.client.file_info(current)
-            if info is None or not info.is_dir or not str(info.parent_id or "").strip():
-                raise RuntimeError("来源父链无法确认，已保留空目录")
-            current = str(info.parent_id)
-        else:
+        parents = [directory_id for directory_id, *_ in organizer._source_ancestor_dirs([parent_id], source_id)]
+        if len(parents) >= 64:
             raise RuntimeError("来源父链异常，已保留空目录")
+        if rules.clean_empty:
+            parents.append(source_id)
+        cleanup_rules = replace(rules, clean_empty=True)
+        cleaned_child_id = ""
         for directory_id in parents:
-            if not rules.clean_empty and directory_id == source_id:
-                break  # 明确回收不扩大到扫描来源根；下载 MF 根由 staging 服务收口。
             cleaned = int(stats.get("empty_dirs_cleaned", 0) or 0)
             _cleanup_manual_source_root(
-                organizer, directory_id, "", replace(rules, clean_empty=True), stats, trigger_type="manual",
+                organizer, directory_id, "", cleanup_rules, stats, trigger_type="manual",
+                source_scope_id=source_id,
                 release_source_id=source_id if rules.clean_empty else "",
+                cleaned_child_id=cleaned_child_id,
             )
             if int(stats.get("empty_dirs_cleaned", 0) or 0) == cleaned:
                 break  # 非空、受保护或清理失败时，不再向上尝试。
+            cleaned_child_id = directory_id
     except Exception as exc:  # noqa: BLE001 - 收尾不能把已提交的入库变成失败或重放移动。
         logger.warning("确认入库后源目录收尾失败 type=%s", type(exc).__name__)
         stats["source_dir_cleanup_failed"] = int(stats.get("source_dir_cleanup_failed", 0) or 0) + 1
