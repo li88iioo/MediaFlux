@@ -437,19 +437,21 @@ def fail_media_proxy_playback_attempt(
             (stage, safe_error, record_id),
         )
         if row["session_id"] is not None:
-            session_id = int(row["session_id"])
+            # 回执可能倒序到达。沿会话索引取最新请求和最近非空诊断，与裁剪后的口径一致。
             conn.execute(
-                "UPDATE media_proxy_playback_sessions SET "
-                "success_count=success_count-?,error_count=error_count+?,"
-                "last_status_code=CASE WHEN ?=("
-                "SELECT MAX(id) FROM media_proxy_playback_records WHERE session_id=?"
-                ") THEN 0 ELSE last_status_code END,"
-                "last_failure_stage=?,last_error=? WHERE id=?",
-                (
-                    1 if 200 <= status <= 399 else 0,
-                    0 if status >= 400 else 1,
-                    record_id, session_id, stage, safe_error, session_id,
-                ),
+                """
+                UPDATE media_proxy_playback_sessions SET
+                    success_count=success_count-(:status BETWEEN 200 AND 399),
+                    error_count=error_count+(:status<400),
+                    last_status_code=(SELECT status_code FROM media_proxy_playback_records
+                                      WHERE session_id=:session ORDER BY id DESC LIMIT 1),
+                    last_failure_stage=(SELECT failure_stage FROM media_proxy_playback_records
+                                        WHERE session_id=:session AND failure_stage<>'' ORDER BY id DESC LIMIT 1),
+                    last_error=COALESCE((SELECT error FROM media_proxy_playback_records
+                                         WHERE session_id=:session AND error<>'' ORDER BY id DESC LIMIT 1), '')
+                WHERE id=:session
+                """,
+                {"status": status, "session": row["session_id"]},
             )
         return True
 
@@ -776,3 +778,47 @@ def _prune_playback_history(conn: sqlite3.Connection, *, retained_rows: int) -> 
         (retained_rows,),
     )
     _delete_orphan_media_proxy_playback_sessions(conn)
+    # 摘要与明细共用保留范围，也修正从旧版本留下的部分裁剪会话。
+    conn.execute("""
+        WITH retained AS (
+            SELECT session_id, COUNT(*) AS request_count,
+                   SUM(status_code BETWEEN 200 AND 399) AS success_count,
+                   SUM(status_code=0 OR status_code>=400) AS error_count,
+                   SUM(source='guangya' AND cache_hit=1) AS cache_hit_count,
+                   SUM(source='guangya' AND cache_hit=0) AS cache_miss_count,
+                   SUM(upstream_latency_ms) AS upstream_latency_ms_total,
+                   SUM(total_latency_ms) AS total_latency_ms_total,
+                   MAX(total_latency_ms) AS max_total_latency_ms,
+                   MAX(id) AS last_id,
+                   MAX(CASE WHEN failure_stage<>'' THEN id END) AS last_stage_id,
+                   MAX(CASE WHEN error<>'' THEN id END) AS last_error_id
+            FROM media_proxy_playback_records
+            WHERE session_id IN (
+                SELECT s.id FROM media_proxy_playback_sessions s
+                WHERE s.request_count <> (
+                    SELECT COUNT(*) FROM media_proxy_playback_records WHERE session_id=s.id
+                )
+            )
+            GROUP BY session_id
+        )
+        UPDATE media_proxy_playback_sessions AS s
+        SET request_count=retained.request_count,
+            success_count=retained.success_count,
+            error_count=retained.error_count,
+            cache_hit_count=retained.cache_hit_count,
+            cache_miss_count=retained.cache_miss_count,
+            upstream_latency_ms_total=retained.upstream_latency_ms_total,
+            total_latency_ms_total=retained.total_latency_ms_total,
+            max_total_latency_ms=retained.max_total_latency_ms,
+            last_route_class=latest.route_class,
+            last_source=latest.source,
+            last_status_code=latest.status_code,
+            last_request_at=latest.created_at,
+            last_failure_stage=COALESCE(last_stage.failure_stage, ''),
+            last_error=COALESCE(last_error.error, '')
+        FROM retained
+        JOIN media_proxy_playback_records latest ON latest.id=retained.last_id
+        LEFT JOIN media_proxy_playback_records last_stage ON last_stage.id=retained.last_stage_id
+        LEFT JOIN media_proxy_playback_records last_error ON last_error.id=retained.last_error_id
+        WHERE s.id=retained.session_id
+    """)

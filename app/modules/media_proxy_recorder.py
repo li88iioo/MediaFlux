@@ -217,35 +217,39 @@ class PlaybackRecordWriter:
             return self._last_drained
 
         drained = True
+        cancelled = False
         try:
             await asyncio.wait_for(
-                asyncio.shield(self._queue.join()),
+                self._queue.join(),
                 timeout=self._drain_timeout_seconds,
             )
         except asyncio.TimeoutError:
             drained = False
+        except asyncio.CancelledError:
+            drained = False
+            cancelled = True
+
+        if not drained:
             self._drop_queued_for_shutdown()
-            # to_thread 中已经开始的同步 SQLite 写入无法被 task.cancel() 中止。
-            # 丢弃尚未开始的记录后让当前写入真实收敛，再退出 worker，避免
-            # stop() 返回后旧 runtime 继续写库或占用默认 executor。
+        if not task.done():
             self._queue.put_nowait(_STOP)
-            await asyncio.gather(task, return_exceptions=True)
+
+        # 同步 SQLite 写入无法被取消。停止调用即使被反复取消，也要持锁等
+        # worker 真实退出，防止旧写入越过重启、停止标记被下一代 worker 消费。
+        completion = asyncio.gather(task, return_exceptions=True)
+        while not completion.done():
+            try:
+                await asyncio.shield(completion)
+            except asyncio.CancelledError:
+                cancelled = True
+        self._task = None
+        self._last_drained = drained
+        if cancelled:
+            raise asyncio.CancelledError
+        if not drained:
             logger.warning(
                 "媒体反代播放记录关闭排空超时，已丢弃排队记录并等待当前写入完成"
             )
-        except asyncio.CancelledError:
-            drained = False
-            self._drop_queued_for_shutdown()
-            self._queue.put_nowait(_STOP)
-            await asyncio.shield(asyncio.gather(task, return_exceptions=True))
-            raise
-        else:
-            self._queue.put_nowait(_STOP)
-            await asyncio.gather(task, return_exceptions=True)
-        finally:
-            if task.done():
-                self._task = None
-            self._last_drained = drained
         return drained
 
     def metrics(self) -> dict[str, int | bool]:

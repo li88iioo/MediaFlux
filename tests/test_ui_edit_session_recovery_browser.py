@@ -971,6 +971,40 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
     def test_proxy_binding_current_error_preserves_draft_and_can_retry(self):
         self.proxy_current_failure_retry(binding=True)
 
+    def test_proxy_expanded_records_follow_pruning_and_ignore_late_detail_on_mobile(self):
+        page = self.make_page("media_proxy", 390)
+        sessions = ("GET", PROXY + "/sessions")
+        records = ("GET", PROXY + "/records")
+        self.replies[sessions] = [
+            (200, {"items": [{"id": 8, "instance_id": 1, "request_count": n}], "total": 1})
+            for n in (2, 1, 1, 1)
+        ]
+        self.replies[("GET", PROXY + "/cache-metrics")] = [(200, {})] * 4
+
+        def details(*ids):
+            return {"total": len(ids), "items": [{"id": i, "instance_id": 1, "status_code": 200} for i in ids]}
+
+        self.replies[records] = [(200, details(42, 41)), (200, details(42))]
+        page.locator("#proxyTabButton_records").click()
+        page.locator('[data-session-id="8"] summary').click()
+        detail = page.locator("#proxySessionDetail_8")
+        detail.locator('[data-record-id="41"]').wait_for()
+        refresh = page.locator("#proxyRecordRefreshBtn")
+        refresh.click()
+        detail.locator('[data-record-id="41"]').wait_for(state="detached")
+        detail.locator('[data-record-id="42"]').wait_for()
+
+        self.hold_reply(records[1], "old-details", payload=details(43), method="GET")
+        refresh.click()
+        self.wait_reply("old-details")
+        self.assertTrue(detail.locator('[data-record-id="42"]').is_visible())
+        self.replies[records] = [(200, details(44))]
+        refresh.click()
+        detail.locator('[data-record-id="44"]').wait_for()
+        self.release_reply("old-details")
+        self.assertEqual(detail.locator("[data-record-id]").count(), 1)
+        self.assertTrue(detail.locator('[data-record-id="44"]').is_visible())
+
     def test_proxy_legacy_advanced_link_returns_to_instances_without_selecting_one(self):
         page = self.make_page("media_proxy", fragment="advanced")
         self.assertEqual(page.locator(".proxy-tab-btn").evaluate_all(

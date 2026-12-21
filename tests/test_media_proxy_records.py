@@ -985,6 +985,21 @@ class PlaybackRecordDatabaseTests(IsolatedDatabaseTestCase):
         self.assertEqual(media_proxy_repo.list_media_proxy_playback_records(instance_id=self.instance_id)["total"], 0)
         self.assertEqual(media_proxy_repo.list_media_proxy_playback_sessions(instance_id=self.instance_id)["total"], 0)
 
+    def test_stream_failures_in_reverse_order_keep_latest_request_diagnostics(self):
+        ids = [
+            media_proxy_repo.record_media_proxy_playback_attempt(
+                instance_id=self.instance_id, playback_session_key="reverse", route_class="stream",
+                method="GET", source="upstream", status_code=206,
+            ) for _ in range(2)
+        ]
+        for i in (1, 0):
+            self.assertTrue(media_proxy_repo.fail_media_proxy_playback_attempt(
+                ids[i], failure_stage=f"stage-{i}", error=f"failure-{i}",
+            ))
+        row = media_proxy_repo.list_media_proxy_playback_sessions(instance_id=self.instance_id)["items"][0]
+        self.assertEqual((row["request_count"], row["success_count"], row["error_count"]), (2, 0, 2))
+        self.assertEqual((row["last_failure_stage"], row["last_error"]), ("stage-1", "failure-1"))
+
     def test_failure_update_handles_existing_http_error_and_unlinked_record(self):
         for index, (status, session_key) in enumerate(((502, "already-error"), (206, ""))):
             with self.subTest(status=status, linked=bool(session_key)):
@@ -1146,6 +1161,52 @@ class PlaybackRecordDatabaseTests(IsolatedDatabaseTestCase):
         self.assertEqual(success["total"], 1)
         self.assertEqual(success["items"][0]["error_count"], 1)
         self.assertEqual(failure["total"], 0)
+
+    def test_session_statistics_follow_retained_requests_after_partial_prune(self):
+        def record(*, session_key="", status=302, cache_hit=False, latency=10):
+            return media_proxy_repo.record_media_proxy_playback_attempt(
+                instance_id=self.instance_id,
+                playback_session_key=session_key,
+                route_class="guangya_direct",
+                method="GET",
+                source="guangya",
+                status_code=status,
+                cache_hit=cache_hit,
+                upstream_latency_ms=latency // 2,
+                total_latency_ms=latency,
+                failure_stage="signed_url" if status == 502 else "",
+                error="old signed URL failed" if status == 502 else "",
+            )
+
+        with (
+            patch.object(media_proxy_repo, "_MEDIA_PROXY_RECORD_MAX_ROWS", 4),
+            patch.object(media_proxy_repo, "_MEDIA_PROXY_RECORD_MAINTENANCE_INTERVAL", 2),
+            patch.object(media_proxy_repo, "_last_media_proxy_record_prune_key", ""),
+            patch.object(media_proxy_repo, "_media_proxy_record_writes_since_prune", 0),
+        ):
+            record(session_key="fully-pruned")
+            record(session_key="partially-pruned", status=502, latency=90)
+            retained_id = record(session_key="partially-pruned", cache_hit=True)
+            record()
+            record()
+
+            db.init_db()
+            sessions = media_proxy_repo.list_media_proxy_playback_sessions(instance_id=self.instance_id)
+            self.assertEqual(sessions["total"], 1)
+            session = sessions["items"][0]
+            details = media_proxy_repo.list_media_proxy_playback_records(session_id=session["id"])
+            self.assertEqual([row["id"] for row in details["items"]], [retained_id])
+            self.assertEqual(
+                (session["request_count"], session["success_count"], session["error_count"]),
+                (details["total"], 1, 0),
+            )
+            self.assertEqual((session["cache_hit_count"], session["cache_miss_count"]), (1, 0))
+            self.assertEqual(
+                (session["average_total_latency_ms"], session["average_upstream_latency_ms"],
+                 session["max_total_latency_ms"], session["redirect_request_count"]),
+                (10, 5, 10, 1),
+            )
+            self.assertEqual((session["last_failure_stage"], session["last_error"]), ("", ""))
 
     def test_same_session_is_aggregated_while_request_details_remain_available(self):
         first_id = media_proxy_repo.record_media_proxy_playback_attempt(

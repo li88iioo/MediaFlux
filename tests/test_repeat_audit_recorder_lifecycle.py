@@ -82,6 +82,63 @@ class RecorderLifecycleAuditTests(unittest.IsolatedAsyncioTestCase):
             await writer.stop()
             writer._drop_queued_for_shutdown()
 
+    async def test_cancellation_after_drain_timeout_waits_for_sqlite_before_restart(self):
+        with isolated_test_database():
+            entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+            def write(payload):
+                if payload["playback_session_key"] == "old-session":
+                    entered.set()
+                    try:
+                        if not release.wait(3):
+                            raise TimeoutError("synthetic write barrier")
+                        return media_proxy_repo.record_media_proxy_playback_attempt(**payload)
+                    finally:
+                        finished.set()
+                return media_proxy_repo.record_media_proxy_playback_attempt(**payload)
+
+            async def wait_for_drain_timeout():
+                while not writer.metrics()["dropped_shutdown"]:
+                    await asyncio.sleep(0.005)
+
+            writer = PlaybackRecordWriter(write_record=write, drain_timeout_seconds=0.05)
+            payload = {
+                "instance_id": 7, "route_class": "stream", "method": "GET",
+                "status_code": 206, "source": "upstream",
+            }
+            await writer.start()
+            self.assertIsNotNone(writer.enqueue({**payload, "playback_session_key": "old-session"}))
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            self.assertIsNotNone(writer.enqueue({**payload, "playback_session_key": "dropped-session"}))
+            stopping = asyncio.create_task(writer.stop())
+            starting = None
+            try:
+                await asyncio.wait_for(wait_for_drain_timeout(), 1)
+                stopping.cancel()
+                await asyncio.sleep(0)
+                stopping.cancel()
+                starting = asyncio.create_task(writer.start())
+                await asyncio.wait({stopping, starting}, timeout=0.05)
+                self.assertFalse(stopping.done())
+                self.assertFalse(starting.done())
+                self.assertEqual(media_proxy_repo.list_media_proxy_playback_records()["total"], 0)
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await stopping
+                await asyncio.wait_for(starting, 1)
+                self.assertEqual(media_proxy_repo.list_media_proxy_playback_records()["total"], 1)
+                self.assertIsNotNone(writer.enqueue({**payload, "playback_session_key": "new-session"}))
+                self.assertTrue(await writer.stop())
+                self.assertEqual(media_proxy_repo.list_media_proxy_playback_records()["total"], 2)
+                self.assertEqual(writer.metrics()["written"], 2)
+            finally:
+                release.set()
+                await asyncio.gather(stopping, return_exceptions=True)
+                if starting is not None:
+                    await asyncio.gather(starting, return_exceptions=True)
+                await asyncio.to_thread(finished.wait, 1)
+                await writer.stop()
+
 
     async def test_concurrent_shutdown_restart_persists_records_and_session_history(self):
         with isolated_test_database():
