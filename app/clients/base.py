@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import requests
 
@@ -1305,14 +1306,24 @@ class MediaServerClient:
         params = media_refresh_parameters(
             mode, replace_images, regenerate_trickplay, server=self._REFRESH_SERVER,
         )
+        endpoint = f"/Items/{library_id}/Refresh"
         try:
             resp = self._session.post(
-                f"{self.url}/Items/{library_id}/Refresh",
+                self.url + endpoint,
                 headers=self._headers(),
                 params=params,
                 timeout=15,
             )
             resp.raise_for_status()
+            # 反代可把 POST 变成登录页 GET，也可能直接以 200 返回登录表单。
+            if not 200 <= resp.status_code < 300:
+                raise ValueError("未收到刷新受理状态")
+            if resp.history and (resp.request.method != "POST" or not urlsplit(resp.url).path.rstrip("/").endswith(endpoint)):
+                raise ValueError("刷新请求被重定向至其他操作")
+            if resp.status_code != 204 and resp.headers.get("Content-Type", "").split(";")[0].strip().lower() in {
+                "text/html", "application/xhtml+xml",
+            } and resp.content:
+                raise ValueError("刷新接口返回网页")
             return True
         except Exception as exc:
             logger.error(
@@ -1530,6 +1541,7 @@ class MediaServerClient:
         allowed_library_ids: tuple[str, ...] = (),
         allow_library_fallback: bool = True,
         skip_item_ids: tuple[str, ...] = (),
+        virtual_folders: list[dict] | None = None,
     ) -> dict[str, Any]:
         """按变化路径执行最小范围刷新。
 
@@ -1607,7 +1619,7 @@ class MediaServerClient:
             return result
 
         try:
-            folders = self.list_virtual_folders()
+            folders = self.list_virtual_folders() if virtual_folders is None else virtual_folders
         except Exception as exc:
             logger.warning("[%s] 读取媒体库目录失败: %s", self.display_name, exc)
             return self._finish_unlocatable_refresh(

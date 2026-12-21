@@ -12,6 +12,7 @@ from typing import Any
 from app import config
 from app.clients.base import close_media_server_client
 from app.logger import get_logger, redact_sensitive_text
+from app.modules.media_server_path_mapping import resolve_library_binding
 from app.modules.media_server_profiles import MediaRefreshIntent, configured_media_refresh_targets
 from app.modules.process_lock import CrossProcessLock
 from app.repositories.media_refresh_queue import (
@@ -195,17 +196,13 @@ class MediaRefreshCoordinator:
                         with self._state_lock:
                             self._consumer_active = True
                             self._last_error_type = ""
-                    claimed = claim_due_media_refreshes(
-                        owner=self._owner,
-                        lease_seconds=300,
-                        limit=8,
-                    )
+                    # 单消费者只领取即将执行的组。慢请求、存储故障或关停不会占用下一组的租约。
+                    claimed = claim_due_media_refreshes(owner=self._owner, lease_seconds=300, limit=1)
+                    worked = bool(claimed)
                     self._reconcile_results()
-                    for group in claimed:
-                        worked = True
-                        self._process_group(group)
-                        if self._stop_event.is_set():
-                            break
+                    # 停止时尚未开始处理的批次保留租约，由下次启动接管。
+                    if claimed and not self._stop_event.is_set():
+                        self._process_group(claimed[0])
                 except Exception as exc:
                     with self._state_lock:
                         self._last_error_type = type(exc).__name__
@@ -228,13 +225,18 @@ class MediaRefreshCoordinator:
                 except Exception:
                     logger.exception("释放媒体库刷新合并器跨进程锁失败")
 
-    @staticmethod
-    def _reconcile_results() -> None:
+    def _reconcile_results(self) -> None:
         from app.modules.scheduler import reconcile_strm_media_refresh_results
         from app.repositories.media_refresh_queue import collect_media_refresh_results
 
-        reconcile_strm_media_refresh_results()
-        collect_media_refresh_results()
+        # 回执投影可独立重试，不能中断已领取的刷新批次。
+        try:
+            reconcile_strm_media_refresh_results()
+            collect_media_refresh_results()
+        except Exception as exc:
+            with self._state_lock:
+                self._last_error_type = type(exc).__name__
+            logger.exception("媒体库刷新回执处理失败，后续轮询将重试回执")
 
     @staticmethod
     def _client_for(provider: str, intent: MediaRefreshIntent):
@@ -244,41 +246,6 @@ class MediaRefreshCoordinator:
         if target.intent() != intent:
             raise ValueError("媒体服务器或路径映射已变更，请核对原刷新目标")
         return target.profile.create_client(path_mappings=target.path_mappings)
-
-    @staticmethod
-    def _resolve_library_binding(client, group: dict[str, Any]) -> tuple[str, ...]:
-        """消费时校验历史绑定；失配或读取失败即结束本次刷新，绝不全库兜底。"""
-        allowed_ids = tuple(group.get("allowed_library_ids") or ())
-        binding = group.get("library_binding") or {}
-        if not binding:
-            return allowed_ids
-        library_id = str(binding.get("id") or "").strip()
-        library_name = str(binding.get("name") or "").strip()
-        if not library_id and not library_name:
-            raise ValueError("媒体库绑定为空，请重新绑定")
-        folders = client.list_virtual_folders()
-        if library_id:
-            matches = [
-                item for item in folders
-                if str(item.get("id") or "").strip() == library_id
-            ]
-            if len(matches) != 1:
-                raise ValueError("媒体库绑定已失效，请核对原媒体库")
-            actual_name = str(matches[0].get("name") or "").strip()
-            if library_name and actual_name.casefold() != library_name.casefold():
-                raise ValueError("媒体库名称与绑定 ID 不一致，请核对原媒体库")
-        else:
-            matches = [
-                item for item in folders
-                if str(item.get("name") or "").strip().casefold() == library_name.casefold()
-            ]
-            if len(matches) != 1:
-                reason = "不存在" if not matches else "存在同名媒体库"
-                raise ValueError(f"{reason}，请核对原媒体库: {library_name}")
-        resolved_id = str(matches[0].get("id") or "").strip()
-        if not resolved_id or (allowed_ids and resolved_id not in allowed_ids):
-            raise ValueError("媒体库绑定与允许范围不一致，请核对原媒体库")
-        return (resolved_id,)
 
     def _process_group(self, group: dict[str, Any]) -> None:
         provider = str(group.get("provider") or "").strip().lower()
@@ -295,9 +262,14 @@ class MediaRefreshCoordinator:
             client = self._client_for(provider, intent)
             if client is None:
                 raise ValueError("媒体服务器已停用或配置不完整")
-            allowed_ids = self._resolve_library_binding(client, group)
+            allowed_ids = tuple(group.get("allowed_library_ids") or ())
+            options: dict[str, Any] = {}
+            if binding := group.get("library_binding"):
+                folders = client.list_virtual_folders()
+                allowed_ids = resolve_library_binding(folders, binding, allowed_ids)
+                options["virtual_folders"] = folders
             outcome = client.refresh_for_paths(
-                paths, allowed_library_ids=allowed_ids, skip_item_ids=recent_ids,
+                paths, allowed_library_ids=allowed_ids, skip_item_ids=recent_ids, **options,
             )
         except Exception as exc:
             outcome = {"ok": False, "fallback": redact_sensitive_text(str(exc)) or type(exc).__name__}

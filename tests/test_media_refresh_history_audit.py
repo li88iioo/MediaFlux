@@ -11,17 +11,226 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+import pytest
+
 from app import database as db
 from app.modules.backup import create_backup, recover_pending_restore, restore_backup
 from app.modules.local_media_service import LocalMediaService, LocalMovePlan
 from app.modules.media_refresh_coordinator import MediaRefreshCoordinator
 from app.modules.media_server_path_mapping import MediaServerPathMapping
+from app.modules.media_server_profiles import MediaServerProfile
+from app.modules.scheduler import STRMScheduler
+from app.modules.strm import STRM_OPERATION_LOCK
+from app.modules.strm_metadata_worker import STRMMetadataWorker
 from app.repositories import local_media as local_media_repo
 from app.repositories import media_refresh_queue as queue
+from app.repositories import strm as strm_repo
 from app.routes import media_libraries_api as api
 from app.runtime_paths import RuntimePaths
-from tests.support import isolated_test_database
+from tests.support import assert_present, isolated_test_database, media_refresh_providers
 from tests.test_deep_audit_media_chain import MediaEndpoint, Response
+
+
+@pytest.mark.parametrize("settle_before_registration", [False, True])
+def test_background_outbox_ack_preserves_the_exact_foreground_receipt(tmp_path, settle_before_registration):
+    path = str(tmp_path / "Film.strm")
+    endpoint = MediaEndpoint(tmp_path)
+    worker = MediaRefreshCoordinator()
+    enqueue_outbox = strm_repo.enqueue_strm_refresh_paths
+    tokens = []
+
+    def claim():
+        group, = queue.claim_due_media_refreshes(owner=worker._owner, force=True)
+        assert group["paths"] == [path]
+        return group
+
+    def handoff_before_registration(*args, **kwargs):
+        entries = enqueue_outbox(*args, **kwargs)
+        tokens.append(entries[0]["event_token"])
+        STRMMetadataWorker()._flush_media_refresh(force=True)
+        assert strm_repo.count_strm_refresh_paths() == 0
+        if settle_before_registration:
+            worker._process_group(claim())
+        return entries
+
+    with (
+        isolated_test_database(), media_refresh_providers("jellyfin"),
+        patch.object(worker, "_client_for", side_effect=endpoint.client),
+        patch.object(endpoint, "post", wraps=endpoint.post) as post,
+        patch("app.modules.telegram_organize_lifecycle.reconcile_organize_refresh_notifications"),
+        patch("app.modules.scheduler._publish_linked_notification_threads"),
+    ):
+        scheduler = STRMScheduler()
+        policy = strm_repo.StrmRefreshPolicy(media_root=str(tmp_path)).with_current_targets()
+        old_run = db.add_task_run("strm_sync", "manual")
+        queue.register_media_refresh_handoff([], run_id=old_run)
+        endpoint.fail = True
+        assert STRM_OPERATION_LOCK.acquire(blocking=False)
+        try:
+            with patch.object(strm_repo, "enqueue_strm_refresh_paths", side_effect=handoff_before_registration):
+                scheduler._refresh_media_servers(
+                    changed_paths=[path], refresh_policy=policy, immediate=True, run_id=old_run,
+                )
+            db.finish_task_run(old_run, "success", result="{}")
+            scheduler._complete_refresh_handoff(old_run, strm_status="完成")
+        finally:
+            STRM_OPERATION_LOCK.release()
+        first_group = None if settle_before_registration else claim()
+
+        new_run = db.add_task_run("strm_sync", "manual")
+        latest_entries = []
+        scheduler._refresh_media_servers(
+            changed_paths=[path], refresh_policy=policy, immediate=True, run_id=new_run, handoff_entries=latest_entries,
+        )
+        db.finish_task_run(new_run, "success", result="{}")
+        scheduler._complete_refresh_handoff(new_run, strm_status="完成")
+        if first_group is not None:
+            worker._process_group(first_group)
+        waiting = json.loads(assert_present(db.get_task_run(new_run))["result"])
+        assert waiting["media_refresh"] == {"Jellyfin": "queued"}
+
+        db.init_db()
+        restarted = MediaRefreshCoordinator()
+        assert queue.recover_media_refresh_leases() == 0
+        endpoint.fail = False
+        next_group, = queue.claim_due_media_refreshes(owner=restarted._owner, force=True)
+        with patch.object(restarted, "_client_for", side_effect=endpoint.client):
+            restarted._process_group(next_group)
+
+        old_result = json.loads(assert_present(db.get_task_run(old_run))["result"])
+        new_result = json.loads(assert_present(db.get_task_run(new_run))["result"])
+        assert old_result.get("media_refresh") == {"Jellyfin": "failed"}
+        assert new_result["media_refresh"] == {"Jellyfin": "success"}
+        assert set(old_result["media_refresh_results"]["events"]) == {tokens[0]}
+        assert set(new_result["media_refresh_results"]["events"]) == {latest_entries[0]["event_token"]}
+        assert post.call_count == 2
+        assert endpoint.posts == ["/Items/audit-library/Refresh"]
+        assert queue.media_refresh_queue_status()["paths"] == 0
+
+
+def test_replaced_outbox_before_registration_settles_original_run_after_restart(tmp_path):
+    show = tmp_path / "Show"
+    show.mkdir()
+    path = show / "E01.strm"
+    path.write_text("/media/original.mkv")
+    endpoint = MediaEndpoint(tmp_path, series={"series-a": show})
+    enqueue_outbox = strm_repo.enqueue_strm_refresh_paths
+
+    with (
+        isolated_test_database(), media_refresh_providers("jellyfin"),
+        patch("app.modules.telegram_organize_lifecycle.reconcile_organize_refresh_notifications"),
+        patch("app.modules.scheduler._publish_linked_notification_threads"),
+        patch("app.services.clear_dashboard_cache"),
+    ):
+        policy = strm_repo.StrmRefreshPolicy(media_root=str(tmp_path)).with_current_targets()
+        with media_refresh_providers("emby"):
+            replacement_policy = policy.with_current_targets()
+        old_run = db.add_task_run("strm_sync", "manual")
+        new_run = db.add_task_run("strm_sync", "manual")
+        queue.register_media_refresh_handoff([], run_id=old_run)
+
+        def replace_before_registration(*args, **kwargs):
+            entries = enqueue_outbox(*args, **kwargs)
+            path.write_text("/media/replacement.mkv")
+            replacement = enqueue_outbox([str(path)], policy=replacement_policy)
+            queue.register_media_refresh_handoff(replacement, run_id=new_run)
+            return entries
+
+        original_entries = []
+        with patch.object(strm_repo, "enqueue_strm_refresh_paths", side_effect=replace_before_registration):
+            original_status = STRMScheduler._refresh_media_servers(
+                changed_paths=[str(path)], refresh_policy=policy, immediate=True,
+                run_id=old_run, handoff_entries=original_entries,
+            )
+        replacement, = strm_repo.list_strm_refresh_entries()
+        db.finish_task_run(old_run, "success", result=json.dumps({"media_refresh": original_status}))
+        db.finish_task_run(new_run, "success", result="{}")
+
+        # 在原运行发布交接终态前冷恢复，随后只投递仍在 outbox 的新快照。
+        db.init_db()
+        assert queue.recover_media_refresh_leases() == 2
+        STRMMetadataWorker()._flush_media_refresh(force=True)
+        worker = MediaRefreshCoordinator()
+        group, = queue.claim_due_media_refreshes(owner=worker._owner, force=True)
+        assert (group["provider"], group["paths"]) == ("emby", [str(path)])
+        with media_refresh_providers("emby"), patch.object(
+            MediaServerProfile, "create_client", autospec=True,
+            side_effect=lambda profile, **_: endpoint.client(profile.server_type),
+        ):
+            worker._process_group(group)
+
+        original_result = json.loads(assert_present(db.get_task_run(old_run))["result"])
+        replacement_result = json.loads(assert_present(db.get_task_run(new_run))["result"])
+        assert original_result["media_refresh"] == {"Jellyfin": "failed"}
+        assert original_result["refresh_pending"] is False
+        original_event, = original_entries
+        outcome = original_result["media_refresh_results"]["events"][original_event["event_token"]]
+        assert "取代" in outcome["providers"]["jellyfin"]["error"]
+        assert replacement_result["media_refresh"] == {"Emby": "success"}
+        assert set(replacement_result["media_refresh_results"]["events"]) == {replacement["event_token"]}
+        assert endpoint.provider_posts == [("emby", "/Items/series-a/Refresh")]
+        assert strm_repo.count_strm_refresh_paths() == queue.media_refresh_queue_status()["paths"] == 0
+        assert queue.recover_media_refresh_leases() == 0
+        assert queue.claim_due_media_refreshes(owner="later-restart", force=True) == []
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_collecting_one_run_unlinks_its_shared_receipt_without_another_refresh(tmp_path, interrupted):
+    paths = [str(tmp_path / "Film.strm")]
+    endpoint = MediaEndpoint(tmp_path)
+    worker = MediaRefreshCoordinator()
+
+    with (
+        isolated_test_database(), media_refresh_providers("jellyfin"),
+        patch("app.modules.scheduler._publish_linked_notification_threads"),
+    ):
+        first = db.add_task_run("strm_sync", "manual")
+        waiting = db.add_task_run("strm_sync", "manual")
+        entries = strm_repo.enqueue_strm_refresh_paths(paths)
+        token = entries[0]["event_token"]
+        queue.register_media_refresh_handoff(entries, run_id=first)
+        queue.register_media_refresh_handoff(entries, run_id=waiting)
+        queue.enqueue_media_refresh("jellyfin", paths, source_entries=entries, debounce_seconds=0)
+        assert strm_repo.acknowledge_strm_refresh_paths(entries) == 1
+
+        db.finish_task_run(first, "success", result="{}")
+        STRMScheduler._complete_refresh_handoff(first, strm_status="完成")
+        group, = queue.claim_due_media_refreshes(owner=worker._owner)
+        with patch.object(worker, "_client_for", side_effect=endpoint.client):
+            worker._process_group(group)
+        archived = assert_present(db.get_task_run(first))["result"]
+        assert json.loads(archived)["media_refresh"] == {"Jellyfin": "success"}
+        state = json.loads(db.kv_get("media_refresh_queue:v1"))
+        assert str(first) not in state["origins"]
+        assert state["events"][token]["origins"] == [str(waiting)]
+
+        # 模拟升级前已存的悬空引用，另一运行仍未结束。
+        state["events"][token]["origins"].append(str(first))
+        db.kv_set("media_refresh_queue:v1", json.dumps(state))
+        assert queue.recover_media_refresh_leases() == 0
+        worker._reconcile_results()
+        recovered = json.loads(db.kv_get("media_refresh_queue:v1"))
+        assert recovered["events"][token]["origins"] == [str(waiting)]
+
+        if not interrupted:
+            db.finish_task_run(waiting, "success", result="{}")
+            STRMScheduler._complete_refresh_handoff(waiting, strm_status="完成")
+        # 重启会将未完成的 STRM 运行记为中断，但不应抹掉已成功的刷新。
+        db.init_db()
+        assert queue.recover_media_refresh_leases() == int(interrupted)
+        assert queue.recover_media_refresh_leases() == 0
+        restarted = MediaRefreshCoordinator()
+        restarted._reconcile_results()
+        receipt = assert_present(db.get_task_run(waiting))
+        assert receipt["status"] == ("failed" if interrupted else "success")
+        waiting_result = json.loads(receipt["result"])
+        assert waiting_result["media_refresh"] == {"Jellyfin": "success"}
+        assert set(waiting_result["media_refresh_results"]["events"]) == {token}
+        assert assert_present(db.get_task_run(first))["result"] == archived
+        state = json.loads(db.kv_get("media_refresh_queue:v1"))
+        assert (state["origins"], state["events"], state["groups"]) == ({}, {}, {})
+        assert queue.claim_due_media_refreshes(owner="restart", force=True) == []
+        assert endpoint.posts == ["/Items/audit-library/Refresh"]
 
 
 class MediaRefreshHistoryAuditTests(unittest.TestCase):

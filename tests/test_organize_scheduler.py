@@ -159,6 +159,25 @@ class OrganizeSchedulerTests(unittest.TestCase):
         self.assertEqual(last["source_count"], 2)
         self.assertEqual(last["outcome"], "started")
 
+    def test_reload_at_due_time_preserves_only_the_unchanged_schedule(self):
+        self.require_scheduler()
+        for key, value, runs in (
+            ("GY_ORGANIZE_NOTIFY_ENABLED", "0", 1),
+            ("GY_ORGANIZE_SCHEDULE_ENABLED", "0", 0),
+            ("GY_ORGANIZE_SCHEDULE_CRON", "0 5 * * *", 0),
+        ):
+            with self.subTest(key=key):
+                harness = SchedulerHarness(now=datetime(2026, 7, 25, 3, 59, 58))
+                scheduler = harness.build()
+                assert scheduler is not None
+                scheduler._tick()
+                harness.now = datetime(2026, 7, 25, 4, 0, 2)
+                harness.values[key] = value
+                scheduler.reload()
+                scheduler._tick()
+                scheduler._tick()
+                self.assertEqual(len(harness.manager.calls), runs)
+
     def test_completed_cron_task_updates_last_result_with_aggregate_stats(self):
         self.require_scheduler()
         harness = SchedulerHarness(cron="0 4 * * *")

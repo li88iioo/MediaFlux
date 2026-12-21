@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
 from app import database as db
+from app.modules.media_refresh import MAX_REFRESH_TARGETS
 from app.modules.process_lock import CrossProcessLock
 
 if TYPE_CHECKING:
@@ -23,6 +24,7 @@ _QUEUE_KEY = "media_refresh_queue:v1"
 _STATE_VERSION = 1
 _MAX_RECENT_TARGETS = 4096
 LEGACY_REFRESH_UNVERIFIED = "历史刷新未记录原媒体服务器，无法核验是否完成，请手动刷新"
+_SUPERSEDED_REFRESH = "原刷新意图已被该路径的后续变化取代"
 media_refresh_projection_lock = CrossProcessLock("media-refresh-projection")
 
 
@@ -90,9 +92,32 @@ def _outbox_references(conn, state: dict[str, Any]) -> set[str]:
     ))
 
 
+def _strm_operation_active() -> bool:
+    from app.modules.strm import STRM_OPERATION_LOCK
+
+    if not STRM_OPERATION_LOCK.acquire(blocking=False):
+        return True
+    STRM_OPERATION_LOCK.release()
+    return False
+
+
+def _fail_unhanded_event(event: dict[str, Any], origins: dict[str, Any], error: str) -> bool:
+    outcomes = event["providers"]
+    pending = [
+        provider for provider, outcome in outcomes.items() if outcome["status"] == "pending"
+    ] if outcomes else ["媒体库"]
+    for provider in pending:
+        outcomes[provider] = {"status": "failed", "error": error}
+    if pending:
+        for key in origins.keys() & event["origins"]:
+            origins[key]["revision"] += 1
+    return bool(pending)
+
+
 def _collect_results(conn, state: dict[str, Any]) -> bool:
     """队列只保留未完成交接/投影；历史终态已经属于原 task_run。"""
-    before = (len(state["events"]), len(state["origins"]))
+    events, origins = state["events"], state["origins"]
+    before = (len(events), len(origins))
     referenced = {
         token for group in state["groups"].values()
         for field in ("pending_events", "inflight_events")
@@ -100,37 +125,44 @@ def _collect_results(conn, state: dict[str, Any]) -> bool:
     }
     live_outbox = _outbox_references(conn, state)
     busy = referenced | live_outbox
-    superseded = False
-    for token in state["events"].keys() - busy:
-        event = state["events"][token]
-        outcomes = event["providers"]
-        pending = [provider for provider, value in outcomes.items() if value["status"] == "pending"]
-        if event.get("source") and (pending or not outcomes):
-            for provider in pending or ["媒体库"]:
-                outcomes[provider] = {"status": "failed", "error": "原刷新意图已被该路径的后续变化取代"}
-            for key in event["origins"]:
-                state["origins"][key]["revision"] += 1
-            superseded = True
+    changed = False
+    # pending 依赖原 outbox 继续交接；同事件中已 queued 的其它服务器不能延长它的寿命。
+    for token in events.keys() - live_outbox:
+        event = events[token]
+        if event.get("source") and _fail_unhanded_event(event, origins, _SUPERSEDED_REFRESH):
+            changed = True
     terminal = {
-        token for token, event in state["events"].items()
+        token for token, event in events.items()
         if event["providers"] and all(value["status"] in {"success", "failed", "skipped"} for value in event["providers"].values())
     }
-    for key, origin in list(state["origins"].items()):
+    for key, origin in list(origins.items()):
         tokens = set(origin["events"])
         if ("completion" in origin and origin["revision"] == origin["projected_revision"]
                 and tokens <= terminal and not tokens.intersection(busy)):
-            state["origins"].pop(key)
-    retained = {token for origin in state["origins"].values() for token in origin["events"]}
-    for token in terminal - retained - referenced - live_outbox:
-        state["events"].pop(token)
-    return superseded or before != (len(state["events"]), len(state["origins"]))
+            origins.pop(key)
+    retained = {token for origin in origins.values() for token in origin["events"]}
+    discard = terminal - retained - busy
+    # 后台可能先交接、结算并确认 outbox，前台仍需用原事件令牌登记运行归属。
+    if (discard and any("completion" not in origin for origin in origins.values())
+            and _strm_operation_active()):
+        discard = {token for token in discard if not events[token].get("source")}
+    for token in discard:
+        events.pop(token)
+    # 共享事件可比任一运行存活更久，回收运行时也清除事件的反向引用。
+    for event in events.values():
+        live_origins = [key for key in event["origins"] if key in origins]
+        if live_origins != event["origins"]:
+            event["origins"] = live_origins
+            changed = True
+    return changed or before != (len(events), len(origins))
 
 
 def collect_media_refresh_results() -> None:
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         state = _read_state(conn)
-        if _collect_results(conn, state):
+        recovered = _recover_finished_handoffs(conn, state)
+        if _collect_results(conn, state) or recovered:
             _write_state(conn, state)
 
 
@@ -334,6 +366,12 @@ def enqueue_media_refresh(
             or _normalized_binding(group.get("library_binding")) != binding
         ):
             raise RuntimeError("媒体库刷新队列分组冲突")
+        # 单消费者可能仍在处理其它库。上批已经到期的路径不再跟随后来的变化等待。
+        deadlines = group.get("path_due_at") or {}
+        previous_due = float(group.get("due_at") or 0)
+        if previous_due <= now_value and previous_due < due_at:
+            for path in group["pending_paths"]:
+                deadlines.setdefault(path, previous_due)
         before = len(group["pending_paths"])
         group["pending_paths"] = _merge_paths(
             group.get("pending_paths"), normalized_paths
@@ -341,7 +379,6 @@ def enqueue_media_refresh(
         pending_events = group.setdefault("pending_events", {})
         for path, tokens in events_by_path.items():
             pending_events[path] = _merge_paths(pending_events.get(path), tokens)
-        deadlines = group.get("path_due_at") or {}
         for path in normalized_paths:
             if path in deadlines:
                 deadlines[path] = max(float(deadlines[path]), due_at)
@@ -395,18 +432,24 @@ def claim_due_media_refreshes(
         claimed: list[dict[str, Any]] = []
         for _due_at, key, group in sorted(candidates)[:safe_limit]:
             deadlines = _pending_deadlines(group)
-            pending = [path for path, due_at in deadlines.items() if force or due_at <= now_value]
-            ready = set(pending)
+            eligible = [path for path, due_at in deadlines.items() if force or due_at <= now_value]
+            if len(eligible) > MAX_REFRESH_TARGETS:
+                eligible.sort(key=deadlines.__getitem__)
+            paths = eligible[:MAX_REFRESH_TARGETS]
+            selected = set(paths)
+            remaining = {path: due_at for path, due_at in deadlines.items() if path not in selected}
             generation = max(int(state.get("lease_sequence") or 0), int(group.get("lease_generation") or 0)) + 1
             state["lease_sequence"] = generation
-            group["pending_paths"] = [path for path in deadlines if path not in ready]
+            group["pending_paths"] = list(remaining)
+            overrides = group.get("path_due_at") or {}
+            # 保留已到期的剩余路径，避免后续入队的 quiet window 推迟它们。
             group["path_due_at"] = {
-                path: due_at for path, due_at in (group.get("path_due_at") or {}).items()
-                if path not in ready
+                path: due_at for path, due_at in remaining.items()
+                if path in overrides or due_at <= now_value
             }
-            group["inflight_paths"] = pending
+            group["inflight_paths"] = paths
             pending_events = group.setdefault("pending_events", {})
-            group["inflight_events"] = {path: pending_events.pop(path, []) for path in pending}
+            group["inflight_events"] = {path: pending_events.pop(path, []) for path in paths}
             group["status"] = "running"
             group["lease_owner"] = safe_owner
             group["lease_until"] = now_value + max(30, (lease_seconds or 300))
@@ -418,7 +461,7 @@ def claim_due_media_refreshes(
                 "intent": group.get("intent"),
                 "allowed_library_ids": list(group.get("allowed_library_ids") or []),
                 "library_binding": dict(group.get("library_binding") or {}),
-                "paths": pending,
+                "paths": paths,
                 "lease_generation": generation,
             })
         if recovered or pruned or claimed:
@@ -502,6 +545,14 @@ def settle_media_refresh(
     return True
 
 
+def _complete_origin(conn, origin: dict, completion: dict, result: dict | None) -> None:
+    origin["completion"] = completion
+    origin["revision"] += 1
+    if result is not None:
+        result["media_refresh_origin"] = {"options": origin["options"], "completion": completion}
+        conn.execute("UPDATE task_runs SET result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), origin["run_id"]))
+
+
 def register_media_refresh_handoff(
     entries: list[dict[str, Any]], *,
     run_id: int | None = None, options: dict[str, Any] | None = None,
@@ -524,13 +575,8 @@ def register_media_refresh_handoff(
                 origin["options"] = options
                 origin["revision"] += 1
             if completion is not None:
-                origin["completion"] = completion
-                origin["revision"] += 1
                 row = conn.execute("SELECT result FROM task_runs WHERE id=?", (run_id,)).fetchone()
-                if row is not None:
-                    result = json.loads(row["result"] or "{}")
-                    result["media_refresh_origin"] = {"options": origin["options"], "completion": completion}
-                    conn.execute("UPDATE task_runs SET result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), run_id))
+                _complete_origin(conn, origin, completion, json.loads(row["result"] or "{}") if row else None)
         origin_tokens = {key: set(origin["events"]) for key, origin in state["origins"].items()}
         live_tokens = _live_event_tokens(conn, entries)
         work_keys = [[refresh_work_key(str(entry["path"]), bool(entry.get("allow_emby", True))), entry["event_token"]]
@@ -549,26 +595,24 @@ def register_media_refresh_handoff(
                 owners_by_token.setdefault(str(row["token"]), set()).add(str(row["strm_run_id"]))
         for entry in entries:
             token, path = str(entry["event_token"]), str(entry["path"])
-            if token not in live_tokens:
+            live = token in live_tokens
+            if not live and run_id is None:
                 continue
+            # 前台登记时，后续变化可能已经覆盖 outbox。保留原令牌的终态和已接管的回执。
             event = state["events"].setdefault(token, {
                 "path": path, "providers": {}, "source": True,
                 "allow_emby": bool(entry.get("allow_emby", True)), "origins": [],
             })
             targets = entry.get("refresh_targets")
-            outcomes = event["providers"]
             if targets is None:
-                # 历史 outbox 无法证明原目标。已排队事件继续由原租约结算。
-                for provider in tuple(outcomes) or ("媒体库",):
-                    if outcomes.get(provider, {}).get("status", "pending") == "pending":
-                        outcomes[provider] = {"status": "failed", "error": LEGACY_REFRESH_UNVERIFIED}
-                        for key in event["origins"]:
-                            state["origins"][key]["revision"] += 1
+                _fail_unhanded_event(event, state["origins"], LEGACY_REFRESH_UNVERIFIED)
             elif targets:
                 for provider in targets:
-                    outcomes.setdefault(provider, {"status": "pending"})
+                    event["providers"].setdefault(provider, {"status": "pending"})
+                if not live:
+                    _fail_unhanded_event(event, state["origins"], _SUPERSEDED_REFRESH)
             else:
-                outcomes.setdefault("媒体库", {"status": "skipped"})
+                event["providers"].setdefault("媒体库", {"status": "skipped"})
             # 恢复 worker 在 ACK 删除归属前读取原运行；绝不借用新的默认 chat。
             origins = set(owners_by_token.get(token, ()))
             if run_id is not None:
@@ -654,6 +698,33 @@ def _recover_legacy_run_receipts(conn, state: dict[str, Any]) -> bool:
     return True
 
 
+def _recover_finished_handoffs(conn, state: dict[str, Any]) -> int:
+    """只补已结束同步的交接记录，不领取或重放刷新请求。"""
+    recovered = 0
+    for origin in state["origins"].values():
+        if "completion" in origin:
+            continue
+        row = conn.execute(
+            "SELECT status,result FROM task_runs WHERE id=? AND task_name='strm_sync' AND status!='running'",
+            (origin["run_id"],),
+        ).fetchone()
+        if row is None:
+            continue
+        # 写入任务终态后，原调度器仍需发布首条回执。只在它退出临界区后接管。
+        if _strm_operation_active():
+            break
+        result = json.loads(row["result"] or "{}")
+        status = row["status"]
+        partial = bool(result.get("strm_partial", status == "partial") or status in {"failed", "skipped"})
+        label = {"failed": "失败", "skipped": "已停止"}.get(status, "部分完成" if partial else "完成")
+        _complete_origin(conn, origin, {
+            "strm_status": label, "partial": partial,
+            "error": "STRM 同步未全部完成，请查看运行记录" if partial else "",
+        }, result)
+        recovered += 1
+    return recovered
+
+
 def recover_media_refresh_leases(*, now_epoch: float | None = None) -> int:
     """取得消费者锁后恢复遗留租约与待投影回执。"""
     now_value = float(time.time() if now_epoch is None else now_epoch)
@@ -662,16 +733,7 @@ def recover_media_refresh_leases(*, now_epoch: float | None = None) -> int:
         state = _read_state(conn)
         recovered = _recover_running_groups(state, now_value, force=True)
         legacy = _recover_legacy_run_receipts(conn, state)
-        for origin in state["origins"].values():
-            if "completion" in origin:
-                continue
-            row = conn.execute("SELECT status,result FROM task_runs WHERE id=?", (origin["run_id"],)).fetchone()
-            if row is not None and row["status"] != "running":
-                result = json.loads(row["result"] or "{}")
-                partial = bool(result.get("strm_partial") or row["status"] in {"failed", "skipped"})
-                origin["completion"] = {"strm_status": "部分完成" if partial else "完成", "partial": partial,
-                                        "error": "STRM 同步未全部完成，请查看运行记录" if partial else ""}
-                recovered += 1
+        recovered += _recover_finished_handoffs(conn, state)
         pruned = _prune_recent(state, now_value)
         if recovered or pruned or legacy:
             _write_state(conn, state)

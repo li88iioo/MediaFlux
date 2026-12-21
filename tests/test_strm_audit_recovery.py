@@ -220,12 +220,21 @@ def test_metadata_retry_only_visits_related_index_rows(tmp_path, count):
             visits.append(len(args[5]))
             return original(*args, **kwargs)
 
-        with patch.object(strm, "prepare_metadata_download", side_effect=download), patch.object(strm, "_install_metadata_candidate", side_effect=install), patch.object(strm_repo, "list_strm_index", wraps=strm_repo.list_strm_index) as reads, patch.object(strm_repo, "list_strm_installation_rows", wraps=strm_repo.list_strm_installation_rows) as point_reads:
+        # 按实际计算次数约束同目录重试，逐项遍历全部兄弟文件会退化为平方级。
+        basename = strm._metadata_basename
+        with (
+            patch.object(strm, "prepare_metadata_download", side_effect=download),
+            patch.object(strm, "_install_metadata_candidate", side_effect=install),
+            patch.object(strm, "_metadata_basename", wraps=basename) as names,
+            patch.object(strm_repo, "list_strm_index", wraps=strm_repo.list_strm_index) as reads,
+            patch.object(strm_repo, "list_strm_installation_rows", wraps=strm_repo.list_strm_installation_rows) as point_reads,
+        ):
             result = strm.retry_all_strm_failures("s", "metadata", "test", client=cast(GuangYaClient, client), runtime_config=runtime)
         assert result["resolved"] == count, result
         # 共享准备/安装链只作 file_id/目标路径定点读取，不再整源装载索引。
         assert reads.call_count == 0
         assert point_reads.call_count == 2 * count
+        assert names.call_count <= 10 * count
         assert sum(visits) <= count * 2, {"n": count, "visited": sum(visits)}
 
 

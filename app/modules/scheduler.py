@@ -343,7 +343,9 @@ def _media_refresh_summary(events: dict[str, Any], baseline: dict[str, str] | No
             return "partial"
         if "failed" in values:
             return "partial" if any(value != "failed" for value in values) else "failed"
-        if any(value in {"pending", "queued"} for value in values):
+        if "pending" in values:
+            return "pending"
+        if "queued" in values:
             return "queued"
         return "success" if "success" in values else "skipped"
 
@@ -731,10 +733,13 @@ class STRMScheduler:
         ))
 
     def reload(self) -> None:
-        """配置保存后立即重算下次运行时间。"""
+        """唤醒调度器；保留同一计划已算定的触发时间。"""
+        enabled = get_bool("STRM_SCHEDULE_ENABLED", False)
+        cron_expr = get("STRM_SCHEDULE_CRON", DEFAULT_SCHEDULE_CRON).strip()
         with self._state_lock:
-            self._next_run = None
-            self._loaded_cron = ""
+            if not enabled or self._loaded_cron != cron_expr:
+                self._next_run = None
+                self._loaded_cron = ""
         self._wake_event.set()
 
     def _start_locked_worker(
@@ -3032,7 +3037,7 @@ def _public_strm_run(row: dict, runtime: dict) -> dict:
             "media_refresh": {"status": refresh.get("status"), "pending": bool(refresh.get("pending")),
                               "providers": {key: value for key, value in (refresh.get("providers") or {}).items()
                                             if key in {"Jellyfin", "Emby"} and value in {"pending", "queued", "skipped", "success", "partial", "failed"}}}
-                             if refresh.get("status") in {"queued", "skipped", "success", "partial", "failed"} else {},
+                             if refresh.get("status") in {"pending", "queued", "skipped", "success", "partial", "failed"} else {},
             "progress": {key: value for key, value in (progress or {}).items()
                          if key in {"stage", "completed", "total", "percent"}},
             "stats": {key: _strm_count(value) for key, value in (stats or {}).items() if key in _STRM_STAT_FIELDS}

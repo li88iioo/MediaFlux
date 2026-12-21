@@ -184,6 +184,123 @@ def test_new_revision_during_download_fences_old_root_and_freezes_successor(runt
     assert {row["work_key"] for row in refresh_work()} == {refresh_work_key(path, True) for path in paths}
 
 
+def test_directory_migration_preserves_files_moved_manually_behind_a_link(runtime):
+    base, _, client, worker, _, _, _ = runtime
+    root = base / "A"
+    media_root = root / strm.STRM_SUBDIR
+    policy = StrmRefreshPolicy(media_root=str(media_root))
+    cloud = cast(_TreeClient, client)
+    video = GuangYaFile("video", "Movie.mkv", False, 100, "v1", "film")
+    cloud.tree["film"].append(video)
+    assert scan(client, root, policy)["generated"] == 1
+    assert worker._process_one()
+    strm_repo.acknowledge_strm_refresh_paths(strm_repo.list_strm_refresh_entries())
+
+    original = target(root).parent
+    moved = original.rename(media_root / "Moved by user")
+    original.symlink_to(moved, target_is_directory=True)
+    before = {path.name: path.read_bytes() for path in moved.iterdir()}
+    assert set(before) == {"Movie.strm", "Movie.nfo"}
+    cloud.tree["source"] = [GuangYaFile("film", "Renamed in cloud", True, parent_id="source")]
+
+    stats = scan(client, root, policy)
+    assert worker._process_one()
+    assert stats["generated"] == stats["metadata_queued"] == 1, stats
+    assert original.is_symlink()
+    assert {path.name: path.read_bytes() for path in moved.iterdir()} == before
+    assert stats["cleaned"] == 0 and stats["clean_skipped"], stats
+    destination = media_root / "Renamed in cloud"
+    assert {path.name: path.read_bytes() for path in destination.iterdir()} == before
+    assert {entry["path"] for entry in strm_repo.list_strm_refresh_entries()} == {
+        str(destination / name) for name in before
+    }
+    assert {row["strm_path"] for source in ("guangya:source", "guangya-meta:source")
+            for row in strm_repo.list_strm_path_cleanup(source)} == {str(original / name) for name in before}
+
+
+def test_metadata_worker_does_not_write_through_new_output_link(runtime):
+    base, _, client, worker, _, _, _ = runtime
+    root = base / "A"
+    media_root = root / strm.STRM_SUBDIR
+    policy = StrmRefreshPolicy(media_root=str(media_root))
+    assert scan(client, root, policy)["metadata_queued"] == 1
+
+    moved = media_root / "Moved by user"
+    moved.mkdir(parents=True)
+    target(root).parent.symlink_to(moved, target_is_directory=True)
+    assert worker._process_one()
+    assert list(moved.iterdir()) == []
+    assert strm_repo.list_strm_index("guangya-meta:source") == []
+    assert strm_repo.list_strm_refresh_entries() == []
+    assert strm_repo.list_strm_metadata_queue()[0]["status"] == "retry_wait"
+
+    target(root).parent.unlink()
+    with db.get_conn() as conn:
+        conn.execute("UPDATE strm_metadata_queue SET next_attempt_at='2000-01-01 00:00:00'")
+    restarted = STRMMetadataWorker()
+    restarted._client = client
+    assert restarted._process_one()
+    assert target(root).read_bytes() == b"metadata"
+    assert list(moved.iterdir()) == []
+    assert strm_repo.list_strm_metadata_queue()[0]["status"] == "completed"
+
+
+def test_linked_companion_target_does_not_fall_back_to_another_filename(runtime):
+    base, _, client, worker, settings, _, _ = runtime
+    root = base / "A"
+    cloud = cast(_TreeClient, client)
+    subtitle = GuangYaFile("sub", "movie.en.srt", False, 8, "s1", "film")
+    cloud.tree["film"] = [GuangYaFile("video", "Movie.mkv", False, 100, "v1", "film"), subtitle]
+    cloud.info[subtitle.file_id] = subtitle
+    settings["STRM_METADATA_EXTS"] = "srt"
+    stats = strm.sync_strm("source", "http://media.invalid", str(root), client=client, metadata_exts={"srt"})
+    assert stats["generated"] == stats["metadata_queued"] == 1, stats
+    queue = strm_repo.list_strm_metadata_queue()[0]
+    planned = root / queue["target_rel_path"]
+    assert planned.name == "Movie.en.srt"
+    other = planned.with_name("Manual.en.srt")
+    planned.symlink_to(other)
+
+    assert worker._process_one()
+    assert planned.is_symlink()
+    assert not other.exists()
+    assert not planned.with_name(subtitle.name).exists()
+    assert strm_repo.list_strm_index("guangya-meta:source") == []
+
+
+def test_incremental_removal_does_not_wait_for_replacement_in_other_root(runtime):
+    base, installed, client, worker, settings, _, _ = runtime
+    old_root, new_root = base / "A", base / "B"
+    new_policy = StrmRefreshPolicy(media_root=str(new_root / strm.STRM_SUBDIR))
+    settings["STRM_ROOT"] = str(new_root)
+    assert scan(client, new_root, new_policy)["metadata_queued"] == 1
+    assert worker._process_one()
+    assert target(new_root).read_bytes() == b"metadata"
+    strm_repo.acknowledge_strm_refresh_paths(strm_repo.list_strm_refresh_entries())
+
+    cloud = cast(_TreeClient, client)
+    old = GuangYaFile("older", installed.name, False, 8, "old", installed.parent_id)
+    cloud.tree["film"] = [old]
+    cloud.info[old.file_id] = old
+    old_policy = replace(new_policy, media_root=str(old_root / strm.STRM_SUBDIR))
+    assert strm.sync_strm("source", "http://media.invalid", str(old_root), client=client,
+                         metadata_exts={"nfo"}, refresh_policy=old_policy, clean_invalid=False)["metadata_queued"] == 1
+
+    cloud.tree["film"] = []
+    cloud.info.pop(installed.file_id)
+    stats = strm.sync_strm_incremental("source", [{
+        "source_id": "source", "kind": "metadata", "action": "remove", "file_id": installed.file_id,
+        "rel_dir": "Film",
+    }], "http://media.invalid", str(new_root), client=client, metadata_exts={"nfo"}, refresh_policy=new_policy)
+    assert not stats["fallback_required"], stats
+    assert not target(new_root).exists()
+    assert stats["metadata_cleaned"] == 1
+    assert strm_repo.list_strm_index("guangya-meta:source") == []
+    assert [(event["path"], event["allow_emby"]) for event in strm_repo.list_strm_refresh_entries()] == [
+        (str(target(new_root)), True),
+    ]
+
+
 def test_mismatched_refresh_root_cannot_ack_completed_and_silently_drop_outbox(runtime):
     base, _, client, _, _, _, owners = runtime
     policy = StrmRefreshPolicy(

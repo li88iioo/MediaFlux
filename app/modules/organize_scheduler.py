@@ -80,11 +80,13 @@ class OrganizeScheduler:
         return stopped
 
     def reload(self) -> None:
-        """清除已计算时间并立即唤醒线程重新读取配置。"""
+        """保留未改期的触发时间，唤醒线程重新读取来源和通知配置。"""
+        cron_expr = self._cron_expr() if self._get_flag("GY_ORGANIZE_SCHEDULE_ENABLED", False) else ""
         with self._state_lock:
-            self._loaded_cron = ""
-            self._next_run = None
-            self._config_error = ""
+            if not cron_expr or self._loaded_cron != cron_expr:
+                self._loaded_cron = ""
+                self._next_run = None
+                self._config_error = ""
         self._wake_event.set()
 
     def status(self) -> dict:

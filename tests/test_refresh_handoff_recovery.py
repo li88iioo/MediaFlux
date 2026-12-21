@@ -66,6 +66,7 @@ class RefreshHandoffRecoveryTests(IsolatedDatabaseTestCase):
         self.assertEqual(media_refresh_queue_status()["paths"], 0)
         client.refresh_for_paths.assert_called_once_with(
             ["/media/Movies/Film"], allowed_library_ids=("movies",), skip_item_ids=(),
+            virtual_folders=[{"id": "movies", "name": "电影"}],
         )
 
     def test_old_outbox_ack_cannot_delete_new_same_path_event(self):

@@ -12,7 +12,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import pytest
-from requests import Session
+from requests import Response as HTTPResponse, Session
 
 import tests  # noqa: F401 -- 应用导入前隔离 DB/config/log/cache
 from app import database as db
@@ -165,7 +165,9 @@ class MediaEndpoint:
             raise OSError("media endpoint offline")
         self.posts.append(path)
         self.provider_posts.append((urlsplit(url).hostname.split(".")[0], path))
-        return Response()
+        receipt = HTTPResponse()
+        receipt.status_code = 204
+        return receipt
 
     def close(self):
         pass

@@ -142,16 +142,18 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
 
     def test_dual_index_snapshot_preserves_unrelated_rows_and_clears_all_conflicts(self):
         with tempfile.TemporaryDirectory() as root:
-            target = Path(root) / "target.strm"
+            media_root = Path(root) / STRM_SUBDIR
+            media_root.mkdir()
+            target = media_root / "target.strm"
             target.write_text("payload", encoding="utf-8")
             rows = [
-                {"file_id": "file", "strm_path": str(Path(root) / "old"), "etag": "1", "size": 1,
+                {"file_id": "file", "strm_path": str(media_root / "old.strm"), "etag": "1", "size": 1,
                  "filename": "old.mkv", "content_fingerprint": ""},
                 {"file_id": "conflict-a", "strm_path": str(target), "etag": "1", "size": 1,
                  "filename": "a.mkv", "content_fingerprint": ""},
                 {"file_id": "conflict-b", "strm_path": str(target), "etag": "1", "size": 1,
                  "filename": "b.mkv", "content_fingerprint": ""},
-                {"file_id": "other", "strm_path": str(Path(root) / "other"), "etag": "1", "size": 1,
+                {"file_id": "other", "strm_path": str(media_root / "other.strm"), "etag": "1", "size": 1,
                  "filename": "other.mkv", "content_fingerprint": ""},
             ]
             by_id, by_path = _build_index_maps(rows, root)
@@ -161,9 +163,9 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
             )
 
             self.assertEqual(set(by_id), {"file", "other"})
-            self.assertNotIn(str(Path(root) / "old"), by_path)
+            self.assertNotIn(str(media_root / "old.strm"), by_path)
             self.assertEqual(set(by_path[str(target)]), {"file"})
-            self.assertEqual(set(by_path[str(Path(root) / "other")]), {"other"})
+            self.assertEqual(set(by_path[str(media_root / "other.strm")]), {"other"})
 
     def test_incremental_upsert_never_scans_and_second_run_is_current(self):
         source_id = "incremental-source"

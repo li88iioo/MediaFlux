@@ -2974,7 +2974,7 @@ class OrganizeCorrectionTests(unittest.TestCase):
 class MediaRefreshTests(unittest.TestCase):
     def test_emby_refresh_library_uses_post(self):
         client = EmbyClient("http://emby.local", "token")
-        response = type("Response", (), {"raise_for_status": lambda inner: None})()
+        response = Mock(status_code=204, history=[])
         client._session.post = Mock(return_value=response)
         self.assertTrue(client.refresh_library("library-id"))
         self.assertIn(
@@ -2983,7 +2983,7 @@ class MediaRefreshTests(unittest.TestCase):
 
     def test_jellyfin_refresh_library_uses_post(self):
         client = JellyfinClient("http://jellyfin.local", "token")
-        response = type("Response", (), {"raise_for_status": lambda inner: None})()
+        response = Mock(status_code=204, history=[])
         client._session.post = Mock(return_value=response)
         self.assertTrue(client.refresh_library("library-id"))
         self.assertIn(

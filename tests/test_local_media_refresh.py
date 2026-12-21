@@ -8,7 +8,7 @@ from app.clients.emby import EmbyClient
 from app.clients.jellyfin import JellyfinClient
 from app.modules.local_media_service import LocalMediaService
 from app.modules.local_media_service import LocalMovePlan
-from app.modules.media_refresh_coordinator import MediaRefreshCoordinator
+from app.modules.media_server_path_mapping import resolve_library_binding
 
 
 class LocalMediaRefreshTests(TestCase):
@@ -145,8 +145,8 @@ class LocalMediaRefreshTests(TestCase):
         client = Mock()
         client.list_virtual_folders.return_value = [{"id": "movies", "name": "电影"}]
         with self.assertRaisesRegex(ValueError, "名称与绑定 ID 不一致"):
-            MediaRefreshCoordinator._resolve_library_binding(
-                client, {"library_binding": {"id": "movies", "name": "剧集"}},
+            resolve_library_binding(
+                client.list_virtual_folders(), {"id": "movies", "name": "剧集"},
             )
         client.refresh_for_paths.assert_not_called()
         client.refresh_library.assert_not_called()
@@ -157,8 +157,8 @@ class LocalMediaRefreshTests(TestCase):
             {"id": "movies-a", "name": "电影"}, {"id": "movies-b", "name": "电影"},
         ]
         with self.assertRaisesRegex(ValueError, "存在同名媒体库"):
-            MediaRefreshCoordinator._resolve_library_binding(
-                client, {"library_binding": {"id": "", "name": "电影"}},
+            resolve_library_binding(
+                client.list_virtual_folders(), {"id": "", "name": "电影"},
             )
         client.refresh_for_paths.assert_not_called()
         client.refresh_library.assert_not_called()

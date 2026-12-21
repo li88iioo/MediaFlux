@@ -10,12 +10,14 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from app import database as db
+from app.modules.media_refresh import MAX_REFRESH_TARGETS
 from app.modules.media_refresh_coordinator import MediaRefreshCoordinator, enqueue_media_refresh_paths
 from app.repositories.media_refresh_queue import (
     claim_due_media_refreshes,
     clear_media_refresh_queue,
     enqueue_media_refresh,
     media_refresh_queue_status,
+    pending_media_refresh_projections,
     recent_media_refresh_target_ids,
     recover_media_refresh_leases,
     settle_media_refresh,
@@ -77,6 +79,21 @@ class MediaRefreshQueueTests(IsolatedDatabaseTestCase):
         )
         second = claim_due_media_refreshes(owner="worker", now_epoch=121)[0]
         self.assertEqual(second["paths"], ["/media/B"])
+
+    def test_already_due_refresh_cannot_be_delayed_by_other_paths_before_first_claim(self):
+        # 消费者处理另一台服务器时，本组等候期已过；后来的独立变化不能重新冻结 A。
+        enqueue_media_refresh("jellyfin", ["/media/A", "/media/B"], debounce_seconds=20, now_epoch=100)
+        enqueue_media_refresh("jellyfin", ["/media/B", "/media/C"], debounce_seconds=20, now_epoch=121)
+        db.init_db()
+        self.assertEqual(next_media_refresh_due_in(now_epoch=121), 0)
+        ready, = claim_due_media_refreshes(owner="worker", now_epoch=121)
+        self.assertEqual(ready["paths"], ["/media/A"])
+        self.assertTrue(settle_media_refresh(
+            ready["group_key"], owner="worker", lease_generation=ready["lease_generation"], now_epoch=122,
+        ))
+        self.assertEqual(claim_due_media_refreshes(owner="worker", now_epoch=140), [])
+        later, = claim_due_media_refreshes(owner="worker", now_epoch=141)
+        self.assertEqual(later["paths"], ["/media/B", "/media/C"])
 
     def test_replayed_strm_handoff_preserves_later_local_change_and_due_time(self):
         from app.repositories import strm as strm_repo
@@ -148,6 +165,76 @@ class MediaRefreshQueueTests(IsolatedDatabaseTestCase):
         recovered = claim_due_media_refreshes(owner="new", now_epoch=101)[0]
 
         self.assertEqual(recovered["paths"], ["/media/A"])
+
+    def test_oversized_claim_prioritizes_due_paths_and_keeps_overflow_ready(self):
+        _remember_targets(late=150)
+        enqueue_media_refresh("jellyfin", ["/media/late"], debounce_seconds=0, now_epoch=100)
+        deferred, = claim_due_media_refreshes(owner="worker", now_epoch=100)
+        self.assertTrue(settle_media_refresh(
+            deferred["group_key"], owner="worker", lease_generation=deferred["lease_generation"],
+            deferred_targets={"/media/late": "late"}, now_epoch=101,
+        ))
+        paths = [f"/media/batch-{index}" for index in range(MAX_REFRESH_TARGETS + 1)]
+        enqueue_media_refresh("jellyfin", paths, debounce_seconds=0, now_epoch=140)
+        first, = claim_due_media_refreshes(owner="worker", now_epoch=150)
+        self.assertEqual(first["paths"], paths[:-1])
+
+        enqueue_media_refresh("jellyfin", ["/media/new"], debounce_seconds=40, now_epoch=151)
+        self.assertTrue(settle_media_refresh(
+            first["group_key"], owner="worker", lease_generation=first["lease_generation"], now_epoch=152,
+        ))
+        db.init_db()
+        self.assertEqual(next_media_refresh_due_in(now_epoch=152), 0)
+        overflow, = claim_due_media_refreshes(owner="worker", now_epoch=152)
+        self.assertCountEqual(overflow["paths"], ["/media/late", paths[-1]])
+        self.assertTrue(settle_media_refresh(
+            overflow["group_key"], owner="worker", lease_generation=overflow["lease_generation"], now_epoch=153,
+        ))
+        self.assertEqual(claim_due_media_refreshes(owner="worker", now_epoch=190), [])
+        latest, = claim_due_media_refreshes(owner="worker", now_epoch=191)
+        self.assertEqual(latest["paths"], ["/media/new"])
+
+    def test_oversized_claim_recovers_and_settles_both_receipts_for_overflow_path(self):
+        from app.repositories import strm as strm_repo
+
+        self.enterContext(media_refresh_providers("jellyfin"))
+        paths = [f"/media/batch-{index}" for index in range(MAX_REFRESH_TARGETS + 1)]
+        receipts = {}
+        for changed in (paths, paths[-1:]):
+            entries = strm_repo.enqueue_strm_refresh_paths(changed)
+            run_id = db.add_task_run("strm_sync", "manual")
+            register_media_refresh_handoff(entries, run_id=run_id)
+            enqueue_media_refresh("jellyfin", changed, source_entries=entries, debounce_seconds=0, now_epoch=100)
+            self.assertEqual(strm_repo.acknowledge_strm_refresh_paths(entries), len(changed))
+            db.finish_task_run(run_id, "success", result="{}")
+            register_media_refresh_handoff([], run_id=run_id, completion={"strm_status": "完成", "partial": False})
+            receipts[run_id] = entries
+
+        interrupted, = claim_due_media_refreshes(owner="old", now_epoch=100)
+        self.assertEqual(interrupted["paths"], paths[:-1])
+        db.init_db()
+        self.assertEqual(recover_media_refresh_leases(now_epoch=101), 1)
+        recovered, = claim_due_media_refreshes(owner="new", now_epoch=101)
+        self.assertEqual(recovered["paths"], paths[:-1])
+        self.assertFalse(settle_media_refresh(
+            interrupted["group_key"], owner="old", lease_generation=interrupted["lease_generation"], now_epoch=101,
+        ))
+        self.assertTrue(settle_media_refresh(
+            recovered["group_key"], owner="new", lease_generation=recovered["lease_generation"], now_epoch=101,
+        ))
+        overflow, = claim_due_media_refreshes(owner="new", now_epoch=102)
+        self.assertEqual(overflow["paths"], paths[-1:])
+        self.assertTrue(settle_media_refresh(
+            overflow["group_key"], owner="new", lease_generation=overflow["lease_generation"], now_epoch=102,
+        ))
+        self.assertEqual(media_refresh_queue_status(now_epoch=102)["paths"], 0)
+        projected = {row["run_id"]: row["results"] for row in pending_media_refresh_projections()}
+        for run_id, entries in receipts.items():
+            self.assertEqual(set(projected[run_id]), {entry["event_token"] for entry in entries})
+            for entry in entries:
+                result = projected[run_id][entry["event_token"]]["providers"]["jellyfin"]
+                self.assertEqual(result["status"], "success")
+                self.assertEqual(result["finished_at"], 102 if entry["path"] == paths[-1] else 101)
 
     def test_completed_targets_enter_persistent_dedupe_window(self):
         queued = enqueue_media_refresh(
@@ -400,9 +487,10 @@ class MediaRefreshCoordinatorTests(IsolatedDatabaseTestCase):
             db.finish_task_run(run_id, "success", result='{"stats":{"generated":2000}}')
             register_media_refresh_handoff([], run_id=run_id, completion={"strm_status": "完成", "partial": False})
             client.refresh_for_paths.return_value = {"ok": batch % 2 == 0, "fallback": "HTTP 503" if batch % 2 else ""}
-            group = claim_due_media_refreshes(owner=worker._owner, force=True)[0]
             with patch.object(worker, "_client_for", return_value=client):
-                worker._process_group(group)
+                while groups := claim_due_media_refreshes(owner=worker._owner, force=True):
+                    for group in groups:
+                        worker._process_group(group)
             db.init_db()
             state = json.loads(db.kv_get("media_refresh_queue:v1"))
             self.assertEqual((state["events"], state["origins"], state["groups"]), ({}, {}, {}))
@@ -418,9 +506,10 @@ class MediaRefreshCoordinatorTests(IsolatedDatabaseTestCase):
             self.assertEqual(claim_due_media_refreshes(owner="late", force=True), [])
             # 无原运行的普通本地刷新沿用原队列路径，不创建逐路径事件台账。
             enqueue_media_refresh("jellyfin", paths, debounce_seconds=0)
-            group = claim_due_media_refreshes(owner=worker._owner, force=True)[0]
             with patch.object(worker, "_client_for", return_value=client):
-                worker._process_group(group)
+                while groups := claim_due_media_refreshes(owner=worker._owner, force=True):
+                    for group in groups:
+                        worker._process_group(group)
             state = json.loads(db.kv_get("media_refresh_queue:v1"))
             self.assertEqual((state["events"], state["origins"]), ({}, {}))
             self.assertNotIn("last_results", state)
@@ -492,8 +581,9 @@ class MediaRefreshCoordinatorTests(IsolatedDatabaseTestCase):
             strm_repo.acknowledge_strm_refresh_paths(entries)
             db.finish_task_run(run_id, "success", result="{}")
             register_media_refresh_handoff([], run_id=run_id, completion={"strm_status": "完成", "partial": False})
-            lease = claim_due_media_refreshes(owner="owner-scale", force=True)[0]
-            settle_media_refresh(lease["group_key"], owner="owner-scale", lease_generation=lease["lease_generation"], outcome={"ok": True})
+            while leases := claim_due_media_refreshes(owner="owner-scale", force=True):
+                for lease in leases:
+                    settle_media_refresh(lease["group_key"], owner="owner-scale", lease_generation=lease["lease_generation"], outcome={"ok": True})
             MediaRefreshCoordinator()._reconcile_results()
             db.init_db()
             state = json.loads(db.kv_get("media_refresh_queue:v1"))
@@ -825,3 +915,32 @@ class MediaRefreshCoordinatorTests(IsolatedDatabaseTestCase):
         self.assertEqual(media_refresh_queue_status()["paths"], 0)
         self.assertIn("已停用或配置不完整", logs.output[0])
         self.assertEqual(coordinator._failed_session, 1)
+
+    def test_shutdown_before_delivery_leaves_claim_for_restarted_worker(self):
+        paths = ["/media/A", "/media/B"]
+        enqueue_media_refresh("jellyfin", paths, debounce_seconds=0)
+        worker = MediaRefreshCoordinator()
+        client = Mock(display_name="Jellyfin")
+        client.refresh_for_paths.return_value = {"ok": True, "succeeded_paths": paths}
+
+        def stop_after_claim(**kwargs):
+            groups = claim_due_media_refreshes(**kwargs)
+            if groups:
+                worker._stop_event.set()
+            return groups
+
+        with patch(
+            "app.modules.media_refresh_coordinator.claim_due_media_refreshes", side_effect=stop_after_claim,
+        ), patch.object(worker, "_client_for", return_value=client):
+            worker._loop()
+
+        client.refresh_for_paths.assert_not_called()
+        self.assertEqual(media_refresh_queue_status()["paths"], len(paths))
+        db.init_db()
+        restarted = MediaRefreshCoordinator()
+        self.assertEqual(recover_media_refresh_leases(), 1)
+        resumed, = claim_due_media_refreshes(owner=restarted._owner)
+        with patch.object(restarted, "_client_for", return_value=client):
+            restarted._process_group(resumed)
+        client.refresh_for_paths.assert_called_once_with(paths, allowed_library_ids=(), skip_item_ids=())
+        self.assertEqual(media_refresh_queue_status()["paths"], 0)

@@ -76,12 +76,16 @@ class StrmMetadataCommitRecoveryTests(unittest.TestCase):
             self.worker._process_one()
         self.assertEqual(self.queue_row()["status"], "failed")
 
-    def retry_manually(self):
-        return strm.retry_all_strm_failures("source", "metadata", "test", client=cast(GuangYaClient, self.client), runtime_config={
+    def retry_manually(self, failure_id: int | None = None):
+        runtime = {
             "sources": strm.plan_strm_sources([{"id": "source", "name": "整理"}], prefixes={"source": ""}),
             "strm_root": str(self.root), "base_url": "http://play.invalid", "media_server_refresh": True,
             "video_exts": ("mkv",), "metadata_enabled": True, "metadata_exts": ("nfo",), "skip_threshold_mb": 0,
-        })
+        }
+        client = cast(GuangYaClient, self.client)
+        if failure_id is not None:
+            return strm.retry_strm_failures([failure_id], "test", client=client, runtime_config=runtime)
+        return strm.retry_all_strm_failures("source", "metadata", "test", client=client, runtime_config=runtime)
 
     def _assert_removed_source_download_is_discarded(self, *, download_fails):
         db.reconcile_configured_strm_sources(
@@ -186,6 +190,226 @@ class StrmMetadataCommitRecoveryTests(unittest.TestCase):
 
     def test_incremental_fences_inflight_metadata_after_directory_renamed_back(self):
         self._assert_directory_rename_reversal_fences_inflight_metadata(incremental=True)
+
+    def _assert_full_scan_fences_displaced_download(self, *, winner_installed: bool, stop_after_match: bool = False):
+        winner = GuangYaFile("winner", "Movie .nfo", False, 12, "m2", "source")
+        target = self.root / STRM_SUBDIR / "Movie.nfo"
+        cloud = _TreeClient({"source": [self.remote, winner]})
+        self.worker._client = cast(GuangYaClient, cloud)
+        winner_response = _Response()
+        winner_response.headers = {"Content-Length": "12"}
+        self.enterContext(patch.object(
+            winner_response, "iter_content", side_effect=lambda chunk_size: iter((b"new metadata",)),
+        ))
+
+        def scan(files, **kwargs):
+            cloud.tree["source"] = files
+            self.assertTrue(strm.STRM_OPERATION_LOCK.acquire(blocking=False))
+            try:
+                return strm.sync_strm(
+                    "source", "http://play.invalid", str(self.root),
+                    client=cast(GuangYaClient, cloud), metadata_exts={"nfo"},
+                    clean_invalid=False, clean_empty_dirs=False, deferred_cleanup_actions=[], **kwargs,
+                )
+            finally:
+                strm.STRM_OPERATION_LOCK.release()
+
+        if winner_installed:
+            self.assertEqual(scan([winner])["metadata_queued"], 1)
+            with patch("app.modules.strm.requests.get", return_value=winner_response):
+                self.assertTrue(self.worker._process_one())
+            strm_repo.acknowledge_strm_refresh_paths(strm_repo.list_strm_refresh_entries())
+        self.assertEqual(scan([self.remote])["metadata_queued"], 1)
+
+        scan_stats = {}
+
+        def rescan_during_download(*args, **kwargs):
+            files = [self.remote, winner]
+            scan_options = {}
+            if stop_after_match:
+                files.append(GuangYaFile("later", "ZZ.nfo", False, 8, "z1", "source"))
+                stop = False
+
+                def progress(stage, completed, total, detail):
+                    nonlocal stop
+                    if stage == "metadata" and completed == 1:
+                        stop = True
+
+                scan_options = {"on_progress": progress, "should_stop": lambda: stop}
+            scan_stats.update(scan(files, **scan_options))
+            return _Response()
+
+        with patch("app.modules.strm.requests.get", side_effect=rescan_during_download) as download:
+            self.assertTrue(self.worker._process_one())
+        download.assert_called_once()
+        self.assertEqual(scan_stats["stopped"], stop_after_match)
+        if stop_after_match:
+            self.assertEqual(scan_stats["stop_stage"], "metadata-queue")
+        self.assertEqual(scan_stats["metadata_queued"], int(not winner_installed))
+        self.assertEqual(scan_stats["metadata_skipped"], 1 + int(winner_installed))
+        if winner_installed:
+            self.assertEqual(target.read_bytes(), b"new metadata")
+        else:
+            self.assertFalse(target.exists(), "obsolete in-flight task published the displaced metadata")
+        self.assertEqual(strm_repo.list_strm_refresh_entries(), [])
+
+        restarted = STRMMetadataWorker()
+        restarted._client = cast(GuangYaClient, cloud)
+        with patch("app.modules.strm.requests.get", return_value=winner_response) as download:
+            self.assertEqual(restarted._process_one(), not winner_installed)
+            self.assertFalse(restarted._process_one())
+        self.assertEqual(download.call_count, int(not winner_installed))
+        self.assertEqual(target.read_bytes(), b"new metadata")
+        self.assertEqual({row["file_id"]: row["status"] for row in strm_repo.list_strm_metadata_queue()},
+                         {self.remote.file_id: "cancelled", winner.file_id: "completed"})
+        self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya-meta:source")], [winner.file_id])
+
+    def test_full_scan_fences_displaced_download_when_new_winner_is_queued(self):
+        self._assert_full_scan_fences_displaced_download(winner_installed=False)
+
+    def test_full_scan_fences_displaced_download_when_winner_is_already_installed(self):
+        self._assert_full_scan_fences_displaced_download(winner_installed=True)
+
+    def test_stopped_full_scan_fences_displaced_download_after_matching_installed_winner(self):
+        self._assert_full_scan_fences_displaced_download(winner_installed=True, stop_after_match=True)
+
+    def test_incremental_keeps_installed_winner_when_old_queue_folder_moves(self):
+        film = GuangYaFile("film", "Film", True, parent_id="source")
+        alias = GuangYaFile("alias", "Film {metatube-x}", True, parent_id="source")
+        installed = GuangYaFile("installed", "Movie.nfo", False, 8, "m2", film.file_id)
+        older = GuangYaFile("older", "Movie.nfo", False, 8, "m1", alias.file_id)
+        client = _TreeClient({"source": [film], film.file_id: [installed]})
+        self.worker._client = cast(GuangYaClient, client)
+        options = dict(source_dir_id="source", base_url="http://play.invalid", strm_root=str(self.root),
+                       client=self.worker._client, metadata_exts={"nfo"})
+        target = self.root / STRM_SUBDIR / "Film" / "Movie.nfo"
+        self.assertEqual(strm.sync_strm(**options)["metadata_queued"], 1)
+        with patch("app.modules.strm.requests.get", return_value=_Response()):
+            self.assertTrue(self.worker._process_one())
+        strm_repo.acknowledge_strm_refresh_paths(strm_repo.list_strm_refresh_entries())
+
+        client.tree.update({"source": [alias], alias.file_id: [older]})
+        client.info.update({alias.file_id: alias, older.file_id: older})
+        self.assertEqual(strm.sync_strm(**options)["metadata_queued"], 1)
+        self.assertEqual(target.read_bytes(), b"metadata")
+        claimed = strm_repo.claim_due_strm_metadata_jobs(owner="stopped-worker")[0]
+        self.assertEqual(claimed["file_id"], older.file_id)
+        self.assertEqual(claimed["target_rel_path"], str(target.relative_to(self.root)))
+        self.assertEqual(strm_repo.recover_stale_strm_metadata_jobs(force=True), 1)
+
+        archive = GuangYaFile(alias.file_id, "Archive", True, parent_id="source")
+        client.tree["source"] = [film, archive]
+        client.info[alias.file_id] = archive
+        stats = strm.sync_strm_incremental(changes=[{
+            "source_id": "source", "kind": "metadata", "action": "upsert", "file_id": installed.file_id,
+            "parent_id": installed.parent_id, "name": installed.name, "etag": installed.etag,
+            "size": installed.size, "rel_dir": "Film",
+        }], **options)
+        self.assertFalse(stats["fallback_required"], stats["fallback_reason"])
+        self.assertEqual(stats["metadata_skipped"], 1)
+
+        response = _Response()
+        restarted = STRMMetadataWorker()
+        restarted._client = self.worker._client
+        with patch.object(response, "iter_content", return_value=iter((b"old data",))), \
+             patch("app.modules.strm.requests.get", return_value=response) as download:
+            worked = restarted._process_one()
+        self.assertEqual(target.read_bytes(), b"metadata")
+        self.assertFalse(worked)
+        download.assert_not_called()
+        self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya-meta:source")], [installed.file_id])
+        self.assertEqual(strm_repo.list_strm_refresh_entries(), [])
+
+    def test_manual_retry_preserves_installed_winner_and_recovers_after_it_leaves(self):
+        self.fail_manual_job()
+        failure_id = int(db.list_strm_failures(status="open")[0]["id"])
+        winner = GuangYaFile("winner", "Movie .nfo", False, 12, "m2", "source")
+        self.client.tree["source"].append(winner)
+        self.client.info[winner.file_id] = winner
+        scan = strm.sync_strm("source", "http://play.invalid", str(self.root),
+                              client=cast(GuangYaClient, self.client), metadata_exts={"nfo"})
+        self.assertEqual(scan["metadata_queued"], 1)
+        response = _Response()
+        response.headers = {"Content-Length": "12"}
+        with patch.object(response, "iter_content", return_value=iter((b"new metadata",))), \
+             patch("app.modules.strm.requests.get", return_value=response):
+            self.assertTrue(self.worker._process_one())
+        self.assertEqual(self.target.read_bytes(), b"new metadata")
+        refresh = strm_repo.list_strm_refresh_entries()
+
+        with patch("app.modules.strm.requests.get", return_value=_Response()) as download:
+            result = self.retry_manually(failure_id)
+        self.assertEqual(self.target.read_bytes(), b"new metadata")
+        download.assert_not_called()
+        self.assertEqual((result["resolved"], result["deferred"]), (0, 1))
+        self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya-meta:source")], [winner.file_id])
+        self.assertEqual(strm_repo.list_strm_refresh_entries(), refresh)
+
+        archive = GuangYaFile("archive", "Archive", True, parent_id="source")
+        moved = GuangYaFile(winner.file_id, winner.name, False, winner.size, winner.etag, archive.file_id)
+        self.client.tree["source"].remove(winner)
+        self.client.tree["source"].append(archive)
+        self.client.tree[archive.file_id] = [moved]
+        self.client.info[winner.file_id] = moved
+        with patch("app.modules.strm.requests.get", return_value=_Response()) as download:
+            result = self.retry_manually(failure_id)
+        download.assert_called_once()
+        self.assertEqual(result["resolved"], 1)
+        self.assertEqual(self.target.read_bytes(), b"metadata")
+        self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya-meta:source")], [self.remote.file_id])
+
+    def test_manual_retry_preserves_new_queue_choice_for_same_target(self):
+        self.fail_manual_job()
+        replacement = GuangYaFile("replacement", "Movie .nfo", False, 7, "m2", "source")
+        self.client.tree["source"] = [replacement]
+        self.client.info[replacement.file_id] = replacement
+        scan = strm.sync_strm("source", "http://play.invalid", str(self.root),
+                              client=cast(GuangYaClient, self.client), metadata_exts={"nfo"})
+        self.assertEqual(scan["metadata_queued"], 1)
+        self.client.tree["source"].append(self.remote)
+        queue = strm_repo.list_strm_metadata_queue()
+
+        with patch("app.modules.strm.requests.get", return_value=_Response()) as download:
+            result = self.retry_manually()
+        self.assertFalse(self.target.exists())
+        download.assert_not_called()
+        self.assertEqual((result["resolved"], result["deferred"]), (0, 1))
+        self.assertEqual(strm_repo.list_strm_metadata_queue(), queue)
+        self.assertEqual(strm_repo.list_strm_refresh_entries(), [])
+
+        response = _Response()
+        response.headers = {"Content-Length": "7"}
+        with patch.object(response, "iter_content", return_value=iter((b"current",))), \
+             patch("app.modules.strm.requests.get", return_value=response):
+            self.assertTrue(self.worker._process_one())
+        self.assertEqual(self.target.read_bytes(), b"current")
+        self.assertEqual([row["file_id"] for row in strm_repo.list_strm_index("guangya-meta:source")], [replacement.file_id])
+
+    def test_manual_retry_recovers_when_failed_replacement_has_left_the_source(self):
+        self.fail_manual_job()
+        failure_id = int(db.list_strm_failures(status="open")[0]["id"])
+        departed = GuangYaFile("departed", "Movie .nfo", False, 12, "m2", "source")
+        self.client.tree["source"].append(departed)
+        self.client.info[departed.file_id] = departed
+        enqueue = strm_repo.enqueue_strm_metadata_jobs
+        with patch.object(strm_repo, "enqueue_strm_metadata_jobs", side_effect=lambda jobs, **kw: enqueue(jobs, max_attempts=1, **kw)):
+            scan = strm.sync_strm("source", "http://play.invalid", str(self.root),
+                                  client=cast(GuangYaClient, self.client), metadata_exts={"nfo"})
+        self.assertEqual(scan["metadata_queued"], 1)
+        with patch("app.modules.strm.requests.get", side_effect=OSError("replacement download failed")):
+            self.assertTrue(self.worker._process_one())
+        self.assertEqual({r["file_id"]: r["status"] for r in strm_repo.list_strm_metadata_queue()},
+                         {self.remote.file_id: "cancelled", departed.file_id: "failed"})
+        self.client.tree["source"].remove(departed)
+        self.client.info.pop(departed.file_id)
+
+        with patch("app.modules.strm.requests.get", return_value=_Response()) as download:
+            outcome = self.retry_manually(failure_id)
+        self.assertEqual((outcome["resolved"], outcome["deferred"]), (1, 0))
+        self.assertEqual(self.target.read_bytes(), b"metadata")
+        download.assert_called_once()
+        self.assertEqual({r["file_id"]: r["status"] for r in strm_repo.list_strm_metadata_queue()},
+                         {self.remote.file_id: "cancelled", departed.file_id: "cancelled"})
 
     def test_manual_recovery_closes_failed_job_without_requeuing_installed_file(self):
         self.fail_manual_job()
@@ -598,6 +822,48 @@ raise AssertionError("crash checkpoint not reached")
 
     def test_move_exit_after_index_recovers_without_scan_or_download(self):
         self.assert_move_restart("after_index")
+
+    def test_move_restart_completes_installed_metadata_when_cloud_lookup_fails(self):
+        old = self.queue_move(allow_emby=False)
+        self.record_old_failure()
+        self.crash_after_install("after_index", check_empty_refresh=False)
+        self.assertTrue(old.is_file())
+        self.assertEqual(strm_repo.recover_stale_strm_metadata_jobs(force=True), 1)
+
+        with (
+            patch.object(self.client, "file_info", side_effect=OSError("isolated cloud lookup outage")) as lookup,
+            patch("app.modules.strm.requests.get") as download,
+        ):
+            self.assertTrue(self.worker._process_one())
+
+        self.assertEqual((self.queue_row()["status"], self.queue_row()["attempts"]), ("completed", 0))
+        self.assertEqual(self.target.read_bytes(), b"metadata")
+        self.assertFalse(old.exists())
+        self.assertEqual(strm_repo.list_strm_path_cleanup("guangya-meta:source"), [])
+        self.assertEqual(db.list_strm_failures(status="open"), [])
+        self.assertEqual(len(db.list_strm_failures(status="resolved")), 1)
+        self.assertEqual(
+            {(entry["path"], entry["allow_emby"]) for entry in strm_repo.list_strm_refresh_entries()},
+            {(str(old), 0), (str(self.target), 0)},
+        )
+        lookup.assert_not_called()
+        download.assert_not_called()
+
+    def test_move_restart_preserves_user_edited_installed_metadata(self):
+        old = self.queue_move()
+        self.crash_after_install("after_index", check_empty_refresh=False)
+        self.target.write_bytes(b"user-nfo")
+        self.assertEqual(strm_repo.recover_stale_strm_metadata_jobs(force=True), 1)
+
+        with patch("app.modules.strm.requests.get", return_value=_Response()) as download:
+            self.assertTrue(self.worker._process_one())
+
+        download.assert_called_once()
+        self.assertEqual(self.queue_row()["status"], "failed")
+        self.assertEqual(self.target.read_bytes(), b"user-nfo")
+        self.assertEqual(old.read_bytes(), b"metadata")
+        self.assertEqual(len(strm_repo.list_strm_path_cleanup("guangya-meta:source")), 1)
+        self.assertEqual(strm_repo.list_strm_refresh_entries(), [])
 
     def test_v49_upgrade_keeps_legacy_policy_and_only_backfills_installed_handoffs(self):
         states = {

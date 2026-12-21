@@ -718,6 +718,23 @@ class StrmMetadataQueueIntegrationTests(IsolatedDatabaseTestCase):
         self.assertEqual(strm_repo.list_strm_refresh_entries(), [])
         self.assertFalse(worker._refresh_retry_pending)
 
+    def test_refresh_handoff_does_not_depend_on_reading_previous_receipts(self):
+        from app.repositories.media_refresh_queue import claim_due_media_refreshes
+
+        with media_refresh_providers("jellyfin"):
+            path = "/strm/Series/E01.nfo"
+            strm_repo.enqueue_strm_refresh_paths([path])
+            worker = metadata.STRMMetadataWorker()
+            with patch("app.repositories.media_refresh_queue.pending_media_refresh_projections",
+                       side_effect=sqlite3.OperationalError("receipt scan unavailable")):
+                worker._flush_media_refresh(force=False)
+            self.assertEqual(strm_repo.count_strm_refresh_paths(), 0)
+            self.assertEqual(media_refresh_queue_status()["paths"], 1)
+            db.init_db()
+            metadata.STRMMetadataWorker()._flush_media_refresh(force=True)
+            group, = claim_due_media_refreshes(owner="test", force=True)
+            self.assertEqual((group["provider"], group["paths"]), ("jellyfin", [path]))
+
     def test_new_worker_replays_durable_media_refresh_after_restart(self):
         from unittest.mock import patch
 

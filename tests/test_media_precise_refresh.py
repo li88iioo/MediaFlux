@@ -29,7 +29,7 @@ class MediaLibraryRefreshRequestTests(unittest.TestCase):
             regenerate_trickplay=options.get("regenerate_trickplay", False),
             server=server,
         ), expected)
-        response = Mock()
+        response = Mock(status_code=204, history=[])
         headers = {"Authorization": 'MediaBrowser Token="token"', "Accept": "application/json"}
         if server == "emby":
             headers["X-Emby-Token"] = "token"
@@ -135,6 +135,57 @@ class MediaLibraryRefreshRequestTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(ValueError, "server"):
             media_refresh_parameters("scan", False, False, server="unknown")
+
+    def test_refresh_accepts_only_actual_post_receipts_through_proxy(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        from urllib.parse import urlsplit
+
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def respond(self):
+                path = urlsplit(self.path).path
+                calls.append((self.command, path))
+                action = path.split("/")[2] if path.startswith("/Items/") else ""
+                if action in {"redirect", "canonical", "no-location", "other"}:
+                    self.send_response(307 if action in {"canonical", "other"} else 302)
+                    if action != "no-location":
+                        destination = {"redirect": "/login", "other": "/api/Items/elsewhere/Refresh"}
+                        self.send_header("Location", destination.get(action, "/api" + path))
+                elif path == "/login" or action == "html":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                else:
+                    self.send_response(202 if action == "accepted" else 204)
+                self.end_headers()
+                if path == "/login" or action == "html":
+                    self.wfile.write(b"<form>Login</form>")
+
+            do_GET = do_POST = respond
+
+            def log_message(self, format, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as proxy:
+            thread = Thread(target=proxy.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            try:
+                for server, client_type in self._CLIENT_TYPES.items():
+                    with client_type(f"http://127.0.0.1:{proxy.server_port}", "fixture") as client:
+                        client._session.trust_env = False
+                        for action in ("redirect", "html", "no-location", "other", "accepted", "canonical"):
+                            with self.subTest(server=server, action=action):
+                                calls.clear()
+                                ok = client.refresh_library(action)
+                                path = f"/Items/{action}/Refresh"
+                                self.assertEqual(calls[0], ("POST", path))
+                                self.assertEqual(ok, action in {"accepted", "canonical"})
+                                if action == "canonical":
+                                    self.assertEqual(calls[-1], ("POST", "/api" + path))
+            finally:
+                proxy.shutdown()
+                thread.join()
 
     def test_network_and_http_failures_keep_false_result(self):
         for server, client_type in self._CLIENT_TYPES.items():
@@ -1145,17 +1196,15 @@ class MediaServerPreciseRefreshTests(unittest.TestCase):
                 recorder.posts.assert_not_called()
 
     def test_bound_local_library_can_refresh_duplicate_root_while_unbound_strm_is_ambiguous(self):
-        from app.modules.media_refresh_coordinator import MediaRefreshCoordinator
+        from app.modules.media_server_path_mapping import resolve_library_binding
 
         target = "/media/movies/Film.strm"
         folders = [{"id": key, "name": f"电影 {key.upper()}", "locations": ["/media/movies"]} for key in ("a", "b")]
         for label, client in self._clients():
             with self.subTest(server=label):
                 recorder = _RefreshRecorder(client, folders, {"a": [{"Id": "movie", "Type": "Movie", "Path": target}]})
-                allowed = MediaRefreshCoordinator._resolve_library_binding(client, {
-                    "library_binding": {"id": "a", "name": "电影 A"},
-                })
-                local = client.refresh_for_paths([target], allowed_library_ids=allowed)
+                allowed = resolve_library_binding(folders, {"id": "a", "name": "电影 A"})
+                local = client.refresh_for_paths([target], allowed_library_ids=allowed, virtual_folders=folders)
                 self.assertTrue(local["ok"])
                 self.assertEqual(local["allowed_libraries"], ["a"])
                 self.assertEqual(local["ambiguous"], 0)

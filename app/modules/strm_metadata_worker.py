@@ -382,40 +382,32 @@ class STRMMetadataWorker:
                 temp.unlink(missing_ok=True)
 
     def _flush_media_refresh(self, *, force: bool) -> None:
+        from app.modules.scheduler import _run_notification_side_effect, reconcile_strm_media_refresh_results
         from app.modules.telegram_organize_lifecycle import reconcile_organize_refresh_notifications
-        from app.modules.scheduler import reconcile_strm_media_refresh_results
 
-        # 先收敛上轮 ACK 后中断的通知；即使刷新 outbox 已空也不能漏掉。
-        reconcile_organize_refresh_notifications()
-        reconcile_strm_media_refresh_results()
-        entries = strm_repo.list_strm_refresh_entries(limit=20000)
-        if not entries:
-            return
-        grouped_entries = {
-            allow_emby: [entry for entry in entries if bool(entry["allow_emby"]) == allow_emby]
-            for allow_emby in (False, True)
-        }
-        batch_size = max(
-            50, min(get_int("STRM_METADATA_REFRESH_BATCH_SIZE", 500), 5000)
-        )
-        interval = max(
-            30, min(get_int("STRM_METADATA_REFRESH_INTERVAL_SECONDS", 300), 3600)
-        )
-        now_mono = time.monotonic()
-        elapsed = (
-            interval
-            if self._last_refresh_at is None
-            else max(0.0, now_mono - self._last_refresh_at)
-        )
-        if not force and elapsed < interval and (self._refresh_retry_pending or len(entries) < batch_size):
-            return
-        self._last_refresh_at = now_mono
-        from app.modules.media_refresh_coordinator import (
-            enqueue_media_refresh_paths,
-        )
+        try:
+            entries = strm_repo.list_strm_refresh_entries(limit=20000)
+            if not entries:
+                return
+            now = time.monotonic()
+            interval = max(30, min(get_int("STRM_METADATA_REFRESH_INTERVAL_SECONDS", 300), 3600))
+            batch_size = max(50, min(get_int("STRM_METADATA_REFRESH_BATCH_SIZE", 500), 5000))
+            if not force and self._last_refresh_at is not None and now - self._last_refresh_at < interval:
+                if self._refresh_retry_pending or len(entries) < batch_size:
+                    return
+            self._last_refresh_at = now
+            self._handoff_refresh_entries(entries, force=force)
+        finally:
+            # 无待办或写入中断时也要补齐上轮回执。回执故障不阻断已落盘路径的交接。
+            reconcile_organize_refresh_notifications()
+            _run_notification_side_effect("media-refresh-projection", reconcile_strm_media_refresh_results)
+
+    def _handoff_refresh_entries(self, entries: list[dict[str, Any]], *, force: bool) -> None:
+        from app.modules.media_refresh_coordinator import enqueue_media_refresh_paths
 
         retry_pending = False
-        for allow_emby, batch in grouped_entries.items():
+        for allow_emby in (False, True):
+            batch = [entry for entry in entries if bool(entry["allow_emby"]) == allow_emby]
             paths = [str(entry["path"]) for entry in batch]
             if not paths:
                 continue
@@ -450,8 +442,6 @@ class STRMMetadataWorker:
                     "STRM 媒体库刷新 outbox 确认失败，将保留记录幂等重试"
                 )
         self._refresh_retry_pending = retry_pending
-        reconcile_organize_refresh_notifications()
-        reconcile_strm_media_refresh_results()
 
 
 _worker = STRMMetadataWorker()

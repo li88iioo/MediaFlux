@@ -833,9 +833,11 @@ class MediaLibrariesAPITests(IsolatedDatabaseTestCase):
         ):
             for label, extra, libraries, http_status, status, ids in cases:
                 with self.subTest(case=label):
+                    client.list_virtual_folders.reset_mock()
                     client.list_virtual_folders.return_value = libraries
                     response = self.client.post("/api/media-libraries/path-test", headers=headers, json={**payload, **extra})
                     self.assertEqual(response.status_code, http_status, response.text)
+                    client.list_virtual_folders.assert_called_once_with()
                     if http_status == 400:
                         self.assertIn(status, response.json()["error"])
                         continue

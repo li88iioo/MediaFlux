@@ -392,6 +392,46 @@ def test_multiple_providers_preserve_failure_and_deferred_success_after_restart(
         assert json.loads(db.kv_get("media_refresh_queue:v1"))["events"] == {}
 
 
+def test_failed_final_handoff_is_repaired_live_without_repeating_refresh(tmp_path):
+    from app.repositories import media_refresh_queue as queue
+
+    with isolated_test_database(), _providers("jellyfin"):
+        register = queue.register_media_refresh_handoff
+        worker = refresh.MediaRefreshCoordinator()
+        during_publish = []
+
+        def fail_completion(*args, **kwargs):
+            if kwargs.get("completion"):
+                # 调度器已写运行终态，还在发原始回执。消费者不能抢先结算。
+                worker._reconcile_results()
+                origin, = json.loads(db.kv_get("media_refresh_queue:v1"))["origins"].values()
+                during_publish.append(origin.get("completion"))
+                raise sqlite3.OperationalError("completion storage unavailable")
+            return register(*args, **kwargs)
+
+        with patch.object(queue, "register_media_refresh_handoff", side_effect=fail_completion):
+            result = _run(tmp_path)
+        assert during_publish == [None]
+        assert result["ok"] and result["stats"]["generated"] == 1
+        run = db.get_last_task_run("strm_sync")
+        assert run is not None and run["status"] == "success"
+        group, = claim_due_media_refreshes(owner=worker._owner, force=True)
+        client = Mock(display_name="fixture")
+        client.refresh_for_paths.return_value = {"ok": False, "fallback": "HTTP 503"}
+        with patch.object(worker, "_client_for", return_value=client):
+            worker._process_group(group)
+            worker._reconcile_results()
+            worker._reconcile_results()
+        client.refresh_for_paths.assert_called_once()
+        saved = db.get_task_run(run["id"])
+        assert saved is not None and saved["status"] == "success"
+        receipt = json.loads(saved["result"])
+        assert receipt["media_refresh"] == {"Jellyfin": "failed"}
+        assert receipt["media_refresh_origin"]["completion"]["strm_status"] == "完成"
+        state = json.loads(db.kv_get("media_refresh_queue:v1"))
+        assert state["events"] == state["origins"] == state["groups"] == {}
+
+
 def test_projection_outage_restarts_without_replaying_actual_refresh(tmp_path):
     with isolated_test_database(), _providers("jellyfin"):
         _run(tmp_path)
@@ -418,6 +458,119 @@ def test_projection_outage_restarts_without_replaying_actual_refresh(tmp_path):
         result = db.get_task_run(row["id"])
         assert result is not None
         assert json.loads(result["result"])["media_refresh"] == {"Jellyfin": "failed"}
+
+
+@pytest.mark.parametrize("provider", ["jellyfin", "emby"])
+def test_bound_refresh_reads_library_name_and_paths_from_one_snapshot(tmp_path, provider):
+    from tests.test_deep_audit_media_chain import MediaEndpoint
+
+    series = tmp_path / "Film"
+    series.mkdir()
+    video = series / "Movie.mkv"
+    video.write_bytes(b"fixture")
+    endpoint = MediaEndpoint(tmp_path, series={"film": series})
+    with isolated_test_database(), _providers(provider):
+        assert refresh.enqueue_media_refresh_paths(
+            [str(video)], providers=(provider,), immediate=True,
+            library_binding={"id": "audit-library", "name": "审查库"},
+        ) == {provider.capitalize(): "queued"}
+        worker = refresh.MediaRefreshCoordinator()
+        group, = claim_due_media_refreshes(owner=worker._owner)
+        client = endpoint.client(provider)
+        with patch.object(worker, "_client_for", return_value=client), patch.object(
+            client, "list_virtual_folders", wraps=client.list_virtual_folders,
+        ) as list_folders:
+            worker._process_group(group)
+        assert endpoint.posts == ["/Items/film/Refresh"]
+        list_folders.assert_called_once_with()
+
+
+def test_first_library_storage_failure_does_not_hold_the_other_library_lease(tmp_path):
+    from tests.test_deep_audit_media_chain import MediaEndpoint
+
+    with isolated_test_database(), _providers("jellyfin", "emby"), patch.object(refresh, "_debounce_seconds", return_value=0):
+        assert _run(tmp_path)["stats"]["generated"] == 1
+        root = tmp_path / strm.STRM_SUBDIR
+        endpoint = MediaEndpoint(root, series={"film": root / "Film"})
+        worker = refresh.MediaRefreshCoordinator()
+        recent = refresh.recent_media_refresh_target_ids
+        attempted = []
+        idle = Event()
+
+        def read_recent(provider, **kwargs):
+            attempted.append(provider)
+            if len(attempted) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return recent(provider, **kwargs)
+
+        with (
+            patch.object(worker, "_client_for", side_effect=endpoint.client),
+            patch.object(refresh, "recent_media_refresh_target_ids", side_effect=read_recent),
+            patch.object(refresh, "next_media_refresh_due_in", side_effect=idle.set),
+        ):
+            worker.start()
+            try:
+                assert idle.wait(5)
+            finally:
+                assert worker.stop(timeout=5)
+
+        assert sorted(attempted) == ["emby", "jellyfin"]
+        assert endpoint.provider_posts == [(attempted[1], "/Items/film/Refresh")]
+        assert media_refresh_queue_status()["running"] == 1
+        assert refresh.recover_media_refresh_leases() == 1
+        retry, = claim_due_media_refreshes(owner="recovery", force=True)
+        assert retry["provider"] == attempted[0]
+
+
+@pytest.mark.parametrize("posts_before_failure", [0, 1], ids=["before-first", "between-providers"])
+def test_projection_storage_error_does_not_strand_claimed_refreshes(tmp_path, posts_before_failure):
+    from app.repositories import media_refresh_queue
+    from tests.test_deep_audit_media_chain import MediaEndpoint
+
+    with isolated_test_database(), _providers("jellyfin", "emby"), patch.object(refresh, "_debounce_seconds", return_value=0):
+        assert _run(tmp_path)["stats"]["generated"] == 1
+        pointer = tmp_path / strm.STRM_SUBDIR / "Film" / "Movie.strm"
+        assert pointer.is_file()
+        assert media_refresh_queue_status()["queued"] == 2
+        endpoint = MediaEndpoint(pointer.parent.parent, series={"film": pointer.parent})
+        worker = refresh.MediaRefreshCoordinator()
+        idle = Event()
+        fault_injected = False
+        collect = media_refresh_queue.collect_media_refresh_results
+        next_due = refresh.next_media_refresh_due_in
+
+        def collect_with_fault():
+            nonlocal fault_injected
+            if not fault_injected and len(endpoint.provider_posts) == posts_before_failure:
+                fault_injected = True
+                raise sqlite3.OperationalError("database is locked during result collection")
+            collect()
+
+        def observe_idle():
+            idle.set()
+            return next_due()
+
+        with (
+            patch.object(worker, "_client_for", side_effect=endpoint.client),
+            patch.object(media_refresh_queue, "collect_media_refresh_results", side_effect=collect_with_fault),
+            patch.object(refresh, "next_media_refresh_due_in", side_effect=observe_idle),
+        ):
+            worker.start()
+            try:
+                assert idle.wait(timeout=5)
+            finally:
+                assert worker.stop(timeout=5)
+
+        assert fault_injected
+        assert (sorted(endpoint.provider_posts), media_refresh_queue_status()["running"]) == (
+            [("emby", "/Items/film/Refresh"), ("jellyfin", "/Items/film/Refresh")], 0,
+        )
+        assert media_refresh_queue_status()["paths"] == 0
+        run = db.get_last_task_run("strm_sync")
+        assert run is not None
+        result = json.loads(run["result"])
+        assert result["media_refresh"] == {"Jellyfin": "success", "Emby": "success"}
+        assert not result["refresh_pending"]
 
 
 def test_actual_client_partial_results_are_saved_on_original_run(tmp_path):
@@ -544,6 +697,57 @@ def test_provider_disabled_before_failed_enqueue_recovery_reaches_terminal(tmp_p
         assert not result["refresh_pending"]
         state = json.loads(db.kv_get("media_refresh_queue:v1"))
         assert state["events"] == state["origins"] == state["groups"] == {}
+
+
+def test_superseded_provider_is_settled_while_other_provider_is_still_queued(tmp_path):
+    enqueue = refresh.enqueue_media_refresh
+
+    def unavailable(provider, *args, **kwargs):
+        if provider == "emby":
+            raise sqlite3.OperationalError("fixture unavailable")
+        return enqueue(provider, *args, **kwargs)
+
+    with isolated_test_database():
+        with _providers("jellyfin", "emby"), patch.object(refresh, "enqueue_media_refresh", side_effect=unavailable):
+            _run(tmp_path)
+        first = db.get_last_task_run("strm_sync")
+        assert first is not None
+        original = json.loads(first["result"])
+        assert original["refresh_pending"]
+        assert original["media_refresh"] == {"Emby": "pending", "Jellyfin": "queued"}
+        status = scheduler_module.strm_status(first["id"])["data"]["task"]["media_refresh"]
+        assert status["pending"] and status["providers"] == original["media_refresh"]
+        assert "Emby 待重试" in scheduler_module._refresh_notification_label(status["providers"])
+
+        # 同一路径有新一轮变化，原 Emby outbox 已被替代；Jellyfin 的原队列仍有效。
+        with _providers("jellyfin"):
+            _run(tmp_path, tree=_tree(etag="changed"))
+            STRMMetadataWorker()._flush_media_refresh(force=True)
+        db.init_db()
+        worker = refresh.MediaRefreshCoordinator()
+        worker._reconcile_results()
+        row = db.get_task_run(first["id"])
+        assert row is not None
+        result = json.loads(row["result"])
+        assert result["media_refresh"] == {"Emby": "failed", "Jellyfin": "queued"}
+        assert result["refresh_pending"]
+        assert "后续变化取代" in str(result["media_refresh_results"])
+
+        groups = claim_due_media_refreshes(owner=worker._owner, force=True)
+        assert len(groups) == 1 and groups[0]["provider"] == "jellyfin"
+        client = Mock()
+        client.refresh_for_paths.return_value = {"ok": True, "succeeded_paths": groups[0]["paths"]}
+        with patch.object(worker, "_client_for", return_value=client):
+            worker._process_group(groups[0])
+        client.refresh_for_paths.assert_called_once()
+        row = db.get_task_run(first["id"])
+        latest = db.get_last_task_run("strm_sync")
+        assert row is not None and latest is not None and row["id"] != latest["id"]
+        result = json.loads(row["result"])
+        assert result["media_refresh"] == {"Emby": "failed", "Jellyfin": "success"}
+        assert not result["refresh_pending"]
+        assert json.loads(latest["result"])["media_refresh"] == {"Jellyfin": "success"}
+        assert claim_due_media_refreshes(owner="restart", force=True) == []
 
 
 def test_faster_refresh_cannot_be_overwritten_by_scheduler_queued_result(tmp_path):

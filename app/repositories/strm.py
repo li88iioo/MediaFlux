@@ -615,7 +615,10 @@ def enqueue_strm_metadata_jobs(
         return result
     stamp = db.now()
     safe_max_attempts = max(1, (max_attempts or DEFAULT_STRM_METADATA_MAX_ATTEMPTS))
+    winners: dict[tuple[str, str], dict[str, str]] = {}
     with db.get_conn() as conn:
+        if replace_competitors:
+            conn.execute("BEGIN IMMEDIATE")
         for item in normalized:
             source_id = str(item.get("source_id") or "").strip()
             file_id = str(item.get("file_id") or "").strip()
@@ -624,9 +627,8 @@ def enqueue_strm_metadata_jobs(
                 continue
             snapshot = _metadata_snapshot(item, enqueue=True)
             if replace_competitors and snapshot[6]:
-                result["cancelled"] = result.get("cancelled", 0) + _cancel_competing_strm_metadata_jobs(
-                    conn, source_id, snapshot[6], file_id, provider or "guangya", stamp,
-                )
+                media_root = json.loads(snapshot[7])["media_root"]
+                winners.setdefault((source_id, media_root), {})[snapshot[6]] = file_id
             row = conn.execute(
                 "SELECT * FROM strm_metadata_queue WHERE provider=? AND source_id=? AND file_id=?",
                 ((provider or "guangya"), source_id, file_id),
@@ -692,6 +694,10 @@ def enqueue_strm_metadata_jobs(
                 (*values, stamp, stamp, int(row["id"])),
             )
             result["updated"] += 1
+        for (source_id, media_root), paths in winners.items():
+            result["cancelled"] = result.get("cancelled", 0) + _cancel_competing_strm_metadata_jobs(
+                conn, source_id, paths, provider or "guangya", stamp, media_root,
+            )
     return result
 
 
@@ -1084,6 +1090,10 @@ _CANCEL_SOURCE_METADATA_JOBS = (
     "WHERE provider=? AND source_id=? AND status<>'cancelled'"
 )
 _CANCEL_METADATA_JOB = _CANCEL_SOURCE_METADATA_JOBS + " AND file_id=?"
+_PENDING_METADATA_TARGET = (
+    "WHERE provider=? AND source_id=? AND status IN ('queued','running','retry_wait','failed') "
+    "AND COALESCE(json_extract(NULLIF(refresh_policy_json,''),'$.media_root'),'') IN ('',?) "
+)
 
 
 def cancel_strm_source_metadata_jobs(conn: sqlite3.Connection, source_id: str) -> None:
@@ -1108,52 +1118,60 @@ def cancel_strm_metadata_job(
 def cancel_obsolete_strm_metadata_jobs(
     source_id: str, installed: Iterable[tuple[dict[str, Any], str]],
 ) -> int:
-    """新扫描核验文件已就位时，撤销同一对象已过时的下载和租约。"""
+    """核验选中的文件已就位时，撤销过时快照及被替代文件的下载和租约。"""
     stamp = db.now()
-    snapshots = ((item, path, _metadata_snapshot(item)) for item, path in installed)
+    winners: dict[str, dict[str, str]] = {}
+    obsolete = []
+    for item, path in installed:
+        snapshot = _metadata_snapshot(item)
+        media_root = json.loads(snapshot[7])["media_root"]
+        if snapshot[6]:
+            winners.setdefault(media_root, {})[snapshot[6]] = item["file_id"]
+        obsolete.append((
+            "元数据已核验，新快照取代旧任务", stamp, "guangya", source_id, item["file_id"],
+            *snapshot[1:4], int(snapshot[4]), snapshot[5], snapshot[6], path, media_root,
+        ))
     with db.get_conn() as conn:
-        return conn.executemany(
+        cancelled = conn.executemany(
             _CANCEL_METADATA_JOB + " AND status IN ('queued','running','retry_wait','failed') AND ("
             "(parent_id,filename,etag,size,rel_dir)<>(?,?,?,?,?) "
             "OR target_rel_path NOT IN ('', ?, ?) "
             "OR COALESCE(json_extract(NULLIF(refresh_policy_json,''),'$.media_root'),'') NOT IN ('', ?))",
-            (
-                (
-                    "元数据已核验，新快照取代旧任务", stamp, "guangya", source_id, item["file_id"],
-                    *snapshot[1:4], int(snapshot[4]), snapshot[5], snapshot[6],
-                    path, item["refresh_policy"]["media_root"],
-                )
-                for item, path, snapshot in snapshots
-            ),
+            obsolete,
         ).rowcount
+        for media_root, paths in winners.items():
+            cancelled += _cancel_competing_strm_metadata_jobs(conn, source_id, paths, "guangya", stamp, media_root)
+        return cancelled
 
 
 def _cancel_competing_strm_metadata_jobs(
-    conn: sqlite3.Connection, source_id: str, target_rel_path: str, winner_id: str, provider: str, stamp: str,
+    conn: sqlite3.Connection, source_id: str, winners: dict[str, str], provider: str, stamp: str, media_root: str,
 ) -> int:
     """使同路径的旧队列和在途租约失效，保留已完成记录。"""
-    return conn.execute(
-        _CANCEL_SOURCE_METADATA_JOBS + " AND target_rel_path=? AND file_id<>? AND status<>'completed'",
-        ("同一元数据路径已选定其它文件", stamp, provider, source_id, target_rel_path, winner_id),
+    rows = conn.execute(
+        "SELECT file_id,target_rel_path FROM strm_metadata_queue " + _PENDING_METADATA_TARGET
+        + "AND target_rel_path IN (SELECT value FROM json_each(?))",
+        (provider, source_id, media_root, json.dumps(list(winners))),
+    ).fetchall()
+    return conn.executemany(
+        _CANCEL_METADATA_JOB,
+        (
+            ("同一元数据路径已选定其它文件", stamp, provider, source_id, row["file_id"])
+            for row in rows if row["file_id"] != winners[row["target_rel_path"]]
+        ),
     ).rowcount
 
 
-def cancel_competing_strm_metadata_jobs(source_id: str, target_rel_path: str, winner_id: str) -> int:
-    with db.get_conn() as conn:
-        return _cancel_competing_strm_metadata_jobs(conn, source_id, target_rel_path, winner_id, "guangya", db.now())
-
-
-def has_unsettled_strm_metadata_replacement(
-    source_id: str, target_rel_path: str, removed_ids: set[str],
-) -> bool:
+def unsettled_strm_metadata_file_ids(
+    source_id: str, target_rel_path: str, excluded_ids: set[str], *, media_root: str,
+) -> set[str]:
     """下载或重试中的替换必须继承旧文件所有权，失败时保留最后一次可用内容。"""
     with db.get_conn() as conn:
-        return conn.execute(
-            "SELECT 1 FROM strm_metadata_queue WHERE provider='guangya' AND source_id=? "
-            "AND target_rel_path=? AND status IN ('queued','running','retry_wait','failed') "
-            "AND file_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1",
-            (source_id, target_rel_path, json.dumps(sorted(removed_ids))),
-        ).fetchone() is not None
+        return {str(row["file_id"]) for row in conn.execute(
+            "SELECT file_id FROM strm_metadata_queue " + _PENDING_METADATA_TARGET
+            + "AND target_rel_path=? AND file_id NOT IN (SELECT value FROM json_each(?))",
+            ("guangya", source_id, media_root, target_rel_path, json.dumps(sorted(excluded_ids))),
+        )}
 
 
 def cancel_stale_strm_metadata_jobs(

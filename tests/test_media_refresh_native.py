@@ -97,7 +97,7 @@ def backend(request, monkeypatch):
 
         def post(url, **kwargs):
             state.writes.append((url, kwargs))
-            return SimpleNamespace(raise_for_status=lambda: None)
+            return SimpleNamespace(status_code=204, history=[], raise_for_status=lambda: None)
 
         monkeypatch.setattr(client, "_request", read)
         monkeypatch.setattr(client._session, "post", post)
@@ -290,7 +290,7 @@ def test_write_uncertain_outcome_is_persisted_and_not_replayed(
                     if failure == "timeout"
                     else ValueError("rejected")
                 )
-            return SimpleNamespace(raise_for_status=lambda: None)
+            return SimpleNamespace(status_code=204, history=[], raise_for_status=lambda: None)
 
         monkeypatch.setattr(backend.client._session, "post", post)
         if failure == "after_write":

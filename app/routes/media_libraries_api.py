@@ -14,13 +14,13 @@ from app.logger import get_logger
 from app.modules.local_directory_browser import VIRTUAL_ROOT, browse_local_directories
 from app.modules.local_media_models import LOCAL_MEDIA_CATEGORIES
 from app.modules.local_path_mapping import require_container_absolute_path
-from app.modules.media_refresh_coordinator import MediaRefreshCoordinator
 from app.modules.media_server_path_mapping import (
     MediaServerPathMapping,
     MAPPING_CONFIG,
     mapping_updates,
     mapping_write_guard,
     match_media_server_libraries,
+    resolve_library_binding,
     media_server_path_is_within,
     path_mapping_snapshot,
 )
@@ -517,15 +517,14 @@ def test_media_library_path(request: Request, data: dict | None = Body(default=N
     allowed_ids: tuple[str, ...] = ()
     try:
         client = profile.create_client()
+        folders = client.list_virtual_folders()
         if source_kind == "local":
             # 本地归档与实际消费者共用绑定校验；STRM 的所选库仅用于页面展示。
             try:
-                allowed_ids = MediaRefreshCoordinator._resolve_library_binding(client, {
-                    "library_binding": {"id": library_id, "name": library_name},
-                })
+                allowed_ids = resolve_library_binding(folders, {"id": library_id, "name": library_name})
             except ValueError as exc:
                 return api_error(str(exc), 400)
-        libraries = [_library_payload(item) for item in client.list_virtual_folders()]
+        libraries = [_library_payload(item) for item in folders]
         if allowed_ids:
             libraries = [library for library in libraries if library["id"] in allowed_ids]
     except Exception as exc:
