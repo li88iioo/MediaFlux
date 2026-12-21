@@ -4,6 +4,37 @@
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-21
+
+### Added
+
+- 下载中心、Web Agent 和 Telegram 支持整段粘贴磁力或导入 UTF-8 `.txt`。预览时合并重复资源，可选“仅媒体”、手选多集与字幕，或按成功归档记录排除已有文件。每批最多 50 个资源、4,096 个文件，确认后才会提交。预览有效期为 15 分钟，服务重启后需重新解析。[批量导入](https://github.com/li88iioo/MediaFlux/commit/f6dff342de22e58449f852f38188b45fc0c88aea)
+- 光鸭和 qBittorrent 可以按同一份选择下载。提交前核对文件路径与大小，qB 自动整理也只处理选中的文件。选集核对失败时会停止，避免误下整包。[双端选集](https://github.com/li88iioo/MediaFlux/commit/978f66c1adffb61f5cc40bc52e4d192467fda0f6)
+- “订阅 → 追更日历”汇总收藏、媒体订阅和 RSS 关联的剧集。周视图和月视图按北京时间显示，可按来源或状态筛选。同日同一集合并展示，RSS 发布时间单独列出。蜜柑条目可按需加载海报，已完结且本期无播出的剧集不再占用排期说明。[追更日历](https://github.com/li88iioo/MediaFlux/commit/dfb56b56eef1da742efb57251fcdab1891c6777c)
+- 可在 Web 或 Telegram 管理员私聊中用光鸭 App 扫码登录。私聊发送 `/gylogin` 即可获取二维码，Web 仍可切换到短信登录。两处共用当前实例的光鸭账号，恢复登录后需重新发起整理。[光鸭扫码](https://github.com/li88iioo/MediaFlux/commit/9de3091741b2b188182f303ce435b5405374157c)
+
+### Changed
+
+- Agent 可合并核对同批剧集，继续未完成的只读检查时复用仍有效的结果。整理复核只采纳作出决定前已核实的证据，资料不足时保留人工确认。[批量复核](https://github.com/li88iioo/MediaFlux/commit/f0011f9c4a3437a137fc21772f10d63fc119ef5e) · [续查](https://github.com/li88iioo/MediaFlux/commit/a790a078d9f8608104e5fa6f249e74ad331c2256) · [证据核验](https://github.com/li88iioo/MediaFlux/commit/359fd68cce9233bed7bd31f0e221dd991ddb64b4)
+- Agent 确认受限且尚未执行时保留原卡，显示可重试时间或过期提示。等待期间可取消，额度恢复后需手动确认。Web 可展开查看思考摘要。[确认限流](https://github.com/li88iioo/MediaFlux/commit/ad88ea474d768501809b7672f1f1804b549dc273)
+- 光鸭整理会在批次结束时重新核对回收后的目录，分别报告文件与目录清理结果。遇到残留文件时依据归档记录判断能否清理，同时改进带站点前缀、DV 编号和 LTX 后缀的文件识别。[目录复查](https://github.com/li88iioo/MediaFlux/commit/891cbea4f954d2c8a8197742627aaed1e4151929) · [清理结果](https://github.com/li88iioo/MediaFlux/commit/1c721881479060685992a6426be86b88a9074649) · [发行名与来源清理](https://github.com/li88iioo/MediaFlux/commit/f2221b6466b5ee0f04fe48071672b746198fcc81)
+- 订阅候选优先显示可选资源和仍需处理的下载，已入库、已跳过或已取消的记录可在历史中查看。GCID 清单导入可按本轮明细恢复进度，重试只处理失败项。[订阅候选](https://github.com/li88iioo/MediaFlux/commit/957fa94be52044e4c2fdd51a72ff550cd2a081cd) · [GCID 导入](https://github.com/li88iioo/MediaFlux/commit/ffa089517a96827a4db67d82c70b6635bce7b6e4)
+
+### Fixed
+
+- 修复番外篇误配正片、季内集号与累计集号冲突时误选资源的问题。改进同名剧、多集套装和电影目录日期的识别，避免同集异片或字幕被错误清理。[集号匹配](https://github.com/li88iioo/MediaFlux/commit/e67b3a45ce6197fce16eb55d641d400c68dfe9c2) · [同名剧](https://github.com/li88iioo/MediaFlux/commit/77028ba41927bde44b9ef57c1edaac6eb31d97e9) · [混合套装](https://github.com/li88iioo/MediaFlux/commit/be402f190eb575272e68036c253fea3d07e4569a) · [电影目录](https://github.com/li88iioo/MediaFlux/commit/94e7d7e2d3243e04dee38b3a64c8db7fe2e4d576) · [文件归属](https://github.com/li88iioo/MediaFlux/commit/6794518b7d3f4cf5f5dc7214e2cf39fc26d73d7b)
+- 修复 qB 任务移除和本地整理重试相互干扰、跨盘归档与替换结果核对不完整的问题。双端下载可分别核对提交和整理进度，原下载卡会随结果更新。[本地归档](https://github.com/li88iioo/MediaFlux/commit/20b00f7c8c4051a4fd281e0c2ae35b00816acae1) · [下载进度](https://github.com/li88iioo/MediaFlux/commit/22db713cebda57e2a015cc0c2f64836571ee054e)
+- 修复光鸭登录失效后整理卡停在启动中、后台接管后 Telegram 持续显示“正在输入”的问题。Web 手动纠正和后续刷新结果会同步到原汇总卡，跳过 STRM 同步时不再显示排队。[登录检查](https://github.com/li88iioo/MediaFlux/commit/8e9049fac018005c99e2e5c115087381f3a945ea) · [启动反馈](https://github.com/li88iioo/MediaFlux/commit/6caedc245e0c1c931c65a9db9f3b4be52cb96ce8) · [输入提示](https://github.com/li88iioo/MediaFlux/commit/425006bb2e63d7a7b60e8b0906f311932337cc63) · [汇总更新](https://github.com/li88iioo/MediaFlux/commit/f22147828ea7d7cf9a6afba7b50ee560064e77c6) · [STRM 状态](https://github.com/li88iioo/MediaFlux/commit/9aeb522f12ff6a4cfe7ac4fbb3a4e4a84d412de1)
+- 适配看片狂人新版详情页和磁力列表。部分站点请求失败时保留有效结果，修复 Bangumi 周历刷新失败后旧缓存被续期，以及 RSS 来源恢复后遗漏未提交条目的问题。[看片狂人](https://github.com/li88iioo/MediaFlux/commit/c5dff7f5a8b55c596a2acad5f5dfc1c2d9f452a4) · [站点检索](https://github.com/li88iioo/MediaFlux/commit/5c9ce4eae1e58a8c6c4516a47314375f0386d7db) · [周历](https://github.com/li88iioo/MediaFlux/commit/c54f2509c7ce90835aed15eea20da7a9d1f593ca) · [RSS 恢复](https://github.com/li88iioo/MediaFlux/commit/ac77214e37d2b9fd84fe4dbf0568695f470ecca7)
+- 修复跨库核对剧集时范围不一致、缺集巡检中断后进度丢失的问题。STRM 刷新按原媒体服务器恢复，媒体反代的播放统计和明细使用同一批已保存的记录。[跨库核对](https://github.com/li88iioo/MediaFlux/commit/31046b2b641546f54486f13c73f5d7626a64f0af) · [缺集巡检](https://github.com/li88iioo/MediaFlux/commit/493778794fea4c323fc128bfd83ff4294ff16e72) · [STRM 刷新](https://github.com/li88iioo/MediaFlux/commit/37a2d80fedb7e4068e1297179a200ae3b3ce9944) · [播放统计](https://github.com/li88iioo/MediaFlux/commit/bb4cb5b668606c4f95892ccf17d567753d7866b6)
+- 修复 Agent 停止或恢复时误用旧候选的问题，改进整理批量纠正与回滚的结果反馈。Telegram 日报、巡检和分段消息恢复时会重新核对收件范围。[Agent 恢复](https://github.com/li88iioo/MediaFlux/commit/9718b4d6aced56c5616e6a54b4dd00b10fa1e43e) · [整理回执](https://github.com/li88iioo/MediaFlux/commit/2c9981ccda3a9c10dbf7064beef6babf1c8f8f50) · [通知恢复](https://github.com/li88iioo/MediaFlux/commit/7878bc8b3e666ab5bfd28c5f0ba4b67dc27c73fe)
+
+### 升级说明
+
+- 从 v0.1.21 升级，数据库保持 schema 52 → 52，本版不新增数据库迁移。升级前请备份并校验完整数据目录，另行保留 STRM 目录。如需回退，请先停止服务，按[离线恢复步骤](https://github.com/li88iioo/MediaFlux/blob/v0.1.22/docs/部署指南.md#6-版本升级与数据备份)恢复升级前的数据和配置，再启动旧版。[备份与恢复](https://github.com/li88iioo/MediaFlux/commit/3588f034ad52ea19020e10d18515c60f545f059a)
+- qBittorrent 选集需要 Web API 2.11.9 或更高版本，并关闭重复种子的 Tracker 合并。无法读取文件清单时，只有逐条明确选择整包才会提交到 qBittorrent。[选集要求](https://github.com/li88iioo/MediaFlux/commit/978f66c1adffb61f5cc40bc52e4d192467fda0f6)
+- Docker 镜像已包含更新的依赖。调度组件 croniter 升至 8.0.0，使用自定义 Cron 表达式时建议核对下次执行时间。源码部署请同步更新运行依赖，包括用于生成二维码的 `segno` 和用于解析看片狂人资源的 `quickjs-ng`。[发布依赖](https://github.com/li88iioo/MediaFlux/commit/00a8354a4a9edf67e5feb3d450792cdb1c56ec92)
+
 ## [0.1.21] - 2026-12-13
 
 ### Added
@@ -599,7 +630,8 @@ MediaFlux 首个正式开源版本发布！致力于为家庭媒体中心提供�
 - **本地运行与零遥测**：100% 独立运行在用户设备，无任何远程遥测或数据上报，所有凭据与数据库均保存在本地。
 - **严格安全防护**：全局 CSRF 防护、Session 防篡改、首启绑定本地回环与生产密钥强制校验。
 
-[Unreleased]: https://github.com/li88iioo/MediaFlux/compare/v0.1.21...HEAD
+[Unreleased]: https://github.com/li88iioo/MediaFlux/compare/v0.1.22...HEAD
+[0.1.22]: https://github.com/li88iioo/MediaFlux/compare/v0.1.21...v0.1.22
 [0.1.21]: https://github.com/li88iioo/MediaFlux/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/li88iioo/MediaFlux/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/li88iioo/MediaFlux/compare/v0.1.18...v0.1.19
