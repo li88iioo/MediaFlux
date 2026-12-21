@@ -13,7 +13,12 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 from app import database as db
-from app.modules.local_media_models import LOCAL_ARCHIVED_QB_HASH_FIELD, LocalMediaTask, archived_qb_hash
+from app.modules.local_media_models import (
+    LOCAL_ARCHIVED_QB_HASH_FIELD,
+    LOCAL_MEDIA_ARCHIVE_RECEIPT_FIELD,
+    LocalMediaTask,
+    archived_qb_hash,
+)
 from app.modules.local_media_outcomes import has_pending_qb_retirement
 from app.repositories import organize_history as organize_history_repo
 from app.repositories import download_requests as download_requests_repo
@@ -22,7 +27,7 @@ _LOCAL_MEDIA_TERMINAL_TASK_STATUSES = frozenset({"completed", "failed"})
 
 
 class LocalMediaQBPathBusy(ValueError):
-    """同一目录仍有绑定不同 qB 种子的活动任务。"""
+    """同一路径的活动任务暂不能交给本次 qB 入库。"""
 
 
 def _local_media_owner(owner: str) -> str:
@@ -81,12 +86,14 @@ def _local_media_source_has_active_task(
     *,
     source_id: int,
     owner: str,
+    executing_only: bool = False,
 ) -> bool:
     return (
         conn.execute(
             "SELECT 1 FROM local_media_tasks WHERE source_id=? AND owner=? "
-            "AND status NOT IN ('completed','failed') LIMIT 1",
-            (source_id, owner),
+            "AND status NOT IN ('completed','failed') "
+            "AND (NOT ? OR status NOT IN ('waiting_stable','requires_manual')) LIMIT 1",
+            (source_id, owner, executing_only),
         ).fetchone()
         is not None
     )
@@ -185,12 +192,14 @@ def _bind_qb_hash_to_active_local_media_task(
     *,
     qb_identity: str,
 ) -> int:
-    """给既有活动任务补充 qB 绑定，不重置识别或人工确认状态。"""
-    if row["qb_hash"]:
-        raise LocalMediaQBPathBusy("同一路径的活动任务已绑定其他 qB 任务")
+    """仅在未领取或待人工确认时接管，不更改已经运行的任务归属。"""
+    if row["qb_hash"] or row["status"] not in {"waiting_stable", "requires_manual"}:
+        raise LocalMediaQBPathBusy("同一路径的活动任务正在执行或已绑定其他 qB 任务")
     task_id = int(row["id"] or 0)
+    # 让已读到队列的调度器重新读取 qB 绑定，待人工确认项保留原版本。
     conn.execute(
-        "UPDATE local_media_tasks SET qb_hash=?,qb_identity=?,content_path=?,updated_at=? WHERE id=?",
+        "UPDATE local_media_tasks SET qb_hash=?,qb_identity=?,content_path=?,"
+        "version=version+(status='waiting_stable'),updated_at=? WHERE id=?",
         (qb_hash, qb_identity, content_path, db.now(), task_id),
     )
     return task_id
@@ -227,6 +236,16 @@ def _insert_waiting_task(
     return cur.lastrowid
 
 
+def _release_local_media_qb_binding(conn: sqlite3.Connection, task_id: int, qb_hash: str) -> None:
+    """释放当前哈希绑定，保留原种子身份和历史任务。"""
+    conn.execute(
+        "UPDATE local_media_tasks SET qb_hash=NULL, "
+        "rules_snapshot=json_set(COALESCE(NULLIF(rules_snapshot,''),'{}'), ?, ?) "
+        "WHERE id=? AND qb_hash IS NOT NULL",
+        (f"$.{LOCAL_ARCHIVED_QB_HASH_FIELD}", qb_hash, task_id),
+    )
+
+
 def _admit_qb_local_media_task(
     conn: sqlite3.Connection, *, owner: str, source_id: int, qb_hash: str, qb_identity: str,
     content_path: str, trigger: str, token: str, timestamp: str, active: sqlite3.Row | None,
@@ -257,12 +276,7 @@ def _admit_qb_local_media_task(
         raise ValueError("该 qB 种子实例已有历史整理任务，请核对原下载请求")
 
     if previous is not None:
-        # 释放同来源的当前哈希绑定，原种子身份、归档回执和下载关系仍归旧任务。
-        conn.execute(
-            "UPDATE local_media_tasks SET qb_hash=NULL, "
-            "rules_snapshot=json_set(COALESCE(NULLIF(rules_snapshot,''),'{}'), ?, ?) WHERE id=?",
-            (f"$.{LOCAL_ARCHIVED_QB_HASH_FIELD}", qb_hash, previous["id"]),
-        )
+        _release_local_media_qb_binding(conn, previous["id"], qb_hash)
     if active is not None:
         return _bind_qb_hash_to_active_local_media_task(
             conn, active, qb_hash, content_path, qb_identity=qb_identity,
@@ -748,7 +762,7 @@ def replace_local_library_targets(
             desired_paths = set(paths_by_source.get(source_id, ()))
             if desired_paths != paths:
                 _check_qb_retirement_scope(conn, source_id, safe_owner, target_paths=desired_paths)
-        # 页面按全量提交。仅替换有变化的行，保留其它来源正在使用的目标快照。
+        # 全量表单可能附带未修改的来源，只检查有实际变更的绑定。
         previous = {(row["source_id"], row["category"]): row for row in current}
         changed = []
         for item in normalized:
@@ -759,6 +773,11 @@ def replace_local_library_targets(
                 del previous[item["source_id"], item["category"]]
             else:
                 changed.append(item)
+        changed_sources = {source_id for source_id, _category in previous} | {item["source_id"] for item in changed}
+        # 与任务领取在同一 SQLite 写入边界内校验，防止执行复验后仍切换目标。
+        if any(_local_media_source_has_active_task(conn, source_id=source_id, owner=safe_owner, executing_only=True)
+               for source_id in changed_sources):
+            raise LocalLibraryBindingsChanged("来源正在执行本地整理，请在任务结束后修改归档绑定")
         conn.executemany("DELETE FROM local_library_targets WHERE owner=? AND source_id=? AND category=?",
                          [(safe_owner, *key) for key in previous])
         for item in changed:
@@ -911,30 +930,43 @@ def list_download_requests_for_local_media_task(task_id: int) -> list[sqlite3.Ro
         ).fetchall()
 
 
-def retire_queued_qb_import_conn(
-    conn: sqlite3.Connection, target: str, qb_hash: str, qb_identity: str,
+def retire_prewrite_qb_import_conn(
+    conn: sqlite3.Connection, target: str, qb_hash: str, qb_identity: str, *, allow_missing: bool,
 ) -> bool:
-    """在下载取消事务内退役尚无文件步骤的原队列项。下载单保留停止回执。"""
+    """在下载取消事务内停止尚无文件步骤的原任务，保留失败和待确认记录。"""
     prefix = "local-media-task:"
     if not target.startswith(prefix):
         return False
     task = conn.execute(
-        "SELECT id,qb_hash,qb_identity,status,error,warning,"
+        "SELECT id,qb_hash,qb_identity,status,error,warning,rules_snapshot,"
         "EXISTS(SELECT 1 FROM local_media_operation_steps WHERE task_id=t.id) AS has_steps "
         "FROM local_media_tasks t WHERE id=CAST(? AS INTEGER) AND 'local-media-task:' || id=?",
         (target.removeprefix(prefix), target),
     ).fetchone()
     if task is None:
-        return True
+        return allow_missing
+    status = task["status"]
+    keep_history = status in {"failed", "requires_manual"}
+    task_hash = task["qb_hash"] or archived_qb_hash(str(task["rules_snapshot"] or ""))
     if (
-        str(task["qb_hash"] or "").strip().lower() != qb_hash
-        or (task["qb_identity"] and task["qb_identity"] != qb_identity)
-        or task["status"] not in {"waiting_stable", "recognizing", "planned"}
+        str(task_hash).strip().lower() != qb_hash
+        or ((keep_history or task["qb_identity"]) and task["qb_identity"] != qb_identity)
+        or status not in {"waiting_stable", "recognizing", "planned", "failed", "requires_manual"}
         or task["has_steps"]
         or db.is_interrupted_local_media_write_error(task["error"], task["warning"])
     ):
         return False
-    conn.execute("DELETE FROM local_media_tasks WHERE id=?", (task["id"],))
+    if keep_history:
+        _release_local_media_qb_binding(conn, task["id"], qb_hash)
+        if status == "requires_manual":
+            timestamp = db.now()
+            conn.execute(
+                "UPDATE local_media_tasks SET status='failed',version=version+1,"
+                "completed_at=COALESCE(completed_at,?),updated_at=? WHERE id=?",
+                (timestamp, timestamp, task["id"]),
+            )
+    else:
+        conn.execute("DELETE FROM local_media_tasks WHERE id=?", (task["id"],))
     return True
 
 
@@ -1022,6 +1054,27 @@ def can_clear_local_media_task(
     )
 
 
+def clear_selected_local_logs_conn(conn: sqlite3.Connection, owner: str, selected: list[int]) -> int:
+    """两个日志入口共用已通过保护检查的集合，清除日志本身不会排队。"""
+    if not selected:
+        return 0
+    scope = "owner=? AND id IN (SELECT value FROM json_each(?))"
+    params = (_local_media_owner(owner), json.dumps(selected))
+    # 只释放原种子身份一致且未动过文件的失败绑定。保留失败事实和种子身份，
+    # 用户从下载记录主动重试时仍由 tracker 重新核对下载器、种子和路径。
+    conn.execute(
+        "UPDATE download_requests AS r SET local_import_target='',updated_at=? "
+        f"FROM (SELECT id,qb_hash,qb_identity FROM local_media_tasks WHERE {scope} "
+        "AND status='failed' AND qb_identity<>'' AND NOT EXISTS ("
+        "SELECT 1 FROM local_media_operation_steps WHERE task_id=local_media_tasks.id)) AS t "
+        "WHERE r.local_import_target='local-media-task:' || t.id AND r.local_import_status='failed' "
+        "AND r.qb_status='completed' AND r.status NOT IN ('cancelled','resubmitted') "
+        "AND r.qb_completion_identity=t.qb_identity AND lower(r.qb_task_id)=lower(t.qb_hash)",
+        (db.now(), *params),
+    )
+    return conn.execute(f"DELETE FROM local_media_tasks WHERE {scope}", params).rowcount
+
+
 def delete_local_media_tasks(
     task_ids: list[int], *, owner: str = "admin"
 ) -> dict[str, int]:
@@ -1050,12 +1103,7 @@ def delete_local_media_tasks(
         selected = [row["id"] for row in rows if can_clear_local_media_task(
             row["id"], row["status"], active_tasks, error=row["error"], warning=row["warning"],
         )]
-        deleted = 0
-        if selected:
-            deleted = conn.execute(
-                f"DELETE FROM local_media_tasks WHERE owner=? AND id IN ({','.join('?' for _ in selected)})",
-                [safe_owner, *selected],
-            ).rowcount
+        deleted = clear_selected_local_logs_conn(conn, safe_owner, selected)
     result = {
         "requested": len(normalized_ids),
         "deleted": deleted,
@@ -1279,6 +1327,7 @@ def claim_local_media_task(
     expected: str = "waiting_stable",
     next_status: str = "recognizing",
     owner: str = "admin",
+    expected_version: int | None = None,
 ) -> bool:
     from app.modules.local_media_models import LOCAL_TASK_STATUSES
 
@@ -1289,10 +1338,10 @@ def claim_local_media_task(
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         task = conn.execute(
-            "SELECT error,warning FROM local_media_tasks WHERE id=? AND owner=? AND status=?",
+            "SELECT version,error,warning FROM local_media_tasks WHERE id=? AND owner=? AND status=?",
             (task_id, safe_owner, expected),
         ).fetchone()
-        if not task:
+        if task is None or (expected_version is not None and task["version"] != expected_version):
             return False
         review_error = db.local_media_write_review_error(task["error"], task["warning"])
         cur = conn.execute(
@@ -1395,18 +1444,19 @@ def claim_local_media_confirmation_task(
 def reconcile_local_media_downloads(
     conn: sqlite3.Connection, *, task_id: int | None = None,
 ) -> int:
-    """在任务事务内投影权威终态；启动时也用同一语句修复历史未收束请求。"""
-    completed_at = "CASE WHEN t.status='planned' THEN NULL ELSE COALESCE(t.completed_at,t.updated_at) END"
+    """在任务事务内投影重试排队和结果；启动时也修复历史未收束请求。"""
+    status = "CASE WHEN t.status='waiting_stable' THEN 'pending' ELSE t.status END"
+    completed_at = "CASE WHEN t.status IN ('waiting_stable','planned') THEN NULL ELSE COALESCE(t.completed_at,t.updated_at) END"
     return conn.execute(
-        "UPDATE download_requests AS r SET local_import_status=t.status,"
+        "UPDATE download_requests AS r SET local_import_status=" + status + ","
         "local_import_error=COALESCE(t.error,''),local_import_completed_at=" + completed_at + ","
         "updated_at=t.updated_at FROM local_media_tasks AS t "
         "WHERE t.id=CAST(substr(r.local_import_target,18) AS INTEGER) "
         "AND r.local_import_target='local-media-task:' || t.id "
         "AND COALESCE(r.status,'')!='cancelled' "
         "AND COALESCE(r.local_import_status,'') IN ('','pending','requires_manual','failed','planned') "
-        "AND t.status IN ('completed','failed','requires_manual','planned') "
-        "AND (r.local_import_status IS NOT t.status "
+        "AND t.status IN ('waiting_stable','completed','failed','requires_manual','planned') "
+        "AND (r.local_import_status IS NOT (" + status + ") "
         "OR r.local_import_error IS NOT COALESCE(t.error,'') "
         "OR r.local_import_completed_at IS NOT (" + completed_at + "))"
         + (" AND t.id=?" if task_id is not None else ""),
@@ -1693,6 +1743,17 @@ def delete_local_media_source(source_id: int, *, owner: str = "admin", expected_
         return cur.rowcount == 1
 
 
+def local_media_retry_requires_closeout(diagnostic: str, rules_snapshot: str, *, has_steps: bool) -> bool:
+    """只有无步骤、无归档凭据的进程中断，才可在人工核对后重新规划。"""
+    if not diagnostic:
+        return False
+    if has_steps or not diagnostic.startswith(db.LOCAL_MEDIA_INTERRUPTED_WRITE_ERROR_PREFIX):
+        return True
+    # 全部文件跳过时也可能已经退役 qB 种子，凭据仍绑定原操作。
+    return (LOCAL_MEDIA_ARCHIVE_RECEIPT_FIELD in rules_snapshot
+            and json.loads(rules_snapshot).get(LOCAL_MEDIA_ARCHIVE_RECEIPT_FIELD) is not None)
+
+
 def reset_local_media_task(
     task_id: int,
     *,
@@ -1799,7 +1860,7 @@ def reset_local_media_task(
         if cancelled is not None and cancelled():
             raise LocalMediaTaskCancelled("本地任务重试已取消")
         current = conn.execute(
-            "SELECT source_id,content_path,status,error,warning,version,operation_token,rules_snapshot "
+            "SELECT source_id,content_path,status,error,warning,version,operation_token,rules_snapshot,snapshot_digest "
             "FROM local_media_tasks WHERE id=? AND owner=?",
             (task_id, safe_owner),
         ).fetchone()
@@ -1828,7 +1889,7 @@ def reset_local_media_task(
         if active is not None and active["id"] != task_id:
             raise LocalMediaTaskChanged(f"该路径已有本地整理任务 #{active['id']}，请先处理该任务")
         if review_error:
-            closeout = db.local_media_write_closeout_required(review_error, has_steps=(
+            closeout = local_media_retry_requires_closeout(review_error, current["rules_snapshot"], has_steps=(
                 conn.execute(
                     "SELECT 1 FROM local_media_operation_steps "
                     "WHERE task_id=? AND operation_token=? LIMIT 1",
@@ -1839,11 +1900,18 @@ def reset_local_media_task(
                 if (tmdb_id is not None or normalized_type is not None or season_override is not None
                         or episode_override is not None or normalized_numbering_mode is not None or preview_digest):
                     raise ValueError("核验写入后只能继续原整理任务的收尾，不能更改媒体识别或编号")
-                return conn.execute(
+                queued = conn.execute(
                     "UPDATE local_media_tasks SET status='waiting_stable',error=?,"
                     "completed_at=NULL,version=version+1,updated_at=? WHERE id=? AND owner=?",
                     (review_error, db.now(), task_id, safe_owner),
                 ).rowcount == 1
+                if queued:
+                    reconcile_local_media_downloads(conn, task_id=task_id)
+                return queued
+        if not preview_digest and (current["snapshot_digest"] or "").startswith("preview:") and (
+            tmdb_id is not None or normalized_type is not None
+        ):
+            raise ValueError("更改原预览的媒体识别需要重新生成预览并确认")
         params[0] = renew_local_media_operation_token(current["operation_token"])
         cur = conn.execute(
             f"UPDATE local_media_tasks SET {', '.join(assignments)} "
@@ -1857,6 +1925,7 @@ def reset_local_media_task(
             "DELETE FROM local_media_task_items WHERE task_id=?",
             (task_id,),
         )
+        reconcile_local_media_downloads(conn, task_id=task_id)
         return True
 
 
@@ -1868,7 +1937,7 @@ def restart_restored_local_media_attempt(task: LocalMediaTask) -> LocalMediaTask
         row = conn.execute(
             "UPDATE local_media_tasks SET status='recognizing',operation_token=?,error='',warning='',"
             "version=version+1,updated_at=? "
-            "WHERE id=? AND owner=? AND version=? AND operation_token=? AND qb_hash<>'' "
+            "WHERE id=? AND owner=? AND version=? AND operation_token=? "
             "AND status IN ('waiting_stable','recognizing') RETURNING *",
             (
                 renew_local_media_operation_token(task.operation_token), db.now(),

@@ -26,8 +26,11 @@ from app.modules.local_media_scheduler import (
 )
 from app.modules.local_storage import LocalFilesystemAdapter, LocalScanLimitExceeded
 from app.modules.local_media_models import LocalMediaTask, qb_torrent_identity
+from app.modules.scraper import MatchResult
 
 from tests.support import IsolatedDatabaseTestCase
+from tests.test_qb_local_media_pipeline import pipeline as pipeline
+from tests.test_qb_local_media_pipeline import request, source, torrent
 
 
 def _require_task(task_id: int, *, owner: str = "admin") -> LocalMediaTask:
@@ -45,6 +48,96 @@ class FakeService:
         self.calls.append((owner, task_id, qb_client))
         local_media_repo.update_local_media_task(task_id, owner=owner, status="completed", completed_at=db.now())
         return {"status": "completed"}
+
+
+def test_qb_completion_can_take_over_a_manual_scan_after_the_queue_was_read(tmp_path, pipeline, monkeypatch):
+    tracker, scheduler, reader, writer = pipeline
+    incoming, library = tmp_path / "incoming", tmp_path / "library"
+    source(incoming, library)
+    video = incoming / "First.Movie.2026.mkv"
+    video.write_bytes(b"downloaded video")
+    seed = torrent(916, video.name)
+    request_id = request(seed)
+    reader.list_torrents.return_value = [seed]
+    task_id, = scheduler.enqueue_manual_scan_candidates(silent=True)["task_ids"]
+
+    list_waiting = local_media_repo.list_waiting_local_media_tasks
+
+    def complete_after_queue_read(**kwargs):
+        queued = list_waiting(**kwargs)
+        assert len(queued) == 1 and not queued[0].qb_hash
+        assert tracker.run_once() == 1
+        linked = download_requests_repo.get_download_request(request_id)
+        assert linked is not None and linked["local_import_target"] == f"local-media-task:{task_id}"
+        return queued
+
+    with monkeypatch.context() as interleaving:
+        interleaving.setattr(local_media_repo, "list_waiting_local_media_tasks", complete_after_queue_read)
+        scheduler.run_once()
+
+    scheduled = _require_task(task_id)
+    linked = download_requests_repo.get_download_request(request_id)
+    assert linked is not None
+    assert (scheduled.status, linked["local_import_status"]) in {
+        ("waiting_stable", "pending"), ("completed", "completed"),
+    }, scheduled.error
+    assert scheduled.qb_identity == qb_torrent_identity(seed, writer.url)
+    scheduler.run_once()
+    finished = download_requests_repo.get_download_request(request_id)
+    assert finished is not None and finished["local_import_status"] == "completed"
+    assert [task.id for task in local_media_repo.list_local_media_tasks()] == [task_id]
+    target, = library.rglob("*.mkv")
+    assert target.read_bytes() == b"downloaded video" and not video.exists()
+    writer.pause_torrents.assert_called_once_with(seed.hash)
+    writer.delete_torrents.assert_called_once_with(seed.hash, delete_files=False)
+
+
+def test_qb_completion_waits_for_a_claimed_manual_scan_before_taking_it_over(tmp_path, pipeline, monkeypatch):
+    tracker, scheduler, reader, writer = pipeline
+    incoming, library = tmp_path / "incoming", tmp_path / "library"
+    source(incoming, library)
+    video = incoming / "First.Movie.2026.mkv"
+    video.write_bytes(b"downloaded video")
+    seed = torrent(917, video.name)
+    request_id = request(seed)
+    reader.list_torrents.return_value = [seed]
+    task_id, = scheduler.enqueue_manual_scan_candidates(silent=True)["task_ids"]
+    execute = scheduler.service.execute_task
+    handoff = []
+
+    def complete_after_claim(owner, claimed_id, *, qb_client=None):
+        assert claimed_id == task_id and _require_task(task_id).status == "recognizing"
+        assert tracker.run_once() == 1
+        pending = download_requests_repo.get_download_request(request_id)
+        assert pending is not None
+        handoff.append((pending["local_import_status"], pending["local_import_target"], _require_task(task_id).qb_hash))
+        return execute(owner, claimed_id, qb_client=qb_client)
+
+    with monkeypatch.context() as interleaving:
+        interleaving.setattr(scheduler.service, "execute_task", complete_after_claim)
+        interleaving.setattr(scheduler.service.scraper, "match", lambda *_args, **_kwargs: MatchResult(
+            need_confirm=True, error="媒体候选需要人工确认",
+        ))
+        processed = scheduler.run_once()
+
+    assert handoff == [("pending", "", "")]
+    assert processed == 1
+    assert _require_task(task_id).status == "requires_manual"
+    assert video.exists() and not list(library.iterdir())
+    assert tracker.run_once() == 1
+    linked = download_requests_repo.get_download_request(request_id)
+    assert linked is not None and linked["local_import_target"] == f"local-media-task:{task_id}"
+    assert linked["local_import_status"] == "requires_manual"
+    assert local_media_repo.reset_local_media_task(task_id)
+    assert scheduler.run_once() == 1
+    finished = download_requests_repo.get_download_request(request_id)
+    assert finished is not None and finished["local_import_status"] == "completed"
+    assert finished["local_import_target"] == linked["local_import_target"]
+    assert [task.id for task in local_media_repo.list_local_media_tasks()] == [task_id]
+    target, = library.rglob("*.mkv")
+    assert target.read_bytes() == b"downloaded video" and not video.exists()
+    writer.pause_torrents.assert_called_once_with(seed.hash)
+    writer.delete_torrents.assert_called_once_with(seed.hash, delete_files=False)
 
 
 class LocalMediaSchedulerTests(IsolatedDatabaseTestCase):

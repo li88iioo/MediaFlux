@@ -433,6 +433,8 @@ class LocalMoveTransaction:
         self,
         snapshot: LocalFileSnapshot,
         source: Path,
+        target: Path,
+        published_identity: tuple[int, int, int, int],
     ) -> None:
         try:
             self._require_identity(source, snapshot.identity, label="源文件")
@@ -447,6 +449,8 @@ class LocalMoveTransaction:
             raise FileExistsError(f"发现未清理的来源退役文件: {retired.name}") from exc
         try:
             self._require_identity(retired, snapshot.identity, label="来源退役文件")
+            # 来源改名可能跨过一次 NAS 往返，删除前须再次确认归档仍是刚校验的副本。
+            self._require_identity(target, published_identity, label="事务目标")
             self._unlink_owned(retired, snapshot.identity, label="来源退役文件")
         except Exception as exc:
             try:
@@ -642,10 +646,11 @@ class LocalMoveTransaction:
                             )
                         published_identity = self._publish_no_replace(partial, target)
                         target_created = True
-                        self._require_identity(target, published_identity, label="事务目标")
-                        if self._verify_target(source_fingerprint, target, plan.source.size) != published_identity:
-                            raise LocalMoveError(f"已发布的目标文件已变化: {target_display.name}")
-                        self._retire_copied_source(plan.source, source)
+                    # 跨盘副本关闭时仍可能报告写入失败。确认关闭和内容校验后才退役原文件。
+                    self._require_identity(target, published_identity, label="事务目标")
+                    if self._verify_target(source_fingerprint, target, plan.source.size) != published_identity:
+                        raise LocalMoveError(f"已发布的目标文件已变化: {target_display.name}")
+                    self._retire_copied_source(plan.source, source, target, published_identity)
                     moved = MovedItem(
                         source=source_display,
                         target=target_display,
@@ -720,13 +725,13 @@ class LocalMoveTransaction:
             )
             with self._copy_to_partial(snapshot, target, source, kind="rollback") as (partial, fingerprint):
                 restored = self._publish_no_replace(partial, source)
-                self._require_identity(source, restored, label="回滚后的源文件")
-                self._verify_target(fingerprint, source, snapshot.size)
-                self._unlink_owned(
-                    target,
-                    moved.published_identity,
-                    label="回滚目标",
-                )
+            self._require_identity(source, restored, label="回滚后的源文件")
+            self._verify_target(fingerprint, source, snapshot.size)
+            self._unlink_owned(
+                target,
+                moved.published_identity,
+                label="回滚目标",
+            )
 
     def rollback(self) -> list[str]:
         errors: list[str] = []
@@ -805,6 +810,11 @@ class LocalMoveTransaction:
         try:
             for index, plan in enumerate(plans, start=1):
                 self._move_one(plan, index)
+            if self._replaced_backups:
+                # 后续步骤可能运行较久，丢弃旧版本前须复核整批已发布的文件。
+                for moved in self._moved:
+                    target = self._within_any(moved.target, self.target_roots)
+                    self._require_identity(target, moved.published_identity, label="提交前的事务目标")
             warnings: list[str] = []
             for target, backup_record in list(self._replaced_backups.items()):
                 backup, backup_identity, _restore_target = backup_record

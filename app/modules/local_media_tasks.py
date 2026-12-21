@@ -198,8 +198,9 @@ def _prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool,
     interrupted = bool(review_error)
     if type(confirm_interrupted_write) is not bool or (interrupted and not confirm_interrupted_write):
         raise LocalMediaServiceError("任务的本地写入结果需要核验，请检查文件及qB状态，再显式confirm_interrupted_write=True")
-    closeout = db.local_media_write_closeout_required(
-        review_error, has_steps=any(step["operation_token"] == task["operation_token"] for step in snapshot["steps"]),
+    closeout = repository.local_media_retry_requires_closeout(
+        review_error, task["rules_snapshot"],
+        has_steps=any(step["operation_token"] == task["operation_token"] for step in snapshot["steps"]),
     )
     if closeout and changes:
         raise LocalMediaServiceError("核验写入后只能继续原整理任务的收尾，不能更改媒体识别或编号")

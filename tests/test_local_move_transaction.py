@@ -525,10 +525,10 @@ class LocalMoveTransactionTests(IsolatedDatabaseTestCase):
             transaction = LocalMoveTransaction([source_root], [target_root])
             real_retire = transaction._retire_copied_source
 
-            def swap_then_retire(adapter, item):
+            def swap_then_retire(snapshot, path, target, published_identity):
                 source.replace(displaced)
                 replacement.replace(source)
-                return real_retire(adapter, item)
+                return real_retire(snapshot, path, target, published_identity)
 
             with patch.object(
                 LocalFilesystemAdapter, "same_filesystem", return_value=False

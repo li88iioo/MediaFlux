@@ -1,12 +1,14 @@
 """用真实预览、SQLite 任务和文件事务验证本地原地整理。"""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
 
 import pytest
 
+from app import database as db
 from app.modules.local_media_service import LocalMediaService, LocalMovePlan
 from app.modules.local_move_transaction import LocalMoveError, LocalMoveTransaction
 from app.modules.local_path_mapping import PathMappingError
@@ -387,6 +389,146 @@ def test_occupant_inserted_after_revalidation_is_preserved(library, occupied):
         assert target_subtitle.read_bytes() == b"late arrival"
     else:
         assert target_subtitle.is_symlink() and target_subtitle.readlink() == redirect
+
+
+@pytest.mark.parametrize("entry", ["selected-video", "auto-directory", "legacy-ambiguous"])
+def test_interrupted_manual_move_can_retry_only_after_all_files_are_restored(library, monkeypatch, entry):
+    select_match = entry != "auto-directory"
+    video = library.write("Loose/Example.Show.S01E01.mkv", b"video")
+    subtitle = library.write("Loose/Example.Show.S01E01.en.srt", b"subtitle")
+    originals = {video: b"video", subtitle: b"subtitle"}
+    unrelated_empty = library.root / "Keep this directory"
+    unrelated_empty.mkdir()
+    preview = library.preview(video if select_match else video.parent, select_match=select_match)
+    task_id = library.confirm(preview)
+    if entry == "legacy-ambiguous":
+        rules = json.loads(preview["rules_snapshot"])
+        rules.pop("local_media_preview_candidate")
+        assert repo.update_local_media_task(task_id, rules_snapshot=json.dumps(rules))
+    targets = {library.root / item["source_path"]: Path(item["target_path"]) for item in preview["plans"]}
+    move_one = LocalMoveTransaction._move_one
+
+    def interrupt_during_move(transaction, plan, index):
+        moved = move_one(transaction, plan, index)
+        if index == (1 if select_match else 2):
+            raise SystemExit("interrupted between file moves")
+        return moved
+
+    with monkeypatch.context() as fault:
+        fault.setattr(LocalMoveTransaction, "_move_one", interrupt_during_move)
+        with pytest.raises(SystemExit, match="between file moves"):
+            library.execute(task_id)
+    missing, restored = (video, subtitle) if select_match else (subtitle, video)
+    if not select_match:
+        targets[video].rename(video)
+    assert not missing.exists() and targets[missing].read_bytes() == originals[missing]
+    assert restored.read_bytes() == originals[restored] and not targets[restored].exists()
+    old_steps = [dict(row) for row in repo.list_local_media_operation_steps(task_id)]
+    assert [step["status"] for step in old_steps] == ["completed"] * (1 if select_match else 2)
+    db.init_db()
+    library.service.close()
+    library.service = LocalMediaService(scraper=cast(TMDBScraper, library.scraper))
+
+    with pytest.raises(ValueError, match="不能修改运行配置"):
+        repo.update_local_media_source(library.source_id, mode="preview_only")
+    assert not repo.reset_local_media_task(task_id)
+    assert repo.reset_local_media_task(task_id, confirm_interrupted_write=True)
+    assert library.execute(task_id)["status"] == "requires_manual"
+    assert not missing.exists() and targets[missing].read_bytes() == originals[missing]
+    assert restored.read_bytes() == originals[restored] and not targets[restored].exists()
+    assert [dict(row) for row in repo.list_local_media_operation_steps(task_id)] == old_steps
+
+    targets[missing].rename(missing)
+    residue = LocalMoveTransaction(
+        [library.root], [library.root], operation_token=old_steps[0]["operation_token"],
+    )._temporary_path(targets[missing], "partial")
+    residue.write_bytes(b"leftover copy")
+    assert repo.reset_local_media_task(task_id, confirm_interrupted_write=True)
+    blocked = library.execute(task_id)
+    assert blocked["status"] == "requires_manual" and "临时文件残留" in blocked["reason"]
+    assert residue.read_bytes() == b"leftover copy"
+    assert [dict(row) for row in repo.list_local_media_operation_steps(task_id)] == old_steps
+    assert all(path.read_bytes() == data and not targets[path].exists() for path, data in originals.items())
+    residue.unlink()
+
+    saved = repo.get_local_media_task(task_id)
+    assert saved is not None
+    assert repo.reset_local_media_task(task_id, confirm_interrupted_write=True)
+    with patch.object(library.service, "preview", wraps=library.service.preview) as replan:
+        result = library.execute(task_id)
+    if entry == "legacy-ambiguous":
+        assert result["status"] == "requires_manual" and "缺少原预览的识别输入" in result["reason"]
+        replan.assert_not_called()
+        after = repo.get_local_media_task(task_id)
+        assert after is not None
+        assert (after.operation_token, after.snapshot_digest, after.rules_snapshot) == (
+            saved.operation_token, saved.snapshot_digest, saved.rules_snapshot,
+        )
+        assert [dict(row) for row in repo.list_local_media_operation_steps(task_id)] == old_steps
+        assert all(path.read_bytes() == data and not targets[path].exists() for path, data in originals.items())
+        return
+    replan.assert_called_once()
+    assert replan.call_args.args[2:4] == ("42" if select_match else "", "tv")
+    assert result["status"] == "completed", result
+    assert set(result["moved"]) == {str(path) for path in targets.values()}
+    assert all(not path.exists() and targets[path].read_bytes() == data for path, data in originals.items())
+    assert unrelated_empty.is_dir() and video.parent.is_dir() == select_match
+    steps = [dict(row) for row in repo.list_local_media_operation_steps(task_id)]
+    assert steps[:len(old_steps)] == old_steps
+    assert [step["status"] for step in steps[len(old_steps):]] == ["completed", "completed"]
+    assert len({step["operation_token"] for step in steps}) == 2
+
+
+@pytest.mark.parametrize("in_place", [True, False], ids=["in-place", "external"])
+def test_retry_replays_auto_preview_after_companion_failure(library, monkeypatch, in_place):
+    if not in_place:
+        external = library.root.parent / "external"
+        external.mkdir()
+        library.configure(("tv", external))
+    video = library.write("Loose/Example.Show.S01E01.mkv", b"video")
+    subtitle = library.write("Loose/Example.Show.S01E01.en.srt", b"subtitle")
+    originals = {video: b"video", subtitle: b"subtitle"}
+    failure_path = subtitle
+    if in_place:
+        nfo = library.write("Loose/Example.Show.S01E01.nfo", b"episode metadata")
+        originals[nfo] = b"episode metadata"
+        failure_path = nfo
+    preview = library.preview(video.parent, select_match=False)
+    targets = {library.root / item["source_path"]: Path(item["target_path"]) for item in preview["plans"]}
+    assert set(targets) == set(originals)
+    task_id = library.confirm(preview)
+    move_one = LocalMoveTransaction._move_one
+
+    def fail_companion(transaction, plan, index):
+        if plan.source.path == failure_path:
+            assert targets[video].read_bytes() == b"video" and not video.exists()
+            raise OSError("temporary companion write failure")
+        return move_one(transaction, plan, index)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(LocalMoveTransaction, "_move_one", fail_companion)
+        with pytest.raises(LocalMoveError, match="temporary companion write failure"):
+            library.execute(task_id)
+    failed = repo.get_local_media_task(task_id)
+    assert failed is not None and failed.status == "failed" and failed.tmdb_id == "42"
+    old_steps = [dict(row) for row in repo.list_local_media_operation_steps(task_id)]
+    assert [step["status"] for step in old_steps] == ["rolled_back"] * (len(originals) - 1)
+    assert all(path.read_bytes() == data and not targets[path].exists() for path, data in originals.items())
+
+    library.service.close()
+    library.service = LocalMediaService(scraper=cast(TMDBScraper, library.scraper))
+    with pytest.raises(ValueError, match="重新生成预览"):
+        repo.reset_local_media_task(task_id, tmdb_id="88")
+    assert repo.get_local_media_task(task_id) == failed
+    assert repo.reset_local_media_task(task_id)
+    assert repo.claim_local_media_task(task_id)
+    result = library.execute(task_id)
+    assert result["status"] == "completed", result
+    assert set(result["moved"]) == {str(path) for path in targets.values()}
+    assert all(not path.exists() and targets[path].read_bytes() == data for path, data in originals.items())
+    steps = [dict(row) for row in repo.list_local_media_operation_steps(task_id)]
+    assert steps[:len(old_steps)] == old_steps
+    assert [step["status"] for step in steps[len(old_steps):]] == ["completed"] * len(originals)
 
 
 @pytest.mark.parametrize("trigger,frozen", [("qb_completed", False), ("scan", False), ("scan", True)])

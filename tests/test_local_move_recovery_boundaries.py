@@ -8,11 +8,12 @@ import errno
 import os
 import stat
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from app.repositories import local_media as local_media_repo
-from app.modules.local_media_service import LocalMediaService
+from app.modules.local_media_service import LocalMediaPostMoveError, LocalMediaService
 from app.modules.local_move_transaction import LocalMoveError, LocalMoveTransaction
 from app.modules.local_storage import LocalFilesystemAdapter
 from app.modules.local_storage import move_entry_no_replace_at
@@ -90,6 +91,103 @@ class LocalMoveRecoveryBoundariesTests(IsolatedDatabaseTestCase):
                     self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o640)
                     self.assertFalse(target.exists())
                     self.assertFalse(previous.exists())
+
+    def test_cross_filesystem_close_error_preserves_source_and_replaced_media(self):
+        open_file = Path.open
+
+        @contextmanager
+        def fail_on_close(path):
+            with open_file(path, "xb") as stream:
+                yield stream
+            raise OSError(errno.EIO, "close reported a late write error")
+
+        for action, stage in (("move", "partial"), ("replace", "partial"), ("move", "rollback")):
+            with self.subTest(action=action, stage=stage), tempfile.TemporaryDirectory() as raw:
+                src, dst = Path(raw) / "source", Path(raw) / "library"
+                src.mkdir()
+                dst.mkdir()
+                source, target = src / "Movie.mkv", dst / "Movie.mkv"
+                source.write_bytes(b"original source")
+                adapter = LocalFilesystemAdapter(src)
+                plans = [Plan(adapter.snapshot(source), target, action=action)]
+                expected_source = {source.name: b"original source"}
+                expected_library = {}
+                if action == "replace":
+                    target.write_bytes(b"original library media")
+                    expected_library[target.name] = b"original library media"
+                if stage == "rollback":
+                    second = src / "Other.mkv"
+                    second.write_bytes(b"second source")
+                    occupied = dst / second.name
+                    occupied.write_bytes(b"existing destination")
+                    plans.append(Plan(adapter.snapshot(second), occupied))
+                    expected_source[second.name] = b"second source"
+                    expected_library.update({target.name: b"original source", occupied.name: b"existing destination"})
+                def open_with_fault(path, mode="r", *args, marker=f".mediaflux-{stage}-", **kwargs):
+                    if mode == "xb" and marker in path.name:
+                        return fail_on_close(path)
+                    return open_file(path, mode, *args, **kwargs)
+
+                with (
+                    patch.object(LocalFilesystemAdapter, "same_filesystem", return_value=False),
+                    patch.object(Path, "open", new=open_with_fault),
+                    self.assertRaisesRegex(LocalMoveError, "close reported a late write error"),
+                ):
+                    LocalMoveTransaction([src], [dst]).execute(plans)
+
+                self.assertEqual(
+                    [{path.name: path.read_bytes() for path in root.iterdir()} for root in (src, dst)],
+                    [expected_source, expected_library],
+                )
+
+    def test_manual_cross_disk_archive_preserves_source_if_target_changes_during_retirement(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            src, dst = root / "source", root / "library"
+            src.mkdir()
+            dst.mkdir()
+            video = src / "Movie.2026.mkv"
+            video.write_bytes(b"original source media")
+            replacement = root / "external.mkv"
+            replacement.write_bytes(b"independent library media")
+            source_id = local_media_repo.create_local_media_source("retirement-target", "", "", str(src))
+            local_media_repo.upsert_local_library_target(source_id, "movie", str(dst))
+            service = LocalMediaService(scraper=cast(TMDBScraper, FakeScraper(MatchResult(
+                tmdb_id="1", title="Movie", year="2026", media_type="movie", confidence=1.0,
+            ))))
+            self.addCleanup(service.close)
+
+            with patch("app.modules.local_media_service.probe_local_media_profile", return_value=None):
+                inspection = service.inspect_source("admin", source_id, video)
+                inspection_id = inspection["inspection_id"]
+                preview = service.preview("admin", inspection_id, "1", "movie")
+                target = Path(preview["plans"][0]["target_path"])
+                task_id = service.create_manual_task("admin", inspection_id, preview_digest=preview["preview_digest"])
+
+                def replace_during_retirement(origin, destination):
+                    move_entry_no_replace_at(origin, destination)
+                    if ".mediaflux-retire-" in Path(destination).name:
+                        self.assertEqual(target.read_bytes(), b"original source media")
+                        replacement.replace(target)
+
+                with (
+                    patch.object(LocalFilesystemAdapter, "same_filesystem", return_value=False),
+                    patch("app.modules.local_move_transaction.move_entry_no_replace_at",
+                          side_effect=replace_during_retirement),
+                ):
+                    with self.assertRaises(LocalMediaPostMoveError):
+                        service.execute_task("admin", task_id)
+
+            self.assertEqual(target.read_bytes(), b"independent library media")
+            task = local_media_repo.get_local_media_task(task_id)
+            assert task is not None
+            self.assertTrue(video.exists(), f"原视频已丢失，任务状态为 {task.status}")
+            self.assertEqual(video.read_bytes(), b"original source media")
+            self.assertEqual(list(src.iterdir()), [video])
+            self.assertEqual(task.status, "requires_manual")
+            steps = local_media_repo.list_local_media_operation_steps(task_id)
+            self.assertEqual([(step["action"], step["status"]) for step in steps], [("copy_verify_delete", "failed")])
+            self.assertEqual(local_media_repo.delete_local_media_tasks([task_id])["deleted"], 0)
 
     def test_identity_read_after_publication_restores_new_and_old_media(self):
         for action in ('move', 'replace'):

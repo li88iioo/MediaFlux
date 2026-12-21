@@ -85,11 +85,6 @@ def is_interrupted_local_media_write_error(error: object, warning: object = "") 
     return bool(local_media_write_review_error(error, warning))
 
 
-def local_media_write_closeout_required(diagnostic: str, *, has_steps: bool) -> bool:
-    """只有无步骤的旧进程中断可以在确认后重新规划。"""
-    return bool(diagnostic) and (has_steps or not diagnostic.startswith(LOCAL_MEDIA_INTERRUPTED_WRITE_ERROR_PREFIX))
-
-
 _SQLITE_CONTENTION_PHASES = frozenset(
     {"connect_setup", "operation", "commit", "init_schema"}
 )
@@ -1650,11 +1645,7 @@ def clear_organize_logs(
             ):
                 conn.execute(f"DELETE FROM {table} WHERE {key} {scope}", ids)
             deleted["guangya"] = conn.execute(f"DELETE FROM organize_log WHERE id {scope}", ids).rowcount
-        if selected["local"]:
-            deleted["local"] = conn.execute(
-                "DELETE FROM local_media_tasks WHERE owner=? AND id IN (SELECT value FROM json_each(?))",
-                (local_media_repo._local_media_owner(owner), json.dumps(selected["local"])),
-            ).rowcount
+        deleted["local"] = local_media_repo.clear_selected_local_logs_conn(conn, owner, selected["local"])
     return {
         "deleted": sum(deleted.values()), "skipped_busy": sum(skipped.values()),
         "deleted_guangya": deleted["guangya"], "deleted_local": deleted["local"],

@@ -647,7 +647,7 @@ class LocalMediaScheduler:
             return None
         try:
             claimed = local_media_repo.claim_local_media_task(
-                task.id, expected="waiting_stable", owner=self.owner,
+                task.id, expected="waiting_stable", owner=self.owner, expected_version=task.version,
             )
         except Exception:
             self._release_task_path(key)

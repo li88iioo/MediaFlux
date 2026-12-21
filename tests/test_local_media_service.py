@@ -2476,6 +2476,60 @@ def test_web_retry_keeps_binding_until_new_preview_confirmation(local_preview):
     assert len(result["moved"]) == 3  # 两个视频及已确认的字幕。
 
 
+@pytest.mark.parametrize("save_during_move", [False, True], ids=["queued", "moving"])
+def test_binding_save_cannot_overtake_file_writes_on_manual_retry(local_preview, save_during_move):
+    from app.modules.local_move_transaction import LocalMoveTransaction
+
+    case = local_preview
+    task_id = create_web_task(case)
+    with patch.object(LocalMoveTransaction, "execute", side_effect=OSError("volume offline")):
+        with pytest.raises(OSError, match="volume offline"):
+            case.service.execute_task("admin", task_id)
+    assert _require_task(task_id).status == "failed" and case.video.exists()
+    assert local_media_repo.reset_local_media_task(task_id)
+
+    new_target = case.target.parent / "new-library"
+    new_target.mkdir()
+    old_bindings = local_media_repo.list_local_library_bindings()
+    revision = local_media_repo.local_library_bindings_revision(old_bindings)
+    replacement = [{"source_id": case.source_id, "category": "tv", "path": str(new_target)}]
+    if save_during_move:
+        assert local_media_repo.claim_local_media_task(task_id)
+        execute = LocalMoveTransaction.execute
+
+        def save_before_moving(transaction, plans):
+            assert _require_task(task_id).status == "moving"
+            with pytest.raises(local_media_repo.LocalLibraryBindingsChanged, match="正在执行"):
+                local_media_repo.replace_local_library_targets(replacement, expected_revision=revision)
+            return execute(transaction, plans)
+
+        with patch.object(LocalMoveTransaction, "execute", save_before_moving):
+            result = case.service.execute_task("admin", task_id)
+        assert result["status"] == "completed"
+        assert set(result["moved"]) == {plan["target_path"] for plan in case.preview["plans"]}
+        assert local_media_repo.list_local_library_bindings() == old_bindings
+        local_media_repo.replace_local_library_targets(replacement, expected_revision=revision)
+        case.video.write_bytes(b"episode-one")
+    else:
+        local_media_repo.replace_local_library_targets(replacement, expected_revision=revision)
+        assert local_media_repo.claim_local_media_task(task_id)
+        result = case.service.execute_task("admin", task_id)
+        assert result["status"] == "requires_manual" and result["repreview_required"]
+        assert not local_media_repo.list_local_media_operation_steps(task_id)
+        assert case.video.read_bytes() == b"episode-one" and not list(case.target.iterdir())
+
+    assert not list(new_target.iterdir())
+    case.inspection = case.service.inspect_source("admin", case.source_id, case.source)
+    case.preview = case.service.preview("admin", case.inspection["inspection_id"], "42", "tv")
+    new_task_id = create_web_task(case)
+    assert (new_task_id != task_id) == save_during_move
+    next_result = case.service.execute_task("admin", new_task_id)
+    assert next_result["status"] == "completed"
+    assert set(next_result["moved"]) == {plan["target_path"] for plan in case.preview["plans"]}
+    archived = next(new_target.rglob("*.mkv"))
+    assert archived.read_bytes() == b"episode-one"
+
+
 def test_legacy_manual_task_keeps_history_and_requires_new_preview(local_preview):
     case = local_preview
     old_id, _created = local_media_repo.admit_local_media_task(case.source_id, "", str(case.source / "old"), trigger="manual")

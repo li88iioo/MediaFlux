@@ -66,6 +66,7 @@ LOCAL_MEDIA_CATEGORIES: frozenset[str] = frozenset(
 )
 LOCAL_MEDIA_TRIGGERS: frozenset[str] = frozenset({"qb_completed", "scan", "manual"})
 LOCAL_ARCHIVED_QB_HASH_FIELD = "local_media_archived_qb_hash"
+LOCAL_MEDIA_ARCHIVE_RECEIPT_FIELD = "local_media_archive_receipt"
 
 
 def archived_qb_hash(rules_snapshot: str) -> str:

@@ -1915,7 +1915,7 @@ class QBRemovalIdentityUnavailable(RuntimeError):
 def cancel_qb_download_tracking(
     hashes: Iterable[str], *, observed_identities: Mapping[str, str] | None = None,
 ) -> list[int]:
-    """持久化用户移除意图，停止精确绑定的下载或待入库分支。
+    """持久化用户移除意图，停止精确绑定的下载或尚可重试的入库分支。
 
     必须在用户控制入口的 qB writer lease 内、远端删除之前调用。这里的
     cancelled 表示用户已停止跟踪，不是远端删除成功的凭据；即使随后超时
@@ -1935,10 +1935,13 @@ def cancel_qb_download_tracking(
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         # 只认请求当前绑定的 hash；历史日志可能属于上一次尝试，不用它或标题猜测身份。
+        # 失败和待确认的入库仍可由用户启动，需要一并停止匹配原种子身份的任务。
         candidates = conn.execute(
             "SELECT * FROM download_requests WHERE status!='cancelled' "
             f"AND (qb_status IN {_UNSETTLED_DOWNLOAD_BACKEND_SQL} OR "
-            "(qb_status='completed' AND COALESCE(local_import_status,'') IN ('','pending','planned'))) "
+            "(qb_status='completed' AND (COALESCE(local_import_status,'') IN ('','pending','planned') OR "
+            "(local_import_status IN ('failed','requires_manual') "
+            "AND qb_completion_identity<>'' AND status<>'resubmitted')))) "
             f"AND lower(trim(qb_task_id)) IN ({placeholders})",
             tuple(normalized),
         ).fetchall()
@@ -1952,7 +1955,10 @@ def cancel_qb_download_tracking(
                 if not identity or (row["qb_completion_identity"] and row["qb_completion_identity"] != identity):
                     continue
                 target = str(row["local_import_target"] or "")
-                if target and not local_media_repo.retire_queued_qb_import_conn(conn, target, qb_hash, identity):
+                if target.strip() and not local_media_repo.retire_prewrite_qb_import_conn(
+                    conn, target, qb_hash, identity,
+                    allow_missing=row["local_import_status"] not in {"failed", "requires_manual"},
+                ):
                     continue
             rows.append(row)
         from app.repositories.telegram_notifications import (

@@ -447,9 +447,253 @@ def test_qb_removal_retires_claimed_prewrite_import_and_rejects_stale_handoff(tm
     local_media_scheduler.notify_local_media_task.assert_not_called()
 
 
-@pytest.mark.parametrize("boundary", ["different-seed", "unavailable", "write-evidence", "commit-rejected"])
-def test_qb_removal_preserves_other_seed_and_confirmed_write_evidence(tmp_path, pipeline, boundary):
-    tracker, _scheduler, reader, writer = pipeline
+@pytest.mark.parametrize("timeline", [False, True])
+def test_clear_prewrite_failure_preserves_explicit_download_retry(tmp_path, pipeline, timeline):
+    tracker, scheduler, reader, writer = pipeline
+    incoming, archive = tmp_path / "incoming", tmp_path / "archive"
+    source(incoming, archive)
+    video = incoming / "First.Movie.2026.mkv"
+    video.write_bytes(b"original")
+    seed = torrent(908, video.name)
+    reader.list_torrents.return_value = [seed]
+    rid = request(seed)
+    assert tracker.run_once() == 1
+    task, = media.list_local_media_tasks()
+    with patch.object(scheduler, "qb_factory", side_effect=OSError("qB temporarily unavailable")):
+        assert scheduler.run_once() == 0
+    failed = downloads.get_download_request(rid)
+    assert failed is not None and failed["local_import_target"] == f"local-media-task:{task.id}"
+    assert not downloads.can_retry_download_local_import(failed)
+
+    result = db.clear_organize_logs(origin="local") if timeline else media.delete_local_media_tasks([task.id])
+    assert result["deleted"] == 1 and media.get_local_media_task(task.id) is None
+    db.init_db()
+    cleared = downloads.get_download_request(rid)
+    assert cleared is not None and cleared["local_import_status"] == "failed"
+    assert cleared["qb_completion_identity"] == failed["qb_completion_identity"] != ""
+    assert not cleared["local_import_target"] and downloads.can_retry_download_local_import(cleared)
+    assert scheduler.run_once() == 0 and video.read_bytes() == b"original"
+    writer.delete_torrents.assert_not_called()
+    assert downloads.retry_download_local_import(rid)
+    assert not downloads.retry_download_local_import(rid)
+    assert tracker.run_once() == scheduler.run_once() == 1
+    final = downloads.get_download_request(rid)
+    assert final is not None and final["local_import_status"] == "completed"
+    assert final["local_import_target"] != failed["local_import_target"]
+    target, = archive.rglob("*.mkv")
+    assert target.read_bytes() == b"original" and not video.exists()
+
+
+@pytest.mark.parametrize("clear_during_removal", [False, True])
+def test_qb_removal_stops_failed_import_even_if_log_clearing_overlaps(tmp_path, pipeline, clear_during_removal):
+    tracker, scheduler, reader, writer = pipeline
+    incoming, archive = tmp_path / "incoming", tmp_path / "archive"
+    source(incoming, archive)
+    video = incoming / "First.Movie.2026.mkv"
+    video.write_bytes(b"tracked download")
+    seed = torrent(909, video.name)
+    reader.list_torrents.return_value = [seed]
+    rid = request(seed, targets="both", gy_status="downloading", gy_task_id="other-backend")
+    assert tracker.run_once() == 1
+    task, = media.list_local_media_tasks()
+    with patch.object(scheduler, "qb_factory", side_effect=OSError("qB temporarily unavailable")):
+        assert scheduler.run_once() == 0
+    failed = downloads.get_download_request(rid)
+    assert failed is not None and failed["local_import_status"] == "failed"
+    assert media.list_local_media_operation_steps(task.id) == []
+
+    if not clear_during_removal:
+        assert media.delete_local_media_tasks([task.id])["deleted"] == 1
+    retire = writer.delete_torrents.side_effect
+    history_at_removal = None
+
+    def timeout_or_retire(hashes, *, delete_files):
+        nonlocal history_at_removal
+        if writer.delete_torrents.call_count == 1:
+            if clear_during_removal:
+                history_at_removal = media.get_local_media_task(task.id)
+                with pytest.raises(ValueError, match="种子绑定已退役"):
+                    media.reset_local_media_task(task.id)
+                assert db.clear_organize_logs(origin="local")["deleted"] == 1
+            raise ReadTimeout("qB did not process the user's removal")
+        return retire(hashes, delete_files=delete_files)
+
+    writer.delete_torrents.side_effect = timeout_or_retire
+    with qb_control.qb_control_write_lease(), pytest.raises(qb_control.QBTaskRemovalUnconfirmed) as failure:
+        qb_control.remove_qb_tasks(writer, [seed.hash])
+    db.init_db()
+    retried = downloads.retry_download_local_import(rid)
+    tracker.run_once()
+    cold_scheduler = LocalMediaScheduler(service=scheduler.service, qb_factory=scheduler.qb_factory)
+    processed = cold_scheduler.run_once()
+    final = downloads.get_download_request(rid)
+    assert final is not None
+    assert (failure.value.tracking_stopped, retried, final["local_import_status"],
+            processed, video.exists(), list(archive.rglob("*.mkv"))) == (True, False, "cancelled", 0, True, [])
+    assert (final["qb_status"], final["qb_completion_identity"], final["local_import_target"]) == (
+        "completed", failed["qb_completion_identity"], "",
+    )
+    assert (final["status"], final["gy_status"], final["gy_task_id"]) == ("downloading", "downloading", "other-backend")
+    if clear_during_removal:
+        assert history_at_removal is not None and history_at_removal.qb_binding_released
+        assert (history_at_removal.status, history_at_removal.error) == ("failed", failed["local_import_error"])
+    assert video.read_bytes() == b"tracked download"
+    assert media.list_local_media_tasks() == []
+    writer.pause_torrents.assert_not_called()
+    writer.delete_torrents.assert_called_once_with(seed.hash, delete_files=False)
+
+
+def test_qb_removal_invalidates_manual_previews_and_preserves_readded_seed_ownership(tmp_path, pipeline, monkeypatch):
+    tracker, scheduler, reader, writer = pipeline
+    incoming, archive = tmp_path / "incoming", tmp_path / "archive"
+    source(incoming, archive)
+    video = incoming / "First.Movie.2026.mkv"
+    video.write_bytes(b"original video")
+    seed = torrent(910, video.name)
+    reader.list_torrents.return_value = [seed]
+    rid = request(seed)
+    assert tracker.run_once() == 1
+    service = scheduler.service
+    with monkeypatch.context() as recognition:
+        recognition.setattr(service.scraper, "match", lambda *_args, **_kwargs: MatchResult(
+            need_confirm=True, error="媒体候选需要人工确认",
+        ))
+        assert scheduler.run_once() == 1
+
+    task, = media.list_local_media_tasks()
+    assert task.status == "requires_manual" and not media.list_local_media_operation_steps(task.id)
+    inspection = service.inspect_task("admin", task.id)
+    preview = service.preview("admin", inspection["inspection_id"], "11", "movie")
+    assert preview["status"] == "planned"
+
+    retire = writer.delete_torrents.side_effect
+    writer.delete_torrents.side_effect = ReadTimeout("remove did not reach qB")
+    with qb_control.qb_control_write_lease(), pytest.raises(qb_control.QBTaskRemovalUnconfirmed) as failure:
+        qb_control.remove_qb_tasks(writer, [seed.hash])
+    try:
+        stale_id = service.create_manual_task(
+            "admin", inspection["inspection_id"], preview_digest=preview["preview_digest"],
+        )
+    except ValueError as exc:
+        assert "原 qB 整理任务已变化" in str(exc)
+    else:
+        service.execute_task("admin", stale_id, qb_client=writer)
+        pytest.fail(f"旧预览仍获准执行，已写入 {len(list(archive.rglob('*.mkv')))} 个归档视频")
+    stopped = downloads.get_download_request(rid)
+    assert stopped is not None
+    assert (failure.value.tracking_stopped, stopped["local_import_status"], stopped["local_import_target"]) == (
+        True, "cancelled", "",
+    )
+    with pytest.raises(ValueError, match="种子绑定已退役"):
+        media.reset_local_media_task(task.id)
+    with pytest.raises(local_media_service.LocalMediaServiceError, match="种子绑定已退役"):
+        service.execute_task("admin", task.id, qb_client=writer)
+    assert video.read_bytes() == b"original video" and not list(archive.iterdir())
+    assert not media.list_local_media_operation_steps(task.id)
+    writer.pause_torrents.assert_not_called()
+
+    historical = media.get_local_media_task(task.id)
+    assert historical is not None and historical.qb_binding_released and historical.qb_identity == task.qb_identity
+    db.init_db()
+    readded = replace(seed, added_on=seed.added_on + 60)
+    reader.list_torrents.return_value = [readded]
+    writer.delete_torrents.side_effect = retire
+    fresh_id = scheduler.enqueue_completed_torrent(readded, qb_url=writer.url, wake=False)
+    assert fresh_id is not None and fresh_id != task.id
+    assert scheduler.run_once() == 1
+    fresh = media.get_local_media_task(fresh_id)
+    assert fresh is not None and fresh.status == "completed"
+    assert fresh.qb_identity == qb_torrent_identity(readded, writer.url)
+    assert media.get_local_media_task(task.id) == historical
+    assert downloads.get_download_request(rid) == stopped
+    target, = archive.rglob("*.mkv")
+    assert target.read_bytes() == b"original video" and not video.exists()
+
+
+@pytest.mark.parametrize("legacy_queue", [False, True])
+def test_web_qb_removal_cancels_requeued_local_import_even_if_qb_times_out(
+    tmp_path, pipeline, monkeypatch, legacy_queue,
+):
+    tracker, scheduler, reader, writer = pipeline
+    incoming, archive = tmp_path / "incoming", tmp_path / "archive"
+    source(incoming, archive)
+    video = incoming / "First.Movie.2026.mkv"
+    video.write_bytes(b"tracked download")
+    seed = torrent(907, video.name)
+    reader.list_torrents.return_value = [seed]
+    request_id = request(seed)
+    downloads.add_download_log("qb", request_id=request_id, backend_task_id=seed.hash, status="downloading")
+    assert tracker.run_once() == 1
+    task, = media.list_local_media_tasks()
+    with patch.object(scheduler, "qb_factory", side_effect=OSError("qB temporarily unavailable")):
+        assert scheduler.run_once() == 0
+    failed = downloads.get_download_request(request_id)
+    assert failed is not None and failed["local_import_status"] == "failed"
+    assert not media.list_local_media_operation_steps(task.id)
+
+    retire = writer.delete_torrents.side_effect
+
+    def timeout_or_retire(hashes, *, delete_files):
+        if writer.delete_torrents.call_count == 1:
+            raise ReadTimeout("qB did not process the user's removal")
+        return retire(hashes, delete_files=delete_files)
+
+    writer.delete_torrents.side_effect = timeout_or_retire
+    monkeypatch.setattr(local_media_api, "get_local_media_scheduler", lambda: scheduler)
+    monkeypatch.setattr(downloads_api, "_qb", lambda: writer)
+    app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key="offline-retry-then-remove")
+    app.include_router(local_media_api.router)
+    app.include_router(downloads_api.router)
+
+    @app.post("/__fixture_login")
+    def login(req: Request):
+        req.session.update(authenticated_session(csrf_token="retry-then-remove"))
+        return {"ok": True}
+
+    with TestClient(app) as web:
+        assert web.post("/__fixture_login").status_code == 200
+        headers = {"X-CSRF-Token": "retry-then-remove"}
+        response = web.post(f"/api/local-media/tasks/{task.id}/retry", headers=headers, json={})
+        assert response.status_code == 200 and response.json()["queued"]
+        queued, = media.list_waiting_local_media_tasks()
+        assert queued.id == task.id
+        if legacy_queue:
+            downloads.update_download_request(
+                request_id, local_import_status=failed["local_import_status"],
+                local_import_error=failed["local_import_error"],
+                local_import_completed_at=failed["local_import_completed_at"],
+            )
+            db.init_db()
+        pending = downloads.get_download_request(request_id)
+        assert pending is not None
+        assert (pending["local_import_status"], pending["local_import_error"],
+                pending["local_import_completed_at"]) == ("pending", "", None)
+        assert pending["local_import_target"] == failed["local_import_target"]
+        response = web.post("/api/downloads/qb/delete", headers=headers, json={"hashes": [seed.hash]})
+        assert response.status_code == 502
+
+    db.init_db()
+    cold_scheduler = LocalMediaScheduler(service=scheduler.service, qb_factory=scheduler.qb_factory)
+    processed = cold_scheduler.run_once()
+    final = downloads.get_download_request(request_id)
+    assert final is not None
+    assert (response.json()["tracking_stopped"], final["local_import_status"], processed,
+            video.exists(), len(list(archive.rglob("*.mkv")))) == (True, "cancelled", 0, True, 0)
+    assert final["qb_status"] == "completed" and final["qb_completion_identity"] == failed["qb_completion_identity"]
+    assert not final["local_import_target"] and media.get_local_media_task(task.id) is None
+    assert video.read_bytes() == b"tracked download"
+    writer.pause_torrents.assert_not_called()
+    writer.delete_torrents.assert_called_once_with(seed.hash, delete_files=False)
+
+
+@pytest.mark.parametrize(("boundary", "failed_import"), [
+    ("different-seed", False), ("unavailable", False), ("write-evidence", False), ("commit-rejected", False),
+    ("different-seed", True), ("legacy-no-identity", True), ("write-evidence", True), ("missing-task", True),
+    ("manual-write-evidence", False),
+])
+def test_qb_removal_preserves_other_seed_and_confirmed_write_evidence(tmp_path, pipeline, boundary, failed_import):
+    tracker, scheduler, reader, writer = pipeline
     incoming, archive = tmp_path / "incoming", tmp_path / "archive"
     source(incoming, archive)
     video = incoming / "First.Movie.2026.mkv"
@@ -458,17 +702,31 @@ def test_qb_removal_preserves_other_seed_and_confirmed_write_evidence(tmp_path, 
     reader.list_torrents.return_value = [seed]
     request_id = request(seed)
     assert tracker.run_once() == 1
+    if failed_import:
+        with patch.object(scheduler, "qb_factory", side_effect=OSError("qB temporarily unavailable")):
+            assert scheduler.run_once() == 0
     task, = media.list_local_media_tasks()
     if boundary == "different-seed":
         reader.list_torrents.return_value = [replace(seed, added_on=seed.added_on + 60)]
     elif boundary == "unavailable":
         writer.list_torrents.side_effect = TimeoutError("qB identity unavailable")
-    elif boundary == "write-evidence":
+    elif boundary in {"write-evidence", "manual-write-evidence"}:
         # 冷恢复后的队列仍可能有已提交的文件步骤，保留该凭据和原绑定。
         target = archive / video.name
         step = media.add_local_media_operation_step(task.id, task.operation_token, 0, "move", str(video), str(target))
         video.rename(target)
         media.update_local_media_operation_step(step, "completed")
+        if boundary == "manual-write-evidence":
+            media.update_local_media_task(task.id, status="requires_manual")
+            updated = media.get_local_media_task(task.id)
+            assert updated is not None
+            task = updated
+    elif boundary == "legacy-no-identity":
+        downloads.update_download_request(request_id, qb_completion_identity="")
+    elif boundary == "missing-task":
+        # 旧版清理曾留下悬空引用，无法核实已删除任务曾经的文件步骤。
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM local_media_tasks WHERE id=?", (task.id,))
     else:
         with db.get_conn() as conn:
             conn.execute(
@@ -487,9 +745,10 @@ def test_qb_removal_preserves_other_seed_and_confirmed_write_evidence(tmp_path, 
         else:
             assert qb_control.remove_qb_tasks(writer, [seed.hash]) is False
             writer.delete_torrents.assert_called_once_with(seed.hash, delete_files=False)
-    assert downloads.get_download_request(request_id) == before and media.get_local_media_task(task.id) == task
+    assert downloads.get_download_request(request_id) == before
+    assert media.get_local_media_task(task.id) == (None if boundary == "missing-task" else task)
     assert [dict(row) for row in media.list_local_media_operation_steps(task.id)] == expected_steps
-    if boundary == "write-evidence":
+    if boundary in {"write-evidence", "manual-write-evidence"}:
         assert not video.exists() and (archive / video.name).read_bytes() == b"original video"
     else:
         assert video.read_bytes() == b"original video"

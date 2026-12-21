@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+from app import database as db
 from app.repositories import local_media as local_media_repo
 from app.modules.local_media_cleanup import delete_cleanup_items
 from app.modules.local_media_models import qb_torrent_identity
@@ -239,6 +240,64 @@ class LocalMediaSourceCleanupTests(IsolatedDatabaseTestCase):
         get_local_media_task_result = local_media_repo.get_local_media_task(task_id, owner="admin")
         assert get_local_media_task_result is not None
         self.assertEqual(get_local_media_task_result.status, "failed")
+
+    def test_replacement_keeps_backups_if_published_subtitle_changes_before_commit(self):
+        subtitle = self.video.with_suffix(".zh.srt")
+        subtitle.write_bytes(b"downloaded subtitle")
+        junk = self.nested / "site.url"
+        junk.write_bytes(b"source advertisement")
+        self.rules.conflict_strategy = 3
+        inspection = self.service.inspect_source("admin", self.source_id, self.selected)
+        with patch.object(OrganizeRules, "from_config", return_value=self.rules):
+            preview = self.service.preview("admin", inspection["inspection_id"], "1", "tv")
+            targets = {item["role"]: Path(item["target_path"]) for item in preview["plans"]}
+            video_target, subtitle_target = targets["video"], targets["subtitle"]
+            video_target.parent.mkdir(parents=True)
+            video_target.write_bytes(b"previous video")
+            subtitle_target.write_bytes(b"previous subtitle")
+            confirmed = self.service.preview("admin", inspection["inspection_id"], "1", "tv")
+            self.assertEqual([item["action"] for item in confirmed["plans"]], ["replace", "replace"])
+            task_id = self.service.create_manual_task(
+                "admin", inspection["inspection_id"], preview_digest=confirmed["preview_digest"],
+            )
+            move_one = LocalMoveTransaction._move_one
+            saved_download = self.target / "saved-download.srt"
+
+            def save_subtitle_after_publication(transaction, plan, index):
+                moved = move_one(transaction, plan, index)
+                if moved.target == subtitle_target:
+                    subtitle_target.rename(saved_download)
+                    subtitle_target.write_bytes(b"new user subtitle")
+                return moved
+
+            with (
+                patch.object(LocalMoveTransaction, "_move_one", new=save_subtitle_after_publication),
+                self.assertRaises(LocalMediaPostMoveError),
+            ):
+                self.service.execute_task("admin", task_id)
+
+        backups = list(self.target.rglob(".*.mediaflux-replaced-*"))
+        self.assertEqual([path.read_bytes() for path in backups], [b"previous subtitle"])
+        self.assertEqual(subtitle_target.read_bytes(), b"new user subtitle")
+        self.assertEqual(saved_download.read_bytes(), b"downloaded subtitle")
+        self.assertEqual(video_target.read_bytes(), b"previous video")
+        self.assertEqual(self.video.read_bytes(), b"episode-one")
+        self.assertEqual(junk.read_bytes(), b"source advertisement")
+        steps = [dict(row) for row in local_media_repo.list_local_media_operation_steps(task_id)]
+        self.assertEqual([step["status"] for step in steps], ["rolled_back", "failed"])
+
+        self.service.close()
+        db.init_db()
+        self.assertTrue(local_media_repo.reset_local_media_task(task_id, confirm_interrupted_write=True))
+        restarted = LocalMediaService(scraper=self.service.scraper)
+        self.addCleanup(restarted.close)
+        result = restarted.execute_task("admin", task_id)
+        self.assertEqual(result["status"], "requires_manual")
+        self.assertIn("回滚不完整", result["reason"])
+        self.assertEqual([dict(row) for row in local_media_repo.list_local_media_operation_steps(task_id)], steps)
+        self.assertEqual([path.read_bytes() for path in backups], [b"previous subtitle"])
+        self.assertEqual(subtitle_target.read_bytes(), b"new user subtitle")
+        self.assertEqual(junk.read_bytes(), b"source advertisement")
 
     def test_incomplete_rollback_keeps_empty_sources_and_qb_paused(self):
         qb = FakeQB(content_path=self.selected)

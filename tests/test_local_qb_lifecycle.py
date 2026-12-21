@@ -11,6 +11,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+from app import database as db
 from app.clients.qbittorrent import TorrentFile
 from app.modules import telegram_notification_center as center
 from app.modules.local_media_cleanup import CleanupCandidate
@@ -25,10 +28,135 @@ from app.modules.local_media_service import (
     LocalMediaServiceError,
     LocalMovePlan,
 )
+from app.modules import local_media_tasks
+from app.modules.organize import OrganizeRules
 from app.modules.local_storage import LocalFilesystemAdapter
 from app.modules.scraper import MatchResult
 from tests.support import IsolatedDatabaseTestCase, media_refresh_providers
+from tests import test_qb_local_media_pipeline as qb_pipeline
 from tests.test_local_media_service import FakeScraper, qb_fixture_files, qb_torrent_at
+
+pipeline = qb_pipeline.pipeline
+
+
+def test_restart_finishes_qb_retirement_when_every_file_was_skipped(tmp_path, pipeline, monkeypatch):
+    tracker, scheduler, reader, writer = pipeline
+    incoming, library = tmp_path / "incoming", tmp_path / "library"
+    source_id = qb_pipeline.source(incoming, library)
+    release = incoming / "Release"
+    release.mkdir()
+    video = release / "First.Movie.2026.mkv"
+    subtitle = video.with_suffix(".zh.ass")
+    junk = release / "desktop.ini"
+    originals = {video: b"source video", subtitle: b"source subtitle", junk: b"old junk"}
+    for path, data in originals.items():
+        path.write_bytes(data)
+    rules = OrganizeRules(conflict_strategy=1, clean_empty=False, emby_refresh=False)
+    monkeypatch.setattr(OrganizeRules, "from_config", lambda: rules)
+    service = scheduler.service
+    inspection = service.inspect_source("admin", source_id, release)
+    preview = service.preview("admin", inspection["inspection_id"], automatic=True)
+    targets = {plan["role"]: Path(plan["target_path"]) for plan in preview["plans"]}
+    targets["video"].parent.mkdir(parents=True)
+    targets["video"].write_bytes(b"library video")
+    targets["subtitle"].write_bytes(b"library subtitle")
+
+    seed = qb_pipeline.torrent(764, release.name)
+    request_id = qb_pipeline.request(seed)
+    reader.list_torrents.return_value = [seed]
+    assert tracker.run_once() == 1
+    task, = local_media_repo.list_local_media_tasks()
+    retire = writer.delete_torrents.side_effect
+
+    def retire_then_exit(qb_hash, *, delete_files):
+        retire(qb_hash, delete_files=delete_files)
+        raise SystemExit("process stopped after qB accepted retirement")
+
+    writer.delete_torrents.side_effect = retire_then_exit
+    with pytest.raises(SystemExit, match="after qB accepted retirement"):
+        scheduler.run_once()
+    assert writer.list_torrents() == []
+    interrupted = local_media_repo.get_local_media_task(task.id)
+    assert interrupted is not None and interrupted.status == "verifying"
+    assert local_media_repo.list_local_media_operation_steps(task.id) == []
+    assert {row["action"] for row in local_media_repo.list_local_media_task_items(task.id)} == {"skip"}
+    db.init_db()
+    interrupted = local_media_repo.get_local_media_task(task.id)
+    assert interrupted is not None and interrupted.status == "requires_manual"
+    with pytest.raises(LocalMediaServiceError, match="只能继续原整理任务的收尾"):
+        local_media_tasks.prepare_local_task_retry(task.id, confirm_interrupted_write=True, tmdb_id="44")
+    retry = local_media_tasks.prepare_local_task_retry(task.id, confirm_interrupted_write=True)
+    accepted = local_media_tasks.retry_local_task(
+        task.id, expected_fingerprint=retry["fingerprint"], confirm_interrupted_write=True,
+    )
+    assert accepted["status"] == "accepted"
+    queued = local_media_repo.get_local_media_task(task.id)
+    assert queued is not None and queued.operation_token == interrupted.operation_token
+    assert local_media_repo.claim_local_media_task(task.id)
+
+    # 本次收尾仅核验种子已不在清单，用户在中断后保存的字幕不得被重新规划。
+    subtitle.write_bytes(b"user edited subtitle")
+    junk.write_bytes(b"user changed this file after the crash")
+    cold = LocalMediaService(scraper=service.scraper)
+    try:
+        result = cold.execute_task("admin", task.id, qb_client=writer)
+    finally:
+        cold.close()
+    assert result["status"] == "completed" and result["moved"] == [], result
+    receipt = download_requests_repo.get_download_request(request_id)
+    assert receipt is not None and receipt["local_import_status"] == "completed"
+    assert local_media_repo.list_local_media_operation_steps(task.id) == []
+    assert video.read_bytes() == b"source video" and subtitle.read_bytes() == b"user edited subtitle"
+    assert junk.read_bytes() == b"user changed this file after the crash"
+    assert targets["video"].read_bytes() == b"library video"
+    assert targets["subtitle"].read_bytes() == b"library subtitle"
+    writer.pause_torrents.assert_called_once_with(seed.hash)
+    writer.delete_torrents.assert_called_once_with(seed.hash, delete_files=False)
+    writer.resume_torrents.assert_not_called()
+
+
+def test_saved_archive_subtitle_blocks_qb_retirement_and_source_cleanup(tmp_path, pipeline, monkeypatch):
+    tracker, scheduler, reader, writer = pipeline
+    incoming, library = tmp_path / "incoming", tmp_path / "library"
+    qb_pipeline.source(incoming, library)
+    release = incoming / "Release"
+    release.mkdir()
+    video = release / "First.Movie.2026.mkv"
+    subtitle = video.with_suffix(".zh.ass")
+    junk = release / "desktop.ini"
+    video.write_bytes(b"downloaded movie")
+    subtitle.write_bytes(b"downloaded subtitle")
+    junk.write_bytes(b"download sidecar")
+    seed = qb_pipeline.torrent(765, release.name)
+    request_id = qb_pipeline.request(seed)
+    reader.list_torrents.return_value = [seed]
+    assert tracker.run_once() == 1
+    task, = local_media_repo.list_local_media_tasks()
+    update = local_media_repo.update_local_media_task
+
+    def save_subtitle_before_closeout(*args, **kwargs):
+        updated = update(*args, **kwargs)
+        if kwargs.get("status") == "verifying":
+            target, = library.rglob("*.ass")
+            assert target.read_bytes() == b"downloaded subtitle"
+            target.write_bytes(b"user edited the archived subtitle")
+        return updated
+
+    monkeypatch.setattr(local_media_repo, "update_local_media_task", save_subtitle_before_closeout)
+    scheduler.run_once()
+    saved = local_media_repo.get_local_media_task(task.id)
+    receipt = download_requests_repo.get_download_request(request_id)
+    assert saved is not None and receipt is not None
+    assert saved.status == receipt["local_import_status"] == "requires_manual", saved
+    assert "归档目标文件" in saved.error
+    steps = local_media_repo.list_local_media_operation_steps(task.id)
+    assert len(steps) == 2 and all(step["status"] == "completed" for step in steps)
+    assert next(library.rglob("*.ass")).read_bytes() == b"user edited the archived subtitle"
+    assert next(library.rglob("*.mkv")).read_bytes() == b"downloaded movie"
+    assert junk.read_bytes() == b"download sidecar"
+    writer.pause_torrents.assert_called_once_with(seed.hash)
+    writer.delete_torrents.assert_not_called()
+    writer.resume_torrents.assert_not_called()
 
 
 class FakeQB:
