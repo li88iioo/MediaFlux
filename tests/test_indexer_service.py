@@ -714,6 +714,23 @@ class IndexerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("episode_exact", result.items[0].match_reasons)
         self.assertIn("episode_range", result.items[1].match_reasons)
 
+    async def test_conflicting_episode_numbers_do_not_stop_automatic_alias_search(self):
+        media = replace(IndexerMediaSearchRequest.create(
+            title="薄雾车站", english_title="Mist Station", year=2020, media_type="tv", season=2, episode=15,
+        ), auto_download=True)
+        ambiguous = item("btbtla", "薄雾车站 2020 S02E03 第15集 1080p", magnet=f"magnet:?xt=urn:btih:{HASH}")
+        exact = item("btbtla", "薄雾车站 2020 S02E15 1080p", magnet=f"magnet:?xt=urn:btih:{2:040x}")
+        adapter = QueryAwareAdapter("btbtla", {"薄雾车站": [ambiguous], "Mist Station": [exact]})
+        service = self.service([adapter])
+        result = await service.search_media(media, ("btbtla",))
+
+        self.assertEqual(adapter.queries, ["薄雾车站", "Mist Station"])
+        self.assertEqual([entry.title for entry in result.items], [exact.title, ambiguous.title])
+        self.assertIn("episode_exact", result.items[0].match_reasons)
+        self.assertIn("episode_conflict", result.items[1].match_reasons)
+        self.assertEqual([(entry["season"], entry["episode"]) for entry in search_payload(service, result)["items"]],
+                         [(2, 15), (2, 3)])
+
     async def test_aliases_share_one_site_budget_instead_of_each_getting_full_timeout(
         self,
     ):

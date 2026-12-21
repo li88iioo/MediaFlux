@@ -431,7 +431,7 @@ def test_resource_rerank_recomputes_identity_for_the_current_request():
     from app.indexers.ranking import rank_item
 
     request = IndexerMediaSearchRequest.create(title="Example Show", year=2026, media_type="tv", season=1, episode=1)
-    source = {"request": {**asdict(request), "auto_download": True, "season_year": 2012}, "items": [
+    source = {"request": {**asdict(request), "auto_download": True, "season_year": 2012, "absolute_episode_offset": 12}, "items": [
         rank_item(IndexerItem("nyaa", "Nyaa", f"Example Show {year} S01E02 {quality}",
                               result_id=f"year-{year}-resource-001", download_state="ready",
                               download_kinds=("magnet",), seeders=seeders),
@@ -449,7 +449,7 @@ def test_resource_rerank_recomputes_identity_for_the_current_request():
             assert ranked["recommendation"]["matched_count"] == (1 if year == 2026 else 2)
             assert ranked["items"][1]["quality"]["eligible"] is (year == 2012)
             assert ranked["request"] == {key: value for key, value in before["request"].items()
-                                         if key not in {"auto_download", "season_year"}}
+                                         if key not in {"auto_download", "season_year", "absolute_episode_offset"}}
             assert source == before
 
 

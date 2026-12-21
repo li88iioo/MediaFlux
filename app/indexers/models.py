@@ -89,6 +89,7 @@ class IndexerMediaSearchRequest:
     auto_download: bool = False
     season_year: int | None = None
     resolution: str = ""
+    absolute_episode_offset: int | None = None
 
     @classmethod
     def create(
@@ -163,6 +164,7 @@ class IndexerMediaSearchRequest:
         bool,
         int | None,
         str,
+        int | None,
     ]:
         return (
             self.title,
@@ -177,6 +179,7 @@ class IndexerMediaSearchRequest:
             self.auto_download,
             self.season_year,
             self.resolution,
+            self.absolute_episode_offset,
         )
 
 

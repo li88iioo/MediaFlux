@@ -447,7 +447,14 @@ def _subscription_search_request(
         parse_air_date(value.get("air_date")) for value in (detail.get("seasons") or ())
         if isinstance(value, dict) and value.get("season_number") == season
     ), None) if season is not None else None
-    return replace(request, auto_download=row["action"] == "auto", season_year=season_date.year if season_date else None)
+    absolute_episode_offset = None
+    if season is not None and season > 1 and episode is not None:
+        manifest = tmdb_season_manifest(detail, str(row["tmdb_id"]))
+        preceding = [manifest.get(number) or 0 for number in range(1, season)]
+        if (manifest.get(season) or 0) >= episode and all(count > 0 for count in preceding):
+            absolute_episode_offset = sum(preceding)
+    return replace(request, auto_download=row["action"] == "auto", season_year=season_date.year if season_date else None,
+                   absolute_episode_offset=absolute_episode_offset)
 
 
 @dataclass(frozen=True)
@@ -2037,6 +2044,7 @@ class MediaSubscriptionService:
             items = rank_episode_search(
                 {"items": items}, season=request.season, episode=request.episode,
                 mapping_context={"detail": {"name": request.title}},
+                absolute_episode_offset=request.absolute_episode_offset,
             )["items"]
         candidates = []
         for item in items:

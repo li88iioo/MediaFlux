@@ -22,7 +22,7 @@ from app.indexers.providers.base import IndexerAdapter
 from app.indexers.registry import IndexerRegistry
 from app.indexers.result_store import IndexerResultStore
 from app.indexers.service import IndexerService
-from app.modules import download_dispatcher, media_subscriptions
+from app.modules import download_dispatcher, media_subscription_scheduler, media_subscriptions
 from app.modules import telegram_notification_center as notification_center
 from app.modules import telegram_notification_policy as notification_policy
 from app.modules.media_subscription_notifications import drain_media_subscription_notifications
@@ -45,11 +45,13 @@ class OfflineSource:
     def __init__(self, items):
         self.items = items
         self.fail_titles = set()
+        self.search_positions = []
         self.resolve_titles = []
         self.before_resolve = None
         self.resolved_by_title = {}
 
     async def search(self, request):
+        self.search_positions.append((request.season, request.episode))
         return IndexerPage(items=list(self.items), page=request.page, has_more=False, pagination_supported=True)
 
     async def resolve(self, item):
@@ -73,7 +75,7 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
             ):
                 conn.execute(f"DELETE FROM {table}")
 
-    def scenario(self, media_type="movie", *, episode_count=1, failures=(0,)):
+    def scenario(self, media_type="movie", *, episode_count=1, failures=(0,), clock=None):
         title = "Candidate Movie" if media_type == "movie" else "Candidate Series"
         subscription_id = media_subscriptions_repo.add_media_subscription(
             provider="tmdb", external_id="86034", tmdb_id="86034",
@@ -100,6 +102,7 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
         indexer = IndexerService(
             registry=IndexerRegistry(cast(dict[str, IndexerAdapter], {"nyaa": source})),
             result_store=IndexerResultStore(),
+            clock=clock,
         )
         self.addCleanup(lambda: asyncio.run(indexer.aclose()))
         self.enterContext(patch.object(media_subscriptions, "get_indexer_service", return_value=indexer))
@@ -131,6 +134,105 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
             download_dispatcher, "_submit_guangya", side_effect=AssertionError("unexpected guangya backend"),
         ))
         return subscription_id, source, indexer, backend
+
+    def episode_numbering_scenario(self, missing_episode, *, clock=None):
+        subscription_id, source, indexer, backend = self.scenario("tv", failures=(), clock=clock)
+        title = "Candidate Series"
+        service = MediaSubscriptionService()
+        service.update_subscription(subscription_id, {"monitor_mode": "selected", "seasons": [2]})
+        first_season: dict[str, int | None] = {"season_number": 1, "episode_count": None}
+        detail = {"id": 86034, "name": title, "original_name": title, "seasons": [
+            {"season_number": 0, "episode_count": 5}, first_season,
+            {"season_number": 2, "episode_count": 15, "air_date": "2020-04-01"},
+        ]}
+        self.enterContext(patch.object(media_subscriptions, "_tmdb_detail", return_value=detail))
+
+        def season_detail(tmdb_id, season):
+            self.assertEqual((tmdb_id, season), ("86034", 2))
+            return {"season_number": 2, "episodes": [
+                {"episode_number": number, "air_date": "2020-04-01"} for number in range(1, 16)
+            ]}
+
+        self.enterContext(patch.object(media_subscriptions, "TMDBClient", return_value=SimpleNamespace(
+            tv_season_detail=season_detail, close=lambda: None,
+        )))
+        self.enterContext(patch.object(media_subscriptions, "inspect_series_episode_sources", return_value=[{
+            "server_type": "jellyfin", "status": "ready", "selected": {"tmdb_id": "86034"},
+            "episodes": [(2, number) for number in range(1, 16) if number != missing_episode],
+        }]))
+        from app.indexers import runtime
+
+        self.enterContext(patch.object(runtime, "_service", indexer))
+        self.enterContext(media_subscriptions_repo.bind_candidate_results(runtime.indexer_result_available))
+        self.enterContext(patch.object(media_subscription_scheduler, "get_media_subscription_service", return_value=service))
+        source.items = [replace(source.items[0], title=f"{title} 2020 S02E03 第15集 1080p WEB-DL H264")]
+        return subscription_id, service, source, backend, first_season
+
+    def run_numbering_poll(self, scheduler, subscription_id, *, status="missing"):
+        with db.get_conn() as conn:
+            conn.execute("UPDATE media_subscriptions SET next_check_at='2000-01-01 00:00:00' WHERE id=?", (subscription_id,))
+        self.assertEqual(scheduler.run_due(), 1)
+        with scheduler._lock:
+            worker = scheduler._workers.get(subscription_id)
+        if worker is not None:
+            worker.join(timeout=10)
+            self.assertFalse(worker.is_alive())
+        run = media_subscriptions_repo.list_media_subscription_runs(subscription_id=subscription_id)[0]
+        self.assertEqual((run["trigger_type"], run["status"]), ("scheduler", status), dict(run))
+
+    def test_due_poll_keeps_cumulative_number_as_review_candidate_and_finds_correct_release_next(self):
+        current = datetime.now(timezone.utc)
+        sid, service, source, backend, _ = self.episode_numbering_scenario(15, clock=lambda: current)
+        scheduler = media_subscription_scheduler.MediaSubscriptionScheduler()
+        self.addCleanup(scheduler.stop, 2)
+
+        self.run_numbering_poll(scheduler, sid)
+        self.assert_check_persisted(sid, candidates=1, submitted=0, missing=1)
+        backend.assert_not_called()
+        self.assertEqual((self.admissions(sid), self.request_count(), source.resolve_titles), ([], 0, []))
+        candidate, = service.list_candidates(sid)
+        self.assertEqual((candidate["title"], candidate["status"], candidate["request_id"]), (source.items[0].title, "available", None))
+        self.assertIn("发布名的季集编号不一致，需核对实际文件", candidate["match_reasons"])
+
+        current += timedelta(minutes=5)
+        correct = replace(source.items[0], title="Candidate Series 2020 S02E15 第15集 1080p WEB-DL H264",
+                          magnet=f"magnet:?xt=urn:btih:{20:040x}")
+        source.items = [correct]
+        self.run_numbering_poll(scheduler, sid)
+        self.assert_check_persisted(sid, candidates=1, submitted=1, missing=1)
+        self.assertEqual(set(source.search_positions), {(2, 15)})
+        self.assertEqual(source.resolve_titles, [correct.title])
+        backend.assert_called_once()
+        admission, = self.admissions(sid)
+        request = download_requests_repo.get_download_request(admission["request_id"])
+        assert request is not None
+        self.assertEqual((admission["season"], admission["episode"], request["qb_status"]), (2, 15, "submitted"))
+        searches = len(source.search_positions)
+        self.run_numbering_poll(scheduler, sid, status="satisfied")
+        result = service.get_subscription(sid)["result"]
+        self.assertEqual((result["missing_count"], result["inflight_count"], len(source.search_positions)), (0, 1, searches))
+        backend.assert_called_once()
+
+    def test_due_poll_requires_complete_tmdb_offset_before_submitting_the_season_episode(self):
+        sid, _, source, backend, first_season = self.episode_numbering_scenario(3)
+        scheduler = media_subscription_scheduler.MediaSubscriptionScheduler()
+        self.addCleanup(scheduler.stop, 2)
+
+        self.run_numbering_poll(scheduler, sid)
+        self.assert_check_persisted(sid, candidates=1, submitted=0, missing=1)
+        backend.assert_not_called()
+        self.assertEqual((self.admissions(sid), self.request_count(), source.resolve_titles), ([], 0, []))
+        searches = len(source.search_positions)
+
+        first_season["episode_count"] = 12
+        self.run_numbering_poll(scheduler, sid)
+        self.assert_check_persisted(sid, candidates=1, submitted=1, missing=1)
+        self.assertGreater(len(source.search_positions), searches)
+        self.assertEqual(set(source.search_positions), {(2, 3)})
+        self.assertEqual(source.resolve_titles, [source.items[0].title])
+        backend.assert_called_once()
+        admission, = self.admissions(sid)
+        self.assertEqual((admission["season"], admission["episode"], admission["status"]), (2, 3, "submitted"))
 
     def capture_notifications(self, subscription_id, *, level="standard"):
         rule = get_notification_rule(subscription_id)
@@ -364,6 +466,28 @@ class MediaSubscriptionCandidateFailoverTests(IsolatedDatabaseTestCase):
         self.assertEqual(source.resolve_titles, [release])
         admission, = self.admissions(subscription_id)
         self.assertEqual((admission["season"], admission["episode"], admission["status"]), (season, episode, "submitted"))
+
+    def test_attached_extra_pack_is_not_offered_for_regular_episode(self):
+        subscription_id, source, _, backend = self.scenario("tv", failures=())
+        with db.get_conn() as conn:
+            conn.execute("UPDATE media_subscriptions SET title='沧元图',original_title='沧元图',year='2023' WHERE id=?",
+                         (subscription_id,))
+        source.items = [replace(source.items[0], title=(
+            "[Happy Resource Sharing] The Demon Hunter Extra Episodes - 沧元图番外篇 (2024) (2024) [01-04][END] (1080P)"
+        ))]
+        client = SimpleNamespace(tv_season_detail=lambda *_: {
+            "episodes": [{"episode_number": 93, "air_date": "2025-01-01"}],
+        }, close=lambda: None)
+        service = MediaSubscriptionService()
+        detail = {"name": "沧元图", "original_name": "The Demon Hunter", "seasons": [{"season_number": 1}]}
+        with (patch.object(media_subscriptions, "_tmdb_detail", return_value=detail),
+              patch.object(media_subscriptions, "TMDBClient", return_value=client)):
+            preview = asyncio.run(service.preview_subscription_updates(subscription_id))
+            result = asyncio.run(service.check_subscription(subscription_id))["result"]
+        self.assertEqual(preview["resource_search"]["candidate_count"], 0)
+        self.assertEqual((result["missing_count"], result["candidate_count"], result["auto_submitted"]), (1, 0, 0))
+        self.assertEqual(media_subscriptions_repo.list_media_subscription_candidates(subscription_id), [])
+        backend.assert_not_called()
 
     def test_gm_team_bilingual_release_uses_verified_alias_and_season_year(self):
         self.assert_classified_auto_submit(

@@ -23,7 +23,7 @@ from app.modules.scraper import (
 )
 
 from .models import RESOLUTION_CHOICES, IndexerItem, IndexerMediaSearchRequest
-from .release import parse_indexer_release_position
+from .release import _CHINESE_EPISODE, parse_indexer_release_numbering, parse_indexer_release_position
 
 TECHNICAL_FILTER_CHOICES = {
     "resolution": RESOLUTION_CHOICES,
@@ -87,8 +87,7 @@ _RELEASE_POSITION = re.compile(
     r"(?<![a-z0-9])s(?:eason)?[ ._\-]*0*\d{1,3}(?:[ ._\-]*e[ ._\-]*0*\d{1,4}(?:v\d+)?(?:\s*(?:-|~|～|to|至)\s*e?[ ._\-]*0*\d{1,4})?)?"
     r"|(?<!\d)0*\d{1,3}\s*x\s*0*\d{1,4}(?:\s*(?:-|~|～|to|至)\s*0*\d{1,4})?"
     r"|第\s*0*\d{1,3}\s*季"
-    r"|第\s*0*\d{1,4}\s*(?:-|~|～|至)\s*(?:第\s*)?0*\d{1,4}\s*[集話话]"
-    r"|第\s*0*\d{1,4}\s*[集話话]"
+    rf"|{_CHINESE_EPISODE.pattern}"
     r"|(?:全集|全)\s*0*\d{1,4}\s*[集話话]"
     r")"
 )
@@ -307,6 +306,19 @@ def rank_media_identity(
     return score, reasons
 
 
+def _episode_relation(title: str, media: IndexerMediaSearchRequest) -> str:
+    position = parse_indexer_release_numbering(title, media_title=media.title).verified_position(
+        target_season=media.season, absolute_episode_offset=media.absolute_episode_offset,
+    )
+    if position is None:
+        return "conflict"
+    return classify_episode_position(
+        source_season=position["season"], source_episode=position["episode"],
+        source_episode_end=position["episode_end"], source_season_end=position.get("season_end"),
+        target_season=media.season, target_episode=media.episode,
+    ).relation
+
+
 def rank_item(
     item: IndexerItem,
     *,
@@ -317,15 +329,7 @@ def rank_item(
     score, reasons = rank_media_identity(item.title, media=media, fallback_query=fallback_query)
 
     if media is not None and (media.season is not None or media.episode is not None):
-        position = parse_indexer_release_position(item.title, media_title=media.title)
-        position_match = classify_episode_position(
-            source_season=position.get("season"),
-            source_episode=position.get("episode"),
-            source_episode_end=position.get("episode_end"),
-            source_season_end=position.get("season_end"),
-            target_season=media.season,
-            target_episode=media.episode,
-        ).relation
+        position_match = _episode_relation(item.title, media)
         if position_match == "exact":
             score += 18
             reasons.append("episode_exact")
@@ -381,14 +385,8 @@ def subscription_auto_match(item: IndexerItem, media: IndexerMediaSearchRequest)
             or (item.relevance_score or 0) < _AUTO_SUBSCRIPTION_SCORE
             or "year_conflict" in item.match_reasons):
         return False
-    if media.episode is not None:
-        position = parse_indexer_release_position(item.title, media_title=media.title)
-        if classify_episode_position(
-            source_season=position["season"], source_episode=position["episode"],
-            source_episode_end=position["episode_end"], source_season_end=position.get("season_end"), target_season=media.season,
-            target_episode=media.episode,
-        ).relation != "exact":
-            return False
+    if media.episode is not None and _episode_relation(item.title, media) != "exact":
+        return False
     return release_title_matches_media(item.title, media)
 
 

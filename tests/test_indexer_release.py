@@ -7,6 +7,11 @@ from app.modules.episode_mapping import classify_episode_position
 
 
 class IndexerReleasePositionTests(unittest.TestCase):
+    def test_explicit_season_episode_is_the_display_position_when_numbering_disagrees(self):
+        title = "薄雾车站 2020 S02E03 第15集 1080p WEB-DL H264"
+        self.assertEqual(parse_indexer_release_position(title, media_title="薄雾车站"),
+                         {"season": 2, "episode": 3, "episode_end": None})
+
     def test_cross_season_ranges_keep_the_end_season_and_are_not_exact(self):
         for title, first_episode, last_episode in (
             ("Demo S01E02-S02E02", 2, 2),
@@ -40,6 +45,21 @@ class IndexerReleasePositionTests(unittest.TestCase):
             with self.subTest(title=title):
                 self.assertEqual(parse_indexer_release_position(title),
                                  {"season": 0, "episode": episode, "episode_end": end})
+
+    def test_attached_special_uses_the_known_title_boundary(self):
+        for release, episode in (
+            ("沧元图番外篇[01-04][END]", None), ("[沧元图特別篇][02]", 2),
+            ("[发布组]沧元图特别篇 03", 3), ("沧元图番外 S00E05", 5),
+        ):
+            with self.subTest(release=release):
+                self.assertEqual(parse_indexer_release_position(release, media_title="沧元图"),
+                                 {"season": 0, "episode": episode, "episode_end": None})
+        for title, release in (
+            ("沧元图番外篇", "沧元图番外篇"), ("沧元图", "外传沧元图番外篇"), ("沧元图", "沧元图番外篇章"),
+        ):
+            with self.subTest(title=title, release=release):
+                self.assertEqual(parse_indexer_release_position(release + " S01E02", media_title=title),
+                                 {"season": 1, "episode": 2, "episode_end": None})
 
     def test_checksum_is_not_an_episode_or_a_replacement_for_explicit_position(self):
         cases = (

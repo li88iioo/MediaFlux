@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from app.indexers.models import IndexerItem, IndexerMediaSearchRequest
-from app.indexers.ranking import annotate_clusters, match_priority, rank_item, release_title_matches_media
+from app.indexers.ranking import annotate_clusters, match_priority, rank_item, release_title_matches_media, subscription_auto_match
 
 
 class TechnicalFilterTests(unittest.TestCase):
@@ -72,6 +73,48 @@ class IndexerRankingTests(unittest.TestCase):
             download_kinds=("torrent",),
             published_at=datetime(2026, 8, 26, tzinfo=timezone.utc),
         )
+
+    def test_divergent_episode_markers_cannot_be_exact_matches(self):
+        from app.modules.episode_resource_ranking import rank_episode_search
+
+        for title, season, episode in (
+            ("S02E03 第15集", 2, 3), ("S02E03 第15集", 2, 15),
+            ("第15集 2x03", 2, 15), ("S02E03 EP15", 2, 15),
+            ("S02E03 S02E15", 2, 3), ("S02E03 S03 第03集", 2, 3),
+            ("S02E03 第3-5集", 2, 3), ("S02E03-E05 第03集", 2, 3),
+            ("S02E03-S03E03 第03集", 2, 3), ("S00E03 第15集", 0, 3),
+            ("S02E03 SP03", 0, 3),
+        ):
+            with self.subTest(title=title, season=season, episode=episode):
+                media = IndexerMediaSearchRequest.create(title="薄雾车站", year=2020, media_type="tv", season=season, episode=episode)
+                item = self._item(f"薄雾车站 2020 {title} 1080p WEB-DL H264")
+                ranked = rank_item(item, media=media, fallback_query=media.title)
+                self.assertNotIn("episode_exact", ranked.match_reasons)
+                self.assertFalse(subscription_auto_match(ranked, media))
+                result = rank_episode_search({"items": [ranked.to_public_dict()]}, season=season, episode=episode, media=media)
+                self.assertIsNone(result["recommendation"]["selected"])
+                self.assertEqual(result["download_plan"]["result_ids"], [])
+
+    def test_auto_match_uses_coherent_season_numbers_and_verified_offsets(self):
+        for title, season, episode, offset, reason, automatic in (
+            ("S02 E03 第03集", 2, 3, None, "episode_exact", True),
+            ("S02E03 EP15", 2, 3, 12, "episode_exact", True),
+            ("S02E03 总第15集", 2, 3, 12, "episode_exact", True),
+            ("S02E15 总第15集", 2, 15, 12, "episode_conflict", False),
+            ("S02E03 第15集", 2, 15, 12, "episode_conflict", False),
+            ("S02E03 第15集", 2, 3, 11, "episode_conflict", False),
+            ("S02E03-E05 第15-17集", 2, 4, 12, "episode_range", False),
+            ("S02E03-E05 第15-18集", 2, 4, 12, "episode_conflict", False),
+            ("S00E03 第03集", 0, 3, None, "episode_exact", True),
+            ("S00E03 总第03集", 0, 3, None, "episode_conflict", False),
+        ):
+            with self.subTest(title=title, season=season, episode=episode, offset=offset):
+                media = IndexerMediaSearchRequest.create(title="薄雾车站", year=2020, media_type="tv", season=season, episode=episode)
+                media = replace(media, absolute_episode_offset=offset)
+                item = replace(self._item(f"薄雾车站 2020 {title} 1080p WEB-DL H264"), seeders=100)
+                ranked = rank_item(item, media=media, fallback_query=media.title)
+                self.assertIn(reason, ranked.match_reasons)
+                self.assertEqual(subscription_auto_match(ranked, media), automatic)
 
     def test_named_special_is_not_recommended_as_regular_or_numbered_special_episode(self):
         from app.modules.episode_resource_ranking import rank_episode_search

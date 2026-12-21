@@ -10,7 +10,7 @@ from typing import Any
 
 from app.indexers.models import IndexerMediaSearchRequest
 from app.indexers.ranking import rank_media_identity
-from app.indexers.release import parse_indexer_release_position
+from app.indexers.release import parse_indexer_release_numbering
 from app.modules.episode_mapping import (
     classify_episode_position,
     infer_release_episode_mapping,
@@ -97,6 +97,7 @@ def _episode_match(
     episode: int,
     media_title: str,
     mapping_context: dict[str, Any] | None = None,
+    absolute_episode_offset: int | None = None,
 ) -> tuple[str, int, list[str], list[str]]:
     detail = (
         mapping_context.get("detail") if isinstance(mapping_context, dict) else None
@@ -104,7 +105,11 @@ def _episode_match(
     # 没有媒体库审计时仍保留检索片名，让“片名.集号.清晰度”与索引阶段使用同一判据。
     if isinstance(detail, dict) and detail.get("name"):
         media_title = str(detail["name"])
-    position = parse_indexer_release_position(title, media_title=media_title)
+    position = parse_indexer_release_numbering(title, media_title=media_title).verified_position(
+        target_season=season, absolute_episode_offset=absolute_episode_offset,
+    )
+    if position is None:
+        return "unknown", 20, ["发布名的季集编号不一致，需核对实际文件"], []
     source_season = position.get("season")
     source_episode = position.get("episode")
     source_end = position.get("episode_end") or source_episode
@@ -314,6 +319,7 @@ def _ranked_item(
     episode: int,
     mapping_context: dict[str, Any] | None = None,
     media: IndexerMediaSearchRequest | None = None,
+    absolute_episode_offset: int | None = None,
 ) -> dict[str, Any]:
     public = dict(item)
     # 重排已有结果时重新计算偏好，不能沿用上一次条件的标签。
@@ -322,7 +328,7 @@ def _ranked_item(
     public["technical_evidence"] = release_dynamic_range_evidence(title)
     match, match_score, match_reasons, match_warnings = _episode_match(
         title, season=season, episode=episode, media_title=media.title if media else "",
-        mapping_context=mapping_context,
+        mapping_context=mapping_context, absolute_episode_offset=absolute_episode_offset,
     )
     identity_reasons = public.get("match_reasons")
     if media is not None:
@@ -423,6 +429,7 @@ def rank_episode_search(
     preference_overrides: dict[str, Any] | None = None,
     mapping_context: dict[str, Any] | None = None,
     media: IndexerMediaSearchRequest | None = None,
+    absolute_episode_offset: int | None = None,
 ) -> dict[str, Any]:
     """返回带排序解释和只读下载建议的搜索数据副本。"""
     ranked_data = dict(search_data)
@@ -434,6 +441,7 @@ def rank_episode_search(
             episode=episode,
             mapping_context=mapping_context,
             media=media,
+            absolute_episode_offset=absolute_episode_offset,
         )
         for item in raw_items
         if isinstance(item, dict)
