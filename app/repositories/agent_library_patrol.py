@@ -189,6 +189,8 @@ def continue_agent_library_patrol(
         "missing_episode_count", "inconclusive_count",
         "unmapped_series_count", "options",
     }
+    if stalls:
+        expected_keys.add("stalled_tmdb_id")
     if not isinstance(parsed, dict) or set(parsed) != expected_keys:
         raise ValueError("全库巡检累计投影无效")
     timestamp = db.now()
@@ -209,7 +211,7 @@ def continue_agent_library_patrol(
         elif not cursor or int(cursor) <= int(current_cursor or 0):
             return False
         cur = conn.execute(
-            "UPDATE agent_library_patrol SET status='pending',outcome='',attempts=0,"
+            "UPDATE agent_library_patrol SET status='pending',outcome='',"
             "next_run_at=?,cycle_as_of=?,cycle_cursor_tmdb_id=?,"
             "cycle_accumulator_json=?,cycle_stall_attempts=?,"
             "cycle_started_at=COALESCE(cycle_started_at,?),"
@@ -227,36 +229,41 @@ def continue_agent_library_patrol(
                 max(0, expected_lease_generation),
             ),
         )
-        if cur.rowcount == 1:
-            conn.execute(
-                "UPDATE task_runs SET status='queued',result=? WHERE id=(SELECT cycle_run_id FROM agent_library_patrol WHERE patrol_key='default')",
-                (raw,),
-            )
-            return True
-        return False
+        if cur.rowcount != 1:
+            return False
+        _queue_cycle_run(conn, raw)
+        return True
+
+
+def _queue_cycle_run(conn: sqlite3.Connection, progress: str | None = None) -> None:
+    conn.execute(
+        "UPDATE task_runs SET status='queued',result=COALESCE(?,result) "
+        "WHERE id=(SELECT cycle_run_id FROM agent_library_patrol WHERE patrol_key='default')",
+        (progress,),
+    )
 
 
 def retry_agent_library_patrol_cycle(
     *,
     expected_lease_generation: int,
-    status: str,
+    outcome: str,
     attempts: int,
     next_run_at: str,
     error_type: str,
 ) -> bool:
     """批次异常时保留安全累计投影与游标，稍后从断点重试。"""
-    if status not in {"pending", "retry_wait"}:
-        raise ValueError("全库巡检重试状态无效")
+    if outcome not in {"failed", "unavailable"}:
+        raise ValueError("全库巡检重试原因无效")
     safe_error_type = re.sub(r"[^A-Za-z0-9_.-]", "", (error_type or ""))[:80]
     timestamp = db.now()
     with db.get_conn() as conn:
         cur = conn.execute(
-            "UPDATE agent_library_patrol SET status=?,outcome='failed',"
+            "UPDATE agent_library_patrol SET status='retry_wait',outcome=?,"
             "attempts=?,next_run_at=?,error_type=?,cycle_updated_at=?,updated_at=? "
             "WHERE patrol_key='default' AND status='running' AND lease_generation=? "
             "AND cycle_as_of<>''",
             (
-                status,
+                outcome,
                 max(0, min(attempts, 100)),
                 (next_run_at or timestamp),
                 safe_error_type,
@@ -265,7 +272,10 @@ def retry_agent_library_patrol_cycle(
                 max(0, expected_lease_generation),
             ),
         )
-        return cur.rowcount == 1
+        if cur.rowcount != 1:
+            return False
+        _queue_cycle_run(conn)
+        return True
 
 
 def update_agent_library_patrol(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
 import pytest
@@ -101,13 +101,42 @@ def test_normal_confirmed_audit_has_persisted_business_receipt():
     assert accepted["data"]["created"] is True
     scheduler.return_value.wake.assert_called_once()
     job_id = accepted["data"]["job_id"]
-    executor = Mock(return_value=batch(checked=2))
-    run_worker(executor)
+    clock = Mock(return_value=NOW)
+
+    def finish_audit(_arguments):
+        clock.return_value += timedelta(seconds=17)
+        return batch(checked=2)
+
+    executor = Mock(side_effect=finish_audit)
+    assert AgentJobsScheduler(audit_executor=executor, clock=clock).run_once() == 1
     executor.assert_called_once_with({**arguments, "after_tmdb_id": ""})
     assert load(job_id)["status"] == "succeeded"
     receipt = audit_job(owner=context, **{"job_id": job_id, "limit": 5})
     assert receipt["ok"] and receipt["status"] == "up_to_date"
+    assert receipt["data"]["finished_at"] == clock.return_value.astimezone().isoformat()
     assert "2" in receipt["summary"]
+
+
+@pytest.mark.parametrize("missing, returned", [(20, 1), (21, 0)])
+def test_job_distinguishes_full_scan_from_bounded_episode_sample(missing, returned):
+    job_id = create_job()
+    result = batch(missing=missing)
+    result.data.update(
+        findings_truncated=False,
+        findings=[{
+            "status": "updates_available", "title": "长篇", "tmdb_id": "101",
+            "missing_count": missing,
+            "missing_sample": [{"season": 1, "episode": e} for e in range(1, 21)],
+            "missing_sample_truncated": missing > 20,
+        }],
+    )
+    run_worker(Mock(return_value=result))
+    data = audit_job(owner=OWNER, job_id=job_id)["data"]
+    assert data["coverage_complete"] and data["missing_episode_count"] == missing
+    assert data["findings_returned"] == returned
+    assert data["findings_complete"] is (missing == 20)
+    assert data["findings_total"] == (1 if returned else None)
+    assert json.loads(load(job_id)["projection_json"])["findings_truncated"] is (missing > 20)
 
 
 def test_batch_cross_module_accumulates_prior_findings_after_restart():
@@ -128,6 +157,26 @@ def test_batch_cross_module_accumulates_prior_findings_after_restart():
     receipt = audit_job(owner=OWNER, **{"job_id": job_id, "limit": 5})
     assert receipt["status"] == "updates_available"
     assert worker.run_once() == 0
+
+
+def test_restarted_job_never_spends_one_series_retries_on_its_successor():
+    # 旧版本只有次数，缺少作品编号。断点之前的进度仍应保留。
+    job_id = create_job(
+        checkpoint={"as_of": AS_OF, "cursor": "100", "stall_attempts": 2},
+        projection={**empty_patrol_projection(as_of=AS_OF), "checked_series_count": 1},
+    )
+    for tmdb_id in ("101", "101", "202"):
+        stalled = batch(checked=0, cursor="100", status="inconclusive")
+        stalled.data["stalled_tmdb_id"] = tmdb_id
+        run_worker(Mock(return_value=stalled))
+        visible = audit_job(owner=OWNER, job_id=job_id)["data"]
+        assert visible["projection_valid"] and visible["progress_current"] == 1
+        assert "stalled_tmdb_id" not in visible
+    recovered = Mock(return_value=batch())
+    run_worker(recovered)
+    assert recovered.call_args.args[0]["after_tmdb_id"] == "100"
+    data = audit_job(owner=OWNER, job_id=job_id)["data"]
+    assert data["coverage_complete"] and data["checked_series_count"] == 2
 
 
 def test_restart_repeat_cancelled_batch_never_publishes_or_reexecutes():

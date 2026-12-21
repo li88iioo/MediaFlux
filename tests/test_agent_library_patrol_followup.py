@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from app.modules.library_patrol import project_library_patrol_status, serialize_patrol_projection, validate_persisted_patrol_projection
+from app.modules.library_patrol import project_library_patrol_status, build_persisted_patrol_projection, validate_persisted_patrol_projection
 
 
 def _finding(title="示例剧", tmdb_id="12345", *, status="updates_available", truncated=False):
@@ -18,11 +18,12 @@ def _row(raw):
 
 
 def test_public_patrol_result_preserves_safe_resource_followup_without_session_store():
-    raw, projection = serialize_patrol_projection({"ok": False, "status": "inconclusive", "data": {
+    projection = build_persisted_patrol_projection({"ok": False, "status": "inconclusive", "data": {
         "as_of": "2026-08-01", "checked_series_count": 3, "missing_episode_count": 3, "findings_truncated": False,
         "findings": [_finding(), _finding("不可靠", "999", status="inconclusive"), _finding("已截断", "998", truncated=True)],
         "sources": [{"server_name": "private", "path": "/secret/media"}],
     }})
+    raw = json.dumps(projection, ensure_ascii=False)
     row = _row(raw)
     row["outcome"] = "inconclusive"
     shown = project_library_patrol_status(row, enabled=True)

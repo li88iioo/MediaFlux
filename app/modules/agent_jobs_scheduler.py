@@ -12,11 +12,12 @@ from typing import Any, Callable
 
 from app.repositories import agent_jobs as agent_jobs_repo
 from app.modules.library_patrol import (
+    advance_patrol_cursor,
+    build_persisted_patrol_projection,
     finalize_patrol_progress,
     load_patrol_progress,
     merge_patrol_progress,
 )
-from app.modules.library_patrol import build_persisted_patrol_projection
 from app.agent.feature_gate import (
     agent_runtime_generation_is_current,
     current_agent_runtime_generation,
@@ -197,8 +198,9 @@ class AgentJobsScheduler:
             and result.data.get("continuation_pending")
         )
         if continuation:
-            next_cursor, stall_attempts = self._next_cursor(
-                result,
+            next_cursor, stall_attempts = advance_patrol_cursor(
+                result.data,
+                previous=previous,
                 current_cursor=checkpoint["cursor"],
                 stored_stalls=checkpoint["stall_attempts"],
                 merged=merged,
@@ -263,7 +265,7 @@ class AgentJobsScheduler:
             progress_current=checked,
             progress_total=checked,
             summary=summary,
-            finished_at=current,
+            finished_at=self._now(),
         )
         if not updated:
             if agent_jobs_repo.is_agent_job_cancel_requested(
@@ -275,36 +277,6 @@ class AgentJobsScheduler:
                 logger.info("Agent 长任务在结果提交竞态中完成取消")
             else:
                 logger.info("Agent 长任务结果因租约变化被丢弃")
-
-    @staticmethod
-    def _next_cursor(
-        result: EpisodeAuditResult,
-        *,
-        current_cursor: str,
-        stored_stalls: int,
-        merged: dict[str, Any],
-    ) -> tuple[str, int]:
-        data = result.data if isinstance(result.data, dict) else {}
-        next_cursor = str(data.get("last_processed_tmdb_id") or "").strip()
-        stalled_tmdb_id = str(data.get("stalled_tmdb_id") or "").strip()
-        current_value = int(current_cursor or 0)
-        next_value = int(next_cursor or 0)
-        if next_value > current_value:
-            return str(next_value), 0
-        if (
-            next_value == current_value
-            and stalled_tmdb_id.isascii()
-            and stalled_tmdb_id.isdigit()
-            and int(stalled_tmdb_id) > current_value
-        ):
-            stalls = max(0, stored_stalls) + 1
-            if stalls >= 3:
-                # 防止单一条目永久阻塞整个用户任务。
-                merged["checked_series_count"] += 1
-                merged["inconclusive_count"] += 1
-                return str(int(stalled_tmdb_id)), 0
-            return current_cursor, stalls
-        raise RuntimeError("AgentJobCursorDidNotAdvance")
 
     @contextmanager
     def _lease_heartbeat(self, job_id: str, generation: int):

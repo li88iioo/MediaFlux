@@ -29,6 +29,7 @@ _SAFE_PATROL_STATUSES = {
 }
 
 _MAX_COUNT = 1000000
+_STALLED_ID = re.compile(r"[1-9][0-9]{0,9}")
 _PROJECTION_KEYS = {
     "as_of",
     "patrol_status",
@@ -70,7 +71,13 @@ def build_persisted_patrol_projection(result: dict[str, Any]) -> dict[str, Any]:
 
 def validate_persisted_patrol_projection(value: Any) -> dict[str, Any] | None:
     """拒绝被篡改或包含额外字段的持久化投影。"""
-    if not isinstance(value, dict) or set(value) != _PROJECTION_KEYS:
+    if not isinstance(value, dict) or set(value) - {"stalled_tmdb_id"} != _PROJECTION_KEYS:
+        return None
+    if "stalled_tmdb_id" in value and (
+        value["patrol_status"] != "inconclusive"
+        or not isinstance(value["stalled_tmdb_id"], str)
+        or not _STALLED_ID.fullmatch(value["stalled_tmdb_id"])
+    ):
         return None
     snapshot = validate_safe_patrol_snapshot(
         {
@@ -94,20 +101,20 @@ def validate_persisted_patrol_projection(value: Any) -> dict[str, Any] | None:
         if isinstance(raw, bool) or not isinstance(raw, int) or (not 0 <= raw <= _MAX_COUNT):
             return None
         counts[key] = raw
+    # 历史投影可能只记录了作品列表的截断，忽略了分季、分集样本的损失。
+    snapshot["findings_truncated"] = _findings_truncated(value, snapshot["options"])
     return {**snapshot, **counts}
 
 
-def serialize_patrol_projection(result: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    projection = build_persisted_patrol_projection(result)
-    return (json.dumps(projection, ensure_ascii=False, separators=(",", ":")), projection)
-
-
-def _load_projection(raw: object) -> dict[str, Any] | None:
+def _load_projection(raw: object, *, for_resume: bool = False) -> dict[str, Any] | None:
     try:
         value = json.loads(str(raw or "{}"))
     except (TypeError, ValueError):
         return None
-    return validate_persisted_patrol_projection(value)
+    validated = validate_persisted_patrol_projection(value)
+    if for_resume and validated is not None and "stalled_tmdb_id" in value:
+        validated["stalled_tmdb_id"] = value["stalled_tmdb_id"]
+    return validated
 
 
 def _safe_timestamp(value: object) -> str:
@@ -268,6 +275,12 @@ def project_library_patrol_status(row: Any, *, enabled: bool) -> dict[str, Any]:
     }
 
 
+def _findings_truncated(data: dict[str, Any], options: list[dict[str, Any]]) -> bool:
+    return bool(data.get("findings_truncated")) or (
+        sum(item["missing_count"] for item in options) < _safe_count(data.get("missing_episode_count"))
+    )
+
+
 def build_safe_patrol_snapshot(result: dict[str, Any]) -> dict[str, Any]:
     data = result["data"] if isinstance(result.get("data"), dict) else {}
     as_of = _safe_date(data.get("as_of"))
@@ -328,7 +341,7 @@ def build_safe_patrol_snapshot(result: dict[str, Any]) -> dict[str, Any]:
     return {
         "as_of": as_of,
         "patrol_status": _safe_patrol_status(result.get("status")),
-        "findings_truncated": bool(data.get("findings_truncated")),
+        "findings_truncated": _findings_truncated(data, options),
         "options": options,
     }
 
@@ -473,16 +486,36 @@ def load_patrol_progress(
     resumed: bool = False,
 ) -> dict[str, Any]:
     """续跑必须携带同日有效进度；不能保留游标却把历史计数清零。"""
-    try:
-        value = json.loads(str(raw or "{}"))
-    except (TypeError, ValueError):
-        value = None
-    validated = validate_persisted_patrol_projection(value)
+    validated = _load_projection(raw, for_resume=True)
     if validated is not None and validated["as_of"] == as_of:
         return validated
     if resumed:
         raise ValueError("InvalidPatrolProgress")
     return empty_patrol_projection(as_of=as_of)
+
+
+def advance_patrol_cursor(
+    data: dict[str, Any], *, current_cursor: str, stored_stalls: int,
+    previous: dict[str, Any], merged: dict[str, Any],
+) -> tuple[str, int]:
+    """仅连续三批卡在同一作品时越过它，历史无作品身份的计数不能转给下一部。"""
+    current = int(current_cursor or 0)
+    cursor = str(data.get("last_processed_tmdb_id") or "").strip()
+    if cursor and not re.fullmatch(r"[0-9]{1,10}", cursor):
+        raise ValueError("InvalidPatrolCursor")
+    position = int(cursor or 0)
+    if position > current:
+        return str(position), 0
+    stalled = str(data.get("stalled_tmdb_id") or "").strip()
+    if position != current or not _STALLED_ID.fullmatch(stalled) or int(stalled) <= current:
+        raise RuntimeError("PatrolCursorDidNotAdvance")
+    attempts = stored_stalls + 1 if previous.get("stalled_tmdb_id") == stalled else 1
+    if attempts < 3:
+        merged["stalled_tmdb_id"] = stalled
+        return current_cursor, attempts
+    merged["checked_series_count"] += 1
+    merged["inconclusive_count"] += 1
+    return stalled, 0
 
 
 def merge_patrol_progress(previous: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
@@ -495,7 +528,7 @@ def merge_patrol_progress(previous: dict[str, Any], current: dict[str, Any]) -> 
             continue
         seen.add(identity)
         options.append({**item, "position": len(options) + 1})
-        if len(options) >= 20:
+        if len(options) >= _MAX_OPTIONS:
             break
     return {
         "as_of": current["as_of"] or previous["as_of"],

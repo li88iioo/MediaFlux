@@ -693,6 +693,28 @@ class AgentLibraryPatrolSchedulerTests(IsolatedDatabaseTestCase):
         self.assertEqual(row["checked_series_count"], 2)
         self.assertEqual(row["inconclusive_count"], 1)
 
+    def test_new_first_item_keeps_its_own_retry_budget_after_restart(self):
+        with self._config():
+            for tmdb_id in ("101", "101", "202"):
+                stalled = _patrol_result(status="inconclusive")
+                stalled.data.update(
+                    checked_series_count=0, updates_available_count=0,
+                    missing_episode_count=0, findings=[], continuation_pending=True,
+                    stalled_tmdb_id=tmdb_id, last_processed_tmdb_id="",
+                )
+                worker = AgentLibraryPatrolScheduler(
+                    audit_executor=Mock(return_value=(stalled, 30000)), clock=self.clock
+                )
+                self.assertEqual(worker.run_once(), 1)
+            pending = agent_library_patrol_repo.get_agent_library_patrol()
+            assert pending is not None
+            self.assertEqual(pending["cycle_cursor_tmdb_id"], "")
+            self.assertEqual(pending["cycle_stall_attempts"], 1)
+            recovered = Mock(return_value=(_patrol_result(), 10))
+            self.assertEqual(AgentLibraryPatrolScheduler(audit_executor=recovered, clock=self.clock).run_once(), 1)
+            self.assertNotIn("after_tmdb_id", recovered.call_args.args[0])
+            self.assertEqual(patrol_status()["data"]["inconclusive_count"], 0)
+
     def test_reload_keeps_continuation_progress(self):
         first = _patrol_result(status="inconclusive", ok=True)
         first.data.update(
@@ -1021,6 +1043,26 @@ class AgentLibraryPatrolSchedulerTests(IsolatedDatabaseTestCase):
         self.assertEqual(row["attempts"], 0)
         self.assertEqual(row["next_run_at"], "2026-08-04 13:15:00")
 
+    def test_retry_budget_survives_continuations_and_scheduler_restarts(self):
+        first = _patrol_result(status="inconclusive")
+        first.data.update(continuation_pending=True, last_processed_tmdb_id="12345")
+        last = _patrol_result(status="inconclusive", ok=False)
+        last.data.update(inconclusive_count=1, findings=[], last_processed_tmdb_id="67890")
+        executor = Mock(side_effect=[(first, 20), (last, 20)] * 3)
+        with self._config(hours=24):
+            for attempt, delay in enumerate((15, 60, 1440)):
+                for partial in (True, False):
+                    scheduler = AgentLibraryPatrolScheduler(audit_executor=executor, clock=self.clock)
+                    self.assertEqual(scheduler.run_once(), 1)
+                    state = agent_library_patrol_repo.get_agent_library_patrol()
+                    assert state is not None
+                    if partial:
+                        self.assertEqual(state["cycle_cursor_tmdb_id"], "12345")
+                        self.assertEqual(state["attempts"], attempt)
+                self.clock.value += timedelta(minutes=delay)
+                self.assertEqual(datetime.fromisoformat(state["next_run_at"]), self.clock.value)
+                self.assertEqual(state["attempts"], (attempt + 1) % 3)
+
     def test_disable_after_claim_releases_lease_without_executing(self):
         executor = Mock(return_value=(_patrol_result(), 10))
         scheduler = AgentLibraryPatrolScheduler(
@@ -1072,6 +1114,63 @@ class AgentLibraryPatrolSchedulerTests(IsolatedDatabaseTestCase):
         self.assertEqual(
             json.loads(row["cycle_accumulator_json"])["checked_series_count"], 2
         )
+
+        run_id = row["cycle_run_id"]
+        self.assertEqual(patrol_status(run_id)["status"], "queued")
+        with self._config(hours=24):
+            # 重启后按原断点重试两次，随后应结束旧任务，下一周期从头开始。
+            fail = Mock(side_effect=RuntimeError("still unavailable"))
+            for minutes in (15, 60):
+                self.clock.value += timedelta(minutes=minutes)
+                worker = AgentLibraryPatrolScheduler(audit_executor=fail, clock=self.clock)
+                self.assertEqual(worker.run_once(), 1)
+                self.assertEqual(fail.call_args.args[0]["after_tmdb_id"], "12345")
+            row = agent_library_patrol_repo.get_agent_library_patrol()
+            assert row is not None
+            self.assertIsNone(row["cycle_run_id"])
+            self.assertEqual(row["cycle_cursor_tmdb_id"], "")
+            self.assertEqual(row["status"], "pending")
+            old = patrol_status(run_id)
+            self.assertEqual(old["status"], "failed")
+            self.assertEqual(old["data"]["checked_series_count"], 2)
+            self.assertEqual(old["data"]["as_of"], "2026-08-03")
+            self.assertFalse(agent_library_patrol_repo.list_agent_library_patrol_notifications())
+            self.clock.value += timedelta(days=1)
+            fresh = _patrol_result()
+            fresh.data["as_of"] = "2026-08-04"
+            check = Mock(return_value=(fresh, 10))
+            self.assertEqual(AgentLibraryPatrolScheduler(audit_executor=check, clock=self.clock).run_once(), 1)
+            check.assert_called_once_with({"as_of": "2026-08-04", "max_series": 50})
+            self.assertEqual(patrol_status(run_id)["status"], "failed")
+
+    def test_unavailable_batch_resumes_same_run_and_finishes_at_return_time(self):
+        first = _patrol_result(status="inconclusive")
+        first.data.update(checked_series_count=2, continuation_pending=True, last_processed_tmdb_id="12345")
+        offline = EpisodeAuditResult(False, "unavailable", "暂不可用")
+        executor = Mock(side_effect=[(first, 10), (offline, 10)])
+        scheduler = AgentLibraryPatrolScheduler(audit_executor=executor, clock=self.clock)
+        with self._config():
+            self.assertEqual(scheduler.run_once(), 1)
+            started = agent_library_patrol_repo.get_agent_library_patrol()
+            assert started is not None
+            run_id = started["cycle_run_id"]
+            self.assertEqual(scheduler.run_once(), 1)
+            self.assertEqual(patrol_status(run_id)["status"], "queued")
+            self.clock.value += timedelta(minutes=15)
+
+            def recovered(arguments):
+                self.clock.value += timedelta(seconds=17)
+                tail = _patrol_result(status="up_to_date")
+                tail.data.update(checked_series_count=1, updates_available_count=0, missing_episode_count=0, findings=[])
+                return tail, 17000
+
+            resumed = Mock(side_effect=recovered)
+            self.assertEqual(AgentLibraryPatrolScheduler(audit_executor=resumed, clock=self.clock).run_once(), 1)
+            self.assertEqual(resumed.call_args.args[0]["after_tmdb_id"], "12345")
+            receipt = patrol_status(run_id)["data"]
+            self.assertEqual(receipt["checked_series_count"], 3)
+            self.assertEqual(receipt["missing_episode_count"], 2)
+            self.assertEqual(receipt["last_finished_at"], "2026-08-03T12:15:17")
 
     def test_exception_stores_only_exception_type(self):
         scheduler = AgentLibraryPatrolScheduler(
@@ -1170,12 +1269,12 @@ class AgentLibraryPatrolCycleIdentityTests(IsolatedDatabaseTestCase):
         self.assertEqual(reused["run_id"], first["run_id"])
 
     def test_cycle_survives_batches_restart_and_rejects_old_lease_terminal(self):
-        from app.modules.library_patrol import serialize_patrol_projection
+        from app.modules.library_patrol import build_persisted_patrol_projection
         current = "2026-08-03 12:00:00"
         first = agent_library_patrol_repo.trigger_agent_library_patrol(next_run_at=current)
         initial = agent_library_patrol_repo.claim_due_agent_library_patrol(current_time=current)
         assert initial is not None
-        raw, _projection = serialize_patrol_projection(asdict(_patrol_result()))
+        raw = json.dumps(build_persisted_patrol_projection(asdict(_patrol_result())))
         self.assertTrue(agent_library_patrol_repo.continue_agent_library_patrol(
             expected_lease_generation=int(initial["lease_generation"]), next_run_at=current,
             cycle_as_of="2026-08-03", cycle_cursor_tmdb_id="12345", cycle_accumulator_json=raw,

@@ -375,9 +375,9 @@ def test_lost_receipt_never_replays_or_targets_a_replacement(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.parametrize("corrupt,truncated", [(False, True), (False, False), (True, True)])
 def test_stored_bounded_projection_preserves_aggregate_counts_and_unknown_detail_totals(
-    backend, corrupt
+    backend, corrupt, truncated
 ):
     _, snapshot = service.prepare_start_audit(owner=OWNER, **ARGS)
     identity = service.start_audit(owner=OWNER, expected_snapshot=snapshot, **ARGS)[
@@ -389,7 +389,7 @@ def test_stored_bounded_projection_preserves_aggregate_counts_and_unknown_detail
         checked_series_count=3,
         updates_available_count=1,
         missing_episode_count=50,
-        findings_truncated=True,
+        findings_truncated=truncated,
         options=[
             {
                 "position": 1,

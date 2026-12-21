@@ -12,11 +12,13 @@ from typing import Callable
 from app import config
 from app.repositories import agent_library_patrol as agent_library_patrol_repo
 from app.modules.library_patrol import (
+    advance_patrol_cursor,
+    build_persisted_patrol_projection,
     finalize_patrol_progress,
+    patrol_policy,
     load_patrol_progress,
     merge_patrol_progress,
 )
-from app.modules.library_patrol import serialize_patrol_projection, patrol_policy
 from app.agent.feature_gate import (
     AgentRuntimeDisabled,
     agent_runtime_effect_admission,
@@ -168,7 +170,7 @@ class AgentLibraryPatrolScheduler:
         except Exception as exc:
             logger.warning("Agent 全库缺集巡检失败 type=%s", type(exc).__name__)
             if self._runtime_allows(runtime_generation):
-                self._complete_failure(job, current=current, error_type=type(exc).__name__)
+                self._finish(job, "failed", error_type=type(exc).__name__)
             else:
                 agent_library_patrol_repo.cancel_agent_library_patrol_lease(
                     next_run_at=current,
@@ -196,38 +198,20 @@ class AgentLibraryPatrolScheduler:
                 expected_lease_generation=int(job["lease_generation"]),
             )
             return
-        _batch_json, batch_projection = serialize_patrol_projection(asdict(result))
+        batch_projection = build_persisted_patrol_projection(asdict(result))
         merged = merge_patrol_progress(previous, batch_projection)
         continuation = bool(
             isinstance(result.data, dict)
             and result.data.get("continuation_pending")
         )
         if continuation:
-            next_cursor = str(result.data.get("last_processed_tmdb_id") or "").strip()
-            stalled_tmdb_id = str(result.data.get("stalled_tmdb_id") or "").strip()
-            current_cursor_value = int(cursor or 0)
-            next_cursor_value = int(next_cursor or 0)
-            stored_stalls = max(0, int(job["cycle_stall_attempts"] or 0))
-            if next_cursor_value > current_cursor_value:
-                stall_attempts = 0
-            elif (
-                next_cursor_value == current_cursor_value
-                and stalled_tmdb_id.isascii()
-                and stalled_tmdb_id.isdigit()
-                and int(stalled_tmdb_id) > current_cursor_value
-            ):
-                stall_attempts = stored_stalls + 1
-                if stall_attempts >= 3:
-                    # 同一条目连续三批都被 deadline/请求预算卡住时，不再让整轮
-                    # 巡检永久自旋；将该条目标记为不可判定并从下一条继续。
-                    merged["checked_series_count"] += 1
-                    merged["inconclusive_count"] += 1
-                    next_cursor = str(int(stalled_tmdb_id))
-                    stall_attempts = 0
-                else:
-                    next_cursor = cursor
-            else:
-                raise RuntimeError("PatrolCursorDidNotAdvance")
+            next_cursor, stall_attempts = advance_patrol_cursor(
+                result.data,
+                previous=previous,
+                current_cursor=cursor,
+                stored_stalls=int(job["cycle_stall_attempts"] or 0),
+                merged=merged,
+            )
             accumulator_json = json.dumps(
                 merged, ensure_ascii=False, separators=(",", ":"), sort_keys=True
             )
@@ -254,24 +238,39 @@ class AgentLibraryPatrolScheduler:
             outcome if outcome in {"failed", "not_configured", "unavailable"}
             else projection["patrol_status"]
         )
-        projection_json = json.dumps(
-            projection, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-        )
-        attempts = max(0, int(job["attempts"] or 0))
-        complete = persisted_outcome in {"updates_available", "up_to_date"}
-        if complete:
+        self._finish(job, persisted_outcome, projection)
+
+    def _finish(
+        self, job, outcome: str, projection: dict[str, Any] | None = None, *, error_type: str = ""
+    ) -> None:
+        complete = outcome in {"updates_available", "up_to_date"}
+        attempts = max(0, int(job["attempts"] or 0)) + 1
+        if not complete and attempts <= len(_RETRY_DELAYS):
+            status = "retry_wait"
+            next_run_at = self._after(_RETRY_DELAYS[attempts - 1])
+            if outcome in {"failed", "unavailable"} and job["cycle_as_of"]:
+                # 只有仍有短期重试时才保留本轮断点，耗尽后必须结算原任务。
+                agent_library_patrol_repo.retry_agent_library_patrol_cycle(
+                    expected_lease_generation=int(job["lease_generation"]),
+                    outcome=outcome,
+                    attempts=attempts,
+                    next_run_at=next_run_at,
+                    error_type=error_type,
+                )
+                return
+        else:
             status = "pending"
             attempts = 0
             next_run_at = self._after(self._interval_seconds())
-        else:
-            attempts += 1
-            if attempts <= len(_RETRY_DELAYS):
-                status = "retry_wait"
-                next_run_at = self._after(_RETRY_DELAYS[attempts - 1])
-            else:
-                status = "pending"
-                attempts = 0
-                next_run_at = self._after(self._interval_seconds())
+        if projection is None:
+            projection = load_patrol_progress(
+                job["cycle_accumulator_json"], as_of=str(job["cycle_as_of"] or "")
+            )
+            projection.pop("stalled_tmdb_id", None)
+            projection["patrol_status"] = outcome
+        projection_json = json.dumps(
+            projection, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        )
         result_fingerprint = None
         notification_payload_json = ""
         if complete:
@@ -280,7 +279,8 @@ class AgentLibraryPatrolScheduler:
         with self._notification_gate:
             updated = agent_library_patrol_repo.update_agent_library_patrol(
                 status=status,
-                outcome=persisted_outcome,
+                outcome=outcome,
+                error_type=error_type,
                 attempts=attempts,
                 next_run_at=next_run_at,
                 expected_lease_generation=int(job["lease_generation"]),
@@ -292,49 +292,13 @@ class AgentLibraryPatrolScheduler:
                 unmapped_series_count=projection["unmapped_series_count"],
                 projection_json=projection_json,
                 findings_truncated=projection["findings_truncated"],
-                last_finished_at=current,
+                last_finished_at=self._now(),
                 result_fingerprint=result_fingerprint,
                 notification_payload_json=notification_payload_json,
                 enqueue_notification=(complete and patrol_notifications_enabled()),
             )
         if not updated:
             logger.info("Agent 全库缺集巡检结果已被更新租约丢弃")
-
-    def _complete_failure(self, job, *, current: str, error_type: str) -> None:
-        attempts = max(0, int(job["attempts"] or 0)) + 1
-        if attempts <= len(_RETRY_DELAYS):
-            status = "retry_wait"
-            next_run_at = self._after(_RETRY_DELAYS[attempts - 1])
-        else:
-            status = "pending"
-            attempts = 0
-            next_run_at = self._after(self._interval_seconds())
-        if (
-            str(job["cycle_as_of"] or "").strip()
-            and agent_library_patrol_repo.retry_agent_library_patrol_cycle(
-                expected_lease_generation=int(job["lease_generation"]),
-                status=status,
-                attempts=attempts,
-                next_run_at=next_run_at,
-                error_type=error_type,
-            )
-        ):
-            return
-        failed = EpisodeAuditResult(False, "failed", "自动缺集巡检未完成")
-        projection_json, projection = serialize_patrol_projection(asdict(failed))
-        updated = agent_library_patrol_repo.update_agent_library_patrol(
-            status=status,
-            outcome="failed",
-            attempts=attempts,
-            next_run_at=next_run_at,
-            expected_lease_generation=int(job["lease_generation"]),
-            projection_json=projection_json,
-            findings_truncated=projection["findings_truncated"],
-            error_type=error_type,
-            last_finished_at=current,
-        )
-        if not updated:
-            logger.info("Agent 全库缺集巡检失败结果已被更新租约丢弃")
 
     def dispatch_notification_once(self, *, runtime_generation: int | None = None) -> int:
         """发送一条到期 outbox；关闭 Agent 或代次变化时无损释放。"""
