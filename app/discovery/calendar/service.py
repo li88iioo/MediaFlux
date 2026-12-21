@@ -42,22 +42,27 @@ def _payload_week(payload: dict) -> str:
     return (day - timedelta(days=day.weekday())).isoformat()
 
 
-def _merge_tencent_days(payload: dict, previous: dict) -> None:
+def _merge_uncovered_days(payload: dict, previous: dict) -> None:
     if _payload_week(previous) != payload["week_start"]:
         return
     monday = date.fromisoformat(payload["week_start"])
     week = {(monday + timedelta(days=i)).isoformat() for i in range(7)}
-    retained = (set(previous.get("covered_dates", ())) | set(previous.get("retained_dates", ()))) & week
-    retained.difference_update(payload["covered_dates"])
+    old_entries = previous.get("entries", ())
+    retained = set(previous.get("covered_dates", ())) | set(previous.get("retained_dates", ()))
+    if payload["source"] == "iqiyi":
+        # 旧版爱奇艺缓存未记录覆盖日期，绝对日期事件仍是有效证据。
+        retained.update(event["date"] for row in old_entries for event in row.get("events", ()))
+    retained.intersection_update(week - set(payload["covered_dates"]))
     if not retained:
         return
     # 按节目身份合并，只沿用本次没有覆盖的日期。已核实为空的日期也会替换旧排期。
     entries = {row["source_id"]: row for row in payload["entries"]}
-    for old in previous.get("entries", ()):
-        events = [event for event in old.get("events", ()) if event["date"] in retained]
+    for old in old_entries:
+        row = entries.get(old["source_id"], old)
+        current_events = row["events"] if row is not old else ()
+        missing_dates = retained - {event["date"] for event in current_events}
+        events = [event for event in old.get("events", ()) if event["date"] in missing_dates]
         if events:
-            row = entries.get(old["source_id"], old)
-            current_events = row["events"] if row is not old else ()
             entries[old["source_id"]] = dict(row, events=[*current_events, *events][:50])
     payload.update(entries=list(entries.values()), retained_dates=sorted(retained),
                    message=payload["message"] + f" 另有{len(retained)}天本次未核验，沿用旧排期。")
@@ -239,8 +244,13 @@ class CalendarService:
                 "items_count": len({card["stable_id"] for day in days for card in day["items"]})}
 
     @staticmethod
-    def _has_entries(payload):
-        rows = payload.get("entries") if isinstance(payload, dict) else None
+    def _has_platform_facts(payload):
+        if not isinstance(payload, dict):
+            return False
+        # 日期覆盖包括结构有效的空日，有排期和核验为空都属于平台事实。
+        if payload.get("covered_dates"):
+            return True
+        rows = payload.get("entries")
         if not isinstance(rows, list):
             return False
         for row in rows[:100]:
@@ -256,8 +266,7 @@ class CalendarService:
     @classmethod
     def _empty_partial(cls, payload):
         return (isinstance(payload, dict) and payload.get("status") == "partial"
-                and not (payload.get("source") == "tencent" and payload.get("covered_dates") and not payload.get("ignored"))
-                and not cls._has_entries(payload))
+                and not cls._has_platform_facts(payload))
 
     def _platform_ttl(self, payload):
         if (payload["source"] == "tencent" and payload["status"] == "partial"
@@ -444,10 +453,6 @@ class CalendarService:
             result = self._fetch_sync(source)
             if result.status == "unavailable":
                 raise SourceUnavailable(result.message or "公开数据源暂不可用")
-            verified_empty = source == "tencent" and result.covered_dates and not result.ignored
-            if result.status == "partial" and not result.entries and not verified_empty:
-                # 缺少已核验的记录或空日时，保留旧事实。
-                raise SourceUnavailable("本次未取得可核验的动漫排期；" + result.message[:280])
             fetched_at = self._now().isoformat(timespec="seconds")
             payload = {"version": 1, "source": source,
                        "entries": [self._cached_card(entry) for entry in result.entries],
@@ -455,12 +460,14 @@ class CalendarService:
                        "fetched_at": fetched_at, "status": result.status, "message": result.message,
                        "sampled": result.sampled, "ignored": result.ignored,
                        "covered_dates": list(result.covered_dates)}
+            if self._empty_partial(payload):
+                raise SourceUnavailable("本次未取得可核验的动漫排期；" + result.message[:280])
             with self._guard:
                 if self._closed:
                     return
-                if source == "tencent" and result.status == "partial":
+                if source in {"tencent", "iqiyi"} and result.status == "partial":
                     previous = self.cache.get(self.key(source)).payload or {}
-                    _merge_tencent_days(payload, previous)
+                    _merge_uncovered_days(payload, previous)
                 # 先发布平台事实；可选的TMDB查询不能阻挡免费进度进入页面。
                 self.cache.set_success(self.key(source), "calendar:" + source, payload,
                                        ttl_seconds=self._platform_ttl(payload), stale_seconds=_PLATFORM_STALE_TTL)
@@ -469,10 +476,16 @@ class CalendarService:
             logger.warning("日历来源刷新失败 source=%s type=%s", source, type(exc).__name__)
             with self._guard:
                 if not self._closed:
+                    # 失败冷却与调度器使用同一周界。上周的迟到失败不阻塞本周首次读取。
+                    monday = datetime.fromisoformat(requested_week).replace(tzinfo=TIMEZONE)
+                    remaining = (monday + timedelta(weeks=1) - self._now()).total_seconds()
+                    if remaining <= 0:
+                        return
+                    cooldown = int(min(self.cooldown, remaining))
                     previous = self.cache.get(self.key(source))
                     self.cache.set_error(self.key(source), "calendar:" + source, message,
-                                         ttl_seconds=int(self.cooldown), retry_after=int(self.cooldown),
-                                         preserve_stale=self._has_entries(previous.payload))
+                                         ttl_seconds=cooldown, retry_after=cooldown,
+                                         preserve_stale=self._has_platform_facts(previous.payload))
 
     def shutdown(self):
         """回收业务任务；已取消请求的有界 OS DNS 可能仍待系统返回，但不能再发 HTTP/写缓存。"""

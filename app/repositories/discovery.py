@@ -383,11 +383,9 @@ def delete_calendar_watchlist(watchlist_id: int) -> bool:
         return bool(cursor.rowcount)
 
 
-def list_media_watchlist(
-    limit: int = 500, *, before_number: int | None = None,
-    media_type: str = "", watchlist_ids: list[int] | None = None,
-) -> list[sqlite3.Row]:
-    """按编号倒序读取共享收藏；续页不受新收藏插入或前页删除影响。"""
+def _watchlist_select(
+    limit: int, before_number: int | None, media_type: str = "", watchlist_ids: list[int] | None = None,
+) -> tuple[str, list[int | str]]:
     clauses = []
     parameters: list[int | str] = []
     if before_number is not None:
@@ -397,17 +395,38 @@ def list_media_watchlist(
         clauses.append("media_type = ?")
         parameters.append(media_type)
     if watchlist_ids is not None:
-        if not watchlist_ids:
-            return []
         clauses.append("id IN (" + ",".join("?" for _ in watchlist_ids) + ")")
         parameters.extend(watchlist_ids)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     parameters.append(max(1, min(limit, 1000)))
+    return f"SELECT * FROM media_watchlist{where} ORDER BY id DESC LIMIT ?", parameters
+
+
+def list_media_watchlist(
+    limit: int = 500, *, before_number: int | None = None,
+    media_type: str = "", watchlist_ids: list[int] | None = None,
+) -> list[sqlite3.Row]:
+    """按编号倒序读取共享收藏；续页不受新收藏插入或前页删除影响。"""
+    if watchlist_ids is not None and not watchlist_ids:
+        return []
+    query, parameters = _watchlist_select(limit, before_number, media_type, watchlist_ids)
     with db.get_conn() as conn:
-        return conn.execute(
-            f"SELECT * FROM media_watchlist{where} ORDER BY id DESC LIMIT ?",
+        return conn.execute(query, parameters).fetchall()
+
+
+def list_media_watchlist_with_total(limit: int, *, before_number: int | None = None) -> tuple[list[dict[str, Any]], int]:
+    """页内条目和全库总数共用读快照，空页也返回准确总数。"""
+    query, parameters = _watchlist_select(limit, before_number)
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT page.*, totals.total FROM (SELECT COUNT(*) AS total FROM media_watchlist) AS totals "
+            f"LEFT JOIN ({query}) AS page ON 1 ORDER BY page.id DESC",
             parameters,
         ).fetchall()
+    items = [dict(row) for row in rows if row["id"] is not None]
+    for item in items:
+        del item["total"]
+    return items, int(rows[0]["total"])
 
 
 def get_media_watchlist_statistics() -> list[sqlite3.Row]:
@@ -422,8 +441,3 @@ def get_media_watchlist_statistics() -> list[sqlite3.Row]:
             "FROM media_watchlist"
             ") WHERE type_rank <= 3 ORDER BY media_type,id DESC"
         ).fetchall()
-
-
-def count_media_watchlist() -> int:
-    with db.get_conn() as conn:
-        return int(conn.execute("SELECT COUNT(*) FROM media_watchlist").fetchone()[0])

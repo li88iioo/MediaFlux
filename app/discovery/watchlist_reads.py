@@ -72,10 +72,12 @@ def _airing_facts(detail: dict[str, Any], tmdb_id: str, start: str, end: str) ->
         raise ProviderInvalidResponse("TMDB 返回的作品标识与收藏不符")
     last = _episode_marker(detail.get("last_episode_to_air"))
     following = _episode_marker(detail.get("next_episode_to_air"))
-    if last and last["air_date"] > end:
-        last = None
     next_unlisted = "next_episode_to_air" in detail and detail["next_episode_to_air"] is None
-    if following and (following["air_date"] < end or last and (
+    if last and last["air_date"] > end:
+        # 源的已播进度已越过查询窗口，当前下一集标记也无法还原窗口结束时的排期。
+        last = following = None
+        next_unlisted = False
+    elif following and (following["air_date"] < end or last and (
         following["air_date"] < last["air_date"]
         or (following["season"], following["episode"]) == (last["season"], last["episode"])
     )):
@@ -269,6 +271,7 @@ def read_watchlist_updates(
     season_reads: dict[str, dict[str, Any]] = {}
     retry_order: list[str] = []
     checkpoint_scope = None
+    checkpoint_expires_at = None
     if resume_token:
         stored = _MISSING_CHECKPOINTS.get(_MISSING_CHECKPOINT_PREFIX + resume_token)
         scope = _missing_scope(rows, end, library_name)
@@ -276,6 +279,7 @@ def read_watchlist_updates(
         if stored.status == "fresh" and stored.payload and stored.payload.get("scope") == scope and isinstance(cached, dict):
             season_reads = cached
             checkpoint_scope = scope
+            checkpoint_expires_at = stored.expires_at
 
     def result(pause=None):
         checked = sum(row["status"] in _COVERED for row in rows)
@@ -331,12 +335,17 @@ def read_watchlist_updates(
             pending_reads = {tmdb_id: state for tmdb_id, state in season_reads.items()
                              if tmdb_id in pending_ids and state.get("seasons")}
             if pending_reads:
-                checkpoint_scope = _missing_scope(remaining, end, library_name)
-                resume_token = uuid4().hex
-                _MISSING_CHECKPOINTS.set_success(
-                    _MISSING_CHECKPOINT_PREFIX + resume_token, "tmdb",
-                    {"scope": checkpoint_scope, "season_reads": pending_reads},
+                scope = _missing_scope(remaining, end, library_name)
+                token = uuid4().hex
+                # 续查可以追加季表，既有证据仍按首次保存时的有效期失效。
+                if _MISSING_CHECKPOINTS.set_success(
+                    _MISSING_CHECKPOINT_PREFIX + token, "tmdb",
+                    {"scope": scope, "season_reads": pending_reads},
                     ttl_seconds=_MISSING_CHECKPOINT_TTL_SECONDS, stale_seconds=_MISSING_CHECKPOINT_TTL_SECONDS,
-                )
+                    expires_no_later_than=checkpoint_expires_at,
+                ):
+                    checkpoint_scope, resume_token = scope, token
+                else:
+                    checkpoint_scope = None
             publish(pause)
     return result(pause)

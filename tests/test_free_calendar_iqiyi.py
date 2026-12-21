@@ -67,6 +67,7 @@ class IqiyiWeeklyCalendarTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "partial")
         self.assertEqual((len(result.entries), sum(len(e.events) for e in result.entries)), (40, 72))
         self.assertEqual((result.sampled, result.ignored), (41, 1))
+        self.assertEqual(result.covered_dates, tuple(f"2026-09-{day:02d}" for day in range(7, 13)))
         self.assertEqual(sum(bool(event.update_time) for e in result.entries for event in e.events), 8)
         http.get_json.assert_awaited_once_with(_URL, params=_PARAMS)
         http.get_text.assert_not_awaited()
@@ -193,7 +194,7 @@ class IqiyiWeeklyCalendarTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     block["video"][0]["block_id"] = value
                 result = await _provider().fetch(_http(payload))
-                self.assertEqual((result.status, result.entries), ("partial", ()))
+                self.assertEqual((result.status, result.entries, result.covered_dates), ("partial", (), ()))
         for payload in ({}, {"code": "A00000", "data": {"list": []}},
                         {"code": 0, "cname": "电视剧-v7", "items": []}):
             self.assertEqual((await _provider().fetch(_http(payload))).entries, ())
@@ -231,6 +232,7 @@ class IqiyiWeeklyCalendarTests(unittest.IsolatedAsyncioTestCase):
         result = await _provider().fetch(http)
         self.assertEqual(len(result.entries), 100)
         self.assertEqual(result.ignored, 10)
+        self.assertEqual(result.covered_dates, ())
         self.assertEqual(http.get_json.await_count, 1)
         group["data"] = [original]
         original["tag3lines"].append({"text": "明日11:00更新"})

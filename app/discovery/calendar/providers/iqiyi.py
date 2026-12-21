@@ -129,6 +129,8 @@ class IqiyiCalendarProvider:
         programmes = {}
         sampled_ids = set()
         invalid_ids = set()
+        ids_by_day: dict[date, set[str]] = {}
+        damaged_days: set[date] = set()
         for block in payload["items"]:
             if (not isinstance(block, dict) or block.get("channel") != "4"
                     or not isinstance(block.get("temp"), dict) or block["temp"].get("id") != 159
@@ -148,18 +150,25 @@ class IqiyiCalendarProvider:
                     continue
                 rows = group.get("data")
                 if not isinstance(rows, list):
+                    damaged_days.add(event_date)
                     continue
+                day_ids = ids_by_day.setdefault(event_date, set())
                 for row in rows:
                     if not isinstance(row, dict):
+                        damaged_days.add(event_date)
                         continue
                     source_id = _programme_id(row.get("album_id"))
-                    if not source_id:
+                    if source_id:
+                        sampled_ids.add(source_id)
+                    channel, content_type = row.get("channel_id"), row.get("content_type")
+                    if ((type(channel) is int and channel != 4) or content_type == "PREVUE"
+                            or row.get("is_episode") is True or row.get("isAd") is True):
                         continue
-                    sampled_ids.add(source_id)
-                    if (type(row.get("channel_id")) is not int or row["channel_id"] != 4
-                            or row.get("content_type") != "FEATURE_FILM" or row.get("is_episode") is not False
-                            or row.get("isAd") is True):
+                    if (not source_id or type(channel) is not int or content_type != "FEATURE_FILM"
+                            or row.get("is_episode") is not False):
+                        damaged_days.add(event_date)
                         continue
+                    day_ids.add(source_id)
                     title = _text(row.get("title"))
                     url = _page_url(row.get("page_url"))
                     if not title or not url:
@@ -211,9 +220,13 @@ class IqiyiCalendarProvider:
             if len(entries) >= 100:
                 break
         count = sum(len(entry.events) for entry in entries)
+        published_ids = {entry.source_id for entry in entries}
+        # 空列表也是已核验日期；含坏行、身份冲突或被上限截去节目时不认定整日完整。
+        covered_dates = tuple(day.isoformat() for day, ids in sorted(ids_by_day.items())
+                              if day not in damaged_days and ids <= published_ids)
         reference_note = (f"源今天为{reference_day.isoformat()}，相对时刻按源日期解释。"
                           if reference_day is not None and reference_day != today else "")
         return SourceResult(entries=tuple(entries), status="partial", sampled=len(sampled_ids), week_start=monday.isoformat(),
-            ignored=len(sampled_ids) - len(entries), message=(
+            ignored=len(sampled_ids) - len(entries), covered_dates=covered_dates, message=(
                 f"爱奇艺官方追番表：本周{len(entries)}个动漫节目、{count}条日期排期；"
                 f"仅覆盖源已列明的动漫日期。{reference_note}未知时刻留空；平台排期不等于免费进度。"))

@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import monotonic
 from types import SimpleNamespace
@@ -245,6 +245,34 @@ def test_provider_pause_retry_alias_and_pagination_are_independent(replay):
     assert replay.calls[("detail", _id(0))] == 1  # 别名与原收藏共用一次请求，续查不回读。
 
 
+def test_airing_page_after_shanghai_midnight_keeps_unverified_schedule_unknown(replay, monkeypatch):
+    first = watchlist.updates(limit=3)["data"]
+    assert first["window"] == _WINDOW and first["has_more"] is True
+    assert first["counts"]["verified"] == 3
+
+    monkeypatch.setattr("app.discovery.watchlist_reads.calendar_dates", partial(calendar_dates, _AT + timedelta(days=1)))
+    replay.responses[_id(3)].update(last_episode_to_air=_episode(1, 204, "12-07"),
+                                   next_episode_to_air=_episode(1, 205, "12-14"))
+    replay.responses[_id(4)].update(last_episode_to_air=_episode(4, 19, "12-07"), next_episode_to_air=None)
+
+    second = watchlist.updates(**first["next"])["data"]
+    assert second["window"] == _WINDOW
+    assert [row["tmdb_id"] for row in second["items"]] == [_id(i) for i in range(3, 6)]
+    assert second["counts"]["recent_unknown"] == 2
+    assert [row["coverage"]["next_episode"] for row in second["items"]] == ["unknown", "unknown", "scheduled"]
+    for row in second["items"][:2]:
+        assert row["status"] == "partial" and row["recent_update"] is None
+        assert row["coverage"]["latest_aired"] == "unknown"
+        assert row["latest_aired"] is None and row["next_episode"] is None
+    assert second["items"][2]["status"] == "verified"
+    assert replay.calls == {("detail", _id(i)): 1 for i in range(6)}
+
+    current = watchlist.updates(watchlist_ids=[row["id"] for row in second["items"][:2]])["data"]
+    assert current["window"]["end"] == "2026-12-07" and current["complete"]
+    assert current["items"][0]["next_episode"] == _episode_for_result(1, 205, "12-14")
+    assert current["items"][1]["coverage"]["next_episode"] == "not_listed"
+
+
 def test_unknown_date_and_wrong_identity_keep_explicit_per_item_coverage(replay):
     broken = replay.responses[_id(0)]
     del broken["last_episode_to_air"]["air_date"]
@@ -379,6 +407,42 @@ def test_missing_respects_outer_request_budget(replay, episode_inventory):
     assert first["items"][0]["missing_count"] is None
     assert first["retry"]["watchlist_ids"] == [row["id"] for row in reversed(first["items"])]
     assert watchlist.updates(**first["retry"])["data"]["complete"]
+
+
+def test_missing_retry_cannot_extend_the_lifetime_of_old_season_reads(replay, episode_inventory, monkeypatch):
+    from app.discovery.cache import DiscoveryCache
+
+    now = datetime(2026, 12, 6, 23, 50)
+    cache = DiscoveryCache(clock=lambda: now)
+    monkeypatch.setattr("app.discovery.watchlist_reads._MISSING_CHECKPOINTS", cache)
+    tmdb_id = _id(0)
+    detail = replay.responses[tmdb_id]
+    detail.update(seasons=[{"season_number": season, "episode_count": 1} for season in (1, 2)],
+                  last_episode_to_air=_episode(2, 1, "12-06"), next_episode_to_air=None)
+    for season in (1, 2):
+        replay.season_fixtures[(tmdb_id, season)] = {
+            "season_number": season, "episodes": [_episode(season, 1, "12-06")],
+        }
+
+    with bounded_tmdb_reads(deadline_at=monotonic() + 30, max_requests=2):
+        first = watchlist.updates(mode="missing", limit=1, library_name="动漫库")["data"]
+    assert first["pause"] == {"reason": "request_budget"} and first["retry"]["resume_token"]
+
+    now += timedelta(minutes=14)
+    monkeypatch.setattr("app.discovery.watchlist_reads.calendar_dates", partial(calendar_dates, _AT + timedelta(days=1)))
+    replay.throttled.add(tmdb_id)
+    throttled = watchlist.updates(**first["retry"])["data"]
+    assert throttled["pause"]["reason"] == "provider_rate_limit" and throttled["retry"]["resume_token"]
+
+    now += timedelta(minutes=2)
+    replay.calls.clear()
+    replay.throttled.clear()
+    # 季目录和最近已播的标记没变，但来源更正了较早季的播出日。
+    replay.season_fixtures[(tmdb_id, 1)]["episodes"] = [_episode(1, 1, "12-07")]
+    resumed = watchlist.updates(**throttled["retry"])["data"]
+    assert resumed["complete"] and resumed["as_of"] == first["as_of"] == "2026-12-06"
+    assert resumed["items"][0]["expected_aired"] == 1
+    assert replay.calls == {("detail", tmdb_id): 1, ("season", tmdb_id): 2}
 
 
 def test_missing_round_robin_and_resumes_after_the_last_verified_season(replay, episode_inventory, monkeypatch):

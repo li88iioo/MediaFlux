@@ -74,6 +74,22 @@ class CalendarCoreTests(unittest.TestCase):
         )
         self.addCleanup(self.service.shutdown)
 
+    def test_failed_cold_start_honors_cooldown_only_until_next_shanghai_week(self):
+        self.now = datetime(2026, 9, 13, 23, 59)
+        self.source.failure = True
+        self.assertEqual(self.service.get_week()["items_count"], 0)
+        self.source.failure = False
+        self.now += timedelta(seconds=45)
+        self.tick += 45
+        self.assertEqual(self.service.get_week()["items_count"], 0)
+        self.assertEqual(self.source.calls, 1)
+        self.now += timedelta(seconds=15)
+        self.tick += 15
+        self.source.entries = (entry(events=(CalendarEvent("2026-09-14", "10:00", "周一更新"),)),)
+        self.assertEqual(self.service.get_week(cache_only=True)["items_count"], 0)
+        week = self.service.get_week(wait_sources=("tencent",))
+        self.assertEqual((week["week_start"], week["items_count"], self.source.calls), ("2026-09-14", 1, 2))
+
     def test_only_animation_is_published_even_when_a_provider_supplies_tv(self):
         self.source.entries = (entry(), entry(source_id="tv_show", category="tv", title="非动漫节目"))
         data = self.service.get_week()
@@ -438,10 +454,10 @@ class CalendarCoreTests(unittest.TestCase):
         self.assertEqual(recovered["sources"][0]["status"], "partial")
         self.assertNotEqual(recovered["sources"][0]["fetched_at"], original["sources"][0]["fetched_at"])
 
-    def test_stale_preservation_requires_a_valid_animation_entry(self):
-        self.assertFalse(self.service._has_entries({"entries": [{"category": "animation"}]}))
-        self.assertFalse(self.service._has_entries({"entries": [entry(category="tv").to_dict()]}))
-        self.assertTrue(self.service._has_entries({"entries": [entry().to_dict()]}))
+    def test_malformed_or_non_animation_entries_are_not_platform_facts(self):
+        self.assertFalse(self.service._has_platform_facts({"entries": [{"category": "animation"}]}))
+        self.assertFalse(self.service._has_platform_facts({"entries": [entry(category="tv").to_dict()]}))
+        self.assertTrue(self.service._has_platform_facts({"entries": [entry().to_dict()]}))
 
     def test_raw_platform_facts_are_cached_before_optional_metadata(self):
         def enrich(entries):

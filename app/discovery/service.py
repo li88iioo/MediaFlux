@@ -39,7 +39,7 @@ from app.discovery.registry import (
     validate_request,
 )
 from app.logger import get_logger
-from app.repositories.discovery import count_media_watchlist, media_watchlist_snapshot
+from app.repositories.discovery import media_watchlist_snapshot
 
 _DISCOVERY_CLOSED_MESSAGE = "探索服务已关闭，请重试"
 _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
@@ -282,7 +282,7 @@ class DiscoveryService:
             self._track_future_locked(future)
             return future
 
-    def _write_cache_if_open(self, callback: Callable[[], None]) -> None:
+    def _write_cache_if_open(self, callback: Callable[[], object]) -> None:
         # 把 closed 检查与 SQLite 写入放在同一个很短的临界区，保证 shutdown
         # 一旦发布 closed 状态，旧代任务不会再落盘成功或错误缓存。
         with self._refresh_guard:
@@ -676,10 +676,10 @@ class DiscoveryService:
         if before_number is not None and (type(before_number) is not int or not 1 <= before_number <= 2**63 - 1):
             raise ValueError("before_number 必须是有效的正整数收藏编号")
         limit = max(1, min(limit, 200))
-        rows = discovery_repo.list_media_watchlist(limit=limit + 1, before_number=before_number)
+        rows, total = discovery_repo.list_media_watchlist_with_total(limit + 1, before_number=before_number)
         has_more = len(rows) > limit
         rows = rows[:limit]
-        return {"items": [dict(row) for row in rows], "total": count_media_watchlist(), "has_more": has_more,
+        return {"items": rows, "total": total, "has_more": has_more,
                 "next": {"before_number": rows[-1]["id"], "limit": limit} if has_more else None}
 
     def map_to_tmdb(

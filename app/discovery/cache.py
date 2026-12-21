@@ -34,6 +34,7 @@ class CacheLookup:
     error_code: str = ""
     status_code: int = 0
     retry_after: int = 0
+    expires_at: datetime | None = None
 
 
 class DiscoveryCache:
@@ -128,7 +129,7 @@ class DiscoveryCache:
         if isinstance(health, dict) and health.get("name") == "bangumi" and health.get("status") == "degraded":
             expires_at = now
         if expires_at > now:
-            return CacheLookup("fresh", payload, row["last_error"] or "")
+            return CacheLookup("fresh", payload, row["last_error"] or "", expires_at=expires_at)
         if stale_until > now:
             return CacheLookup("stale", payload, row["last_error"] or "")
         return CacheLookup("expired", None, row["last_error"] or "")
@@ -230,20 +231,29 @@ class DiscoveryCache:
         *,
         ttl_seconds: int,
         stale_seconds: int,
-    ) -> None:
+        expires_no_later_than: datetime | None = None,
+    ) -> bool:
         now = self._clock()
         ttl = max(1, ttl_seconds)
         stale = max(ttl, stale_seconds)
+        expires_at = now + timedelta(seconds=ttl)
+        stale_until = now + timedelta(seconds=stale)
+        if expires_no_later_than is not None:
+            if expires_no_later_than <= now:
+                return False
+            expires_at = min(expires_at, expires_no_later_than)
+            stale_until = min(stale_until, expires_no_later_than)
         discovery_repo.upsert_discovery_cache(
             key,
             provider,
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             now.strftime(_TIMESTAMP),
-            (now + timedelta(seconds=ttl)).strftime(_TIMESTAMP),
-            (now + timedelta(seconds=stale)).strftime(_TIMESTAMP),
+            expires_at.strftime(_TIMESTAMP),
+            stale_until.strftime(_TIMESTAMP),
             "",
         )
         self._maybe_maintain(now)
+        return True
 
     def set_error(
         self, key: str, provider: str, error: str, *, ttl_seconds: int = 30,

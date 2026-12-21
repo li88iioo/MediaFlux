@@ -571,6 +571,7 @@ class DiscoverySearchAPITests(InitializedWebTestCase):
         import json
 
         from app.discovery.search import DiscoverySearchService, DoubanSearchProvider
+        from app.discovery.service import DiscoveryService
         from app.discovery.watchlist_reads import read_watchlist_updates
 
         self.authenticate()
@@ -595,7 +596,7 @@ class DiscoverySearchAPITests(InitializedWebTestCase):
                     ("25754848", "tv", "watchlisted"), ("26665065", "tv", "watchlisted"),
                     ("200500", "movie", "watchlisted"),
                 ])
-                self.assertEqual(discovery_repo.count_media_watchlist(), 3)
+                self.assertEqual(DiscoveryService.list_watchlist()["total"], 3)
                 subject_type.assert_called_once_with("35627583")
                 with patch("app.discovery.watchlist_reads.TMDBClient", side_effect=AssertionError("未经映射不得请求 TMDB")):
                     followups = read_watchlist_updates("airing", [original, canonical, movie], limit=16,

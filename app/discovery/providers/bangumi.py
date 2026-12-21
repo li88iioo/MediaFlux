@@ -156,8 +156,9 @@ class BangumiProvider(DiscoveryProvider):
             raise map_request_error(exc) from exc
 
     def _parse_calendar(self, calendar: list[Any]) -> tuple[MediaCard, ...]:
-        if not calendar:
-            raise ProviderInvalidResponse("Bangumi Calendar 响应为空")
+        if len(calendar) != 7:
+            raise ProviderInvalidResponse("Bangumi 周历响应未覆盖完整七天")
+        weekdays: set[int] = set()
         flattened: list[MediaCard] = []
         for group in calendar:
             if not isinstance(group, dict):
@@ -171,11 +172,14 @@ class BangumiProvider(DiscoveryProvider):
             except (KeyError, TypeError, ValueError) as exc:
                 raise ProviderInvalidResponse("Bangumi weekday 响应无效") from exc
             weekday = 7 if upstream_weekday == 0 else upstream_weekday
-            if weekday < 1 or weekday > 7:
+            if not 1 <= weekday <= 7 or weekday in weekdays:
                 raise ProviderInvalidResponse("Bangumi weekday 响应无效")
+            weekdays.add(weekday)
             for raw in items:
-                if isinstance(raw, dict) and (card := self._card(raw, weekday)):
-                    flattened.append(card)
+                if (not isinstance(raw, dict) or (card := self._card(raw, weekday)) is None
+                        or not card.external_id.isascii() or not card.external_id.isdecimal() or not card.title):
+                    raise ProviderInvalidResponse("Bangumi 周历节目条目无效")
+                flattened.append(card)
         return tuple(flattened)
 
     def _fetch_calendar(self, started: float) -> tuple[MediaCard, ...]:

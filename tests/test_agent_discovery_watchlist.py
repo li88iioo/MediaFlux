@@ -146,6 +146,34 @@ class AgentDiscoveryWatchlistTests(IsolatedDatabaseTestCase):
         self.assertIsNone(empty["next"])
         self.assertFalse(DiscoveryService.list_watchlist(limit=25)["has_more"])
 
+    def test_watchlist_page_count_and_cursor_share_snapshot_during_delete(self):
+        self._insert(external_id="older")
+        newest = self._insert(external_id="newest")
+        real_conn = db.get_conn
+        deleted = False
+
+        @contextmanager
+        def interleave_delete():
+            nonlocal deleted
+            with real_conn() as reader:
+                yield reader
+            if not deleted:
+                with real_conn() as writer:
+                    writer.execute("DELETE FROM media_watchlist")
+                deleted = True
+
+        with patch.object(db, "get_conn", interleave_delete):
+            page = DiscoveryService.list_watchlist(limit=1)
+
+        self.assertTrue(deleted)
+        self.assertEqual([item["id"] for item in page["items"]], [newest])
+        self.assertEqual(page["total"], 2)
+        self.assertTrue(page["has_more"])
+        self.assertEqual(page["next"], {"before_number": newest, "limit": 1})
+        self.assertEqual(DiscoveryService.list_watchlist(**page["next"]), {
+            "items": [], "total": 0, "has_more": False, "next": None,
+        })
+
     def test_all_read_variants_are_local_and_do_not_write_when_discovery_is_disabled(
         self,
     ):

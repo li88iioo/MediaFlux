@@ -237,6 +237,72 @@ class FreeCalendarIntegrationTests(_BaseClientTests):
         self.client.post("/api/discovery/calendar/refresh", headers=headers)
         self.assertEqual(len(self.calls), calls)
 
+    def test_tencent_verified_empty_dates_survive_partial_refresh_and_later_outage(self):
+        headers = self.authenticate()
+        original = self.client.get("/api/discovery/calendar").json()
+        today = original["today"]
+        mode = "partial"
+        handle = self.handle
+
+        def replay(request):
+            response = handle(request)
+            if request.headers.get("host") != "pbaccess.video.qq.com":
+                return response
+            day = json.loads(request.content)["page_params"].get("week")
+            if mode == "unavailable" or (mode == "partial" and day not in (None, "20260907")):
+                return httpx.Response(503)
+            payload = response.json()
+            module = next(row for row in payload["data"]["CardList"] if row["type"] == "channel_play_schedule")
+            cards = module["children_list"]["list"]["cards"]
+            cards[:] = [row for row in cards if row["type"] == "navigation"]
+            if mode == "partial" and day is not None:
+                cards.append({"type": "poster", "params": None})
+            return httpx.Response(200, json=payload)
+
+        def refresh():
+            self.now += timedelta(minutes=6)
+            self.tick += 360
+            response = self.client.post("/api/discovery/calendar/refresh", headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        def tencent_days(snapshot):
+            return {day["date"]: [card for card in day["items"] if card["source"] == "tencent"]
+                    for day in snapshot["days"]}
+
+        previous = tencent_days(original)
+        self.assertTrue(previous[today] and previous["2026-09-07"])
+        with patch.object(self, "handle", side_effect=replay):
+            partial = refresh()
+            source = partial["sources"][0]
+            self.assertEqual((source["id"], source["status"], source["covered_dates"], source["ignored"]),
+                             ("tencent", "partial", [today], 1))
+            self.assertEqual(source["retained_dates"], sorted(previous.keys() - {today}))
+            self.assertEqual(tencent_days(partial), {
+                day: [] if day == today else [dict(card, stale=True) for card in cards]
+                for day, cards in previous.items()
+            })
+            for old_day, new_day in zip(original["days"], partial["days"], strict=True):
+                self.assertEqual([row for row in new_day["items"] if row["source"] != "tencent"],
+                                 [row for row in old_day["items"] if row["source"] != "tencent"])
+            calls = len(self.calls)
+            with patch("app.discovery.calendar.service.get_calendar_service", return_value=self.service):
+                scoped = sdk.media.calendar(source="tencent")
+            self.assertEqual(scoped["sources"], [source])
+            self.assertFalse(tencent_days(scoped)[today])
+            self.assertEqual(len(self.calls), calls)
+            mode = "empty"
+            empty = refresh()
+            source = empty["sources"][0]
+            self.assertEqual((source["status"], source["covered_dates"]), ("ok", list(previous)))
+            self.assertFalse(any(tencent_days(empty).values()))
+            mode = "unavailable"
+            failed = refresh()
+            stale = failed["sources"][0]
+            self.assertEqual((stale["status"], stale["covered_dates"], stale["fetched_at"]),
+                             ("stale", source["covered_dates"], source["fetched_at"]))
+            self.assertFalse(any(tencent_days(failed).values()))
+
     def test_authenticated_calendar_renders_real_routes_without_triggering_sources(self):
         self.authenticate()
         response = self.client.get("/discovery/calendar")
@@ -255,6 +321,66 @@ class CurrentAnimeCalendarIntegrationTests(FreeCalendarIntegrationTests):
     replay_now = datetime(2026, 9, 10, 0, 11, 43)
     expected_programmes = 119
     iqiyi_covers_sunday = True
+
+    def test_iqiyi_narrower_window_retains_last_verified_sunday(self):
+        self.now = datetime(2026, 9, 13, 23, 30)
+        headers = self.authenticate()
+
+        def iqiyi_sunday(snapshot):
+            sunday = next(day for day in snapshot["days"] if day["date"] == "2026-09-13")
+            return [card for card in sunday["items"] if card["source"] == "iqiyi"]
+
+        original = self.client.get("/api/discovery/calendar").json()
+        sunday = iqiyi_sunday(original)
+        self.assertTrue(sunday and all(not card["stale"] for card in sunday))
+        handle = self.handle
+        mode = "narrower"
+
+        def replay(request):
+            response = handle(request)
+            if request.headers["host"] != "mesh.if.iqiyi.com":
+                return response
+            if mode == "narrower":
+                # 较早实采的滚动窗口结束于周六。模拟刷新取到这份较窄的响应。
+                return httpx.Response(200, json=json.loads((FIXTURES / "iqiyi/weekly_tracking.json").read_text()))
+            payload = response.json()
+            group = next(group for group in payload["items"][0]["video"] if group["sub_title"] == "09-13")
+            group["data"] = [group["data"][0], None] if mode == "damaged" else []
+            return httpx.Response(200, json=payload)
+
+        def refresh():
+            self.now += timedelta(minutes=6)
+            self.tick += 360
+            response = self.client.post("/api/discovery/calendar/refresh", headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        with patch.object(self, "handle", side_effect=replay):
+            narrower = refresh()
+            self.assertEqual(iqiyi_sunday(narrower), [dict(card, stale=True) for card in sunday])
+            source = narrower["sources"][1]
+            self.assertEqual((source["id"], source["retained_dates"]), ("iqiyi", ["2026-09-13"]))
+            self.assertEqual(source["covered_dates"], [f"2026-09-{day:02d}" for day in range(7, 13)])
+            self.assertTrue(all(not card["stale"] for day in narrower["days"][:6] for card in day["items"]))
+
+            mode = "damaged"
+            damaged = refresh()
+            self.assertEqual(iqiyi_sunday(damaged), [dict(card, stale=True) for card in sunday])
+            self.assertEqual(damaged["sources"][1]["retained_dates"], ["2026-09-13"])
+
+            mode = "empty"
+            empty = refresh()
+            self.assertEqual(iqiyi_sunday(empty), [])
+            self.assertIn("2026-09-13", empty["sources"][1]["covered_dates"])
+            self.assertNotIn("retained_dates", empty["sources"][1])
+
+            self.now = datetime(2026, 9, 14, 0, 1)
+            self.tick += 13 * 60
+            with patch("app.discovery.calendar.service.get_calendar_service", return_value=self.service):
+                monday = sdk.media.calendar(source="iqiyi")
+            self.assertEqual((monday["week_start"], monday["items_count"]), ("2026-09-14", 0))
+            self.assertEqual(monday["sources"][0]["status"], "stale")
+        self.assertEqual(self.unexpected, [])
 
     def test_tencent_fetch_finishing_next_week_cannot_freshen_old_schedule(self):
         self.authenticate()

@@ -5,6 +5,7 @@ import re
 import tempfile
 import unittest
 from collections.abc import Mapping
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -24,11 +25,17 @@ from app.discovery.models import (
     ProviderTimeout,
     ProviderUnavailable,
 )
+from app.discovery.providers.bangumi import BangumiProvider
 from app.discovery.providers.douban import DoubanProvider
 from app.discovery.registry import ProviderRegistry
 from app.discovery.service import DiscoveryService
 from app.main import create_app
-from tests.support import InitializedWebTestCase, preserve_web_auth_config
+from tests.support import (
+    FakeHttpSession,
+    FakeJsonResponse,
+    InitializedWebTestCase,
+    preserve_web_auth_config,
+)
 
 
 class FakeDiscoveryService:
@@ -188,6 +195,52 @@ class _BaseClientTests(InitializedWebTestCase):
 class DiscoveryAPITests(_BaseClientTests):
     def test_api_requires_login(self):
         self.assertEqual(self.client.get("/api/discovery/sections").status_code, 401)
+
+    def test_bangumi_incomplete_week_cannot_be_cached_as_an_empty_weekday(self):
+        self.authenticate()
+        database.init_db()
+        now = datetime(2026, 9, 9, 12)
+        week = [{"weekday": {"id": day % 7}, "items": [{"id": day, "name_cn": f"番剧{day}"}]}
+                for day in range(1, 8)]
+        duplicate_sunday = [*week[1:], {"weekday": {"id": 7}, "items": []}]
+        malformed_items = [*week[:2], dict(week[2], items=[None, {"name_cn": "番剧3"}]), *week[3:]]
+        verified_empty = [*week[:2], dict(week[2], items=[]), *week[3:]]
+        http = FakeHttpSession([FakeJsonResponse(payload) for payload in (
+            duplicate_sunday, week, week[:1], malformed_items, verified_empty,
+        )])
+        cache = DiscoveryCache(clock=lambda: now)
+        provider = BangumiProvider(session=http, calendar_ttl_seconds=300, calendar_clock=lambda: now.timestamp())
+        service = DiscoveryService(registry=ProviderRegistry({"bangumi": provider}), cache=cache)
+        self.addCleanup(service.shutdown)
+        url = "/api/discovery/items?provider=bangumi&category=calendar&media_type=tv"
+        with patch("app.routes.discovery_api.get_discovery_service", return_value=service):
+            with self.subTest(stage="cold_duplicate_sunday"):
+                self.assertEqual(self.client.get(url + "&weekday=2").status_code, 502)
+                tuesday = cache.make_key("bangumi", "calendar", "tv", 1, {"weekday": "2"})
+                self.assertEqual(cache.get(tuesday).status, "error")
+
+            now += timedelta(seconds=301)
+            self.assertEqual(len(self.client.get(url).json()["items"]), 7)
+            wednesday = cache.make_key("bangumi", "calendar", "tv", 1, {"weekday": "3"})
+            for stage in ("warm_missing_weekdays", "warm_malformed_items"):
+                now += timedelta(seconds=301)
+                with self.subTest(stage=stage):
+                    response = self.client.get(url + "&weekday=3")
+                    self.assertEqual(response.status_code, 200, response.text)
+                    stale = response.json()
+                    self.assertEqual((stale["cached"], stale["stale"], stale["provider"]["status"]),
+                                     (True, True, "degraded"))
+                    self.assertEqual([(item["external_id"], item["weekday"]) for item in stale["items"]], [("3", 3)])
+                    self.assertEqual(cache.get(wednesday).status, "miss")
+
+            now += timedelta(seconds=301)
+            fresh = self.client.get(url + "&weekday=3").json()
+            self.assertEqual((fresh["items"], fresh["stale"], fresh["has_more"], fresh["provider"]["status"]),
+                             ([], False, False, "healthy"))
+            self.assertEqual(cache.get(wednesday).status, "fresh")
+            self.assertTrue(self.client.get(url + "&weekday=3").json()["cached"])
+
+        self.assertEqual(len(http.calls), 5)
 
     def test_douban_dbcl2_status_requires_login_and_never_returns_cookie(self):
         self.assertEqual(self.client.get("/api/douban/dbcl2/status").status_code, 401)
@@ -381,7 +434,7 @@ class DiscoveryAPITests(_BaseClientTests):
             self.assertEqual((detail.json()["stable_id"], detail.json()["state"], detail.json()["tmdb_id"]),
                              ("douban:tv:25754848", "watchlisted", ""))
             self.assertEqual(service.get_watchlist_snapshot(original)["media_type"], "tv")
-            self.assertEqual(discovery_repo.count_media_watchlist(), 1)
+            self.assertEqual(self.client.get("/api/discovery/watchlist").json()["total"], 1)
 
             # 另一份已打开的列表仍会提交旧键。两种变更都应保留原已纠正收藏。
             old_path = "/api/discovery/watchlist/douban/movie/25754848"
@@ -400,11 +453,11 @@ class DiscoveryAPITests(_BaseClientTests):
             self.assertEqual(native["current"]["stable_id"], "douban:tv:25754848")
             self.assertIsNone(service.add_watchlist(MediaCard(**stale), expected_absent=True))
             self.assertFalse(service.remove_watchlist("douban", "movie", "25754848", expected_snapshot=old_snapshot))
-            self.assertEqual(discovery_repo.count_media_watchlist(), 1)
+            self.assertEqual(self.client.get("/api/discovery/watchlist").json()["total"], 1)
             self.assertEqual(service.get_watchlist_snapshot(original)["media_type"], "tv")
             removed = self.client.delete("/api/discovery/watchlist/douban/tv/25754848", headers=headers)
             self.assertEqual(removed.json(), {"success": True, "removed": True})
-            self.assertEqual(discovery_repo.count_media_watchlist(), 0)
+            self.assertEqual(self.client.get("/api/discovery/watchlist").json()["total"], 0)
         public.get_detail.assert_called_once_with("25754848", "movie")
 
     def test_detail_projects_current_watchlist_state_for_web_and_sdk(self):
