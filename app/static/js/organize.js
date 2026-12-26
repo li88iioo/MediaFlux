@@ -41,6 +41,8 @@
     let configSavePromise=null;
     let statusRequestSerial=0;
     let organizeActionBusy=false;
+    let previewRevision=0;
+    let currentPreview=null;
     let organizeStatusRunning=false;
     let organizeStoppableTaskId='';
     const configFieldLocks=Array.from(workspace.querySelectorAll('[data-key]'),field=>({field,disabled:field.disabled}));
@@ -435,19 +437,26 @@
         }
     }
 
+    function regexFormKey(){
+        return JSON.stringify([document.getElementById('tmdbRegexRuleId').value,regexRulePayload()]);
+    }
+
     async function previewRegexRule(){
-        const filename=document.getElementById('tmdbRegexSampleFilename').value.trim();
+        const key=regexFormKey();
+        const rule=regexRulePayload();
+        const filename=rule.sample_filename;
         if(!filename){renderRegexPreview(null,'请输入样例文件名');return false;}
         const button=document.getElementById('previewTmdbRegexRuleBtn');
         button.disabled=true;
         try{
-            const response=await fetch('/api/tools/tmdb-regex-rules/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rule:regexRulePayload(),filename,parent_path:document.getElementById('tmdbRegexSampleParent').value.trim(),media_type:document.getElementById('tmdbRegexMediaType').value})});
+            const response=await fetch('/api/tools/tmdb-regex-rules/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rule,filename,parent_path:rule.sample_parent_path})});
             const data=await response.json();
             if(!response.ok)throw new Error(data.error||'样例预览失败');
+            if(key!==regexFormKey())return false;
             renderRegexPreview(data);
             return Boolean(data.matched);
         }catch(error){
-            renderRegexPreview(null,error.message||'样例预览失败');
+            if(key===regexFormKey())renderRegexPreview(null,error.message||'样例预览失败');
             return false;
         }finally{
             button.disabled=false;
@@ -459,6 +468,7 @@
         const state=document.getElementById('tmdbRegexRuleFormState');
         const button=document.getElementById('saveTmdbRegexRuleBtn');
         const id=document.getElementById('tmdbRegexRuleId').value;
+        const key=regexFormKey();
         const payload=regexRulePayload();
         const original=regexRules.find(rule=>String(rule.id)===id);
         const stateOnly=original&&payload.disabled!==original.disabled&&Object.entries(payload).every(
@@ -467,13 +477,21 @@
         button.disabled=true;
         state.textContent=stateOnly?'正在保存…':'正在校验并保存…';
         try{
-            if(!stateOnly&&payload.sample_filename&&!(await previewRegexRule()))throw new Error('样例校验未通过');
+            if(!stateOnly&&payload.sample_filename){
+                const matched=await previewRegexRule();
+                if(key!==regexFormKey())throw new Error('内容已变更，请重新校验并保存');
+                if(!matched)throw new Error('样例校验未通过');
+            }
             const body=stateOnly?{disabled:payload.disabled}:payload;
             const response=await fetch(id?`/api/tools/tmdb-regex-rules/${id}`:'/api/tools/tmdb-regex-rules',{method:id?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
             const data=await response.json();
             if(!response.ok)throw new Error(data.error||'规则保存失败');
-            state.textContent=id?'规则已更新':'规则已创建';
-            resetRegexRuleForm(data);
+            if(key===regexFormKey()){
+                resetRegexRuleForm(data);
+                state.textContent=id?'规则已更新':'规则已创建';
+            }else{
+                state.textContent='已保存提交时的规则，当前修改尚未保存';
+            }
             await loadRegexRules(true);
         }catch(error){
             state.textContent=error.message||'规则保存失败';
@@ -538,6 +556,7 @@
     }
     function syncSources(){if(sourceInput)sourceInput.value=JSON.stringify(sources);}
     function renderSources(){
+        invalidatePreview();
         const list=document.getElementById('organizeSourceList');
         if(!list)return;
         list.replaceChildren();
@@ -584,6 +603,7 @@
         renderLucideIcons(list);
     }
     function renderTarget(id,name){
+        invalidatePreview();
         document.getElementById('dstDirId').value=id||'';
         document.getElementById('dstDirName').value=name||'';
         const box=document.getElementById('organizeTargetValue');
@@ -619,7 +639,23 @@
         });
     }
     function bool(id){return document.getElementById(id).checked;}
-    function payload(){return {source_dirs:sources,target_dir_id:document.getElementById('dstDirId').value};}
+    function payload(){
+        return {source_dirs:sources.slice(),target_dir_id:document.getElementById('dstDirId').value};
+    }
+    function invalidatePreview(){
+        if(isRules)return;
+        previewRevision++;
+        currentPreview=null;
+        document.getElementById('previewCard').hidden=true;
+    }
+    async function ensureSaved(){
+        if(configSavePromise)await configSavePromise;
+        if(!configReady||document.getElementById('organizeSaveState').matches('.is-error,.is-dirty')){
+            await appAlert({type:'warning',title:'目录配置尚未保存',message:'请先保存当前目录配置。'});
+            return false;
+        }
+        return true;
+    }
     function setNsfwPanelExpanded(expanded,{focusEndpoint=false}={}){
         const panel=document.getElementById('nsfwProviderPanel');const body=document.getElementById('nsfwProviderBody');const disclosure=document.getElementById('nsfwProviderDisclosure');
         body.hidden=!expanded;panel.classList.toggle('is-collapsed',!expanded);disclosure.setAttribute('aria-expanded',String(expanded));
@@ -669,20 +705,40 @@
     }
     async function preview(){
         if(!sources.length){await appAlert({type:'warning',title:'未选择源目录',message:'至少选择一个光鸭源目录后才能预览整理计划。'});return;}
+        if(!await ensureSaved())return;
         const btn=document.getElementById('previewBtn');btn.disabled=true;
+        const revision=++previewRevision;
         try{
             const maxFiles=Number(document.getElementById('r_maxfiles').value||100);
             if(!Number.isInteger(maxFiles)||maxFiles<1||maxFiles>1000)throw new Error('预览数量上限必须是 1-1000 的整数');
             const body={...payload(),max_files:maxFiles};
             const response=await fetch('/api/guangya/organize/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-            const data=await response.json();if(!response.ok)throw new Error(data.error||'预览失败');renderPreview(data);
-        }catch(error){await appAlert({type:'error',title:'预览失败',message:error.message||'无法生成整理计划'});}finally{btn.disabled=false;}
+            const data=await response.json();
+            if(revision!==previewRevision)return;
+            if(!response.ok||!data.run_fingerprint)throw new Error(data.error||'预览失败');
+            currentPreview={fingerprint:data.run_fingerprint,notice:previewNotice(data)};
+            renderPreview(data);
+        }catch(error){
+            if(revision===previewRevision)await appAlert({type:'error',title:'预览失败',message:error.message||'无法生成整理计划'});
+        }finally{btn.disabled=false;}
+    }
+    function previewNotice(data){
+        const notes=[];
+        if(data.truncated)notes.push(`预览达到 ${data.sample_limit} 个文件上限，可能还有未展示的文件`);
+        if(data.stats?.scan_complete===false||data.scan_errors)notes.push('部分目录未能完整读取');
+        return notes.join('，');
     }
     function renderPreview(data){
         const card=document.getElementById('previewCard');card.hidden=false;const stats=data.stats||{};
-        document.getElementById('previewStats').textContent=`总数 ${stats.total||0} · 匹配 ${stats.matched||0} · 需确认 ${stats.need_confirm||0} · 跳过 ${stats.skipped||0}`;
+        const notice=currentPreview.notice;
+        const statsText=`本次预览 ${data.sampled_files||0} 个文件 · 匹配 ${stats.matched||0} · 需确认 ${stats.need_confirm||0} · 跳过 ${stats.skipped||0}`;
+        document.getElementById('previewStats').textContent=notice?`${statsText}。${notice}。执行时将重新扫描全部所选来源。`:statsText;
         const list=document.getElementById('planList');list.replaceChildren();
-        if(!(data.plans||[]).length){list.innerHTML='<div class="empty-state"><p>没有符合规则的视频</p></div>';return;}
+        if(!(data.plans||[]).length){
+            const empty=document.createElement('div');empty.className='empty-state';
+            empty.textContent=notice?'本次已读取范围内没有符合规则的视频':'没有符合规则的视频';
+            list.appendChild(empty);
+        }
         (data.plans||[]).forEach(plan=>{
             const row=document.createElement('div');row.className='recent-item';
             const icon=document.createElement('div');icon.className='recent-poster';icon.innerHTML=`<i data-lucide="${plan.action==='move'?'check':'circle-help'}"></i>`;
@@ -701,9 +757,34 @@
     async function run(){
         if(organizeActionBusy)return;
         if(!sources.length||!document.getElementById('dstDirId').value){await appAlert({type:'warning',title:'整理范围不完整',message:'请选择至少一个源目录，并指定唯一的归档目标目录。'});return;}
-        const confirmed=await appConfirm({title:'执行网盘整理',message:`将实际整理 ${sources.length} 个源目录，移动光鸭文件，并按当前规则处理重命名、元数据和冲突。请先检查预览计划。`,confirmText:'执行整理',danger:true,verifyText:'ORGANIZE',verifyLabel:'输入 ORGANIZE 确认执行云盘写操作'});if(!confirmed)return;
+        if(!await ensureSaved())return;
+        const revision=previewRevision;
+        const preview=currentPreview;
+        const body=payload();
+        if(preview)body.run_fingerprint=preview.fingerprint;
+        const sourceNames=body.source_dirs.map(source=>`${source.name}（${source.id}）`).join('、');
+        const targetName=document.getElementById('dstDirName').value||'目标目录';
+        const notice=preview?preview.notice:'当前范围尚未预览';
+        const message=[
+            `来源（${body.source_dirs.length} 个） · ${sourceNames}`,
+            `归档到 · ${targetName}（${body.target_dir_id}）`,
+            notice,
+            '执行时将重新扫描全部所选来源，按整理规则移动文件、重命名并处理冲突。预览数量不限制实际整理范围。',
+        ].filter(Boolean).join('\n');
+        const confirmed=await appConfirm({title:'执行网盘整理',message,confirmText:'执行整理',danger:true,verifyText:'ORGANIZE',verifyLabel:'输入 ORGANIZE 确认执行云盘写操作'});
+        if(!confirmed)return;
+        if(revision!==previewRevision||preview!==currentPreview){
+            await appAlert({type:'warning',title:'整理范围已变化',message:'请核对新范围后重新确认。'});
+            return;
+        }
         setOrganizeActionBusy(true);
-        try{const response=await fetch('/api/guangya/organize/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload())});const data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(data.error||'启动失败');startPolling();}
+        try{
+            const response=await fetch('/api/guangya/organize/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+            const data=await response.json().catch(()=>({}));
+            if(!response.ok)throw new Error(data.error||'启动失败');
+            invalidatePreview();
+            startPolling();
+        }
         catch(error){await appAlert({type:'error',title:'整理任务启动失败',message:error.message||'无法启动整理任务'});}finally{setOrganizeActionBusy(false);await loadStatus();}
     }
     async function stop(){
@@ -981,7 +1062,9 @@
     document.getElementById('newTmdbRegexRuleBtn').addEventListener('click',()=>openRegexRuleEditor());
     document.getElementById('tmdbRegexEditorTab').addEventListener('click',()=>openRegexRuleEditor());
     document.getElementById('previewTmdbRegexRuleBtn').addEventListener('click',previewRegexRule);
-    document.getElementById('tmdbRegexRuleForm').addEventListener('submit',saveRegexRule);
+    const regexForm=document.getElementById('tmdbRegexRuleForm');
+    regexForm.addEventListener('submit',saveRegexRule);
+    regexForm.addEventListener('input',()=>renderRegexPreview(null));
     document.getElementById('tmdbRegexMediaType').addEventListener('change',syncRegexSeasonField);
     document.querySelectorAll('.cron-preset-btn').forEach(btn=>{btn.addEventListener('click',()=>{const cronInput=document.getElementById('r_schedule_cron');if(cronInput){cronInput.value=btn.dataset.cron;cronInput.dispatchEvent(new Event('input',{bubbles:true}));}});});
     ['r_keep_multi','r_strm','r_schedule_enabled'].forEach(id=>document.getElementById(id).addEventListener('change',updateDependencies));
@@ -1009,7 +1092,8 @@
     document.getElementById('stopOrganizeBtn').addEventListener('click',stop);
     document.getElementById('cleanEmptyBtn').addEventListener('click',cleanEmpty);
     const cleanCheckbox=document.getElementById('r_clean');
-    if(cleanCheckbox)cleanCheckbox.addEventListener('change',()=>saveConfig());
+    if(cleanCheckbox)cleanCheckbox.addEventListener('change',()=>{invalidatePreview();saveConfig();});
+    document.getElementById('r_maxfiles').addEventListener('input',invalidatePreview);
     loadAppConfig().then(config=>{
         fillConfigFields(workspace,config);sources=parseSources(config.GY_ORGANIZE_SOURCE_DIRS);syncSources();renderSources();
         renderTarget(config.GY_ORGANIZE_TARGET_DIR||'',config.GY_ORGANIZE_TARGET_DIR_NAME||'');

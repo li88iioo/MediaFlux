@@ -476,11 +476,13 @@ def organize_preview(request: Request, data: dict | None = Body(default=None)):
     except (TypeError, ValueError):
         return JSONResponse({"error": "预览数量上限必须是 1-1000 的整数"}, status_code=400)
     try:
-        from app.modules.organize_service import preview_sources
+        from app.modules.organize_service import preview_sources, run_fingerprint
+        generation = read_guangya_credential_generation()
+        fingerprint = run_fingerprint(sources, rules, generation)
         result = preview_sources(sources, rules, max_files=max_files)
-        return {"stats": result["stats"], "plans": [
-            {key: value for key, value in plan.items() if key != "source_id"}
-            for plan in result["plans"]]}
+        if generation != read_guangya_credential_generation():
+            return JSONResponse({"error": "光鸭登录状态已变化，请重新预览"}, status_code=409)
+        return {**result, "run_fingerprint": fingerprint}
     except GuangYaLoginRequired:
         return _login_required()
     except DirectoryScrapePublicError as exc:
@@ -508,7 +510,18 @@ def organize_run(request: Request, data: dict | None = Body(default=None)):
         return JSONResponse({"error": str(exc)}, status_code=400)
     from app.modules.organize_tasks import get_organize_manager
 
-    result = get_organize_manager().start(sources, rules)
+    if "run_fingerprint" in data:
+        from app.modules.organize_service import run_fingerprint
+
+        generation = read_guangya_credential_generation()
+        if data["run_fingerprint"] != run_fingerprint(sources, rules, generation):
+            return JSONResponse(
+                {"error": "整理目录、规则或光鸭登录状态已变化，请重新预览后再执行"},
+                status_code=409,
+            )
+        result = get_organize_manager().start(sources, rules, expected_credential_generation=generation)
+    else:
+        result = get_organize_manager().start(sources, rules)
     return JSONResponse(result, status_code=202 if result.get("ok") else 409)
 
 

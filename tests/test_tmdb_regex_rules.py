@@ -551,23 +551,36 @@ class TmdbRegexRuleApiTests(IsolatedDatabaseTestCase):
             self.assertEqual(validate.call_count, 2)
 
     def test_create_any_rule_persists_the_sample_resolved_type(self):
+        import json
+
+        from app.modules.tmdb_regex_rules import find_tmdb_regex_match
         from app.routes import tools_api
 
-        payload = self.payload(
-            media_type="any", season_override=None,
-            sample_filename="Sample.Show.S02E01.mkv",
-            sample_parent_path="/TV/Sample Show",
-        )
         with patch.object(tools_api, "require_api_login", return_value=None), patch.object(
             tools_api, "_validate_tmdb_regex_target", return_value={
                 "tmdb_id": "456", "title": "样例剧", "year": "2020", "media_type": "tv",
             },
         ):
-            response = tools_api.create_tmdb_regex_rule_api(Mock(), payload)
-        self.assertEqual(response.status_code, 201)
-        created = __import__("json").loads(response.body)
-        self.assertEqual(created["media_type"], "tv")
-        self.assertEqual(created["verified_target"]["title"], "样例剧")
+            for i, media_type in enumerate(("any", " ANY ", None)):
+                with self.subTest(media_type=media_type):
+                    title = f"Sample{i}"
+                    payload = self.payload(
+                        pattern=title, media_type=media_type, season_override=None,
+                        sample_filename=f"{title}.S02E01.mkv", sample_parent_path="/TV/Sample Show",
+                    )
+                    if media_type is None:
+                        payload.pop("media_type")
+                    response = tools_api.create_tmdb_regex_rule_api(Mock(), payload)
+                    self.assertEqual(response.status_code, 201)
+                    created = json.loads(bytes(response.body))
+                    self.assertEqual(created["media_type"], "tv")
+                    self.assertEqual(created["verified_target"]["title"], "样例剧")
+                    saved = tools_api.update_tmdb_regex_rule_api(Mock(), created["id"], {**payload, "name": title})
+                    self.assertEqual(saved.status_code, 200)
+                    self.assertEqual(json.loads(bytes(saved.body))["media_type"], "tv")
+                    assert isinstance(payload["sample_filename"], str)
+                    self.assertIsNotNone(find_tmdb_regex_match(payload["sample_filename"], "", "tv"))
+                    self.assertIsNone(find_tmdb_regex_match(f"{title}.2024.mkv", "", "movie"))
 
 
 class _RulePreviewScraper:

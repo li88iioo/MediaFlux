@@ -69,12 +69,12 @@ def _fingerprint(value):
     ).hexdigest()
 
 
-def _run_fingerprint(sources, rules, client):
+def run_fingerprint(sources, rules, credential_generation: int) -> str:
     return _fingerprint(
         {
             "sources": sources,
             "rules": organize_rules_snapshot(rules),
-            "credential_generation": _credential_generation(client),
+            "credential_generation": credential_generation,
         }
     )
 
@@ -247,7 +247,7 @@ def prepare_run(source_ids=None) -> tuple[dict, str]:
     try:
         return _preview(
             sources, rules, error, client, for_confirmation=True
-        ), _run_fingerprint(sources, rules, client)
+        ), run_fingerprint(sources, rules, _credential_generation(client))
     finally:
         close_guangya_client(client)
 
@@ -260,7 +260,7 @@ def run(source_ids=None, *, expected_fingerprint=None, check_cancelled=None) -> 
         if check_cancelled:
             check_cancelled()
         if expected_fingerprint is not None and not secrets.compare_digest(
-            _run_fingerprint(sources, rules, client), expected_fingerprint
+            run_fingerprint(sources, rules, _credential_generation(client)), expected_fingerprint
         ):
             raise OrganizeServiceError(
                 "光鸭整理配置已变化或登录凭据已更新，请重新预检",

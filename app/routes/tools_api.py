@@ -608,8 +608,7 @@ def create_tmdb_regex_rule_api(request: Request, data: dict | None = Body(defaul
         verified = _validate_tmdb_regex_target(
             payload, filename=sample_filename, parent_path=sample_parent_path,
         )
-        if payload.get("media_type") == "any":
-            payload["media_type"] = verified["media_type"]
+        payload["media_type"] = verified["media_type"]
         created = tmdb_regex_rules.create_rule(payload)
         created["verified_target"] = verified
         return api_response(created, 201)
@@ -667,8 +666,7 @@ def update_tmdb_regex_rule_api(
         verified = _validate_tmdb_regex_target(
             changes, filename=sample_filename, parent_path=sample_parent_path,
         )
-        if payload.get("media_type") == "any":
-            changes["media_type"] = verified["media_type"]
+        changes["media_type"] = verified["media_type"]
         updated = tmdb_regex_rules.update_rule(rule_id, changes, expected_snapshot=expected)
         updated["verified_target"] = verified
         return api_response(updated)

@@ -172,6 +172,83 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
             {"moved": 4, "source_dir_cleanup_failed": 1},
         )
 
+    def test_organize_preview_discloses_scan_limits_and_rechecks_rules_after_confirmation(self):
+        from playwright.sync_api import expect
+        from app.modules.organize_models import OrganizePlan
+        from app.modules.organize_tasks import get_organize_manager
+
+        self._write(
+            GY_ORGANIZE_SOURCE_DIRS='[{"id":"100","name":"剧A"},{"id":"200","name":"剧B"}]',
+            GY_ORGANIZE_TARGET_DIR="300", GY_ORGANIZE_TARGET_DIR_NAME="归档",
+            GY_ORGANIZE_RECYCLE_DUPLICATES_ENABLED="0",
+        )
+        headers = login(self.client)
+        scan = self.enterContext(patch("app.modules.organize_service.Organizer")).return_value
+        scan.organize.side_effect = [
+            ([], {"total": 0, "scan_complete": False, "scan_errors": ["读取失败"]}),
+            ([], {"total": 0}),
+            ([OrganizePlan("v1", "A.mkv", "/A.mkv", action="move")], {"total": 1}),
+            ([], {"total": 0}),
+        ]
+        start = self.enterContext(patch.object(get_organize_manager(), "start"))
+        page = self._open("/organize")
+        stats = page.locator("#previewStats")
+        page.locator("#previewBtn").click()
+        expect(stats).to_contain_text("未能完整读取")
+        page.locator("#r_maxfiles").fill("1")
+        expect(stats).to_be_hidden()
+        page.locator("#previewBtn").click()
+        expect(stats).to_contain_text("上限")
+        with page.expect_response("**/api/config"):
+            page.get_by_role("button", name="移除 剧A").click()
+        expect(page.locator("#previewCard")).to_be_hidden()
+        page.locator("#previewBtn").click()
+        expect(stats).to_be_visible()
+        page.locator("#runOrganizeBtn").click()
+        dialog = page.locator("#appConfirmModal")
+        expect(dialog).to_contain_text("剧B（200）")
+        expect(dialog).not_to_contain_text("剧A")
+        expect(dialog).to_contain_text("归档（300）")
+        page.get_by_placeholder("ORGANIZE").fill("ORGANIZE")
+        self.client.post("/api/config", headers=headers,
+                         json={"GY_ORGANIZE_RECYCLE_DUPLICATES_ENABLED": "1"}).raise_for_status()
+        with page.expect_response("**/api/guangya/organize/run") as result:
+            page.locator("#appConfirmSubmit").click()
+        self.assertEqual(result.value.status, 409)
+        self.assertIn("重新预览", result.value.json()["error"])
+        start.assert_not_called()
+
+    def test_regex_preview_does_not_force_sample_type_or_save_after_form_edits(self):
+        from playwright.sync_api import expect
+        from app.modules.tmdb_regex_rules import list_rules
+
+        page = self._open("/organize-rules")
+        page.locator("#openTmdbRegexRulesBtn").click()
+        page.locator("#newTmdbRegexRuleBtn").click()
+        for key, value in (("RuleName", "Window"), ("RulePattern", "Window"), ("TmdbId", "456")):
+            page.locator("#tmdbRegex" + key).fill(value)
+        sample = page.locator("#tmdbRegexSampleFilename")
+        sample.fill("Window.2024.mkv")
+        page.locator("#tmdbRegexMediaType").select_option("tv")
+        save = page.locator("#saveTmdbRegexRuleBtn")
+        save.click()
+        expect(page.locator("#tmdbRegexSamplePreview")).to_contain_text("样例未命中")
+        sample.fill("Window.S01E02.mkv")
+        target = page.locator("#tmdbRegexTmdbId")
+
+        def edit_during_preview(route):
+            target.fill("789")
+            self._proxy(route)
+
+        page.route("**/api/tools/tmdb-regex-rules/preview", edit_during_preview)
+        with patch("app.routes.tools_api._validate_tmdb_regex_target", return_value={
+            "tmdb_id": "456", "title": "Window", "media_type": "tv",
+        }):
+            save.click()
+            expect(page.locator("#tmdbRegexRuleFormState")).to_contain_text("内容已变更")
+        expect(target).to_have_value("789")
+        self.assertEqual(list_rules(), [])
+
     def test_organize_partial_cleanup_shows_real_aggregate_and_fits_narrow_screens(self):
         from playwright.sync_api import expect
 
