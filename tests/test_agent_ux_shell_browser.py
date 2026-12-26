@@ -87,6 +87,47 @@ class AgentShellBrowserCase(InitializedWebTestCase):
 
 
 class AgentUXShellBrowserTests(AgentShellBrowserCase):
+    def test_two_quick_checks_stay_centered_with_their_own_draft_controls(self):
+        actions = [
+            {'id': 'review_strm', 'title': '检查 STRM 失败项', 'prompt': '分析 STRM 同步失败项'},
+            {'id': 'review_local_media', 'title': '检查本地媒体', 'prompt': '诊断本地媒体'},
+        ]
+        for width in (1360, 390, 320):
+            with self.subTest(width=width):
+                page, unexpected, errors = self.make_shell({'width': width, 'height': 869}, history=False, next_actions=actions)
+                page.wait_for_function("document.querySelector('#agentStartActions').getAttribute('aria-busy') === 'false'")
+                page.evaluate('async () => { await document.fonts.ready; }')
+                composer = page.locator('#agentComposer').bounding_box()
+                assert composer is not None
+                pairs = []
+                for action in actions:
+                    group = page.get_by_role('group', name=action['title'], exact=True)
+                    check = group.get_by_role('button', name='只读检查：' + action['title'], exact=True)
+                    draft = group.get_by_role('button', name='填入草稿：' + action['title'], exact=True)
+                    left, right = check.bounding_box(), draft.bounding_box()
+                    assert left and right
+                    self.assertAlmostEqual(left['x'] + left['width'], right['x'], delta=.5)
+                    self.assertAlmostEqual(left['y'], right['y'], delta=.5)
+                    self.assertGreaterEqual(min(left['height'], right['width'], right['height']), 44)
+                    self.assertTrue(check.locator('span').evaluate('e => e.scrollWidth <= e.clientWidth'))
+                    pairs.append((left['x'], right['x'] + right['width'], left['y']))
+                self.assertAlmostEqual(pairs[0][0] + pairs[1][1], 2 * composer['x'] + composer['width'], delta=1)
+                if width == 1360:
+                    self.assertEqual(pairs[0][2], pairs[1][2])
+                    self.assertLess(pairs[0][1], pairs[1][0])
+                else:
+                    self.assertEqual(pairs[0][:2], pairs[1][:2])
+                    self.assertLess(pairs[0][2] + 44, pairs[1][2])
+                page.get_by_role('button', name='只读检查：检查本地媒体').focus()
+                page.keyboard.press('Tab')
+                self.assertTrue(page.get_by_role('button', name='填入草稿：检查本地媒体').evaluate(
+                    'node => node === document.activeElement && getComputedStyle(node).outlineStyle !== "none"'
+                ))
+                page.keyboard.press('Enter')
+                self.assertEqual(page.locator('#agentPrompt').input_value(), '诊断本地媒体')
+                self.assertFalse(page.evaluate("window.__kernelCalls.some(c => c.url === '/api/agent/query')"))
+                self.assertEqual((unexpected, errors), ([], []))
+
     def test_empty_telegram_notice_stays_compact_when_switching_conversations(self):
         for viewport in ({'width': 1920, 'height': 1080}, {'width': 390, 'height': 844}, {'width': 320, 'height': 568}):
             with self.subTest(viewport=viewport):

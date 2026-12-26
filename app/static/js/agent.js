@@ -3714,6 +3714,12 @@
         }
     }
 
+    const startActionIcons = new Map([
+        ['review_downloads', 'download'], ['review_rss', 'rss'], ['review_organize', 'cloud'],
+        ['review_strm', 'file-video'], ['review_local_media', 'folder-open'],
+        ['review_download_verification', 'list-checks'], ['review_library_patrol', 'library'],
+    ]);
+
     async function refreshNextActions() {
         if (!nextActions) return;
         nextActions.setAttribute('aria-busy', 'true');
@@ -3723,32 +3729,34 @@
                 typeof item?.title === 'string' && typeof item.prompt === 'string' && item.prompt.trim()).slice(0, 3);
             const nodes = [];
             for (const action of actions) {
-                const group = element('div', 'agent-composer-actions');
+                const title = action.title.slice(0, 80);
+                const group = element('div', 'agent-start-group');
                 group.setAttribute('role', 'group');
-                group.setAttribute('aria-label', action.title.slice(0, 80));
+                group.setAttribute('aria-label', title);
                 const button = element('button', 'agent-start-action');
                 button.type = 'button';
                 button.dataset.agentActionKey = String(action.id || '');
-                button.dataset.agentActionTitle = action.title.slice(0, 80);
-                button.setAttribute('aria-label', `只读检查：${action.title.slice(0, 80)}`);
+                button.dataset.agentActionTitle = title;
+                button.setAttribute('aria-label', `只读检查：${title}`);
                 button.disabled = busy || initialRestore || !button.dataset.agentActionKey;
                 button.title = String(action.description || action.title).slice(0, 300);
-                button.append(element('span', '', action.title.slice(0, 80)), icon('arrow-up-right'));
-                const draft = element('button', 'agent-retry-draft');
+                button.append(icon(startActionIcons.get(action.id) || 'scan-search'), element('span', '', title));
+                const draft = element('button', 'agent-start-draft');
                 draft.type = 'button';
                 draft.dataset.agentDraft = clipText(action.prompt, promptLimit);
-                draft.setAttribute('aria-label', `填入草稿：${action.title.slice(0, 80)}`);
+                draft.setAttribute('aria-label', `填入草稿：${title}`);
                 draft.title = '填入草稿后修改，不立即执行';
-                draft.append(icon('square-pen'));
+                draft.append(icon('pencil'));
                 group.append(button, draft);
                 nodes.push(group);
             }
             nextActions.replaceChildren(...nodes);
             if (nextActionsStatus) nextActionsStatus.textContent = actions.length
-                ? '点击仅做只读检查 · 也可填入草稿修改'
-                : (payload.snapshot_status === 'unavailable' ? '待办暂时不可用，仍可直接提问' : '暂时没有待处理事项，也可以直接提问');
+                ? '快捷检查不会修改数据，点铅笔可先编辑草稿'
+                : (payload.snapshot_status === 'unavailable' ? '待办暂时不可用，仍可直接提问' : '可以直接提问，也可以添加种子或磁力链接');
             renderIcons(nextActions);
         } catch (_) {
+            nextActions.replaceChildren();
             if (nextActionsStatus) nextActionsStatus.textContent = '待办暂时不可用，仍可直接提问';
         } finally { nextActions.setAttribute('aria-busy', 'false'); }
     }

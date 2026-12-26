@@ -69,7 +69,7 @@ HTML = """
       <div class="agent-workbench">
         <section class="agent-console is-empty" aria-label="Agent 对话工作区">
           <div class="agent-transcript" id="agentTranscript" role="log"></div>
-          <div class="agent-empty-intro" id="agentEmptyIntro"><p>直接描述你想处理的任务</p></div>
+          <div class="agent-empty-intro" id="agentEmptyIntro"><h1>今天想处理什么？</h1></div>
           <button type="button" class="agent-new-replies" id="agentNewReplies" hidden><span>回到底部</span></button>
           <form class="agent-composer" id="agentComposer">
             <div class="agent-reply-bar" id="agentReplyBar" hidden><div class="agent-reply-bar-text"><small>正在回复</small><p id="agentReplyText"></p></div><button type="button" class="agent-reply-cancel" id="agentReplyCancel" aria-label="取消回复">取消</button></div>
@@ -84,7 +84,10 @@ HTML = """
             </span>
           </form>
           <div class="agent-channel-notice" id="agentChannelNotice" role="status" hidden><div><strong>只能查看</strong><small>消息已从 Telegram 同步，请在 Telegram 中继续这个对话。</small></div></div>
-          <section class="agent-start-panel"><p class="agent-start-status" id="agentStartActionsStatus" role="status">正在读取本地待办…</p><div class="agent-start-actions" id="agentStartActions" aria-busy="true"></div></section>
+          <section class="agent-start-panel" aria-label="建议检查">
+            <div class="agent-start-actions" id="agentStartActions" aria-busy="true"></div>
+            <p class="agent-start-status" id="agentStartActionsStatus" role="status"></p>
+          </section>
         </section>
         <dialog class="agent-rail agent-history-drawer" id="agentHistoryRail">
           <section class="agent-rail-section agent-session-panel">

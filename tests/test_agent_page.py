@@ -198,7 +198,7 @@ class AgentPageTests(InitializedWebTestCase):
         )
         self.assertIn('class="agent-console is-empty"', response.text)
         self.assertIn('id="agentEmptyIntro"', response.text)
-        self.assertIn("直接描述你想处理的任务", response.text)
+        self.assertIn("今天想处理什么？", response.text)
         self.assertIn('placeholder="询问 MediaFlux"', response.text)
         self.assertIn('data-active-placeholder="继续描述或调整任务"', response.text)
         self.assertNotIn("START HERE", response.text)
