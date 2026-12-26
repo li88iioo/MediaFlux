@@ -29,10 +29,26 @@
     const runDetailId=document.getElementById('strmRunDetailId');
     const runDetailReasons=document.getElementById('strmRunDetailReasons');
     const runDetailNext=document.getElementById('strmRunDetailNext');
-    const runDetailFailures=document.getElementById('strmRunDetailFailures');
-    const runDetailLink=document.getElementById('strmRunDetailLink');
+    const runDetailSchedule=document.getElementById('strmRunDetailSchedule');
+    const runDetailClose=document.getElementById('strmRunDetailClose');
     const runDetailRefreshBtn=document.getElementById('refreshStrmRunDetailBtn');
-    let runDetailGuidance=null;
+    const historyList=document.getElementById('strmHistoryList');
+    const historyRefresh=document.getElementById('refreshStrmHistoryBtn');
+    const historyPrev=document.getElementById('strmHistoryPrev');
+    const historyNext=document.getElementById('strmHistoryNext');
+    const historyMore=document.getElementById('strmHistoryMore');
+    const clearHistoryBtn=document.getElementById('clearStrmHistoryBtn');
+    const clearRunBtn=document.getElementById('clearStrmRunBtn');
+    const HISTORY_PAGE_SIZE=6;
+    let historyPage=1;
+    let historyPages=1;
+    let historyStamp='';
+    let historyClear=null;
+    let detailModal=null;
+    let selectedRunId=null;
+    let selectedRun=null;
+    const historyGate=createDraftRequestGate(()=>null);
+    const detailGate=createDraftRequestGate(()=>selectedRunId);
     const diagnosticResult=document.getElementById('strmIndexDiagnosticResult');
     const diagnosticState=document.getElementById('strmIndexDiagnosticState');
     const diagnosticRefreshBtn=document.getElementById('refreshStrmIndexDiagnosticBtn');
@@ -75,6 +91,7 @@
 
     function activateStrmTab(tab,{focus=false,updateHash=true}={}){
         const normalized=validStrmTabs.has(tab)?tab:'config';
+        const changed=activeStrmTab!==normalized;
         activeStrmTab=normalized;
         strmTabs.forEach(button=>{
             const active=button.dataset.tab===normalized;
@@ -86,19 +103,40 @@
         strmPanels.forEach(panel=>{panel.hidden=panel.id!==`strmTab_${normalized}`;});
         if(updateHash){
             const url=new URL(window.location.href);
+            url.searchParams.delete('run_id');
             url.hash=normalized==='config'?'':normalized;
             window.history.replaceState(window.history.state,'',`${url.pathname}${url.search}${url.hash}`);
         }
         if(document.documentElement?.dataset)delete document.documentElement.dataset.strmInitialTab;
-        if(normalized!=='schedule')stopStatusPolling({abort:true});
-        ensureStrmTabLoaded(normalized);
+        if(changed&&normalized==='schedule'){
+            historyStamp='';
+            void loadHistory();
+        }else if(changed){
+            stopStatusPolling({abort:true});
+            historyGate.invalidate();
+        }
+        if(changed||!strmLoadedTabs.has(normalized))ensureStrmTabLoaded(normalized);
     }
 
     function activateStrmFragment(){
         const fragment=window.location?.hash?.slice(1)||'';
-        const target=[runDetailCard,failureLedgerCard,syncActions].find(card=>card?.id===fragment);
-        const tab=target===syncActions?'schedule':target?'diagnostics':fragment;
+        const target=[failureLedgerCard,syncActions].find(card=>card?.id===fragment);
+        const isDetail=fragment===runDetailCard.id;
+        if(!isDetail){
+            if(detailModal&&!document.getElementById('strmRunDetailModal').hidden)closeRunDetail(!target);
+            if(window.location?.search?.includes('run_id=')){
+                const url=new URL(window.location.href);
+                url.searchParams.delete('run_id');
+                window.history.replaceState(null,'',url);
+            }
+        }
+        const tab=isDetail||target===syncActions?'schedule':target?'diagnostics':fragment;
         activateStrmTab(tab,{updateHash:false});
+        if(isDetail){
+            const id=new URLSearchParams(window.location.search).get('run_id');
+            if(!detailModal?.isTop()||id!==selectedRunId)openRunDetail(id);
+            return;
+        }
         if(target)window.requestAnimationFrame(()=>{
             if(window.location.hash!==`#${fragment}`)return;
             target.focus({preventScroll:true});
@@ -115,7 +153,7 @@
         strmLoadedTabs.add(tab);
         if(tab==='config'&&!strmBaseUrlInput.value.trim())void loadStrmBaseUrlCandidates();
         if(tab==='schedule'){void validateCron();void loadStatus();}
-        if(tab==='diagnostics'){void loadRunDetail();void loadIndexDiagnostics();void loadFailures();}
+        if(tab==='diagnostics'){void loadIndexDiagnostics();void loadFailures();}
     }
 
     strmTabs.forEach((button,index)=>{
@@ -385,7 +423,14 @@
         if (extField) extField.disabled = !enabled;
     }
 
-    function setTag(text,color){const tag=document.getElementById('strmStateTag');tag.innerHTML=`<i data-lucide="activity"></i><span>${esc(text)}</span>`;tag.className='share-status-badge';if(color==='var(--success)')tag.classList.add('is-success');else if(color==='var(--warning)'||color==='var(--danger)')tag.classList.add('is-danger');window.renderLucideIcons?.(tag);}
+    function setTag(text,tone,message=''){
+        const tag=document.getElementById('strmStateTag');
+        tag.textContent=text;
+        tag.dataset.tone=tone;
+        const notice=document.getElementById('strmNextRun');
+        notice.textContent=message;
+        notice.hidden=!message;
+    }
     function renderStatus(s){
         const metadataQueue=s.metadata_queue&&typeof s.metadata_queue==='object'?s.metadata_queue:{};
         const metadataPending=Math.max(0,Number(metadataQueue.pending||0));
@@ -398,16 +443,25 @@
         const queueSummary=document.getElementById('strmMetadataQueueSummary');
         if(queueSummary)queueSummary.textContent=`伴随待办 ${Math.max(0,metadataPending-metadataRunning).toLocaleString()} 项 · 处理中 ${metadataRunning.toLocaleString()} 项`;
         if(cancelMetadataBtn)cancelMetadataBtn.disabled=metadataCancelBusy||metadataCancellable===0;
-        setTag(s.running?'同步中':metadataActive?'元数据处理中':metadataWaiting?'元数据等待处理':metadataPaused?'元数据已暂停':metadataFailed>0?'元数据有失败':s.config_error?'配置不完整':s.enabled?'定时已启用':'定时已停用',s.running||metadataActive?'var(--info)':metadataPaused||metadataFailed>0||s.config_error?'var(--warning)':s.enabled?'var(--success)':'var(--text-muted)');
-        document.getElementById('strmNextRun').textContent=s.next_run||(s.config_error||'无定时计划');
+        setTag(s.running?'同步中':metadataActive?'元数据处理中':metadataWaiting?'元数据等待处理'
+            :metadataPaused?'元数据已暂停':metadataFailed>0?'元数据有失败':s.config_error?'配置不完整'
+            :s.enabled?'定时已启用':'定时已停用',
+            s.running||metadataActive?'active':metadataPaused||metadataFailed>0||s.config_error?'warning':s.enabled?'success':'',
+            s.config_error||'');
+        document.getElementById('strmStateTag').title=s.next_run?`下次调度 ${s.next_run}`:'';
+        syncHistory(s);
         const last=s.last_run||{};
         document.getElementById('strmLastRun').textContent=last.started_at?`${last.started_at}`:'暂无运行记录';
         const lastStats=last.result&&last.result.stats&&typeof last.result.stats==='object'?last.result.stats:{};
         const lastMode=String(last.result?.mode||'');
         const metricNode=document.getElementById('strmLastRunMetrics');
-        if(lastMode==='fast_noop')metricNode.textContent='最近增量联动：没有待处理的整理变化';
-        else if(Number(lastStats.directories||0)>0)metricNode.textContent=`最近完整扫描：${Number(lastStats.directories||0)} 个目录 · ${Number(lastStats.directory_requests||0)} 次请求 · 峰值 ${Number(lastStats.scan_workers_peak||0)} 线程 · ${Number(lastStats.scan_elapsed_seconds||0).toFixed(1)} 秒`;
-        else metricNode.textContent='最近扫描指标将在任务完成后显示';
+        if(lastMode==='fast_noop')metricNode.textContent='本次增量检查没有待处理的整理变化';
+        else metricNode.textContent=[
+            [lastStats.directories,'个目录'],[lastStats.directory_requests,'次请求'],
+            [lastStats.scan_workers_peak,'峰值线程'],[lastStats.scan_elapsed_seconds,'秒'],
+        ].filter(([value])=>Number.isFinite(value)).map(([value,label])=>
+            label==='峰值线程'?`峰值 ${value} 线程`:`${value.toLocaleString('zh-CN',{maximumFractionDigits:1})} ${label}`
+        ).join(' · ');
         const progress=s.progress||{};
         const completed=Math.max(0,Number(progress.completed||0));
         const total=Math.max(0,Number(progress.total||0));
@@ -431,11 +485,15 @@
         const dot=document.getElementById('strmStatusDot');
         if(dot)dot.className='status-dot'+(s.running||metadataActive?' active':'');
         const runtime=Array.isArray(s.source_runtime)?s.source_runtime:[];
-        document.getElementById('strmSourceRuntime').innerHTML=runtime.length?runtime.map(row=>`<div><strong>${esc(row.name||row.id)}</strong> · ${esc(row.status||'pending')} · ${Number(row.completed||0)}/${Number(row.total||0)}</div>`).join(''):'<span class="text-muted">暂无来源运行状态</span>';
+        const sourceRuntime=document.getElementById('strmSourceRuntime');
+        sourceRuntime.innerHTML=runtime.map(row=>`<div><strong>${esc(row.name||'光鸭来源')}</strong> · ${runStates.get(row.status)||'等待中'} · ${Number(row.completed||0)}/${Number(row.total||0)}</div>`).join('');
         runStrmFullBtn.disabled=!!s.running;
-        runStrmFullBtn.innerHTML=s.running?'<i data-lucide="loader-2" class="spin"></i>校准中...':'<i data-lucide="scan-search"></i>完整校准';
+        if(runStrmFullBtn.dataset.running!==String(!!s.running)){
+            runStrmFullBtn.dataset.running=String(!!s.running);
+            runStrmFullBtn.innerHTML=s.running?'<i data-lucide="loader-2" class="spin"></i>校准中…':'<i data-lucide="scan-search"></i>完整校准';
+            window.renderLucideIcons?.(runStrmFullBtn);
+        }
         syncBaseUrlRefreshFromStatus(s);
-        window.renderLucideIcons?.(runStrmFullBtn.parentElement);
         statusShouldPoll=!!s.running||(metadataPending>0&&metadataQueue.enabled!==false);
         statusShouldPoll=statusShouldPoll||metadataRunning>0;
         if(!statusShouldPoll)clearStatusPoll();
@@ -508,8 +566,7 @@
             if(controller.signal.aborted||error?.name==='AbortError'||serial!==statusRequestSerial)return {ok:false,stale:true,error};
             if(background&&lastStatusProgressText)renderStatusSyncError();
             else{
-                setTag('状态读取失败','var(--warning)');
-                document.getElementById('strmNextRun').textContent=error.message||'状态读取失败';
+                setTag('状态读取失败','warning','暂时无法读取同步状态，请刷新重试。');
             }
             return {ok:false,error};
         }finally{
@@ -537,12 +594,219 @@
     ]);
     const runReasons=new Map([
         ['scan_total_changed','光鸭目录分页总数发生变化，读取不完整。'],
+        ['scan_total_missing','光鸭未返回有效的目录总数，无法确认是否已读完。'],
         ['scan_incomplete','光鸭目录扫描不完整。'],
         ['scan_entry_limit','光鸭目录条目超过本次扫描上限。'],
         ['scan_timeout','光鸭目录扫描超过本次运行时限。'],
         ['round_cleanup_skipped','整轮扫描未完整或存在异常，已跳过删除型清理、来源退役与空目录清理。'],
         ['media_refresh_pending','媒体库刷新仍在等待后台处理。'],
     ]);
+
+    const runModes=new Map([
+        ['full','完整校准'], ['full_fallback','转完整校准'], ['fast','增量同步'],
+        ['incremental','增量同步'], ['fast_partial','部分增量'], ['fast_noop','增量检查'],
+    ]);
+    function runTone(status){
+        switch(status){
+            case 'success':case 'completed':return 'success';
+            case 'running':case 'started':case 'queued':return 'active';
+            case 'error':case 'failed':case 'revert_failed':return 'error';
+            default:return runStates.has(status)?'warning':'';
+        }
+    }
+    function runTime(stamp){
+        return typeof stamp==='string'&&/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d/.test(stamp)
+            ?stamp.slice(0,19).replace('T',' '):'—';
+    }
+    function runElapsed(seconds){
+        if(!Number.isFinite(seconds)||seconds<0)return '—';
+        if(seconds<60)return seconds.toLocaleString('zh-CN',{maximumFractionDigits:2})+' 秒';
+        const total=Math.floor(seconds);
+        const hours=Math.floor(total/3600);
+        const minutes=Math.floor(total%3600/60);
+        return hours?`${hours} 时 ${minutes} 分`:`${minutes} 分 ${total%60} 秒`;
+    }
+    function runChanges(run){
+        if(run.mode==='fast_noop')return '无待同步变化';
+        const stats=run.stats||{};
+        const lines=[];
+        for(const [key,label] of [['failed','失败'],['created','新建'],['updated','更新'],['cleaned','清理']]){
+            if(stats[key]>0)lines.push(label+' '+stats[key].toLocaleString());
+        }
+        if(lines.length)return lines.join(' · ');
+        if(stats.generated>0)return '生成 '+stats.generated.toLocaleString();
+        return stats.created===0&&stats.updated===0?'无新增或更新':'—';
+    }
+    function renderHistory(rows){
+        const focusIndex=[...historyList.children].indexOf(document.activeElement);
+        if(!rows.length){
+            historyList.innerHTML='<p class="strm-history-empty">暂无运行记录</p>';
+            if(focusIndex>=0)historyMore.querySelector('summary').focus({preventScroll:true});
+            return;
+        }
+        // 同一次运行只更新变化的单元格内容，保留键盘焦点和弹窗返回位置。
+        const previous=new Map([...historyList.querySelectorAll('[data-run-id]')].map(node=>[node.dataset.runId,node]));
+        const buttons=rows.map(run=>{
+            const id=String(run.run_id);
+            const button=previous.get(id)||document.createElement('button');
+            const changes=runChanges(run);
+            const cells=`<span class="strm-run-id">#${id}</span><time>${runTime(run.started_at)}</time>
+                <span class="strm-run-trigger">${runTriggers.get(run.trigger_type)||'未知'}</span>
+                <span class="strm-run-mode">${runModes.get(run.mode)||'—'}</span>
+                <span class="strm-run-elapsed">${runElapsed(run.elapsed_seconds)}</span>
+                <span class="strm-run-changes" title="${esc(changes)}">${esc(changes)}</span>
+                <span class="strm-run-state" data-tone="${runTone(run.status)}">${runStates.get(run.status)||'状态未知'}</span>
+                <i data-lucide="chevron-right"></i>`;
+            if(button.dataset.runId!==id){
+                button.type='button';
+                button.className='strm-history-row';
+                button.dataset.runId=id;
+                button.setAttribute('aria-haspopup','dialog');
+                button.addEventListener('click',()=>{
+                    const url=new URL(window.location.href);
+                    url.searchParams.set('run_id',id);
+                    url.hash=runDetailCard.id;
+                    window.history.pushState({strmFromHistory:true},'',url);
+                    openRunDetail(id,button);
+                });
+            }
+            if(button._cells!==cells){
+                button.innerHTML=cells;
+                button._cells=cells;
+                window.renderLucideIcons?.(button);
+            }
+            previous.delete(id);
+            return button;
+        });
+        for(const node of previous.values())node.remove();
+        historyList.querySelector('p')?.remove();
+        buttons.forEach((button,index)=>{
+            const at=historyList.children[index];
+            if(at!==button)historyList.insertBefore(button,at||null);
+        });
+        if(focusIndex>=0&&!historyList.contains(document.activeElement)){
+            buttons[Math.min(focusIndex,buttons.length-1)].focus({preventScroll:true});
+        }
+    }
+
+    async function loadHistory(page=historyPage){
+        const ticket=historyGate.begin();
+        historyClear=null;
+        clearHistoryBtn.disabled=true;
+        historyList.setAttribute('aria-busy','true');
+        historyRefresh.setAttribute('aria-busy','true');
+        historyPrev.disabled=historyNext.disabled=historyRefresh.disabled=true;
+        try{
+            const offset=(page-1)*HISTORY_PAGE_SIZE;
+            const response=await fetch(`/api/strm/runs?limit=${HISTORY_PAGE_SIZE}&offset=${offset}`,{signal:ticket.signal});
+            if(!response.ok)throw new Error();
+            const data=await response.json();
+            if(!historyGate.isCurrent(ticket))return;
+            if(!Array.isArray(data?.items)||!Number.isSafeInteger(data.total)||data.total<0||
+                !data.items.every(row=>Number.isSafeInteger(row?.run_id)&&row.run_id>0))throw new Error();
+            const pages=Math.max(1,Math.ceil(data.total/HISTORY_PAGE_SIZE));
+            if(page>pages)return loadHistory(pages);
+            historyPages=pages;
+            historyPage=page;
+            document.getElementById('strmHistoryTotal').textContent=`共 ${data.total.toLocaleString()} 次`;
+            document.getElementById('strmHistoryPage').textContent=`${page} / ${pages}`;
+            renderHistory(data.items);
+            if(Number.isSafeInteger(data.clearable_count)&&data.clearable_count>0&&data.clear_snapshot){
+                historyClear={count:data.clearable_count,snapshot:data.clear_snapshot};
+            }
+        }catch(_){
+            if(!historyGate.isCurrent(ticket))return;
+            if(historyList.querySelector('button'))window.showToast?.('运行历史刷新失败，已保留原记录','error');
+            else historyList.innerHTML='<p class="strm-history-empty">运行历史暂不可用，请稍后刷新。</p>';
+        }finally{
+            if(historyGate.finish(ticket)){
+                historyList.setAttribute('aria-busy','false');
+                historyRefresh.setAttribute('aria-busy','false');
+                historyRefresh.disabled=false;
+                historyPrev.disabled=historyPage<=1;
+                historyNext.disabled=historyPage>=historyPages;
+                clearHistoryBtn.disabled=!historyClear;
+                document.getElementById('strmHistoryScope').textContent=historyClear
+                    ?`全部页面 · 已结束 ${historyClear.count.toLocaleString()} 条`:'暂无可清除的记录';
+            }
+        }
+    }
+    historyPrev.addEventListener('click',()=>loadHistory(historyPage-1));
+    historyNext.addEventListener('click',()=>loadHistory(historyPage+1));
+    historyRefresh.addEventListener('click',()=>loadHistory());
+    historyMore.addEventListener('toggle',()=>{
+        if(!historyMore.open)return;
+        const menu=historyMore.querySelector('.strm-history-menu');
+        const bounds=historyMore.getBoundingClientRect();
+        const bottom=document.querySelector('.strm-settings-savebar')?.getBoundingClientRect().top||window.innerHeight;
+        const space=menu.offsetHeight+8;
+        menu.classList.toggle('opens-up',bottom-bounds.bottom<space&&bounds.top>=space);
+    });
+    historyMore.addEventListener('keydown',event=>{
+        if(event.key!=='Escape'||!historyMore.open)return;
+        historyMore.open=false;
+        historyMore.querySelector('summary').focus();
+    });
+    for(const event of ['click','focusin'])document.addEventListener?.(event,e=>{
+        if(historyMore.open&&!historyMore.contains(e.target))historyMore.open=false;
+    });
+
+    async function clearHistory({all=false,run}){
+        const selection=historyClear;
+        if(all ? !selection : !run?.clearable)return;
+        historyMore.open=false;
+        const origin=window.location.href;
+        const sameView=()=>activeStrmTab==='schedule'&&window.location.href===origin&&(all||selectedRun?.run_id===run.run_id);
+        const scope=all?`所有页面中已结束的 ${selection.count.toLocaleString()} 条记录`:`运行 #${run.run_id}`;
+        const body=all?{all:true,snapshot:selection.snapshot}:{run_id:run.run_id};
+        const result=await appConfirm({
+            trigger:all?historyMore.querySelector('summary'):clearRunBtn,
+            title:all?'清空运行历史？':'清除运行记录？',
+            message:`将从本实例的运行历史列表移除${scope}。正在运行的任务、看板状态和失败台账都会保留，云盘和本地文件不受影响。`,
+            confirmText:all?'确认清空':'确认清除',
+            loadingText:'清除中…',
+            danger:true,
+            async onConfirm(){
+                if(!sameView()){
+                    window.showToast('页面已切换，未清除运行记录。','warning');
+                    return false;
+                }
+                const response=await fetch('/api/strm/runs/clear',{
+                    method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({...body,confirm:true}),
+                });
+                if([404,409].includes(response.status))return {stale:true};
+                if(!response.ok)throw new Error('清除失败，请稍后重试。');
+                return response.json();
+            },
+        });
+        if(!result)return;
+        if(result.stale){
+            window.showToast('清除范围已变化或已过期，请重新确认。','warning');
+            if(detailModal?.isTop())void loadRunDetail();
+        }else{
+            window.showToast(`已从运行历史移除 ${result.cleared.toLocaleString()} 条记录`,'success');
+            if(sameView()){
+                selectedRun=null;
+                if(!all&&detailModal?.isTop())detailModal.requestClose();
+            }
+        }
+        if(activeStrmTab==='schedule')await loadHistory(all?1:historyPage);
+    }
+    clearHistoryBtn.addEventListener('click',()=>clearHistory({all:true}));
+    clearRunBtn.addEventListener('click',()=>clearHistory({run:selectedRun}));
+
+    function syncHistory(status){
+        if(activeStrmTab!=='schedule')return;
+        // 只在任务切换或结算时更新历史，实时进度轮询不重复读历史。
+        const stamp=[status.last_run?.id,status.last_run?.status,status.running].join(':');
+        if(historyStamp&&historyStamp!==stamp){
+            void loadHistory();
+            if(detailModal?.isTop()&&(!selectedRun||runTone(selectedRun.status)==='active'
+                ||selectedRun.reasons?.includes('media_refresh_pending')))void loadRunDetail();
+        }
+        historyStamp=stamp;
+    }
 
     function setRunReasonLines(lines){
         runDetailReasons.replaceChildren(...lines.map(text=>{
@@ -551,81 +815,122 @@
             return item;
         }));
     }
-
-    function renderRunDetail(run){
-        const state=runStates.get(run.status)||'状态未知';
-        const warning=state==='部分完成'||state==='已中止';
-        runDetailStatus.textContent=state;
-        runDetailStatus.dataset.tone=warning?'warning':state==='同步异常'?'error':'';
-        runDetailId.textContent=`#${run.run_id}`;
-        runDetailLink.textContent=`${state} · 查看同步运行 #${run.run_id}`;
-        document.getElementById('strmRunDetailTrigger').textContent=runTriggers.get(run.trigger_type)||'未知';
-        const stamp=run.finished_at||run.started_at;
-        document.getElementById('strmRunDetailTime').textContent=typeof stamp==='string'&&/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/.test(stamp)
-            ? stamp.slice(0,19).replace('T',' '):'—';
+    function renderRunDetail(run={},message=''){
+        const tone=runTone(run.status);
+        const empty=message!==''&&(message!=='读取中'||!run.run_id);
+        runDetailContent.classList.toggle('is-empty',empty);
+        runDetailStatus.textContent=message||(runStates.get(run.status)||'状态未知');
+        runDetailStatus.dataset.tone=tone;
+        runDetailContent.dataset.tone=tone;
+        runDetailId.textContent=run.run_id?`#${run.run_id}`:'';
+        clearRunBtn.hidden=run.clearable!==true;
+        document.getElementById('strmRunHidden').hidden=run.hidden!==true;
+        const trigger=runTriggers.get(run.trigger_type);
+        const mode=runModes.get(run.mode);
+        document.getElementById('strmRunDetailTrigger').textContent=[trigger,mode].filter(Boolean).join(' · ');
+        document.getElementById('strmRunDetailElapsed').textContent=run.elapsed_seconds==null?'':'耗时 '+runElapsed(run.elapsed_seconds);
+        document.getElementById('strmRunDetailStart').textContent=runTime(run.started_at);
+        document.getElementById('strmRunDetailTime').textContent=runTime(run.finished_at);
+        for(const value of runDetailContent.querySelectorAll('[data-strm-stat]')){
+            const count=run.stats?.[value.dataset.strmStat];
+            value.textContent=Number.isSafeInteger(count)&&count>=0?count.toLocaleString():'—';
+        }
 
         const codes=new Set(Array.isArray(run.reasons)?run.reasons:[]);
         const sourceCodes=new Set();
         const lines=[];
         for(const source of Array.isArray(run.sources)?run.sources:[]){
-            const name=typeof source?.name==='string'?source.name.trim().slice(0,80):'';
             const reason=runReasons.get(source?.reason);
-            if(reason)sourceCodes.add(source.reason);
-            if(name||reason)lines.push(`光鸭来源${name?`「${name}」`:''}${reason?` · ${reason}`:''}`);
+            if(!reason)continue;
+            sourceCodes.add(source.reason);
+            const name=typeof source.name==='string'?source.name.trim().slice(0,80):'';
+            lines.push(name?`「${name}」${reason}`:reason);
         }
-        if(!lines.length)lines.push('来源 光鸭云盘');
         for(const code of codes){
             if(!sourceCodes.has(code)&&runReasons.has(code))lines.push(runReasons.get(code));
         }
-
-        const allCodes=new Set([...codes,...sourceCodes]);
-        const abnormal=warning||state==='同步异常';
-        if(abnormal&&![...allCodes].some(code=>runReasons.has(code))){
-            lines.push('这次运行的记录未提供具体异常原因。');
+        const abnormal=tone==='warning'||tone==='error';
+        const pageIssue=['scan_total_changed','scan_total_missing'].some(code=>codes.has(code)||sourceCodes.has(code));
+        const refreshPending=codes.has('media_refresh_pending')&&!pageIssue;
+        if(!lines.length){
+            if(message==='读取中')lines.push('正在读取运行详情…');
+            else if(message==='读取失败')lines.push('运行详情暂不可用，请点击「刷新详情」重读。');
+            else if(message)lines.push(selectedRunId===null?'首次同步后，可在这里查看扫描、生成和清理结果。':'未找到这次 STRM 同步运行，请在运行历史中核对编号。');
+            else if(abnormal)lines.push('这次运行的记录未提供具体异常原因。');
+            else if(tone==='active')lines.push('任务尚未结束，可在运行状态中查看实时进度。');
+            else if(tone==='success')lines.push('本次同步已完成。');
+            else lines.push('这次运行没有可用的状态信息。');
         }
-        const changed=allCodes.has('scan_total_changed');
-        const refreshPending=allCodes.has('media_refresh_pending')&&!changed;
-        document.getElementById('strmRunDetailSchedule').hidden=refreshPending||!(abnormal||changed);
-        if(changed){
-            runDetailGuidance='请稍后再执行完整校准，无需改动云盘文件。';
-        }else if(refreshPending){
-            runDetailGuidance='请等待后台刷新，稍后查看媒体库状态。';
-        }else if(abnormal){
-            runDetailGuidance='请核对同步来源和配置，确认后可执行完整校准。';
-        }else runDetailGuidance='';
         setRunReasonLines(lines);
-        runDetailNext.textContent=runDetailGuidance;
+        runDetailNext.textContent=pageIssue?'请稍后再执行完整校准，无需改动云盘文件。'
+            :refreshPending?'请等待后台刷新，稍后查看媒体库状态。'
+            :abnormal?'请核对同步来源和配置，确认后可执行完整校准。':'';
+        runDetailSchedule.hidden=refreshPending||!(abnormal||pageIssue);
+        runDetailClose.hidden=!runDetailSchedule.hidden;
     }
 
     async function loadRunDetail(){
-        if(runDetailRefreshBtn.dataset.loading==='true')return;
-        const params=new URLSearchParams(window.location.search);
-        const selectedId=params.get('run_id');
-        const query=selectedId===null?'':`?${new URLSearchParams({run_id:selectedId})}`;
-        runDetailRefreshBtn.dataset.loading='true';
+        const ticket=detailGate.begin();
+        const id=selectedRunId;
+        const fromRefresh=document.activeElement===runDetailRefreshBtn;
+        const valid=id===null||/^[1-9]\d{0,18}$/.test(id);
+        const query=id===null?'':`?run_id=${id}`;
         runDetailRefreshBtn.disabled=true;
+        clearRunBtn.disabled=true;
+        runDetailRefreshBtn.setAttribute('aria-busy','true');
         runDetailContent.setAttribute('aria-busy','true');
+        if(!selectedRun)renderRunDetail({run_id:valid?id:null},'读取中');
         try{
-            const response=await fetch(`/api/strm/run-detail${query}`);
-            if(!response.ok&&response.status!==404)throw new Error();
-            const run=response.ok?await response.json():null;
-            const runId=String(run?.run_id??'');
-            if(/^[1-9]\d*$/.test(runId)&&(selectedId===null||runId===selectedId)){
+            const response=valid?await fetch(`/api/strm/run-detail${query}`,{signal:ticket.signal}):null;
+            if(response&&!response.ok&&![400,404].includes(response.status))throw new Error();
+            const run=response?.ok?await response.json():null;
+            if(!detailGate.isCurrent(ticket))return;
+            if(!run){
+                selectedRun=null;
+                renderRunDetail({run_id:valid?id:null},id===null?'暂无记录':'未找到运行');
+            }else{
+                if(!Number.isSafeInteger(run.run_id)||run.run_id<1||(id!==null&&String(run.run_id)!==id))throw new Error();
+                selectedRun=run;
                 renderRunDetail(run);
-            }else if(runDetailGuidance===null){
-                runDetailStatus.textContent=selectedId===null?'暂无记录':'未找到运行';
-                setRunReasonLines([selectedId===null?'暂无 STRM 同步运行记录。':'未找到看板所指的 STRM 同步运行。']);
-            }else runDetailNext.textContent=`${runDetailGuidance} 运行记录当前不可用。`.trim();
+            }
         }catch(_){
-            if(runDetailGuidance===null){
-                runDetailStatus.textContent='读取失败';
-                setRunReasonLines(['运行详情暂不可用，请点击「刷新详情」重读。']);
-            }else runDetailNext.textContent=`${runDetailGuidance} 详情刷新失败，请稍后重试。`.trim();
+            if(!detailGate.isCurrent(ticket))return;
+            if(selectedRun)runDetailNext.textContent='详情刷新失败，已保留上次读取的结果。';
+            else renderRunDetail({run_id:id},'读取失败');
         }finally{
-            runDetailRefreshBtn.dataset.loading='false';
-            runDetailRefreshBtn.disabled=false;
-            runDetailContent.setAttribute('aria-busy','false');
+            if(detailGate.finish(ticket)){
+                runDetailRefreshBtn.disabled=false;
+                clearRunBtn.disabled=false;
+                runDetailRefreshBtn.setAttribute('aria-busy','false');
+                runDetailContent.setAttribute('aria-busy','false');
+                if(fromRefresh&&detailModal?.isTop()&&document.activeElement===document.body){
+                    runDetailRefreshBtn.focus({preventScroll:true});
+                }
+            }
         }
+    }
+    function closeRunDetail(restoreFocus){
+        detailGate.invalidate();
+        if(runDetailRefreshBtn.disabled)selectedRun=null;
+        detailModal.close({restoreFocus});
+    }
+    function openRunDetail(id,trigger){
+        detailModal??=window.createAppModal(document.getElementById('strmRunDetailModal'),{
+            onRequestClose(){
+                closeRunDetail(true);
+                if(window.history.state?.strmFromHistory)window.history.back();
+                else activateStrmTab('schedule');
+            },
+        });
+        const cached=!trigger&&selectedRun&&id===String(selectedRun.run_id)&&runTone(selectedRun.status)!=='active'
+            &&!selectedRun.reasons?.includes('media_refresh_pending');
+        selectedRunId=id;
+        if(!cached)selectedRun=null;
+        const origin=trigger||(window.history.state?.strmFromHistory&&
+            [...historyList.children].find(row=>row.dataset.runId===id))||document.getElementById('strmTabButton_schedule');
+        detailModal.open(origin,{initialFocus:runDetailCard});
+        runDetailContent.scrollTop=0;
+        if(!cached)void loadRunDetail();
     }
     runDetailRefreshBtn.addEventListener('click',loadRunDetail);
 
@@ -728,9 +1033,6 @@
         renderFailureSources(payload.summary||{});
         const openCount=Number(payload.summary?.open||0);
         const resolvedCount=Number(payload.summary?.resolved||0);
-        if(payload.summary?.open!=null){
-            runDetailFailures.textContent=openCount?`${openCount.toLocaleString()} 个文件待重试`:'暂无可单独重试的文件';
-        }
         const summaryBox=document.getElementById('strmFailureSummary');
         if(summaryBox){
             summaryBox.innerHTML=`<span class="strm-stat-badge open"><i data-lucide="alert-circle"></i>待处理 <strong>${openCount}</strong></span><span class="strm-stat-badge resolved"><i data-lucide="check-circle-2"></i>已解决 <strong>${resolvedCount}</strong></span>`;
@@ -870,7 +1172,6 @@
             if(generation!==failureRequestGeneration||error?.name==='AbortError')return;
             failureList.setAttribute('aria-busy','false');
             failureState.textContent=error.message||'失败台账读取失败';
-            if(failureSummary.open==null)runDetailFailures.textContent='待重试文件数暂不可用';
         }finally{
             if(generation===failureRequestGeneration){
                 failureLoading=false;
@@ -986,7 +1287,7 @@
             if(!response.ok)throw new Error(data.error||'Cron 校验失败');
             cronPreview.dataset.tone=data.valid?'success':'error';
             cronPreview.innerHTML=data.valid
-                ? `<i data-lucide="clock"></i><span>下次运行：${esc(data.next_run)}</span>`
+                ? `<i data-lucide="clock"></i><span>下次运行预览 · ${esc(data.next_run)}</span>`
                 : '<i data-lucide="alert-circle"></i><span>格式无效：需要 5 段 cron 表达式</span>';
         }catch(error){
             if(!cronRequestGate.isCurrent(ticket)||error.name==='AbortError')return;
@@ -1143,6 +1444,8 @@
         },
     });
     activateStrmFragment();
+    // 运行编号在查询参数中，跨编号或返回列表时浏览器可能只触发 popstate。
+    window.addEventListener?.('popstate',activateStrmFragment);
     window.addEventListener?.('hashchange',activateStrmFragment);
     if(globalThis.__MEDIAFLUX_STRM_TEST_HOOK__)globalThis.__MEDIAFLUX_STRM_TEST_API__={renderFailures,retryFailures,loadFailures,clearFailures,renderStatus,snapshot:()=>failureSnapshot};
 })();

@@ -597,6 +597,12 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
 
     def strm_retry_pages(self, width):
         page = self.make_strm_page(width)
+        height, content = page.locator(".strm-failure-table-wrap").evaluate(
+            "el => [el.clientHeight, el.scrollHeight]"
+        )
+        self.assertGreater(height, 160)
+        self.assertLessEqual(height, 360)
+        self.assertGreater(content, height)
         pages = []
         for number, count in ((1, 100), (2, 100), (3, 41)):
             page.wait_for_function(

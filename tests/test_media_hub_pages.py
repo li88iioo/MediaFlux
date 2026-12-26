@@ -292,49 +292,29 @@ class MediaHubPageContractTests(InitializedWebTestCase):
 
     def test_dashboard_pending_indicator_routes_to_its_failure_source(self):
         self._login()
-        base_summary = {
-            "downloads_active": 0,
-            "downloads_review": 0,
-            "rss_subscriptions": 0,
-            "media_subscriptions": 0,
-            "subscriptions_total": 0,
-            "rss_pending": 0,
-            "rss_failed": 0,
-            "organize_issues": 0,
-            "strm_failures": 0,
-            "strm_last_status": "",
-            "strm_last_at": "",
-            "issues": 0,
-            "issue_source": "none",
-            "healthy": True,
-            "error": "",
-        }
         cases = (
-            ("downloads", 2, "/downloads?view=issues", "查看 2 项下载及后处理异常"),
-            ("rss", 3, "/rss#rss", "查看 3 项 RSS 处理失败"),
-            ("organize", 4, "/logs?origin=guangya&amp;status=issues#organize", "查看 4 项光鸭历史整理异常"),
-            ("strm", 5, "/guangya/strm#strmFailureLedgerCard", "查看 5 项 STRM 待重试文件"),
-            ("mixed", 7, "#dashboardAutomationStatus", "查看 7 项跨模块待处理问题"),
+            ({"downloads_review": 2}, "/downloads?view=issues", "查看 2 项下载及后处理异常"),
+            ({"rss_failed": 3}, "/rss#rss", "查看 3 项 RSS 处理失败"),
+            ({"organize_issues": 4}, "/logs?origin=guangya&amp;status=issues#organize", "查看 4 项光鸭历史整理异常"),
+            (
+                {"strm_failures": 5, "strm_last_status": "partial", "strm_last_run_id": 2714},
+                "/guangya/strm#strmFailureLedgerCard", "查看 5 项 STRM 待重试文件 · STRM 部分完成",
+            ),
+            ({"strm_last_status": "failed"}, "/guangya/strm#strmRunDetailCard", "STRM 同步异常 · 查看运行详情"),
+            ({"downloads_review": 2, "rss_failed": 5}, "#dashboardAutomationStatus", "查看 7 项跨模块待处理问题"),
         )
 
-        for source, issue_count, href, title in cases:
-            summary = {
-                **base_summary,
-                "issues": issue_count,
-                "issue_source": source,
-                "strm_failures": issue_count if source == "strm" else 0,
-                "healthy": False,
-            }
-            with self.subTest(source=source), patch(
+        for summary, href, title in cases:
+            with self.subTest(summary=summary), patch(
                 "app.routes.pages.get_cached_dashboards_or_stubs",
                 return_value=([self._dashboard()], True),
-            ), patch("app.routes.pages.build_automation_summary", return_value=summary):
+            ), patch("app.services.db.get_dashboard_automation_summary", return_value=summary):
                 response = self.client.get("/")
-
-            self.assertEqual(response.status_code, 200)
-            self.assertIn(f'href="{href}" title="{title}" aria-label="{title}"', response.text)
-
-        self.assertIn('id="dashboardAutomationStatus"', response.text)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn('id="dashboardAutomationStatus"', response.text)
+                self.assertIn(f'href="{href}" title="{title}" aria-label="{title}"', response.text)
+                if href.startswith("/guangya/strm"):
+                    self.assertEqual(response.text.count(f'href="{href}"'), 2)
 
     def test_dashboard_historical_issues_link_to_logs_not_the_execution_page(self):
         self._login()

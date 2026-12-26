@@ -191,10 +191,53 @@ class MediaSnapshotBrowserTests(unittest.TestCase):
         }):
             page = self.open_page(self.dashboard_html(self.board()))
         link = page.locator("[data-dashboard-issues-link]")
-        self.assertEqual(link.get_attribute("href"), "/guangya/strm?run_id=2714#strmRunDetailCard")
+        fact = page.locator('.dashboard-fact-item[href^="/guangya/strm"]')
+        run_href = "/guangya/strm?run_id=2714#strmRunDetailCard"
+        self.assertEqual(link.get_attribute("href"), run_href)
+        self.assertEqual(fact.get_attribute("href"), run_href)
         self.assertEqual(link.get_attribute("title"), "STRM 同步异常 · 查看运行详情")
         self.assertEqual(page.locator(".dashboard-automation-health").inner_text(), "同步需关注")
-        self.assertIn("STRM 同步异常", page.locator(".dashboard-automation-status").inner_text())
+        self.assertEqual(fact.locator("strong").inner_text(), "STRM 同步异常")
+        self.assertIn("2026-10-15 02:00", fact.inner_text())
+        self.assertNotIn("待重试", fact.inner_text())
+
+    def test_dashboard_strm_retry_link_takes_priority_over_the_run(self):
+        from playwright.sync_api import expect
+
+        with patch("app.services.db.get_dashboard_automation_summary", return_value={
+            "strm_last_status": "partial", "strm_last_at": STAMP, "strm_last_run_id": 2714, "strm_failures": 12,
+        }):
+            page = self.open_page(self.dashboard_html(self.board()))
+        link = page.locator("[data-dashboard-issues-link]")
+        fact = page.locator('.dashboard-fact-item[href^="/guangya/strm"]')
+        retry_href = "/guangya/strm#strmFailureLedgerCard"
+        self.assertEqual(link.get_attribute("href"), retry_href)
+        self.assertEqual(fact.get_attribute("href"), retry_href)
+        self.assertEqual(link.locator("b").inner_text(), "12")
+        self.assertEqual(fact.locator("strong").inner_text(), "STRM 待重试 12 项")
+        self.assertIn("部分完成", fact.inner_text())
+        self.assertEqual(page.evaluate("window.__snapshotRequests.length"), 0)
+        link.click()
+        expect(page).to_have_url("http://mediaflux.test" + retry_href)
+
+    def test_dashboard_strm_normal_runs_link_to_schedule_on_mobile(self):
+        from playwright.sync_api import expect
+
+        for status, detail in (("", "尚无同步运行记录"), ("success", "成功"), ("running", "进行中")):
+            summary = {"strm_last_status": status, "strm_last_at": STAMP, "strm_last_run_id": 2714} if status else {}
+            with self.subTest(status=status), patch("app.services.db.get_dashboard_automation_summary", return_value=summary):
+                page = self.open_page(self.dashboard_html(self.board()), width=390)
+                fact = page.locator('.dashboard-fact-item[href^="/guangya/strm"]')
+                self.assertEqual(fact.get_attribute("href"), "/guangya/strm#schedule")
+                self.assertEqual(fact.locator("strong").inner_text(), "STRM 同步")
+                self.assertIn(detail, fact.inner_text())
+                if status:
+                    self.assertIn("2026-10-15 02:00", fact.inner_text())
+                self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+                self.assertEqual(page.evaluate("window.__snapshotRequests.length"), 0)
+                fact.click()
+                expect(page).to_have_url("http://mediaflux.test/guangya/strm#schedule")
+                page.close()
 
     def test_dashboard_mixed_issues_scroll_to_the_active_server_panel(self):
         from playwright.sync_api import expect

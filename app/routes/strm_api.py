@@ -1,9 +1,13 @@
 """STRM 调度 API：状态、历史、cron 校验、手动触发、启停。"""
 from __future__ import annotations
 
+import re
+from secrets import compare_digest
+from time import time
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Body, Query, Request
+from starlette.concurrency import run_in_threadpool
 
 from app import config
 from app.defaults import DEFAULT_SCHEDULE_CRON
@@ -11,8 +15,10 @@ from app import database as db
 from app.logger import get_logger
 from app.modules.feature_config import normalize_boolean
 from app.modules.schedule_cron import INVALID_CRON, next_cron_run
-from app.modules.scheduler import STRMScheduler, get_scheduler, strm_run_detail
+from app.modules.scheduler import STRMScheduler, get_scheduler, strm_run_detail, strm_run_history_page
 from app.modules.strm import retry_all_strm_failures, retry_strm_failures
+from app.modules.web_secret import signed_context_fingerprint
+from app.repositories import strm as strm_repo
 from app.web import api_error, api_response, config_write_api_error, require_api_login
 
 router = APIRouter(prefix="/api/strm")
@@ -21,6 +27,8 @@ logger = get_logger(__name__)
 
 _MAX_DIAGNOSTIC_CLEANUP_IDS = 100
 _CLEANUP_CONFIRMATION = "CLEAN TEST INDEX"
+_RUN_CLEAR_SNAPSHOT_TTL = 600
+_RUN_CLEAR_SNAPSHOT = re.compile(r"([0-9a-f]{8,12})\.([0-9a-f]{32})\.([0-9a-f]{32})")
 
 
 @router.get("/base-url-candidates")
@@ -258,10 +266,58 @@ def run_full_now(request: Request):
 
 
 @router.get("/runs")
-def runs(request: Request):
+def runs(
+    request: Request,
+    limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+    offset: Annotated[int | None, Query(ge=0, le=2**63 - 1)] = None,
+):
     require_api_login(request)
+    if limit is not None or offset is not None:
+        page = strm_run_history_page(limit=limit or 6, offset=offset or 0)
+        issued_at = f"{int(time()):x}"
+        digest = page.pop("clear_digest")
+        page["clear_snapshot"] = f"{issued_at}.{digest}.{_run_clear_signature(issued_at, digest)}"
+        return api_response(page)
     rows = db.list_task_runs("strm_sync", limit=30)
     return api_response([STRMScheduler.run_record(row) for row in rows])
+
+
+def _run_clear_signature(issued_at: str, digest: str) -> str:
+    return signed_context_fingerprint((issued_at, digest), domain="strm-web-run-history-clear-v1")[:32]
+
+
+@router.post("/runs/clear")
+async def clear_runs(request: Request):
+    require_api_login(request)
+    try:
+        data = await request.json()
+    except (ValueError, RecursionError):
+        return api_error("请求必须是 JSON 对象", 400)
+    if not isinstance(data, dict) or data.get("confirm") is not True:
+        return api_error("请明确确认清除运行历史", 400)
+    if set(data) == {"confirm", "run_id"}:
+        run_id = data["run_id"]
+        if type(run_id) is not int or not 0 < run_id < 2**63:
+            return api_error("同步运行编号无效", 400)
+        cleared = await run_in_threadpool(strm_repo.clear_strm_web_run_history, run_id=run_id)
+    elif set(data) == {"confirm", "all", "snapshot"} and data["all"] is True:
+        snapshot = data["snapshot"]
+        match = _RUN_CLEAR_SNAPSHOT.fullmatch(snapshot) if isinstance(snapshot, str) else None
+        if match is None:
+            return api_error("清空快照无效，请刷新运行历史", 400)
+        issued_at, digest, signature = match.groups()
+        if not compare_digest(signature, _run_clear_signature(issued_at, digest)):
+            return api_error("清空快照无效，请刷新运行历史", 400)
+        if not 0 <= int(time()) - int(issued_at, 16) < _RUN_CLEAR_SNAPSHOT_TTL:
+            return api_error("清空快照已过期，请刷新运行历史", 409)
+        cleared = await run_in_threadpool(strm_repo.clear_strm_web_run_history, expected_digest=digest)
+    else:
+        return api_error("请选择单条清除或确认清空", 400)
+    if cleared is None:
+        return api_error("未找到对应的 STRM 同步记录", 404)
+    if not cleared:
+        return api_error("记录当前无法清除或可清除范围已变化，请刷新运行历史", 409)
+    return api_response({"cleared": cleared})
 
 
 @router.get("/run-detail")

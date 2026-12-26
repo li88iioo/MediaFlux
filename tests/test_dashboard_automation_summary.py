@@ -92,7 +92,7 @@ class DashboardTemplateContractTests(IsolatedDatabaseTestCase):
         self.assertIn("applyDashboardProgress(panel)", template)
         self.assertIn("Math.max(0,Math.min(100,raw))", template)
 
-    def test_mixed_issues_keep_the_selected_run_link_in_each_media_server_panel(self):
+    def test_mixed_issues_route_strm_in_each_media_server_panel(self):
         boards = [DashboardData(server_name=title, server_type=server_type, online=True) for title, server_type in (
             ("离线 Jellyfin", "jellyfin"), ("离线 Emby", "emby"),
         )]
@@ -104,8 +104,19 @@ class DashboardTemplateContractTests(IsolatedDatabaseTestCase):
             db.finish_task_run(run_id, "skipped")
             login(client)
             response = client.get("/")
+            failure_ids = [db.record_strm_failure(
+                source_id="source", source_name="离线来源", file_id=file_id, parent_id="source",
+                filename=f"{file_id}.mkv", action="generate", rel_dir="", target_rel_path=f"{file_id}.strm",
+                error="生成失败",
+            ) for file_id in ("first", "second", "retrying")]
+            self.assertEqual(len(db.claim_strm_failures([failure_ids[-1]])), 1)
+            with_retries = client.get("/")
 
         self.assertEqual(response.status_code, 200)
         self.assertIn('id="dashboardAutomationStatus-2"', response.text)
         self.assertEqual(response.text.count(f'href="/guangya/strm?run_id={run_id}#strmRunDetailCard"'), 2)
         self.assertEqual(response.text.count("<strong>STRM 已中止</strong>"), 2)
+        self.assertEqual(with_retries.status_code, 200)
+        self.assertEqual(with_retries.text.count('href="/guangya/strm#strmFailureLedgerCard"'), 2)
+        self.assertEqual(with_retries.text.count("<strong>STRM 待重试 2 项</strong>"), 2)
+        self.assertIn('href="#dashboardAutomationStatus" title="查看 3 项跨模块待处理问题"', with_retries.text)

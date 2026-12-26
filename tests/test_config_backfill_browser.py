@@ -842,6 +842,8 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                 expect(page.locator("#strmTab_config")).to_be_hidden()
                 phase = page.locator("#strmProgressStage")
                 count = page.locator("#strmProgressCount")
+                latest = page.locator("#strmHistoryList .strm-run-state").first
+                expect(latest).to_have_text("同步中")
                 header = page.locator(".strm-runtime-status-box .status-box-head")
                 bar = page.locator("#strmProgressBar")
                 expect(count).to_have_text("正在读取")
@@ -871,6 +873,7 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                 self.assertTrue(scheduler._run_released_event.wait(8))
 
             expect(phase).to_have_text("同步完成")
+            expect(latest).to_have_text("已完成")
             expect(count).to_have_text("1 / 1 · 100%")
             expect(page.locator("#runStrmFullBtn")).to_be_enabled()
         self.assertEqual(self.config_posts, [])
@@ -889,16 +892,21 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
         page = self.context.new_page()
         page.on("pageerror", lambda error: self.errors.append(str(error)))
         page.set_default_timeout(5000)
-        with page.expect_request("**/api/strm/index-diagnostics"), page.expect_request("**/api/strm/failures*"), \
-                page.expect_request("**/api/strm/run-detail"):
+        with page.expect_request("**/api/strm/index-diagnostics"), page.expect_request("**/api/strm/failures*"):
             page.goto(ORIGIN + "/guangya/strm#diagnostics", wait_until="domcontentloaded")
         total = page.locator('[data-strm-diagnostic="video.total"]')
         expect(total).to_have_text("—")
         diagnostics.pop().fulfill(json={"video": {"total": 7, "existing": 7, "missing": 0}})
         ledger.pop().fulfill(json={"items": [], "summary": {}, "pagination": {"page": 1}})
-        run_detail.pop().fulfill(status=503, json={"error": "敏感详情不应出现在页面"})
         expect(total).to_have_text("7")
         expect(page.locator("#strmFailureList")).to_have_attribute("aria-busy", "false")
+        expect(page.locator("#strmTab_diagnostics")).not_to_contain_text("同步运行")
+        self.assertFalse(run_detail)
+        with page.expect_request("**/api/strm/run-detail"), page.expect_request("**/api/strm/runs?*"):
+            page.evaluate("location.hash='strmRunDetailCard'")
+        expect(page.locator("#strmTabButton_schedule")).to_have_attribute("aria-selected", "true")
+        expect(page.locator("#strmHistoryList")).to_contain_text("暂无运行记录")
+        run_detail.pop().fulfill(status=503, json={"error": "敏感详情不应出现在页面"})
         config_requests.pop().fulfill(status=503, json={"error": "配置暂不可用"})
         expect(page.locator("#strmSaveState")).to_have_class("is-error")
         expect(total).to_have_text("7")
@@ -906,6 +914,10 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
         expect(page.locator("#strmRunDetailReasons")).to_contain_text("运行详情暂不可用")
         expect(page.locator("#strmRunDetailReasons")).not_to_contain_text("敏感详情")
         expect(page.locator("#refreshStrmRunDetailBtn")).to_be_enabled()
+        page.keyboard.press("Escape")
+        expect(page.locator("#strmRunDetailCard")).to_be_hidden()
+        page.locator("#strmTabButton_diagnostics").click()
+        expect(total).to_be_visible()
         self.assertEqual(self.config_posts, [])
 
     def _seed_strm_dashboard_run(self, *, failure_count=0):
@@ -958,7 +970,7 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                 requests = []
                 page = self.context.new_page()
                 page.set_default_timeout(5000)
-                page.set_viewport_size({"width": width, "height": 844})
+                page.set_viewport_size({"width": width, "height": 720 if width == 320 else 844})
                 page.on("pageerror", lambda error: self.errors.append(str(error)))
                 page.on("request", lambda request: requests.append((request.method, urlsplit(request.url).path))
                         if urlsplit(request.url).path.startswith("/api/strm/") else None)
@@ -975,9 +987,10 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                 page.wait_for_url(ORIGIN + detail_path)
                 detail = page.locator("#strmRunDetailCard")
                 expect(detail).to_be_focused()
-                expect(page.locator("#strmTabButton_diagnostics")).to_have_attribute("aria-selected", "true")
+                expect(page.locator("#strmTabButton_schedule")).to_have_attribute("aria-selected", "true")
                 expect(detail).to_contain_text("正在读取运行详情")
-                expect(page.locator("#strmFailureList")).to_have_attribute("aria-busy", "false")
+                expect(page.locator("#strmHistoryList")).to_have_attribute("aria-busy", "false")
+                expect(page.locator("#strmTab_diagnostics")).to_be_hidden()
                 before = detail.bounding_box()
                 refresh_before = page.locator("#refreshStrmRunDetailBtn").bounding_box()
                 held.pop().fallback()
@@ -986,9 +999,12 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                 expect(detail).to_contain_text("整理")
                 expect(detail).to_contain_text("光鸭目录分页总数发生变化，读取不完整")
                 expect(detail).to_contain_text("已跳过删除型清理、来源退役与空目录清理")
-                expect(detail).to_contain_text("暂无可单独重试的文件")
+                expect(detail).not_to_contain_text("待重试")
+                expect(detail.locator('[data-strm-stat="failed"]')).to_have_text("1")
+                expect(detail.locator('[data-strm-stat="created"]')).to_have_text("—")
                 expect(page.locator("#strmRunDetailNext")).to_have_text("请稍后再执行完整校准，无需改动云盘文件。")
                 expect(page.locator("#strmRunDetailReasons")).to_be_in_viewport(ratio=1)
+                expect(page.locator("#strmRunDetailNext")).to_be_in_viewport(ratio=1)
                 self.assertNotRegex(detail.inner_html(), r"9000000000000000777|/private/fixture-strm|DO_NOT_RENDER")
                 self.assertEqual(page.locator("#refreshStrmRunDetailBtn").bounding_box(), refresh_before)
                 assert before is not None
@@ -997,11 +1013,14 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                 self.assertAlmostEqual(after["y"], before["y"], delta=2)
                 self.assertAlmostEqual(after["height"], before["height"], delta=2)
                 self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                expect(page.locator("#runStrmFullBtn")).to_be_enabled()
                 self.assertCountEqual(requests, [
-                    ("GET", "/api/strm/run-detail"), ("GET", "/api/strm/failures"),
-                    ("GET", "/api/strm/index-diagnostics"),
+                    ("GET", "/api/strm/run-detail"), ("GET", "/api/strm/runs"),
+                    ("GET", "/api/strm/schedule"), ("POST", "/api/strm/schedule/validate"),
                 ])
-                detail.get_by_role("link", name="前往自动调度与运行").click()
+                detail.get_by_role("link", name="前往完整校准").click()
+                expect(detail).to_be_hidden()
+                page.wait_for_url(ORIGIN + "/guangya/strm#strmSyncActions")
                 expect(page.locator("#strmTabButton_schedule")).to_have_attribute("aria-selected", "true")
                 expect(page.locator("#runStrmFullBtn")).to_be_in_viewport(ratio=1)
                 page.go_back()
@@ -1011,7 +1030,197 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                 self.assertFalse([path for method, path in requests if method != "GET" and path != "/api/strm/schedule/validate"])
                 page.close()
 
-    def test_strm_dashboard_file_failures_lands_on_ledger_with_the_run_detail_link(self):
+    def test_strm_empty_detail_keeps_keyboard_focus_on_controls_without_a_dialog_outline(self):
+        from playwright.sync_api import expect
+
+        page = self._open("/guangya/strm#strmRunDetailCard")
+        dialog = page.locator("#strmRunDetailCard")
+        expect(dialog).to_contain_text("暂无记录")
+        expect(dialog).to_be_focused()
+        self.assertEqual(dialog.evaluate("node => getComputedStyle(node).outlineStyle"), "none")
+        expect(dialog.locator(".strm-detail-stats")).to_be_hidden()
+        expect(dialog.locator(".strm-detail-times")).to_be_hidden()
+        expect(page.locator("#clearStrmRunBtn")).to_be_hidden()
+        page.keyboard.press("Tab")
+        refresh = page.locator("#refreshStrmRunDetailBtn")
+        expect(refresh).to_be_focused()
+        self.assertNotEqual(refresh.evaluate("node => getComputedStyle(node).outlineStyle"), "none")
+        run_id = db.add_task_run("strm_sync", "manual")
+        db.finish_task_run(run_id, "partial", result=json.dumps({
+            "stats": {"scan_incomplete": True, "error_samples": ["整理/扫描目录 9876543210：光鸭来源目录快照缺少有效total"]},
+        }))
+        page.keyboard.press("Enter")
+        expect(dialog).to_contain_text("光鸭未返回有效的目录总数")
+        expect(dialog).not_to_contain_text("分页总数发生变化")
+        expect(dialog).not_to_contain_text("9876543210")
+        expect(dialog).to_contain_text("无需改动云盘文件")
+        expect(dialog.locator(".strm-detail-stats")).to_be_visible()
+        expect(refresh).to_be_focused()
+        self.assertEqual(dialog.evaluate("node => getComputedStyle(node).outlineStyle"), "none")
+        page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        expect(page.locator("#strmTabButton_schedule")).to_be_focused()
+
+    def test_strm_history_rejects_late_details_and_preserves_focus_on_refresh_failure(self):
+        from playwright.sync_api import expect
+
+        self._seed_strm_dashboard_run()
+        newer = db.add_task_run("strm_sync", "cron")
+        db.finish_task_run(newer, "success", result=json.dumps({"mode": "full", "elapsed_seconds": 1145.2}))
+        held = []
+        self.context.route("**/api/strm/run-detail?run_id=2714", lambda route: held.append(route))
+        page = self._open("/guangya/strm#schedule")
+        # 让已关闭详情的响应迟到，即使底层没有及时中止，也不能覆盖另一次运行。
+        page.evaluate("""() => {
+            const real = window.fetch;
+            window.fetch = async (url, options) => {
+                if (window.holdRefresh && url.includes('run-detail?run_id=')) {
+                    window.holdRefresh = false;
+                    return new Promise((_, reject) => options.signal.addEventListener('abort', () => {
+                        window.refreshAborted = true;
+                        reject(options.signal.reason);
+                    }));
+                }
+                if (!url.endsWith('run-detail?run_id=2714')) return real(url, options);
+                const response = await real(url, {...options, signal:undefined});
+                const json = response.json.bind(response);
+                response.json = async () => {
+                    const data = await json();
+                    requestAnimationFrame(() => window.firstRunDelivered=true);
+                    return data;
+                };
+                return response;
+            };
+        }""")
+        first = page.locator('[data-run-id="2714"]')
+        second = page.locator(f'[data-run-id="{newer}"]')
+        detail = page.locator("#strmRunDetailCard")
+        with page.expect_request("**/api/strm/run-detail?run_id=2714"):
+            first.click()
+        expect(detail).to_contain_text("正在读取运行详情")
+        page.keyboard.press("Escape")
+        page.wait_for_url(ORIGIN + "/guangya/strm#schedule")
+        expect(first).to_be_focused()
+        second.press("Enter")
+        expect(detail).to_contain_text("19 分 5 秒")
+        held.pop().fallback()
+        page.wait_for_function("window.firstRunDelivered === true")
+        expect(detail).to_contain_text(f"#{newer}")
+        expect(detail).not_to_contain_text("分页总数")
+        # 刷新中返回并再次前进，不能复用禁用按钮或把上个请求当成此次刷新。
+        refresh = page.locator("#refreshStrmRunDetailBtn")
+        page.evaluate("window.holdRefresh = true")
+        refresh.click()
+        expect(refresh).to_be_disabled()
+        page.go_back()
+        expect(detail).to_be_hidden()
+        self.assertTrue(page.evaluate("window.refreshAborted"))
+        page.go_forward()
+        expect(detail).to_contain_text(f"#{newer}")
+        expect(refresh).to_be_enabled()
+        expect(page.locator("#clearStrmRunBtn")).to_be_enabled()
+        page.keyboard.press("Escape")
+        page.wait_for_url(ORIGIN + "/guangya/strm#schedule")
+        expect(second).to_be_focused()
+        bounds = second.bounding_box()
+        page.route("**/api/strm/runs?*", lambda route: route.fulfill(status=503, body="private"), times=1)
+        page.locator("#refreshStrmHistoryBtn").click()
+        expect(page.locator("#strmHistoryList")).to_have_attribute("aria-busy", "false")
+        self.assertEqual(second.bounding_box(), bounds)
+        expect(first).to_contain_text("部分完成")
+        page.goto(ORIGIN + "/guangya/strm?run_id=9999#strmRunDetailCard")
+        expect(detail).to_contain_text("未找到这次")
+        expect(detail).not_to_contain_text(f"#{newer}")
+        expect(page.locator("#clearStrmRunBtn")).to_be_hidden()
+        self.assertEqual(self.config_posts, [])
+
+    def test_strm_clear_history_confirms_only_the_chosen_finished_runs(self):
+        from playwright.sync_api import expect
+
+        self._seed_strm_dashboard_run(failure_count=1)
+        for _ in range(5):
+            db.finish_task_run(db.add_task_run("strm_sync", "cron"), "success")
+        active_id = db.add_task_run("strm_sync", "manual")
+        page = self._open("/guangya/strm#schedule", width=320)
+        posted: list[dict] = []
+        page.on("request", lambda req: posted.append(json.loads(req.post_data or "{}"))
+                if req.url.endswith("/api/strm/runs/clear") else None)
+        detail = page.locator("#strmRunDetailCard")
+        rows = page.locator("#strmHistoryList button")
+        page_no = page.locator("#strmHistoryPage")
+        more = page.locator("#strmHistoryMore summary")
+        single = page.locator("#clearStrmRunBtn")
+        bulk = page.locator("#clearStrmHistoryBtn")
+        confirm = page.locator("#appConfirmSubmit")
+        message = page.locator("#appConfirmMessage")
+        expect(rows).to_have_count(6)
+        expect(page_no).to_have_text("1 / 2")
+        rows.first.click()
+        expect(detail).to_contain_text("任务尚未结束")
+        expect(single).to_be_hidden()
+        page.keyboard.press("Escape")
+        page.wait_for_url(ORIGIN + "/guangya/strm#schedule")
+        page.locator("#strmHistoryNext").click()
+        expect(rows).to_have_count(1)
+        rows.first.click()
+        single.click()
+        expect(message).to_contain_text("#2714")
+        page.locator("#appConfirmCancel").click()
+        expect(single).to_be_focused()
+        self.assertFalse(posted)
+        # 浏览器返回后，上一个详情页打开的确认不能再提交。
+        single.click()
+        page.go_back()
+        expect(detail).to_be_hidden()
+        confirm.click()
+        expect(message).to_be_hidden()
+        self.assertFalse(posted)
+        rows.first.click()
+        single.click()
+        confirm.click()
+        expect(detail).to_be_hidden()
+        expect(page_no).to_have_text("1 / 1")
+        expect(rows).to_have_count(6)
+        expect(rows.first).to_be_focused()
+        self.assertEqual(posted, [{"run_id": 2714, "confirm": True}])
+        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        more.click()
+        expect(bulk).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(bulk).to_be_hidden()
+        expect(more).to_be_focused()
+        more.click()
+        bulk.click()
+        expect(message).to_contain_text("已结束的 5 条")
+        expect(message).to_contain_text("失败台账")
+        # 确认中有任务结束，不允许把新结束的记录一起清除。
+        db.finish_task_run(active_id, "success")
+        with page.expect_response("**/api/strm/runs/clear") as stale:
+            confirm.click()
+        self.assertEqual(stale.value.status, 409)
+        expect(page.locator("#strmHistoryScope")).to_have_text("全部页面 · 已结束 6 条")
+        expect(rows).to_have_count(6)
+        page.set_viewport_size({"width": 1072, "height": 869})
+        other = db.add_task_run("strm_sync", "manual")
+        page.locator("#refreshStrmHistoryBtn").click()
+        expect(page_no).to_have_text("1 / 2")
+        more.click()
+        bulk.click()
+        expect(message).to_contain_text("所有页面中已结束的 6 条")
+        confirm.click()
+        expect(rows).to_have_count(1)
+        expect(rows.first).to_contain_text(f"#{other}")
+        expect(bulk).to_be_disabled()
+        self.assertTrue(posted[-1]["all"])
+        self.assertNotEqual(posted[1]["snapshot"], posted[-1]["snapshot"])
+        self.assertEqual(len(posted), 3)
+        page.goto(ORIGIN + "/guangya/strm?run_id=2714#strmRunDetailCard")
+        expect(detail).to_contain_text("已从运行历史移除")
+        expect(detail).to_contain_text("光鸭目录分页总数")
+        expect(single).to_be_hidden()
+        self.assertEqual(self.config_posts, [])
+
+    def test_strm_dashboard_file_failures_land_on_ledger_without_run_data(self):
         from playwright.sync_api import expect
 
         self._seed_strm_dashboard_run(failure_count=2)
@@ -1019,7 +1228,7 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
         requests = []
         page.on("request", lambda request: requests.append((request.method, urlsplit(request.url).path))
                 if urlsplit(request.url).path.startswith("/api/strm/") else None)
-        path = "/guangya/strm?run_id=2714#strmFailureLedgerCard"
+        path = "/guangya/strm#strmFailureLedgerCard"
         links = page.locator("[data-dashboard-issues-link]")
         lower = page.locator(".dashboard-automation-status .dashboard-fact-item[href*='/guangya/strm']")
         for link in (links, lower):
@@ -1034,15 +1243,23 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
         expect(ledger).to_be_focused()
         expect(ledger.get_by_text("样例0.mkv")).to_be_in_viewport()
         expect(ledger.get_by_text("样例1.mkv")).to_be_visible()
-        run_link = ledger.get_by_role("link", name="部分完成", exact=False)
-        expect(run_link).to_be_in_viewport()
-        run_link.click()
-        expect(page.locator("#strmRunDetailCard")).to_be_focused()
-        expect(page.locator("#strmRunDetailCard")).to_contain_text("#2714")
-        expect(page.locator("#strmRunDetailCard")).to_contain_text("2 个文件待重试")
+        expect(page.locator("#strmTabButton_diagnostics")).to_have_attribute("aria-selected", "true")
+        expect(page.locator("#strmTab_diagnostics")).not_to_contain_text("同步运行")
+        expect(ledger).not_to_contain_text("#2714")
+        expect(page.locator("#strmFailureSummary")).to_contain_text("待处理 2")
+        for width in (1072, 390, 320):
+            with self.subTest(width=width):
+                page.set_viewport_size({"width": width, "height": 844})
+                self.assertTrue(ledger.evaluate("""node => {
+                    const toolbar = node.querySelector('.strm-failure-inline-bar');
+                    const controls = [...toolbar.querySelectorAll('label,select,button')].map(el=>el.getBoundingClientRect());
+                    const bounds = toolbar.getBoundingClientRect();
+                    return controls.every((a,i)=>a.left>=bounds.left-1 && a.right<=bounds.right+1 &&
+                        controls.slice(i+1).every(b=>a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top));
+                }"""))
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
         self.assertCountEqual(requests, [
-            ("GET", "/api/strm/run-detail"), ("GET", "/api/strm/failures"),
-            ("GET", "/api/strm/index-diagnostics"),
+            ("GET", "/api/strm/failures"), ("GET", "/api/strm/index-diagnostics"),
         ])
 
     def test_strm_threshold_defaults_to_10_and_saved_zero_survives_reload(self):

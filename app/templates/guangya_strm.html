@@ -7,9 +7,9 @@
 <script>
 (() => {
     const fragment = window.location.hash.slice(1);
-    if (fragment === 'schedule' || fragment === 'strmSyncActions') {
+    if (['schedule', 'strmSyncActions', 'strmRunDetailCard'].includes(fragment)) {
         document.documentElement.dataset.strmInitialTab = 'schedule';
-    } else if (['diagnostics', 'strmRunDetailCard', 'strmFailureLedgerCard'].includes(fragment)) {
+    } else if (['diagnostics', 'strmFailureLedgerCard'].includes(fragment)) {
         document.documentElement.dataset.strmInitialTab = 'diagnostics';
     }
     try {
@@ -204,116 +204,152 @@
         </fieldset>
     </div>
 
-    <!-- Tab 2: Scheduler & Runtime Status (50/50 Grid) -->
     <div class="strm-tab-panel" id="strmTab_schedule" role="tabpanel" aria-labelledby="strmTabButton_schedule" hidden>
         <div class="strm-two-col-grid">
-            <!-- Left Card: Schedule Rules & Notification -->
             <section class="card settings-section strm-settings-section">
-                <header class="strm-section-head">
-                    <div class="title-group">
-                        <h3><i data-lucide="clock"></i>定时计划与任务通知</h3>
-                        <p class="desc">配置周期性完整校准计划与 Telegram 通知选项。</p>
-                    </div>
-                </header>
-
-                <fieldset data-config-fields class="strm-card-body" aria-label="定时计划" disabled style="min-width:0;margin:0;padding:0;border:0">
-                    <div class="strm-toggle-card">
-                        <div class="strm-toggle-copy">
-                            <label for="strmScheduleEnabledSwitch">启用定时扫描</label>
-                            <span>配置完整后保存生效，按 Cron 计划并发扫描全库并校准外部变化</span>
-                        </div>
+                <fieldset data-config-fields class="strm-plan" aria-label="定时计划" disabled>
+                    <div class="strm-panel-head">
+                        <h3><i data-lucide="calendar-clock"></i><label for="strmScheduleEnabledSwitch">定时扫描</label></h3>
                         <label class="toggle">
                             <input type="checkbox" data-key="STRM_SCHEDULE_ENABLED" id="strmScheduleEnabledSwitch">
                             <span class="toggle-slider"></span>
                         </label>
                     </div>
-
-                    <div class="strm-field-card">
-                        <div class="strm-field-card-head">
-                            <label for="strmCron" class="strm-field-label">Cron 表达式</label>
-                            <span class="strm-field-hint">标准 5 段：分 时 日 月 周</span>
-                        </div>
-                        <div class="strm-field-card-body">
-                            <div class="cron-input-wrapper">
-                                <i data-lucide="terminal" class="cron-icon"></i>
-                                <input type="text" class="form-input strm-cron-input" data-key="STRM_SCHEDULE_CRON" id="strmCron" placeholder="0 4 * * *">
-                            </div>
-                            <div class="cron-preview-badge" id="cronPreview" role="status"></div>
-                        </div>
+                    <div class="strm-field-card-head">
+                        <label for="strmCron" class="strm-field-label">Cron 表达式</label>
+                        <span class="strm-field-hint">分　时　日　月　周</span>
                     </div>
-
-                    <div class="strm-toggle-card">
-                        <div class="strm-toggle-copy">
-                            <strong>TG 任务通知</strong>
-                            <span>STRM 与整理的 Telegram 通知统一在设置中配置，不影响 TG 指令回执</span>
-                        </div>
-                        <a class="jump-btn" href="/settings#telegram"><i data-lucide="settings"></i>前往设置</a>
+                    <div class="cron-input-wrapper">
+                        <i data-lucide="terminal" class="cron-icon"></i>
+                        <input type="text" class="form-input strm-cron-input" data-key="STRM_SCHEDULE_CRON" id="strmCron" placeholder="0 4 * * *" aria-describedby="cronPreview">
                     </div>
+                    <div class="cron-preview-badge" id="cronPreview" role="status"></div>
                 </fieldset>
+                <div class="strm-panel-foot">
+                    <div>
+                        <strong>Telegram 通知</strong>
+                        <span>在设置中管理同步与整理通知。</span>
+                    </div>
+                    <a class="jump-btn" href="/settings#telegram">前往设置<i data-lucide="arrow-up-right"></i></a>
+                </div>
             </section>
 
-            <!-- Right Card: Modern Dashboard Runtime Status Monitoring -->
             <section class="card settings-section strm-settings-section">
-                <header class="strm-section-head">
-                    <div class="title-group">
-                        <h3><i data-lucide="activity"></i>即时运行状态监控</h3>
-                        <p class="desc">查看当前同步进度、最近运行日志与控制手动同步。</p>
-                    </div>
-                    <span class="share-status-badge" id="strmStateTag"><i data-lucide="activity"></i><span>读取状态</span></span>
-                </header>
-
-                <div class="strm-card-body strm-runtime-dashboard">
-                    <!-- Metric Cards Grid -->
-                    <div class="strm-runtime-metrics">
-                        <div class="runtime-metric-tile">
-                            <span class="tile-label"><i data-lucide="history"></i> 最近同步</span>
-                            <strong class="tile-value" id="strmLastRun">暂无运行记录</strong>
-                        </div>
-                        <div class="runtime-metric-tile">
-                            <span class="tile-label"><i data-lucide="calendar"></i> 下次调度</span>
-                            <strong class="tile-value" id="strmNextRun">无定时计划</strong>
-                        </div>
-                    </div>
-
-                    <!-- Progress & Live Status Box -->
-                    <div class="strm-runtime-status-box">
-                        <div class="status-box-head">
-                            <div class="status-indicator">
-                                <span class="status-dot" id="strmStatusDot"></span>
-                                <strong id="strmProgressStage">等待任务</strong>
-                            </div>
-                            <span class="status-count" id="strmProgressCount">—</span>
-                        </div>
-                        <div class="strm-runtime-progress-line">
-                            <i id="strmProgressBar" style="transform: scaleX(0);"></i>
-                        </div>
-                        <div class="strm-source-runtime-list" id="strmSourceRuntime">
-                            <span class="text-muted">暂无来源运行状态</span>
-                        </div>
-                        <div class="strm-last-run-metrics" id="strmLastRunMetrics">
-                            最近扫描指标将在任务完成后显示
-                        </div>
-                        <div class="strm-metadata-queue-actions">
-                            <div class="strm-metadata-queue-copy">
-                                <strong id="strmMetadataQueueSummary" aria-live="polite">伴随元数据队列待查询</strong>
-                                <span>取消历史待办，不删除 NFO、字幕或海报；关闭同步后仍可清除。</span>
-                            </div>
-                            <button type="button" class="jump-btn" id="cancelStrmMetadataBacklogBtn" disabled aria-busy="false">
-                                <i data-lucide="list-x" aria-hidden="true"></i><span>清除待办</span>
-                            </button>
-                        </div>
-                    </div>
-
-                    <!-- Action Buttons -->
+                <header class="strm-panel-head">
+                    <h3><i data-lucide="activity"></i>运行状态</h3>
                     <div class="strm-runtime-actions" id="strmSyncActions" role="group" aria-label="手动同步" tabindex="-1">
-                        <button type="button" class="btn btn-primary" id="runStrmFullBtn">
+                        <button type="button" class="strm-icon-btn" id="refreshStrmStatusBtn" aria-label="刷新状态" title="刷新状态">
+                            <i data-lucide="refresh-cw"></i>
+                        </button>
+                        <button type="button" class="btn btn-primary" id="runStrmFullBtn" disabled>
                             <i data-lucide="scan-search"></i>完整校准
                         </button>
-                        <button type="button" class="btn btn-secondary" id="refreshStrmStatusBtn">
-                            <i data-lucide="refresh-cw"></i>刷新状态
-                        </button>
+                    </div>
+                </header>
+                <div class="strm-runtime-status-box">
+                    <div class="status-box-head">
+                        <div class="status-indicator">
+                            <span class="status-dot" id="strmStatusDot"></span>
+                            <strong id="strmProgressStage">读取状态中</strong>
+                        </div>
+                        <span class="status-count" id="strmProgressCount">—</span>
+                    </div>
+                    <div class="strm-runtime-progress-line"><i id="strmProgressBar" style="transform: scaleX(0)"></i></div>
+                    <div class="strm-source-runtime-list" id="strmSourceRuntime"></div>
+                    <div class="strm-runtime-times">
+                        <span>最近同步 <time id="strmLastRun">—</time></span>
+                        <span id="strmStateTag">—</span>
+                    </div>
+                    <div class="strm-last-run-metrics" id="strmLastRunMetrics"></div>
+                    <div id="strmNextRun" hidden></div>
+                </div>
+                <div class="strm-panel-foot">
+                    <div>
+                        <strong id="strmMetadataQueueSummary" aria-live="polite">正在读取元数据队列</strong>
+                        <span>保留已有的 NFO、字幕和海报。</span>
+                    </div>
+                    <button type="button" class="jump-btn" id="cancelStrmMetadataBacklogBtn" disabled aria-busy="false">
+                        <i data-lucide="list-x" aria-hidden="true"></i><span>清除待办</span>
+                    </button>
+                </div>
+            </section>
+        </div>
+
+        <section class="card settings-section strm-settings-section strm-history" aria-labelledby="strmHistoryTitle">
+            <header class="strm-panel-head">
+                <h3 id="strmHistoryTitle"><i data-lucide="history"></i>运行历史<span id="strmHistoryTotal"></span></h3>
+                <div class="strm-history-nav" aria-label="运行历史操作" role="group">
+                    <span id="strmHistoryPage" aria-live="polite">— / —</span>
+                    <button type="button" class="strm-icon-btn" id="strmHistoryPrev" aria-label="上一页" disabled><i data-lucide="chevron-left"></i></button>
+                    <button type="button" class="strm-icon-btn" id="strmHistoryNext" aria-label="下一页" disabled><i data-lucide="chevron-right"></i></button>
+                    <button type="button" class="strm-icon-btn" id="refreshStrmHistoryBtn" aria-label="刷新运行历史" title="刷新运行历史"><i data-lucide="refresh-cw"></i></button>
+                    <details id="strmHistoryMore">
+                        <summary class="strm-icon-btn" aria-label="更多历史操作" title="更多操作"><i data-lucide="ellipsis"></i></summary>
+                        <div class="strm-history-menu">
+                            <button type="button" id="clearStrmHistoryBtn" disabled><i data-lucide="trash-2"></i>清空历史</button>
+                            <span id="strmHistoryScope">仅清除已结束的记录</span>
+                        </div>
+                    </details>
+                </div>
+            </header>
+            <div class="strm-history-columns" aria-hidden="true">
+                <span>运行编号</span><span>开始时间</span><span>触发方式</span><span>同步方式</span><span>耗时</span><span>STRM 变化</span><span>状态</span>
+            </div>
+            <div id="strmHistoryList" aria-busy="true" aria-live="polite">
+                <p class="strm-history-empty">正在读取运行记录…</p>
+            </div>
+        </section>
+
+        <div class="app-modal" id="strmRunDetailModal" hidden>
+            <section id="strmRunDetailCard" class="strm-run-dialog" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="strmRunDetailTitle">
+                <header class="strm-panel-head">
+                    <h3 id="strmRunDetailTitle">同步运行详情 <span id="strmRunDetailId"></span></h3>
+                    <div class="strm-runtime-actions">
+                        <button type="button" class="strm-icon-btn" id="refreshStrmRunDetailBtn" aria-label="刷新详情" title="刷新详情"><i data-lucide="refresh-cw"></i></button>
+                        <button type="button" class="strm-icon-btn" data-modal-close aria-label="关闭详情" title="关闭详情"><i data-lucide="x"></i></button>
+                    </div>
+                </header>
+                <div id="strmRunDetailContent" aria-live="polite" aria-busy="true">
+                    <div class="strm-detail-summary">
+                        <i data-lucide="history" aria-hidden="true"></i>
+                        <span class="strm-run-state" id="strmRunDetailStatus">读取中</span>
+                        <span id="strmRunDetailTrigger"></span>
+                        <strong id="strmRunDetailElapsed"></strong>
+                    </div>
+                    <dl class="strm-detail-times">
+                        <div><dt>开始时间</dt><dd id="strmRunDetailStart">—</dd></div>
+                        <div><dt>结束时间</dt><dd id="strmRunDetailTime">—</dd></div>
+                    </dl>
+                    <div class="strm-detail-stats">
+                        {% for group, fields in [
+                            ('扫描', [('directories', '目录'), ('scanned_files', '文件'), ('scan_pages', '读取页数'), ('directory_requests', '云端请求')]),
+                            ('STRM', [('created', '新建'), ('updated', '更新'), ('skipped', '跳过'), ('failed', '失败')]),
+                            ('清理', [('cleaned', '失效 STRM'), ('empty_dirs_cleaned', '空目录'), ('metadata_cleaned', '元数据')])
+                        ] %}
+                        <dl>
+                            <dt>{{ group }}</dt>
+                            {% for key, label in fields %}
+                            <dd><span>{{ label }}</span><strong data-strm-stat="{{ key }}">—</strong></dd>
+                            {% endfor %}
+                        </dl>
+                        {% endfor %}
+                    </div>
+                    <div class="strm-run-report">
+                        <div class="strm-run-note">
+                            <i data-lucide="info" aria-hidden="true"></i>
+                            <div>
+                                <ul id="strmRunDetailReasons"><li>正在读取运行详情…</li></ul>
+                                <p id="strmRunDetailNext"></p>
+                            </div>
+                        </div>
                     </div>
                 </div>
+                <footer class="strm-detail-actions">
+                    <button type="button" id="clearStrmRunBtn" hidden><i data-lucide="trash-2"></i>清除记录</button>
+                    <span id="strmRunHidden" hidden>已从运行历史移除</span>
+                    <a id="strmRunDetailSchedule" href="#strmSyncActions" hidden>前往完整校准<i data-lucide="arrow-right"></i></a>
+                    <button type="button" id="strmRunDetailClose" data-modal-close>关闭</button>
+                </footer>
             </section>
         </div>
     </div>
@@ -321,39 +357,14 @@
     <!-- Tab 3: Diagnostics & Failure Ledger (Clean Stacked Panels) -->
     <div class="strm-tab-panel" id="strmTab_diagnostics" role="tabpanel" aria-labelledby="strmTabButton_diagnostics" hidden>
         <div class="strm-stacked-grid">
-            <section class="card settings-section strm-settings-section strm-diagnostics-anchor" id="strmRunDetailCard" tabindex="-1" aria-labelledby="strmRunDetailTitle">
-                <header class="strm-index-diagnostic-head">
-                    <h3 id="strmRunDetailTitle"><i data-lucide="activity"></i>同步运行详情</h3>
-                    <button type="button" class="jump-btn" id="refreshStrmRunDetailBtn" disabled>
-                        <i data-lucide="refresh-cw"></i><span>刷新详情</span>
-                    </button>
-                </header>
-                <div id="strmRunDetailContent" aria-live="polite" aria-busy="true">
-                    <dl class="strm-run-detail-meta">
-                        <div><dt>状态</dt><dd id="strmRunDetailStatus">读取中</dd></div>
-                        <div><dt>任务号</dt><dd id="strmRunDetailId">—</dd></div>
-                        <div><dt>触发方式</dt><dd id="strmRunDetailTrigger">—</dd></div>
-                        <div><dt>运行时间</dt><dd id="strmRunDetailTime">—</dd></div>
-                    </dl>
-                    <div class="strm-run-detail-report">
-                        <ul id="strmRunDetailReasons" class="strm-run-detail-reasons"><li>正在读取运行详情…</li></ul>
-                        <p>
-                            <span id="strmRunDetailNext"></span>
-                            <a id="strmRunDetailSchedule" href="#strmSyncActions" hidden>前往自动调度与运行</a>
-                        </p>
-                    </div>
-                </div>
-                <p class="strm-run-detail-count" id="strmRunDetailFailures" role="status">正在读取待重试文件数…</p>
-            </section>
-
             <!-- Card 1: Index Isolation Diagnostics -->
             <section class="card settings-section strm-settings-section strm-index-diagnostic" id="strmIndexDiagnosticCard">
                 <header class="strm-index-diagnostic-head">
                     <div class="title-group">
                         <h3><i data-lucide="scan-search"></i>索引隔离诊断</h3>
-                        <p class="desc">识别二次确认缺失的临时 UUID 测试索引，不展示播放地址。</p>
+                        <p class="desc">核对索引与本地文件，仅可清理已确认的测试残留。</p>
                     </div>
-                    <button type="button" class="jump-btn strm-index-diagnostic-refresh" id="refreshStrmIndexDiagnosticBtn">
+                    <button type="button" class="jump-btn strm-index-diagnostic-refresh" id="refreshStrmIndexDiagnosticBtn" aria-label="刷新诊断" title="刷新诊断">
                         <i data-lucide="refresh-cw"></i><span>刷新诊断</span>
                     </button>
                 </header>
@@ -381,7 +392,7 @@
                                 <i data-lucide="alert-triangle" class="stat-icon-subtle is-amber"></i>
                             </div>
                             <div class="stat-value" data-strm-diagnostic="video.missing">—</div>
-                            <div class="stat-foot">数据库索引对应的本地 .strm 不存在</div>
+                            <div class="stat-foot">本地未找到 .strm</div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-card-head">
@@ -389,7 +400,7 @@
                                 <i data-lucide="file-text" class="stat-icon-subtle is-purple"></i>
                             </div>
                             <div class="stat-value" data-strm-diagnostic="metadata.total">—</div>
-                            <div class="stat-foot">海报/NFO等元数据</div>
+                            <div class="stat-foot">海报、NFO 等</div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-card-head">
@@ -397,7 +408,7 @@
                                 <i data-lucide="clock" class="stat-icon-subtle is-blue"></i>
                             </div>
                             <div class="stat-value" data-strm-diagnostic="metadata.missing">—</div>
-                            <div class="stat-foot">数据库索引对应的本地元数据文件不存在</div>
+                            <div class="stat-foot">本地未找到元数据</div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-card-head">
@@ -405,7 +416,7 @@
                                 <i data-lucide="folder-kanban" class="stat-icon-subtle is-blue"></i>
                             </div>
                             <div class="stat-value" data-strm-diagnostic="configured_source_count">—</div>
-                            <div class="stat-foot">个已生效来源目录</div>
+                            <div class="stat-foot">已生效的来源目录</div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-card-head">
@@ -450,9 +461,8 @@
                             <span class="strm-stat-badge resolved"><i data-lucide="check-circle-2"></i>已解决 <strong>—</strong></span>
                         </div>
                     </div>
-                    <button type="button" class="jump-btn" id="refreshStrmFailuresBtn"><i data-lucide="refresh-cw"></i><span>刷新</span></button>
+                    <button type="button" class="jump-btn" id="refreshStrmFailuresBtn" aria-label="刷新失败台账"><i data-lucide="refresh-cw"></i><span>刷新</span></button>
                 </header>
-                <a class="strm-run-detail-link" id="strmRunDetailLink" href="#strmRunDetailCard">查看同步运行详情</a>
 
                 <!-- Failure Ledger Toolbar -->
                 <div class="strm-failure-inline-bar">
@@ -461,10 +471,9 @@
                             <input type="checkbox" id="selectAllStrmFailures">
                             <span id="selectAllLabel">全选</span>
                         </label>
-                        <div class="strm-filter-divider"></div>
-                        <select class="strm-select-input" id="strmFailureSourceFilter"><option value="">全部来源</option></select>
-                        <select class="strm-select-input" id="strmFailureActionFilter"><option value="">全部类型</option><option value="generate">STRM 生成</option><option value="metadata">元数据</option></select>
-                        <select class="strm-select-input" id="strmFailureStatusFilter"><option value="open">待处理</option><option value="resolved">已解决</option><option value="all">全部</option></select>
+                        <select class="strm-select-input" id="strmFailureSourceFilter" aria-label="按来源筛选"><option value="">全部来源</option></select>
+                        <select class="strm-select-input" id="strmFailureActionFilter" aria-label="按类型筛选"><option value="">全部类型</option><option value="generate">STRM 生成</option><option value="metadata">元数据</option></select>
+                        <select class="strm-select-input" id="strmFailureStatusFilter" aria-label="按状态筛选"><option value="open">待处理</option><option value="resolved">已解决</option><option value="all">全部</option></select>
                     </div>
                     <div class="strm-action-group">
                         <button type="button" class="jump-btn primary" id="retrySelectedStrmFailuresBtn" disabled>
@@ -479,7 +488,7 @@
                     </div>
                 </div>
 
-                <div class="dl-table-container strm-failure-table-wrap" style="height: 360px; overflow-y: auto;">
+                <div class="dl-table-container strm-failure-table-wrap">
                     <table class="dl-table">
                         <thead>
                             <tr>

@@ -830,7 +830,7 @@ class StrmFailureApiUiTests(IsolatedDatabaseTestCase):
         self.assertIn('id="strmFailurePrev"', html)
         self.assertIn('id="strmFailureNext"', html)
         self.assertIn('id="strmFailurePageInfo"', html)
-        self.assertIn("height: 360px", html)
+        self.assertIn('class="dl-table-container strm-failure-table-wrap"', html)
         self.assertIn("let failureSnapshot=[]", html)
         self.assertIn("保留上次失败列表", html)
         self.assertIn("'/api/strm/failures/retry'", html)

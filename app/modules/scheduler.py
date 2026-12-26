@@ -3013,6 +3013,7 @@ _STRM_STAT_FIELDS = frozenset({
     "metadata_generated", "metadata_queued", "metadata_skipped", "metadata_failed", "metadata_cleaned", "cleaned",
     "empty_dirs_cleaned", "read_retries", "read_failures", "scan_workers_peak", "scan_workers_configured",
 })
+_STRM_HISTORY_STAT_FIELDS = _STRM_STAT_FIELDS | {"scan_pages", "directory_requests"}
 
 
 def _strm_count(value: Any) -> int:
@@ -3108,16 +3109,42 @@ def _strm_run_header(row: dict) -> dict:
             "trigger_type": trigger if trigger in {"manual", "cron", "organize", "telegram", "config-retirement"} else "unknown"}
 
 
+def _strm_run_result(payload: Any) -> dict:
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (ValueError, RecursionError):
+            return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _strm_run_mode_and_elapsed(payload: dict) -> dict:
+    mode = str(payload.get("mode") or "").strip().casefold()
+    elapsed = None
+    try:
+        value = payload.get("elapsed_seconds")
+        parsed = float(value) if value is not None and not isinstance(value, bool) else math.nan
+        if math.isfinite(parsed) and parsed >= 0:
+            elapsed = parsed
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return {"mode": mode if mode in {"full", "fast", "incremental", "fast_noop", "fast_partial", "full_fallback"} else "unknown",
+            "elapsed_seconds": elapsed}
+
+
 def _scan_reason(stats: dict) -> str:
     reason = str(stats.get("scan_limit_reason") or "")
     if reason == "total_changed":
         return "scan_total_changed"
     # 旧记录只在错误样本中保留了分页异常。只取类别，不转发原文或目录 ID。
     samples = stats.get("error_samples")
-    if isinstance(samples, list) and any(
-        isinstance(text, str) and text.endswith("：光鸭目录分页总数发生变化，读取不完整") for text in samples
-    ):
-        return "scan_total_changed"
+    for text in samples if isinstance(samples, list) else ():
+        if not isinstance(text, str):
+            continue
+        if text.endswith("：光鸭目录分页总数发生变化，读取不完整"):
+            return "scan_total_changed"
+        if text.endswith(("：光鸭来源目录快照缺少有效total", "：光鸭全账号目录快照缺少有效total")):
+            return "scan_total_missing"
     if not stats.get("scan_incomplete"):
         return ""
     if reason == "deadline":
@@ -3127,17 +3154,18 @@ def _scan_reason(stats: dict) -> str:
     return "scan_incomplete"
 
 
-def strm_run_detail(run_id: int | None = None) -> dict | None:
-    """只读看板定位的那次同步，不用最新一轮或当前失败文件数覆盖历史结果。"""
-    row = db.get_task_run(run_id) if run_id is not None else db.get_last_task_run(TASK_NAME)
-    if not row or row["task_name"] != TASK_NAME:
-        return None
-    record = STRMScheduler.run_record(row)
-    status = str(record["status"] or "").strip().casefold()
+def _public_strm_history_run(row: dict, *, include_diagnostics: bool = False) -> dict:
+    status = str(row.get("status") or "").strip().casefold()
     if status not in db.STRM_RUN_ATTENTION | db.STRM_RUN_ACTIVE | {"success", "completed"}:
         status = "unknown"
-    result = record["result"] if isinstance(record["result"], dict) else {}
+    result = _strm_run_result(row.get("result"))
     stats = result.get("stats") if isinstance(result.get("stats"), dict) else {}
+    run = {**_strm_run_header(row), "status": status, **_strm_run_mode_and_elapsed(result),
+           "stats": {key: value for key, value in stats.items()
+                     if key in _STRM_HISTORY_STAT_FIELDS and type(value) is int and value >= 0}}
+    if not include_diagnostics:
+        return run
+
     reasons = []
     sources = []
     rows = result.get("sources")
@@ -3159,7 +3187,24 @@ def strm_run_detail(run_id: int | None = None) -> dict | None:
         reasons.append("round_cleanup_skipped")
     if result.get("refresh_pending") is True:
         reasons.append("media_refresh_pending")
-    return {**_strm_run_header(record), "status": status, "sources": sources, "reasons": reasons}
+    return {**run, "sources": sources, "reasons": reasons}
+
+
+def strm_run_history_page(*, limit: int, offset: int) -> dict:
+    """从 SQLite 读取 Web 运行历史分页。"""
+    page = strm_repo.query_strm_web_run_history(limit=limit, offset=offset)
+    page["items"] = [_public_strm_history_run(dict(row)) for row in page["items"]]
+    return page
+
+
+def strm_run_detail(run_id: int | None = None) -> dict | None:
+    """只读看板定位的那次同步，不用最新一轮或当前失败文件数覆盖历史结果。"""
+    row = strm_repo.get_strm_web_run_detail(run_id)
+    if row is None:
+        return None
+    visible = bool(row["history_visible"])
+    return {**_public_strm_history_run(dict(row), include_diagnostics=True),
+            "clearable": visible and bool(row["clearable"]), "hidden": not visible}
 
 
 def _public_strm_run(row: dict, runtime: dict) -> dict:
@@ -3167,29 +3212,13 @@ def _public_strm_run(row: dict, runtime: dict) -> dict:
               "skipped": "stopped", "running": "running"}
     raw_status = str(row.get("status") or "").strip().casefold()
     status = states.get(raw_status, "unknown")
-    payload = row.get("result") or {}
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except ValueError:
-            payload = {}
-    payload = payload if isinstance(payload, dict) else {}
+    payload = _strm_run_result(row.get("result"))
     stats = payload.get("stats")
     refresh = payload.get("media_refresh_results") or {}
     refresh = refresh if isinstance(refresh, dict) else {}
-    mode = str(payload.get("mode") or "").strip().casefold()
-    elapsed = None
-    try:
-        value = payload.get("elapsed_seconds")
-        parsed = float(value) if value is not None and not isinstance(value, bool) else math.nan
-        if math.isfinite(parsed) and parsed >= 0:
-            elapsed = parsed
-    except (TypeError, ValueError, OverflowError):
-        pass
     progress = runtime.get("progress") if status == "running" and runtime.get("current_run_id") == row["id"] else {}
     return {**_strm_run_header(row), "status": status, "raw_status": raw_status if raw_status in states else "unknown",
-            "mode": mode if mode in {"full", "fast", "incremental", "fast_noop", "fast_partial", "full_fallback"} else "unknown",
-            "elapsed_seconds": elapsed,
+            **_strm_run_mode_and_elapsed(payload),
             "media_refresh": {"status": refresh.get("status"), "pending": bool(refresh.get("pending")),
                               "providers": {key: value for key, value in (refresh.get("providers") or {}).items()
                                             if key in {"Jellyfin", "Emby"} and value in {"pending", "queued", "skipped", "success", "partial", "failed"}}}

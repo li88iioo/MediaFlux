@@ -18,6 +18,119 @@ if TYPE_CHECKING:
     from app.modules.media_server_profiles import MediaRefreshIntent
 
 
+_WEB_RUN_VISIBILITY_KEY = "strm_web_run_visibility:v1"
+_WEB_RUNS = "FROM task_runs WHERE task_name='strm_sync'"
+_WEB_RUN_VISIBLE = (
+    "(id > COALESCE(json_extract(:visibility,'$.cutoff_id'),0) "
+    "OR id IN (SELECT value FROM json_each(:visibility,'$.keep'))) "
+    "AND id NOT IN (SELECT value FROM json_each(:visibility,'$.hidden'))"
+)
+_WEB_RUN_ELIGIBLE = "strm_web_run_is_finished(status,finished_at)"
+
+
+def _web_run_is_finished(status: object, finished_at: object) -> bool:
+    if not isinstance(status, str) or not isinstance(finished_at, str):
+        return False
+    state = status.strip().casefold()
+    if state not in {"success", "completed"} and state not in db.STRM_RUN_ATTENTION:
+        return False
+    stamp = finished_at.strip()
+    if not stamp or len(stamp) > 40:
+        return False
+    try:
+        datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _web_run_history_params(conn: sqlite3.Connection) -> dict[str, Any]:
+    conn.create_function("strm_web_run_is_finished", 2, _web_run_is_finished, deterministic=True)
+    row = conn.execute("SELECT value FROM settings_kv WHERE key=?", (_WEB_RUN_VISIBILITY_KEY,)).fetchone()
+    return {"visibility": row["value"] if row else "{}"}
+
+
+def _web_run_clear_state(conn: sqlite3.Connection, params: dict[str, Any]) -> tuple[int, int, str]:
+    digest = hashlib.sha256()
+    count, newest_id = 0, 0
+    for run_id, snapshot in conn.execute(
+        f"SELECT id,json_array(id,status,finished_at) {_WEB_RUNS} "
+        f"AND {_WEB_RUN_VISIBLE} AND {_WEB_RUN_ELIGIBLE} ORDER BY id DESC",
+        params,
+    ):
+        if count == 0:
+            newest_id = run_id
+        count += 1
+        digest.update(snapshot.encode("utf-8"))
+    return count, newest_id, digest.hexdigest()[:32]
+
+
+def query_strm_web_run_history(*, limit: int, offset: int) -> dict[str, Any]:
+    with db.get_conn() as conn:
+        conn.execute("BEGIN")
+        params = _web_run_history_params(conn)
+        visible = f"{_WEB_RUNS} AND {_WEB_RUN_VISIBLE}"
+        total = conn.execute(f"SELECT COUNT(*) {visible}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT * {visible} ORDER BY id DESC LIMIT :limit OFFSET :offset", {**params, "limit": limit, "offset": offset},
+        ).fetchall()
+        clearable_count, _, clear_digest = _web_run_clear_state(conn, params)
+    returned = len(rows)
+    has_more = offset + returned < total
+    return {"items": rows, "total": total, "returned": returned, "has_more": has_more,
+            "next_offset": offset + returned if has_more and returned else None,
+            "clearable_count": clearable_count, "clear_digest": clear_digest}
+
+
+def _web_run_history_row(
+    conn: sqlite3.Connection, params: dict[str, Any], run_id: int | None,
+) -> sqlite3.Row | None:
+    query = f"SELECT *, ({_WEB_RUN_VISIBLE}) AS history_visible, {_WEB_RUN_ELIGIBLE} AS clearable {_WEB_RUNS}"
+    if run_id is not None:
+        return conn.execute(query + " AND id=:run_id", {**params, "run_id": run_id}).fetchone()
+    return conn.execute(query + " ORDER BY id DESC LIMIT 1", params).fetchone()
+
+
+def get_strm_web_run_detail(run_id: int | None) -> sqlite3.Row | None:
+    with db.get_conn() as conn:
+        conn.execute("BEGIN")
+        return _web_run_history_row(conn, _web_run_history_params(conn), run_id)
+
+
+def clear_strm_web_run_history(*, run_id: int | None = None, expected_digest: str = "") -> int | None:
+    """只更新 Web 历史可见范围。0 表示当前无法清除，None 表示指定记录不存在。"""
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        params = _web_run_history_params(conn)
+        visibility = json.loads(params["visibility"])
+        cutoff_id = visibility.get("cutoff_id", 0)
+        if run_id is not None:
+            row = _web_run_history_row(conn, params, run_id)
+            if row is None:
+                return None
+            if not row["history_visible"] or not row["clearable"]:
+                return 0
+            if run_id <= cutoff_id:
+                visibility["keep"].remove(run_id)
+            else:
+                visibility.setdefault("hidden", []).append(run_id)
+            count = 1
+        else:
+            count, newest_id, digest = _web_run_clear_state(conn, params)
+            if not count or digest != expected_digest:
+                return 0
+            cutoff_id = max(cutoff_id, newest_id)
+            # 截止线以内只保留当次仍可见、但尚不具备清除资格的记录。
+            keep = [row["id"] for row in conn.execute(
+                f"SELECT id {_WEB_RUNS} AND id<=:cutoff_id AND {_WEB_RUN_VISIBLE} AND NOT {_WEB_RUN_ELIGIBLE} ORDER BY id",
+                {**params, "cutoff_id": cutoff_id},
+            )]
+            visibility = {"cutoff_id": cutoff_id, "keep": keep,
+                          "hidden": [item for item in visibility.get("hidden", []) if item > cutoff_id]}
+        db.kv_set_conn(conn, _WEB_RUN_VISIBILITY_KEY, json.dumps(visibility, separators=(",", ":")))
+        return count
+
+
 def strm_failure_selection(ids: list[int], *, status: str = "all") -> list[dict]:
     """在同一个读事务中分批读取明确 ID；不受列表默认页长或 SQLite 参数数限制。"""
     selected: list[dict] = []

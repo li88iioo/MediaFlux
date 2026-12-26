@@ -5920,10 +5920,8 @@ class SecurityTests(InitializedWebTestCase):
         )
         self.assertIn('class="btn btn-primary" id="saveStrmBtn"', strm.text)
         self.assertIn('class="btn btn-primary" id="saveOrganizeConfigBtn"', rules.text)
-        self.assertIn(
-            ".strm-runtime-card { display: grid; gap: 12px; margin-top: 16px; padding: 14px; background: var(--control-tint); border: 1px solid var(--border-soft);",
-            stylesheet,
-        )
+        self.assertIn('id="strmSyncActions"', strm.text)
+        self.assertIn('id="strmHistoryList"', strm.text)
         self.assertIn(".settings-savebar.workspace-savebar {", stylesheet)
         self.assertIn("position: fixed;", stylesheet)
         self.assertIn("left: var(--sidebar-w);", stylesheet)

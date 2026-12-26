@@ -23,9 +23,15 @@
 {% set strm_status = automation.strm_last_status|default('', true)|trim|lower %}
 {% set strm_attention = {'partial': '部分完成', 'partial_failed': '部分完成', 'failed': '同步异常', 'error': '同步异常', 'revert_failed': '同步异常', 'skipped': '已中止', 'interrupted': '已中止', 'cancelled': '已中止'} %}
 {% set strm_run_attention = strm_attention.get(strm_status) %}
-{% set strm_run_id = automation.strm_last_run_id|default(0)|int %}
-{% set strm_hash = 'strmFailureLedgerCard' if automation.strm_failures else 'strmRunDetailCard' if strm_run_attention else 'diagnostics' %}
-{% set strm_href = url_for('pages.guangya_strm') ~ ('?run_id=' ~ strm_run_id if strm_run_id > 0 else '') ~ '#' ~ strm_hash %}
+{% set strm_page = url_for('pages.guangya_strm') %}
+{% if automation.strm_failures %}
+    {% set strm_href = strm_page ~ '#strmFailureLedgerCard' %}
+{% elif strm_run_attention %}
+    {% set strm_run_id = automation.strm_last_run_id|default(0)|int %}
+    {% set strm_href = strm_page ~ ('?run_id=' ~ strm_run_id if strm_run_id > 0 else '') ~ '#strmRunDetailCard' %}
+{% else %}
+    {% set strm_href = strm_page ~ '#schedule' %}
+{% endif %}
 
 {% block workspace_bar %}
 <header class="dashboard-topbar">
@@ -237,14 +243,12 @@
                             {% set strm_at = automation.strm_last_at[:16]|replace('T', ' ') if automation.strm_last_at else '' %}
                             {% if strm_run_attention and not automation.strm_failures %}
                                 <strong>STRM {{ strm_run_attention }}</strong>
-                                <span>待重试文件 0 项{% if strm_at %} · {{ strm_at }}{% endif %}</span>
+                                <span>{{ '最近同步 · ' ~ strm_at if strm_at else '查看运行详情' }}</span>
                             {% else %}
-                                <strong>STRM 待重试 {{ automation.strm_failures }} 项</strong>
-                                {% if strm_run_attention %}
-                                    <span>最近运行 · {{ strm_run_attention }}{% if strm_at %} · {{ strm_at }}{% endif %}</span>
-                                {% elif strm_at %}
-                                    {% set strm_run_state = {'success': '成功', 'completed': '成功', 'running': '进行中', 'started': '进行中', 'queued': '等待中'}.get(strm_status, '状态未知') %}
-                                    <span>最近运行 · {{ strm_run_state }} · {{ strm_at }}</span>
+                                <strong>{% if automation.strm_failures %}STRM 待重试 {{ automation.strm_failures }} 项{% else %}STRM 同步{% endif %}</strong>
+                                {% if strm_status or strm_at %}
+                                    {% set strm_run_state = strm_run_attention or {'success': '成功', 'completed': '成功', 'running': '进行中', 'started': '进行中', 'queued': '等待中'}.get(strm_status, '状态未知') %}
+                                    <span>最近同步 · {{ strm_run_state }}{% if strm_at %} · {{ strm_at }}{% endif %}</span>
                                 {% else %}
                                     <span>尚无同步运行记录</span>
                                 {% endif %}
