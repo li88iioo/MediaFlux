@@ -44,6 +44,7 @@ from app.repositories import strm as strm_repo
 from app.clients.guangya import (
     DirectoryEntryLimitError,
     DirectorySnapshotShortPage,
+    DirectoryTotalChangedError,
     GuangYaClient,
     GuangYaFile,
     close_guangya_client,
@@ -2159,7 +2160,7 @@ class _BoundedProgress:
         bounded_completed = max(0, min((completed or 0), bounded_total))
         percent = int(bounded_completed * 100 / bounded_total)
         bucket = min(100, (percent // 10) * 10)
-        if self._last.get(stage) == bucket:
+        if self._last.get(stage, -1) >= bucket:
             return
         self._last[stage] = bucket
         try:
@@ -3033,20 +3034,20 @@ def sync_strm_incremental(
         )
 
 
-def _directory_fingerprint(files: list[GuangYaFile]) -> str:
+def _directory_fingerprint(files: list[GuangYaFile]) -> tuple[int, str]:
     # 列表和快照可能分别带有或缺少秒传 MD5；按文件自身的比较字段判断目录变化。
     keys = [field.name for field in fields(GuangYaFile) if field.compare]
     payload = [
         {key: getattr(file, key) for key in keys}
         for file in sorted(files, key=lambda file: file.file_id)
     ]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    return len(files), hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def _source_snapshot_directories(
     snapshot: dict[str, GuangYaFile],
     source_id: str,
-    observed: dict[str, str],
+    observed: dict[str, tuple[int, str]],
 ) -> dict[str, list[GuangYaFile]]:
     """将同一账号快照投影到来源；不能把无法归属的历史对象当成已删除。"""
     if source_id != "0" and (
@@ -3246,9 +3247,20 @@ def _sync_strm_impl(
         pending_dirs = deque([(initial_dir_id, initial_parts)])
         visited_dir_ids: set[str] = set()
         candidate_parents: dict[str, str] = {}
-        observed_dirs: dict[str, str] = {}
+        observed_dirs: dict[str, tuple[int, str]] = {}
         snapshot_dirs: dict[str, list[GuangYaFile]] | None = None
         snapshot_attempted = False
+        recheck_required = False
+        verified_ids: set[str] | None = None
+
+        def recheck_directory(parent: str) -> list[GuangYaFile]:
+            expected = observed_dirs[parent]
+            current = client.recheck_directory(
+                parent, expected[0], should_stop=page_scan_stop_requested,
+            )
+            if _directory_fingerprint(current) != expected:
+                raise RuntimeError("光鸭已读取的来源目录在快照期间发生变化")
+            return current
 
         def read_snapshot(request_budget: int):
             try:
@@ -3256,24 +3268,27 @@ def _sync_strm_impl(
                     request_budget=request_budget, max_items=max_entries,
                     should_stop=page_scan_stop_requested,
                 )
+            except DirectoryTotalChangedError as exc:
+                # 只有账号通配列表的总数不稳才转入来源复核。来源自身的
+                # 分页、归属或内容异常一律终止，不能拿残缺页补全目录。
+                if not exc.account_wide:
+                    raise
+                logger.info("光鸭全账号快照总数不稳定，改为逐目录扫描并复核来源 source=%s reason=%s",
+                            source_dir_id, exc)
+                return None, True
             except DirectorySnapshotShortPage as exc:
                 # 速查只用于减少请求；未消费的队列仍完整，走原逐目录扫描。
                 # 不接受以前后两种方式读到的矛盾结果，更不消费残缺页。
                 logger.info("光鸭全账号快照缺页，改用来源目录逐级核实 page=%s count=%s total=%s",
                             exc.page, exc.received, exc.total)
-                for parent, fingerprint in observed_dirs.items():
+                for parent in observed_dirs:
                     if page_scan_stop_requested():
-                        return None
-                    current = list(client.iter_dir(
-                        parent, should_stop=page_scan_stop_requested, max_items=max_entries,
-                    ))
-                    if _directory_fingerprint(current) != fingerprint:
-                        raise RuntimeError("光鸭已读取的来源目录在快照期间发生变化") from exc
-                return None
-            return (
-                _source_snapshot_directories(snapshot, initial_dir_id, observed_dirs)
-                if snapshot is not None else None
-            )
+                        break
+                    recheck_directory(parent)
+                return None, False
+            if snapshot is None:
+                return None, False
+            return _source_snapshot_directories(snapshot, initial_dir_id, observed_dirs), False
 
         def list_directory(dir_id: str) -> list[GuangYaFile]:
             nonlocal active_scan_workers, scan_entry_budget_used
@@ -3339,13 +3354,21 @@ def _sync_strm_impl(
             thread_name_prefix="strm-dir-scan",
         ) as executor:
             inflight: dict[Future, tuple[str | None, tuple[str, ...]]] = {}
-            while (pending_dirs or inflight) and not scan_abort.is_set():
+            while (pending_dirs or inflight or recheck_required) and not scan_abort.is_set():
                 if stop_requested("scan"):
                     abort_scan()
                     break
                 if time.monotonic() > scan_deadline:
                     abort_scan("deadline", "云端目录扫描超过总时限")
                     break
+
+                if not pending_dirs and not inflight:
+                    # 账号总数不稳时，只用来源内两份相同的清单证明完整性。
+                    # 复核覆盖速查前后所有目录，不重复生成候选或计入扫描量。
+                    recheck_required = False
+                    verified_ids = {initial_dir_id}
+                    candidate_parents.clear()
+                    pending_dirs.extend((parent, ()) for parent in observed_dirs)
 
                 # 小来源不探测全账号；大 frontier 的目录请求成本足以覆盖
                 # 双轮快照时，改用同一张来源图供下方唯一的候选管道消费。
@@ -3358,6 +3381,9 @@ def _sync_strm_impl(
                     inflight[executor.submit(read_snapshot, len(pending_dirs))] = (None, ())
                 while not want_snapshot and pending_dirs and len(inflight) < scan_worker_count:
                     dir_id, rel_parts = pending_dirs.popleft()
+                    if verified_ids is not None:
+                        inflight[executor.submit(recheck_directory, dir_id)] = (dir_id, rel_parts)
+                        continue
                     identity = dir_id
                     if identity in visited_dir_ids:
                         continue
@@ -3399,7 +3425,9 @@ def _sync_strm_impl(
                         stats["failed"] += 1
                         scan_errors += 1
                         if not stats["scan_limit_reason"]:
-                            stats["scan_limit_reason"] = "directory_error"
+                            stats["scan_limit_reason"] = (
+                                "total_changed" if isinstance(exc, DirectoryTotalChangedError) else "directory_error"
+                            )
                         stats["scan_incomplete"] = True
                         stats["clean_skipped"] = True
                         _append_error_sample(stats, "扫描目录", dir_id or source_dir_id, exc)
@@ -3414,12 +3442,22 @@ def _sync_strm_impl(
                         abort_scan("deadline", "云端目录扫描超过总时限")
                         break
 
-                    if dir_id is None:
-                        snapshot_dirs = files
-                        stats["scan_bulk_used"] = snapshot_dirs is not None
-                        observed_dirs.clear()
+                    if verified_ids is not None:
+                        expected_count = len(verified_ids) + len(files)
+                        verified_ids.update(file.file_id for file in files)
+                        if len(verified_ids) != expected_count:
+                            abort_scan("source_changed", "来源复核发现重复归属或循环目录，等待重新扫描")
+                            break
+                        total = 2 * len(observed_dirs)
+                        progress.emit("scan", total - len(pending_dirs) - len(inflight), total, "复核云端来源目录")
                         continue
-                    if not snapshot_attempted:
+                    if dir_id is None:
+                        snapshot_dirs, recheck_required = files
+                        stats["scan_bulk_used"] = snapshot_dirs is not None
+                        if not recheck_required:
+                            observed_dirs.clear()
+                        continue
+                    if not snapshot_attempted or recheck_required:
                         observed_dirs[dir_id] = _directory_fingerprint(files)
                     stats["directories"] += 1
 
@@ -3473,6 +3511,9 @@ def _sync_strm_impl(
                         _record_candidate(candidates, target, (file, rel_dir))
                     if not scan_abort.is_set():
                         pending_dirs.extend(child_dirs)
+                        if recheck_required:
+                            total = len(observed_dirs) + len(pending_dirs) + len(inflight)
+                            progress.emit("scan", len(observed_dirs), 2 * total, "按来源扫描云端目录")
 
             if scan_abort.is_set():
                 for future in inflight:

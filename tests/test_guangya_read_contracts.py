@@ -13,6 +13,7 @@ from app.modules import guangya_recycle as recycle
 from app.clients.guangya import GuangYaShareError
 from app.clients.guangya import (
     DirectoryEntryLimitError,
+    DirectoryTotalChangedError,
     GuangYaClient,
     IncompleteOfflineTaskListError,
     guangya_provider_task_state,
@@ -317,10 +318,20 @@ class GuangYaReadContractTests(unittest.TestCase):
                 "fileId": "1000", "fileName": "1000", "parentId": "0",
             }], "hasMore": True}},
         ]
-        with self.assertRaisesRegex(RuntimeError, "分页总数发生变化"):
+        with self.assertRaisesRegex(DirectoryTotalChangedError, "分页总数发生变化.*第 2 页.*1001.*1002") as caught:
             changed_total.read_directory_snapshot(request_budget=5, max_items=2000)
+        self.assertTrue(caught.exception.account_wide)
         assert changed_total.raw is not None
         self.assertEqual(changed_total.raw.fs_files.call_count, 2)
+
+        root_check = ReadClient(None)
+        small = {"data": {"total": 1, "list": rows[:1]}}
+        root_check.raw.fs_files.side_effect = [
+            small, small, {"data": {"total": 1001, "list": rows}}, {"data": {"total": 1002, "list": []}},
+        ]
+        with self.assertRaises(DirectoryTotalChangedError) as root_error:
+            root_check.read_directory_snapshot(request_budget=4, max_items=2000)
+        self.assertFalse(root_error.exception.account_wide)
 
         shrunk = ReadClient(None)
         assert shrunk.raw is not None
@@ -332,6 +343,30 @@ class GuangYaReadContractTests(unittest.TestCase):
         # 缩页按协议错误处理，不降级成成本拒绝或继续超预算翻页。
         assert shrunk.raw is not None
         shrunk.raw.fs_files.assert_called_once()
+
+    def test_source_recheck_requires_complete_unique_membership_and_consistent_paging(self):
+        a = {"fileId": "a", "parentId": "p"}
+        b = {"fileId": "b"}
+        first = {"data": {"total": 2, "list": [a], "hasMore": True}}
+        client = ReadClient(None)
+        client.raw.fs_files.side_effect = [first, {"data": {"list": [b]}}]
+        self.assertEqual([item.file_id for item in client.recheck_directory("p", 2)], ["a", "b"])
+        for last, message in (
+            ({"total": 2, "list": [a]}, "重复"),
+            ({"total": 2, "list": [{**b, "parentId": "other"}]}, "归属"),
+            ({"total": 2, "list": [{**b, "parentId": 0}]}, "归属"),
+            ({"total": 2, "list": [{**b, "parentId": "p", "parentID": "other"}]}, "归属"),
+            ({"total": 3, "list": [b]}, "分页总数发生变化"),
+            ({"total": None, "list": [b]}, "有效total"),
+            ({"total": 2, "list": [b], "hasMore": True}, "分页标记"),
+            ({"total": 2, "list": [b, {"fileId": "c"}]}, "超过总数"),
+        ):
+            with self.subTest(last=last, message=message):
+                client.raw.fs_files.side_effect = [first, {"data": last}]
+                with self.assertRaisesRegex(RuntimeError, message) as caught:
+                    client.recheck_directory("p", 2)
+                if isinstance(caught.exception, DirectoryTotalChangedError):
+                    self.assertFalse(caught.exception.account_wide)
 
     def test_unstable_snapshot_is_discarded_not_deduped_and_stable_rounds_are_required(self):
         a = {"fileId": "a", "fileName": "A", "parentId": "0"}

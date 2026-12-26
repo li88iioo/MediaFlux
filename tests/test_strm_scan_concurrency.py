@@ -793,11 +793,10 @@ class GuangYaAdaptiveScanIntegrationTests(unittest.TestCase):
              "parentId": "root", "gcid": "etag-" + name, "fileSize": 123}
             for name in ("A", "B", "C")
         ]
-        endings = (
-            {"code": 0, "data": {"total": 2, "list": []}},
-            {"code": 0, "data": {"hasMore": False, "list": []}},
-        )
-        for ending in endings:
+        for ending, expected_reason in (
+            ({"total": 2, "list": []}, "total_changed"),
+            ({"hasMore": False, "list": []}, "directory_error"),
+        ):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory() as root, isolated_test_database(), patch.dict(
                 guangya_module._READ_CONGESTION, {}, clear=True,
             ), patch.object(GuangYaClient, "raw", new_callable=PropertyMock) as raw:
@@ -817,10 +816,11 @@ class GuangYaAdaptiveScanIntegrationTests(unittest.TestCase):
                     )]
                 raw.return_value.fs_files.reset_mock()
                 raw.return_value.fs_files.side_effect = [
-                    {"code": 0, "data": {"total": 3, "list": files[:2]}}, ending,
+                    {"code": 0, "data": {"total": 3, "list": files[:2]}}, {"code": 0, "data": ending},
                 ]
                 current = sync_strm("root", "http://media.invalid", root, client=client)
                 self.assertTrue(current["scan_incomplete"], f"cleaned={current['cleaned']}, remaining={len(list(Path(root).rglob('*.strm')))}")
+                self.assertEqual(current["scan_limit_reason"], expected_reason)
                 self.assertTrue(current["clean_skipped"])
                 self.assertEqual(current["generated"], 0)
                 self.assertEqual(current["cleaned"], 0)
@@ -1069,6 +1069,96 @@ class GuangYaSnapshotScanTests(unittest.TestCase):
             self.assertEqual([(page, size) for parent, page, size in requests if parent == "*"],
                              [(0, 1000), (0, 100), (1, 100), (0, 100), (1, 100)])
             self.assertIn((None, 0), client.calls)
+
+    def test_account_total_drift_after_page_cap_requires_a_stable_source_before_writing(self):
+        from app import database as db
+
+        client = _SnapshotTreeClient()
+        original = next(row for row in client.rows if row["fileId"] == "f0")
+        original["fileName"] = "S01E53.mkv"
+
+        def drifting_pages(**kwargs):
+            parent = kwargs["parent_id"]
+            if parent == "*":
+                kwargs["page_size"] = min(100, kwargs["page_size"])
+            reply = client.files(**kwargs)
+            data = reply["data"]
+            if parent == "*" and (failure != "stabilized" or client.calls.count(("*", 0)) <= 3):
+                if kwargs["page"] == 1:
+                    data["total"] += 1
+                else:
+                    data["list"][2]["fileName"] = "Account-only.mkv"
+            if parent == "root" and failure == "root_changed" and client.calls.count(("root", 0)) == 2:
+                data["list"][0]["fileName"] = "Moved"
+            if parent == "d0" and failure == "cycle":
+                data["list"].append(client.row("root", "Loop", "d0", True))
+                data["total"] += 1
+            if parent == "d0" and client.calls.count(("d0", 0)) == 2:
+                if failure == "changed":
+                    data["list"][0]["gcid"] = "changed"
+                elif failure == "missing_page":
+                    data["list"] = []
+                elif failure == "duplicate":
+                    data["list"].append(data["list"][0].copy())
+                elif failure == "cancelled":
+                    stop.set()
+            return reply
+
+        def state():
+            with db.get_conn() as conn:
+                return (
+                    {p: p.read_bytes() for p in Path(root).rglob("*.strm")},
+                    {table: list(map(tuple, conn.execute(f"SELECT * FROM {table} ORDER BY rowid")))
+                     for table in ("strm_index", "strm_metadata_queue", "strm_refresh_outbox")},
+                )
+
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            self.assertEqual(self.run_sync(root, client)["generated"], 64)
+            before = state()
+            original["fileName"] = "S01E105.mkv"
+            client.rows.extend([
+                client.row("restored", "S01E53.mkv", "d0"),
+                client.row("metadata", "movie.nfo", "d0"),
+            ])
+            assert client.raw is not None
+            client.raw.fs_files.side_effect = drifting_pages
+            for failure in ("root_changed", "changed", "missing_page", "duplicate", "cycle", "cancelled", None, "stabilized"):
+                with self.subTest(failure=failure):
+                    client.calls.clear()
+                    stop = threading.Event()
+                    progress = []
+                    stats = self.run_sync(
+                        root, client, metadata_exts={"nfo"}, should_stop=stop.is_set,
+                        on_progress=lambda *event: progress.append(event),
+                    )
+                    if failure == "stabilized":
+                        # 协商页面大小后前两次采集总数有变，第三次两轮稳定，不必重扫整个来源。
+                        self.assertTrue(stats["scan_bulk_used"])
+                        self.assertEqual(client.calls.count(("*", 0)), 5)
+                        self.assertNotIn(("d0", 0), client.calls)
+                        self.assertEqual((stats["failed"], stats["generated"], stats["skipped"]), (0, 0, 65))
+                        continue
+                    self.assertFalse(stats["scan_bulk_used"])
+                    self.assertEqual(client.calls.count(("root" if failure == "root_changed" else "d0", 0)), 2)
+                    self.assertEqual(stats["stopped"], failure == "cancelled")
+                    if failure:
+                        self.assertTrue(stats["clean_skipped"])
+                        self.assertTrue(stats["stopped"] or stats["scan_incomplete"])
+                        self.assertEqual(state(), before)
+                        continue
+                    self.assertFalse(stats["scan_incomplete"])
+                    self.assertFalse(stats["clean_skipped"])
+                    self.assertEqual((stats["directories"], stats["scanned_files"]), (65, 66))
+                    self.assertEqual((stats["failed"], stats["metadata_queued"]), (0, 1))
+                    scan = [int(done * 100 / total) for stage, done, total, _ in progress if stage == "scan"]
+                    self.assertEqual(scan, sorted(set(scan)))
+                    self.assertLessEqual(len(scan), 11)
+                    self.assertTrue(any(0 < percent < 50 for percent in scan))
+                    self.assertTrue(any(50 < percent < 100 for percent in scan))
+                    folder = Path(root) / "光鸭云盘" / "Show-0"
+                    self.assertIn("/f0/", (folder / "S01E105.strm").read_text())
+                    self.assertIn("/restored/", (folder / "S01E53.strm").read_text())
+                    self.assertEqual(len(state()[0]), 65)
 
     def test_incomplete_account_tail_requires_complete_scoped_reads_before_writing(self):
         client = _SnapshotTreeClient()
