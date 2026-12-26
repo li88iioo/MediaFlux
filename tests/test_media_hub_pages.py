@@ -383,7 +383,7 @@ class MediaHubPageContractTests(InitializedWebTestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        build.assert_called_once()
+        build.assert_called_once_with(force=False)
         self.assertIn("最近入库", response.text)
         self.assertIn("沙丘 2", response.text)
         self.assertIn('name="server"', response.text)

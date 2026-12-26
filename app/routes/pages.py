@@ -121,7 +121,7 @@ def media_recent(request: Request):
             )
 
     if request.headers.get("X-Requested-With") == "MediaFlux":
-        sources, is_cached = build_recent_media(), True
+        sources, is_cached = build_recent_media(force=request.query_params.get("refresh") == "1"), True
     else:
         sources, is_cached = get_cached_recent_media_or_stubs()
     filtered_sources = [

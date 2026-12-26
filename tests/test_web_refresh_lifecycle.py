@@ -585,11 +585,11 @@ class FrontendAsyncRequestLifecycleTests(unittest.TestCase):
             const pendingBodies = new Map();
             const fetch = async (url) => ({
               ok: true, status: 200,
-              text: () => new Promise(resolve => pendingBodies.set(url, resolve)),
+              text: () => new Promise(resolve => pendingBodies.set(url.pathname, resolve)),
             });
             const historyUrls = [];
             const history = {replaceState: (_state, _title, url) => historyUrls.push(String(url))};
-            const location = {assign: () => {throw new Error('must not hard navigate');}};
+            const location = {href: 'http://localhost/media/recent', assign: () => {throw new Error('must not hard navigate');}};
             const renderLucideIcons = () => {};
             const requestAnimationFrame = callback => {callback(); return 1;};
             const matchMedia = () => ({matches: false});

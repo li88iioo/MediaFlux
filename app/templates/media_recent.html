@@ -123,7 +123,7 @@
         form?.setAttribute('aria-busy',busy?'true':'false');
         if(state){ state.dataset.recentBusy=busy?'true':'false'; renderState(); }
     };
-    async function updateResults(url){
+    async function updateResults(url,force=false){
         const generation=++requestGeneration;
         requestController?.abort();
         const controller=new AbortController();
@@ -133,7 +133,9 @@
         const timeout=setTimeout(()=>{timedOut=true;controller.abort();},35000);
         setBusy(true);
         try{
-            const response=await fetch(url,{headers:{'X-Requested-With':'MediaFlux'},signal:controller.signal});
+            const requestUrl=new URL(url,location.href);
+            if(force)requestUrl.searchParams.set('refresh','1');
+            const response=await fetch(requestUrl,{headers:{'X-Requested-With':'MediaFlux'},signal:controller.signal});
             if(!response.ok) throw new Error(`筛选失败 (${response.status})`);
             const responseText=await response.text();
             if(generation!==requestGeneration||controller.signal.aborted) return;
@@ -214,7 +216,7 @@
         form.querySelectorAll('select').forEach(select=>{select.value='all';});
         updateResults(event.currentTarget.href);
     });
-    retry?.addEventListener('click',()=>updateResults(retryUrl));
+    retry?.addEventListener('click',()=>updateResults(retryUrl,true));
     renderState();
     if(state?.dataset.recentNeedsRefresh==='true') updateResults(location.href);
 })();

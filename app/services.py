@@ -525,11 +525,11 @@ def _merge_recent_media(
     return results, deadlines, any(source.get("error") for source in sources)
 
 
-def build_recent_media(*, limit: int = 72) -> list[dict]:
+def build_recent_media(*, limit: int = 72, force: bool = False) -> list[dict]:
     normalized_limit = max(1, min((limit or 72), 200))
     return _recent_media_cache.load(
         (*media_server_config_key(), str(normalized_limit)),
-        lambda: _fetch_recent_media(limit=normalized_limit), _merge_recent_media,
+        lambda: _fetch_recent_media(limit=normalized_limit), _merge_recent_media, force=force,
     )
 
 

@@ -447,8 +447,11 @@ class MediaSnapshotBrowserTests(unittest.TestCase):
         self.assertEqual(page.evaluate("window.__snapshotRequests.length"), 1)
         self.assertEqual(len(self.navigations), 1)
         page.locator("[data-recent-retry]").click()
+        self.assertFalse(page.evaluate("new URL(__snapshotRequests[0].url).searchParams.has('refresh')"))
+        self.assertEqual(page.evaluate("new URL(__snapshotRequests[1].url).searchParams.get('refresh')"), "1")
         self.finish(page, index=1, html=self.recent_html(self.sources(), xhr=True))
         self.wait_recent(page)
+        self.assertNotIn("refresh=", page.url)
         self.assert_retained(page, ".media-recent-card")
         self.assertEqual(page.locator("[data-recent-retry]").get_attribute("title"), "刷新最近入库")
 
