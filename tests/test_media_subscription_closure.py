@@ -640,7 +640,7 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
         request_id, _ = download_requests_repo.create_download_request("both-key", "magnet", title="闭环资源")
         download_requests_repo.update_download_request(request_id, targets="both", status="submitted", qb_status="submitted", gy_status="submitted")
         async def submit(_service, _result_id, _target, *, admission_id, before_submit):
-            self.assertEqual(before_submit(), "")
+            self.assertEqual(await before_submit(), "")
             download_requests_repo.bind_media_download_admission_request(admission_id, request_id)
             return downloader.return_value
 
@@ -725,7 +725,7 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
             error="提交结果未知，请人工核验",
         )
         async def submit(_service, _result_id, _target, *, admission_id, before_submit):
-            self.assertEqual(before_submit(), "")
+            self.assertEqual(await before_submit(), "")
             download_requests_repo.bind_media_download_admission_request(admission_id, request_id)
             return downloader.return_value
 
@@ -774,10 +774,8 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
         task_hash = "b" * 40
         qb = SimpleNamespace(list_torrents=lambda: [], delete_torrents=Mock(return_value=True), close=Mock())
         with (
-            patch.object(download_dispatcher, "get", side_effect=lambda key, default="":
-                         "http://qb.invalid" if key == "QB_URL" else default),
-            patch.object(download_dispatcher, "analyze_offline_url",
-                         return_value=SimpleNamespace(allowed=True, reason="")),
+            patch.dict("os.environ", {"QB_URL": "http://qb.invalid", "OFFLINE_TARGET_DIR": "cloud-root"}),
+            patch("app.indexers.downloads.guangya_download_credential_generation", return_value=1),
             patch.object(download_dispatcher, "_submit_qb", return_value={"ok": True, "task_id": task_hash}) as submit_qb,
             patch.object(download_dispatcher, "_submit_guangya", return_value={"ok": True, "task_ids": ["cloud-retry"]}) as submit_cloud,
             patch.object(downloads_api, "_qb", return_value=qb),
@@ -795,6 +793,7 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
         second_id = json.loads(bytes(second.body))["request_id"]
         submit_qb.assert_called_once()
         submit_cloud.assert_called_once()
+        self.assertEqual(submit_cloud.call_args.kwargs["target_dir_id"], "cloud-root")
         qb.delete_torrents.assert_called_once_with(task_hash, delete_files=False)
         old_qb = assert_present(download_requests_repo.get_download_request(first_id))
         new_cloud = assert_present(download_requests_repo.get_download_request(second_id))
@@ -811,7 +810,7 @@ class MediaSubscriptionClosureTests(IsolatedDatabaseTestCase):
         )[0]
 
         async def resolve_alternative(_service, _result_id, target, *, admission_id, before_submit):
-            self.assertEqual(before_submit(), "")
+            self.assertEqual(await before_submit(), "")
             item = DownloadInput(kind="magnet", title="同集其他版本", source_value=f"magnet:?xt=urn:btih:{'c' * 40}")
             _, _, receipt = _persist_and_dispatch(item, "indexer:test", target, admission_id=admission_id)
             return receipt

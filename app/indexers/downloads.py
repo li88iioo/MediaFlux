@@ -10,7 +10,7 @@ import hashlib
 import threading
 import weakref
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Any, TypedDict
@@ -1196,7 +1196,7 @@ async def _submit_indexer_download(
     service, resolved: _ResolvedIndexerDownload, *,
     scope: str, origin_namespace: str,
     check_cancelled: Callable[[], None] | None = None,
-    before_submit: Callable[[], str] | None = None,
+    before_submit: Callable[[], Awaitable[str]] | None = None,
     **options,
 ) -> dict[str, Any]:
     if check_cancelled is not None:
@@ -1209,7 +1209,7 @@ async def _submit_indexer_download(
         raise DownloadSnapshotChanged()
     if before_submit is not None:
         # 解析和预检均已结束，订阅在此原子认领才进入不可撤销的提交阶段。
-        rejection = before_submit()
+        rejection = await before_submit()
         if rejection:
             return {**_failed_download_result(snapshot["result_id"], target, rejection), "status": "cancelled"}
     options.update(route.dispatch_options())
@@ -1303,7 +1303,7 @@ async def download_indexer_result(
     telegram_thread_id: int | None = None,
     verification_targets: list[dict] | None = None,
     verification_owner: str = "",
-    before_submit: Callable[[], str] | None = None,
+    before_submit: Callable[[], Awaitable[str]] | None = None,
     _public_errors: bool = False,
 ) -> dict[str, Any]:
     """单项入口与整批下载共用只读解析、冻结复验和真实提交。"""
@@ -1349,7 +1349,7 @@ async def download_indexer_result_public(
     telegram_thread_id: int | None = None,
     verification_targets: list[dict] | None = None,
     verification_owner: str = "",
-    before_submit: Callable[[], str] | None = None,
+    before_submit: Callable[[], Awaitable[str]] | None = None,
 ) -> dict[str, Any]:
     """返回适合 Web/TG/Agent 展示的稳定错误契约，不泄露上游细节。"""
     try:

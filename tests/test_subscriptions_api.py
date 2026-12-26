@@ -114,6 +114,47 @@ class SubscriptionReceiptBrowserTests(IsolatedDatabaseTestCase):
             window.appAlert = value => { window.receipts.push(value); return alert(value); };
         }""")
 
+    def test_media_list_retries_when_scheduler_moves_unread_rows_before_cursor(self):
+        from playwright.sync_api import expect
+
+        stamp = "2026-01-01 12:12:12"
+        with db.get_conn() as conn:
+            conn.executemany(
+                "INSERT INTO media_subscriptions(tmdb_id,media_type,title,created_at,updated_at) VALUES(?,'tv',?,?,?)",
+                [(str(n), f"测试订阅 {n}", stamp, stamp) for n in range(1, 201)],
+            )
+            ids = [row["id"] for row in conn.execute("SELECT id FROM media_subscriptions ORDER BY updated_at,id")]
+        self.assertEqual(len(ids), 201)
+        claims = iter(ids)
+        interruptions = 1
+        pages = []
+
+        def move_during_read(route):
+            nonlocal interruptions
+            url = urlsplit(route.request.url)
+            if url.path == "/api/subscriptions/media":
+                following = "before_id" in parse_qs(url.query)
+                pages.append(following)
+                if following and interruptions:
+                    interruptions -= 1
+                    self.assertTrue(media_subscriptions_repo.claim_media_subscription_check_run(next(claims), "scheduler"))
+            self._proxy(route)
+
+        page = self.page
+        page.route("**/api/subscriptions/media*", move_during_read)
+        page.goto("http://app.test/rss")
+        cards = page.locator("#mediaSubscriptionList [data-subscription-id]")
+        rows = "nodes => nodes.map(node => Number(node.dataset.subscriptionId))"
+        expect(cards).to_have_count(201, timeout=10000)
+        self.assertCountEqual(cards.evaluate_all(rows), ids)
+        self.assertEqual(pages, [False, True, False, True])
+
+        interruptions = 2
+        page.locator("#refreshMediaSubscriptions").click()
+        expect(page.get_by_text("读取期间媒体订阅列表发生变化，请刷新重试", exact=True)).to_be_visible()
+        self.assertEqual(pages[4:], [False, True, False, True])
+        self.assertCountEqual(cards.evaluate_all(rows), ids)
+
     def test_calendar_mobile_month_filters_and_episode_search(self):
         import os
 

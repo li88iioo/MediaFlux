@@ -26,7 +26,7 @@ from app.clients.tmdb import TMDBClient, close_tmdb_client
 from app.discovery.models import MediaCard, ProviderError, ProviderInvalidResponse, ProviderNotConfigured
 from app.discovery.service import get_discovery_service
 from app.indexers.config import normalize_indexer_site_ids, tmdb_detail_is_animation
-from app.indexers.downloads import download_indexer_result_public
+from app.indexers.downloads import DownloadRoute, capture_download_route, download_indexer_result_public, download_target_revision
 from app.indexers.models import MAX_SEARCH_TEXT_LENGTH, AggregatedIndexerResult, IndexerMediaSearchRequest
 from app.indexers.ranking import rank_subscription_item, release_title_matches_media, subscription_auto_match
 from app.indexers.runtime import get_indexer_service, run_indexer_awaitable, run_indexer_awaitable_sync
@@ -35,6 +35,7 @@ from app.logger import get_logger
 from app.modules.episode_audit import parse_air_date, tmdb_latest_aired, tmdb_season_episodes, tmdb_season_manifest
 from app.modules.episode_resource_ranking import rank_episode_search
 from app.modules.media_identity import build_media_key, tmdb_alias_values
+from app.modules.media_server_profiles import list_configured_profiles
 from app.repositories.media_subscriptions import (
     MEDIA_SUBSCRIPTION_DEFAULTS,
     MediaSubscriptionError,
@@ -61,9 +62,6 @@ _PREVIEW_MAX_CANDIDATES_PER_MEDIA = 3
 _ALLOWED_MEDIA_TYPES = frozenset({"movie", "tv"})
 _ALLOWED_MONITOR_MODES = frozenset({"missing", "future", "selected"})
 _ALLOWED_ACTIONS = frozenset({"notify", "confirm", "auto"})
-_ACTIVE_CHECK_RUN_ID: ContextVar[int | None] = ContextVar(
-    "media_subscription_active_check_run_id", default=None
-)
 
 
 def _tmdb_detail(tmdb_id: str, media_type: str, *, with_titles: bool = False) -> dict[str, Any]:
@@ -108,6 +106,44 @@ class _ExpectedMedia:
         if self.air_date:
             payload["air_date"] = self.air_date
         return payload
+
+
+def _inventory_profile_revisions() -> tuple[str, ...]:
+    return tuple(profile.fingerprint() for profile in list_configured_profiles()
+                 if profile.enabled and profile.configured)
+
+
+@dataclass
+class _AutomaticDownloadCheck:
+    target: str
+    route: DownloadRoute
+    inventory_profiles: tuple[str, ...]
+    local_keys: set[str] | None = None
+    sources: list[dict[str, Any]] | None = None
+    summarize: Callable[[list[dict[str, Any]], set[str]], dict[str, Any]] | None = None
+
+    def require_current_profiles(self) -> None:
+        if _inventory_profile_revisions() != self.inventory_profiles:
+            raise MediaSubscriptionError(
+                "媒体库来源在检查期间发生变化，已停止自动提交",
+                status_code=503, code="inventory_unavailable",
+            )
+
+    def require_current_target(self) -> None:
+        if download_target_revision(self.target) != self.route.revision(self.target):
+            raise MediaSubscriptionError(
+                "下载目标在检查期间发生变化，已停止自动提交",
+                status_code=409, code="download_target_changed",
+            )
+
+
+@dataclass
+class _ActiveCheck:
+    run_id: int
+    automatic: _AutomaticDownloadCheck | None = None
+
+
+_ACTIVE_CHECK: ContextVar[_ActiveCheck | None] = ContextVar("media_subscription_active_check", default=None)
 
 
 def _loads(value: Any, fallback: Any) -> Any:
@@ -1191,17 +1227,32 @@ class MediaSubscriptionService:
             raise MediaSubscriptionError("该媒体订阅正在检查或已暂停", status_code=409, code="busy")
         interval = int(row["check_interval_minutes"] or MEDIA_SUBSCRIPTION_DEFAULTS["check_interval_minutes"])
         revision = int(row["revision"] or 1)
-        run_token = _ACTIVE_CHECK_RUN_ID.set(run_id)
+        active_check = _ActiveCheck(run_id)
+        run_token = _ACTIVE_CHECK.set(active_check)
         last_search: dict[str, int] | None = None
         try:
             self._ensure_active_check(subscription_id, revision, cancel_event)
+            automatic = None
+            if row["action"] == "auto":
+                target_name = _choice(
+                    row["download_target"], DOWNLOAD_TARGETS, MEDIA_SUBSCRIPTION_DEFAULTS["download_target"],
+                )
+                automatic = _AutomaticDownloadCheck(
+                    target_name, capture_download_route(target_name), _inventory_profile_revisions(),
+                )
+                active_check.automatic = automatic
             tv = str(row["media_type"]) == "tv"
             if tv:
-                result, detail, targets = await self._check_tv(row, cancel_event=cancel_event, identity_batch=identity_batch)
+                result, detail, targets = await self._check_tv(
+                    row, cancel_event=cancel_event, identity_batch=identity_batch, automatic=automatic,
+                )
             else:
-                result, detail, targets = await self._check_movie(row, cancel_event=cancel_event, identity_batch=identity_batch)
+                result, detail, targets = await self._check_movie(
+                    row, cancel_event=cancel_event, identity_batch=identity_batch, automatic=automatic,
+                )
             search_states: set[str] = set()
             published_ids: set[int] = set()
+            present_candidate_ids: set[int] = set()
             if targets and str(row["action"]) != "notify":
                 service = get_indexer_service()
                 sites = _resolve_search_sites(_loads(row["sites_json"], []), detail, service)
@@ -1211,6 +1262,8 @@ class MediaSubscriptionService:
                     )
                 for target in targets:
                     self._ensure_active_check(subscription_id, revision, cancel_event)
+                    if automatic is not None and target.media_key in (automatic.local_keys or ()):
+                        continue
                     request = _subscription_search_request(row, detail, season=target.season, episode=target.episode)
                     aggregated = await self._search_resources(
                         row, service, request, sites=sites, revision=revision, cancel_event=cancel_event,
@@ -1232,7 +1285,7 @@ class MediaSubscriptionService:
                     )
                     # 重查会命中已忽略、已提交的历史行，它们不属于本次新候选。
                     published_ids.update(int(saved["id"]) for saved in published if saved["status"] == "available")
-                    if str(row["action"]) != "auto":
+                    if automatic is None:
                         continue
                     for saved, candidate in zip(published, candidates):
                         if saved["status"] != "available" or not candidate["_auto_eligible"]:
@@ -1243,6 +1296,11 @@ class MediaSubscriptionService:
                                 require_active_check=True, cancel_event=cancel_event,
                             )
                         except MediaSubscriptionError as exc:
+                            if exc.code == "already_present":
+                                present_candidate_ids.update(
+                                    int(item["id"]) for item in published if item["status"] == "available"
+                                )
+                                break
                             if exc.code in {"unavailable", "candidate_expired"} or exc.can_try_next_candidate:
                                 self._ensure_active_check(subscription_id, revision, cancel_event)
                                 continue
@@ -1276,16 +1334,24 @@ class MediaSubscriptionService:
                         result[counter] = result.get(counter, 0) + 1
                         media_subscriptions_repo.record_check_download_progress(subscription_id, run_id, revision, result)
                         break
+            confirmed_library_keys = set(result.pop("_confirmed_library_keys", ()))
+            if (automatic is not None and automatic.local_keys is not None
+                    and automatic.local_keys != confirmed_library_keys
+                    and automatic.sources is not None and automatic.summarize is not None):
+                await self._sync_admissions(row, automatic.local_keys)
+                result.update(automatic.summarize(automatic.sources, automatic.local_keys))
+                confirmed_library_keys = automatic.local_keys
             # 后续分集检索可能挤出前面的结果。保留本次已经提交的回执，排除失效操作。
+            published_ids.difference_update(present_candidate_ids)
             if published_ids:
                 current = media_subscriptions_repo.current_subscription_candidate_ids(
                     subscription_id, revision, published_ids, include_submitted=True,
+                    exclude_available_media_keys=confirmed_library_keys,
                 )
                 if current != published_ids:
                     search_states.add("partial")
                 published_ids = current
             result["candidate_count"] = len(published_ids)
-            confirmed_library_keys = result.pop("_confirmed_library_keys", ())
             # 资源核对范围只用于本轮通知，不改变库存结论和后续的缺集轮转。
             search_status = next(iter(search_states), "not_run") if len(search_states) <= 1 else "partial"
             if search_states and len(targets) < result.get("missing_count", 0):
@@ -1359,7 +1425,7 @@ class MediaSubscriptionService:
             )
             raise MediaSubscriptionError("媒体订阅巡检失败", status_code=500, code="failed") from exc
         finally:
-            _ACTIVE_CHECK_RUN_ID.reset(run_token)
+            _ACTIVE_CHECK.reset(run_token)
 
     def _finish_failed_check(
         self, subscription_id: int, run_id: int, interval: int, revision: int, error: str,
@@ -1395,10 +1461,11 @@ class MediaSubscriptionService:
             raise MediaSubscriptionError(
                 "应用正在停止，订阅检查已取消", status_code=409, code="cancelled"
             )
+        active_check = _ACTIVE_CHECK.get()
         if not media_subscriptions_repo.media_subscription_check_is_active(
             subscription_id,
             subscription_revision,
-            run_id=_ACTIVE_CHECK_RUN_ID.get(),
+            run_id=active_check.run_id if active_check is not None else None,
         ):
             raise MediaSubscriptionError(
                 "订阅已暂停或检查状态已变化", status_code=409, code="cancelled"
@@ -1417,11 +1484,13 @@ class MediaSubscriptionService:
         self, row: Any, sources: list[dict[str, Any]], local_keys: set[str],
         expected: list[_ExpectedMedia], future_count: int, unknown_dates: set[str],
         unverified_seasons: list[int],
+        *, coverage: _SubscriptionDownloadCoverage | None = None,
     ) -> tuple[dict[str, Any], list[_ExpectedMedia]]:
         # 日期未知只影响完整性，不进入缺集检索。预览和巡检使用同一份覆盖判定。
         complete, reason = self._inventory_complete(sources)
         expected_keys = {item.media_key for item in expected}
-        coverage = _subscription_download_coverage(row, expected_keys | unknown_dates, local_keys)
+        if coverage is None:
+            coverage = _subscription_download_coverage(row, expected_keys | unknown_dates, local_keys)
         covered = local_keys | coverage.covered_keys
         unresolved = len(unknown_dates - covered)
         missing = [item for item in expected if item.media_key not in covered]
@@ -1431,6 +1500,8 @@ class MediaSubscriptionService:
             review_summary=coverage.review_summary() if review_requests else "",
             unverified_seasons=unverified_seasons, unresolved_dates=unresolved,
         )
+        if 0 in unverified_seasons and not row["include_specials"]:
+            summary += "。已选第 0 季，当前未启用包含 Specials"
         return {
             "status": status,
             "summary": summary,
@@ -1454,6 +1525,7 @@ class MediaSubscriptionService:
     async def _check_tv(
         self, row: Any, *, cancel_event: threading.Event | None = None,
         identity_batch: MediaIdentityBatch | None = None,
+        automatic: _AutomaticDownloadCheck | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], list[_ExpectedMedia]]:
         tmdb_id = str(row["tmdb_id"])
         title = str(row["title"])
@@ -1471,6 +1543,8 @@ class MediaSubscriptionService:
         except ProviderError as exc:
             raise MediaSubscriptionError(exc.safe_message, status_code=exc.status_code, code=exc.code) from exc
 
+        if automatic is not None:
+            automatic.require_current_profiles()
         sources = await asyncio.to_thread(
             inspect_series_episode_sources,
             title,
@@ -1480,10 +1554,28 @@ class MediaSubscriptionService:
             identity_batch=identity_batch,
         )
         self._ensure_active_check(int(row["id"]), revision, cancel_event)
+        if automatic is not None:
+            automatic.require_current_profiles()
         local_keys = self._tv_local_keys(tmdb_id, sources)
         await self._sync_admissions(row, local_keys)
+        coverage = None
+        if automatic is not None:
+            coverage = _subscription_download_coverage(
+                row, {item.media_key for item in expected} | unknown_dates, local_keys,
+            )
+
+            def summarize(fresh_sources: list[dict[str, Any]], fresh_keys: set[str]) -> dict[str, Any]:
+                # 本轮新增交付由 auto_submitted 等回执独立记录，保持缺集范围的原始任务语义。
+                facts, _ = self._tv_facts(
+                    row, fresh_sources, fresh_keys, expected, future_count, unknown_dates, unverified_seasons,
+                    coverage=coverage,
+                )
+                return facts
+
+            automatic.summarize = summarize
         facts, missing_items = self._tv_facts(
             row, sources, local_keys, expected, future_count, unknown_dates, unverified_seasons,
+            coverage=coverage,
         )
         inventory_complete = facts["inventory_complete"]
         return {
@@ -1511,6 +1603,8 @@ class MediaSubscriptionService:
         latest = tmdb_latest_aired(detail, today)
         if mode == "selected":
             scope = {int(value) for value in _loads(row["seasons_json"], [])}
+            if row["include_specials"] and 0 in manifest:
+                scope.add(0)
         else:
             scope = set(manifest)
             if latest:
@@ -1717,6 +1811,7 @@ class MediaSubscriptionService:
     async def _check_movie(
         self, row: Any, *, cancel_event: threading.Event | None = None,
         identity_batch: MediaIdentityBatch | None = None,
+        automatic: _AutomaticDownloadCheck | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], list[_ExpectedMedia]]:
         tmdb_id = str(row["tmdb_id"])
         revision = int(row["revision"] or 1)
@@ -1727,32 +1822,43 @@ class MediaSubscriptionService:
             raise MediaSubscriptionError("请先配置 TMDB API Key", status_code=503, code="not_configured") from exc
         except ProviderError as exc:
             raise MediaSubscriptionError(exc.safe_message, status_code=exc.status_code, code=exc.code) from exc
+        if automatic is not None:
+            automatic.require_current_profiles()
         sources = await asyncio.to_thread(
             inspect_media_identity_sources, tmdb_id, "movie", identity_batch=identity_batch,
         )
         self._ensure_active_check(int(row["id"]), revision, cancel_event)
-        complete, reason = self._inventory_complete(sources, identity=True)
-        present = any(bool(source.get("present")) for source in sources if source.get("status") == "ready")
+        if automatic is not None:
+            automatic.require_current_profiles()
         key = build_media_key(tmdb_id, "movie")
-        local_keys = {key} if present else set()
+        local_keys = self._movie_local_keys(tmdb_id, sources)
         await self._sync_admissions(row, local_keys)
         coverage = _subscription_download_coverage(row, {key}, local_keys)
-        facts = _movie_facts(
-            detail.get("release_date"), present=present, covered=key in coverage.covered_keys,
-            inflight=key in coverage.inflight_keys, inventory_complete=complete,
-            inventory_reason=reason, unknown_summary="TMDB 未提供上映日期，已停止自动搜索",
-        )
-        if coverage.review_request_ids:
-            facts["review_request_ids"] = coverage.review_request_ids
-            if facts["status"] == "satisfied":
-                facts.update(status="inconclusive", summary=coverage.review_summary())
-        missing = [_ExpectedMedia(key).public_dict()] if facts["missing_count"] else []
+
+        def summarize(fresh_sources: list[dict[str, Any]], fresh_keys: set[str]) -> dict[str, Any]:
+            complete, reason = self._inventory_complete(fresh_sources, identity=True)
+            facts = _movie_facts(
+                detail.get("release_date"), present=key in fresh_keys, covered=key in coverage.covered_keys,
+                inflight=key in coverage.inflight_keys, inventory_complete=complete,
+                inventory_reason=reason, unknown_summary="TMDB 未提供上映日期，已停止自动搜索",
+            )
+            if coverage.review_request_ids:
+                facts["review_request_ids"] = coverage.review_request_ids
+                if facts["status"] == "satisfied":
+                    facts.update(status="inconclusive", summary=coverage.review_summary())
+            return {
+                **facts, "missing": [_ExpectedMedia(key).public_dict()] if facts["missing_count"] else [],
+                "inventory_complete": complete, "inventory_reason": reason,
+                "sources": self._public_sources(fresh_sources),
+            }
+
+        if automatic is not None:
+            automatic.summarize = summarize
+        facts = summarize(sources, local_keys)
         base = {
             "media_type": "movie", "tmdb_id": tmdb_id, "title": str(row["title"]),
-            **facts, "missing": missing,
-            "inventory_complete": complete, "inventory_reason": reason,
-            "sources": self._public_sources(sources), "candidate_count": 0, "auto_submitted": 0,
-            "_confirmed_library_keys": (key,) if complete and present else (),
+            **facts, "candidate_count": 0, "auto_submitted": 0,
+            "_confirmed_library_keys": local_keys if facts["inventory_complete"] else (),
         }
         return base, detail, [_ExpectedMedia(key)] if facts["status"] == "missing" else []
 
@@ -1912,9 +2018,11 @@ class MediaSubscriptionService:
         propagate = isinstance(failure, asyncio.CancelledError) or (
             revision is not None and isinstance(failure, MediaSubscriptionError)
         )
+        active_check = _ACTIVE_CHECK.get()
         event = {
             "event": "media_subscription.search", "subscription_id": row["id"],
-            "run_id": _ACTIVE_CHECK_RUN_ID.get(), "mode": "check" if revision is not None else "preview",
+            "run_id": active_check.run_id if active_check is not None else None,
+            "mode": "check" if revision is not None else "preview",
             "media_type": request.media_type, "season": request.season, "episode": request.episode,
         }
         if failure is not None:
@@ -2069,68 +2177,66 @@ class MediaSubscriptionService:
         safe_ttl = max(45, ttl - 15)
         return (datetime.now() + timedelta(seconds=safe_ttl)).strftime("%Y-%m-%d %H:%M:%S")
 
-    async def _candidate_still_missing(self, subscription: Any, candidate: Any) -> bool:
-        """在产生外部下载副作用前，以当前媒体库库存复核候选。"""
+    @staticmethod
+    def _movie_local_keys(tmdb_id: str, sources: list[dict[str, Any]]) -> set[str]:
+        if any(source.get("present") for source in sources if source.get("status") == "ready"):
+            return {build_media_key(tmdb_id, "movie")}
+        return set()
+
+    def _read_candidate_inventory(
+        self, subscription: Any, automatic: _AutomaticDownloadCheck | None = None,
+    ) -> set[str] | None:
+        """读取提交流程需要的完整库存。手动提交仍可在无库时继续。"""
+        if automatic is not None:
+            automatic.require_current_profiles()
+            automatic.require_current_target()
         media_type = str(subscription["media_type"] or "").strip().lower()
         tmdb_id = str(subscription["tmdb_id"] or "").strip()
         if media_type == "movie":
-            sources = await asyncio.to_thread(
-                inspect_media_identity_sources, tmdb_id, "movie"
+            sources = inspect_media_identity_sources(tmdb_id, "movie")
+        elif media_type == "tv":
+            sources = inspect_series_episode_sources(
+                str(subscription["title"] or ""), tmdb_id=tmdb_id, max_episodes=2000,
+                include_specials=bool(subscription["include_specials"]),
             )
-            if not sources:
-                # 未配置媒体服务器时维持原有手动下载能力；只有存在库存来源时
-                # 才执行提交前二次校验，避免把“无法校验”误当成系统故障。
-                return True
-            complete, reason = self._inventory_complete(sources, identity=True)
-            if not complete:
-                raise MediaSubscriptionError(
-                    reason or "媒体库库存暂时无法确认",
-                    status_code=503,
-                    code="inventory_unavailable",
-                )
-            return not any(
-                bool(source.get("present"))
-                for source in sources
-                if source.get("status") == "ready"
-            )
-
-        if media_type != "tv":
+        else:
             raise MediaSubscriptionError(
                 "媒体订阅类型无效", status_code=409, code="unavailable"
             )
-        try:
-            season = int(candidate["season"])
-            episode = int(candidate["episode"])
-        except (TypeError, ValueError) as exc:
-            raise MediaSubscriptionError(
-                "候选集号无效", status_code=409, code="unavailable"
-            ) from exc
-        sources = await asyncio.to_thread(
-            inspect_series_episode_sources,
-            str(subscription["title"] or ""),
-            tmdb_id=tmdb_id,
-            max_episodes=2000,
-            include_specials=bool(subscription["include_specials"]),
-        )
-        if not sources:
-            return True
-        complete, reason = self._inventory_complete(sources)
+        if automatic is not None:
+            automatic.require_current_profiles()
+            automatic.require_current_target()
+        elif not sources:
+            return None
+        complete, reason = self._inventory_complete(sources, identity=media_type == "movie")
         if not complete:
             raise MediaSubscriptionError(
-                reason or "媒体库库存暂时无法确认",
+                reason.replace("，本次未执行资源搜索", "") or "媒体库库存暂时无法确认",
                 status_code=503,
                 code="inventory_unavailable",
             )
-        present = any(
-            (season, episode) in {
-                (int(item[0]), int(item[1]))
-                for item in source.get("episodes", [])
-                if isinstance(item, (list, tuple)) and len(item) == 2
-            }
-            for source in sources
-            if source.get("status") == "ready"
-        )
-        return not present
+        local_keys = (self._movie_local_keys(tmdb_id, sources) if media_type == "movie"
+                      else self._tv_local_keys(tmdb_id, sources))
+        if automatic is not None:
+            automatic.local_keys = local_keys
+            automatic.sources = sources
+        return local_keys
+
+    async def _candidate_still_missing(self, subscription: Any, candidate: Any) -> bool:
+        """手动选择保留既有的库存复查与无库行为。"""
+        media_type = str(subscription["media_type"] or "").strip().lower()
+        tmdb_id = str(subscription["tmdb_id"] or "").strip()
+        if media_type == "tv":
+            try:
+                media_key = build_media_key(tmdb_id, "tv", int(candidate["season"]), int(candidate["episode"]))
+            except (TypeError, ValueError) as exc:
+                raise MediaSubscriptionError(
+                    "候选集号无效", status_code=409, code="unavailable"
+                ) from exc
+        else:
+            media_key = build_media_key(tmdb_id, "movie")
+        local_keys = await asyncio.to_thread(self._read_candidate_inventory, subscription)
+        return local_keys is None or media_key not in local_keys
 
     async def download_candidate(
         self,
@@ -2173,6 +2279,8 @@ class MediaSubscriptionService:
         if not subscription["enabled"]:
             raise MediaSubscriptionError("媒体订阅已暂停", status_code=409, code="paused")
         revision = int(subscription["revision"] or 1)
+        active_check = _ACTIVE_CHECK.get() if require_active_check else None
+        automatic = active_check.automatic if active_check is not None else None
         normalized_target = _choice(target or subscription["download_target"], DOWNLOAD_TARGETS, MEDIA_SUBSCRIPTION_DEFAULTS["download_target"])
         stop_requested = cancel_event.is_set if cancel_event is not None else lambda: False
         if require_active_check:
@@ -2181,7 +2289,12 @@ class MediaSubscriptionService:
             raise MediaSubscriptionError(
                 "应用正在停止，下载提交已取消", status_code=409, code="cancelled"
             )
-        still_missing = await self._candidate_still_missing(subscription, candidate)
+        if automatic is not None:
+            local_keys = await asyncio.to_thread(self._read_candidate_inventory, subscription, automatic)
+            self._ensure_active_check(subscription_id, revision, cancel_event)
+            still_missing = candidate["media_key"] not in (local_keys or ())
+        else:
+            still_missing = await self._candidate_still_missing(subscription, candidate)
         check_cancelled()
         if not still_missing:
             media_subscriptions_repo.update_media_subscription_candidate(
@@ -2192,7 +2305,7 @@ class MediaSubscriptionService:
                 status_code=409,
                 code="already_present",
             )
-        check_run_id = _ACTIVE_CHECK_RUN_ID.get() if require_active_check else None
+        check_run_id = active_check.run_id if active_check is not None else None
         claim: dict[str, str] = {}
         admission_id = media_subscriptions_repo.claim_media_download_admission(
             media_key=str(candidate["media_key"]), tmdb_id=str(subscription["tmdb_id"]),
@@ -2227,8 +2340,20 @@ class MediaSubscriptionService:
                 **({"request_id": existing["id"], "existing_status": existing["status"]} if existing is not None else {}),
             }
 
-        def begin_submission() -> str:
+        inventory_rejection: MediaSubscriptionError | None = None
+
+        async def begin_submission() -> str:
+            nonlocal inventory_rejection
             check_cancelled()
+            if automatic is not None and not stop_requested():
+                try:
+                    local_keys = await asyncio.to_thread(self._read_candidate_inventory, subscription, automatic)
+                    if candidate["media_key"] in (local_keys or ()):
+                        raise MediaSubscriptionError("该媒体已入库，候选已失效", status_code=409, code="already_present")
+                except MediaSubscriptionError as exc:
+                    inventory_rejection = exc
+                    return str(exc)
+                check_cancelled()
             if stop_requested():
                 reason = "应用正在停止，下载提交已取消"
                 media_subscriptions_repo.update_media_download_admission(
@@ -2250,6 +2375,9 @@ class MediaSubscriptionService:
                 return "订阅或候选已变化，未提交下载"
             return ""
 
+        route_options: dict[str, Any] = {}
+        if automatic is not None:
+            route_options["expected_target_revision"] = automatic.route.revision(claim["target"])
         try:
             result = await run_indexer_awaitable(
                 download_indexer_result_public(
@@ -2258,6 +2386,7 @@ class MediaSubscriptionService:
                     claim["target"],
                     admission_id=admission_id,
                     before_submit=begin_submission,
+                    **route_options,
                 )
             )
         except asyncio.CancelledError:
@@ -2275,6 +2404,12 @@ class MediaSubscriptionService:
         request_id = int(result.get("request_id") or 0)
         request_row = download_requests_repo.get_download_request(request_id) if request_id else None
         request_status = request_row["status"] if request_row else result.get("status")
+        if inventory_rejection is not None and not request_id:
+            media_subscriptions_repo.fail_unbound_media_download_admission(
+                admission_id, str(inventory_rejection),
+                expired_candidate=candidate if inventory_rejection.code == "already_present" else None,
+            )
+            raise inventory_rejection
         if request_status == "cancelled":
             message = "下载请求已取消，可重新选择候选资源"
             if request_row is None:
@@ -2329,6 +2464,9 @@ class MediaSubscriptionService:
                 released = media_subscriptions_repo.fail_unbound_media_download_admission(admission_id, message)
                 if require_active_check:
                     self._ensure_active_check(subscription_id, revision, cancel_event)
+                    if automatic is not None:
+                        automatic.require_current_profiles()
+                        automatic.require_current_target()
                 elif stop_requested():
                     raise MediaSubscriptionError(
                         "应用正在停止，下载提交已取消", status_code=409, code="cancelled"

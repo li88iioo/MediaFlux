@@ -455,21 +455,34 @@
         }
     }
 
-    async function collectPages(path, signal) {
+    async function collectPages(path, signal, identity) {
         const base = new URL(path, window.location.origin);
-        const rows = [];
-        let next = null;
-        do {
-            const url = new URL(base);
-            for (const [key, value] of Object.entries(next || {})) url.searchParams.set(key, value);
-            const page = await apiJSON(`${url.pathname}${url.search}`, {}, signal);
-            if (!Array.isArray(page.items) || (page.has_more && (!page.next || JSON.stringify(page.next) === JSON.stringify(next)))) {
-                throw new Error('列表续页信息不完整，请刷新重试');
-            }
-            rows.push(...page.items);
-            next = page.has_more ? page.next : null;
-        } while (next);
-        return rows;
+        // 媒体订阅按更新时间分页。调度领取或保存可能让尚未读取的订阅越过游标。
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const rows = [];
+            const ids = new Set();
+            let total = null;
+            let next = null;
+            let changed = false;
+            do {
+                const url = new URL(base);
+                for (const [key, value] of Object.entries(next || {})) url.searchParams.set(key, value);
+                const page = await apiJSON(`${url.pathname}${url.search}`, {}, signal);
+                if (!Array.isArray(page.items) || (page.has_more && (!page.next || JSON.stringify(page.next) === JSON.stringify(next)))) {
+                    throw new Error('列表续页信息不完整，请刷新重试');
+                }
+                rows.push(...page.items);
+                next = page.has_more ? page.next : null;
+                if (identity) {
+                    total ??= page.total;
+                    for (const row of page.items) ids.add(identity(row));
+                    changed = page.total !== total || ids.size !== rows.length
+                        || ids.size > total || (next ? ids.size >= total : ids.size !== total);
+                }
+            } while (next && !changed);
+            if (!changed) return rows;
+        }
+        throw new Error('读取期间媒体订阅列表发生变化，请刷新重试');
     }
 
     async function loadMedia({preserve = true} = {}) {
@@ -502,7 +515,7 @@
                 rows = item ? [item] : [];
             } else {
                 const query = status ? `?status=${encodeURIComponent(status)}` : '';
-                rows = await collectPages(`/api/subscriptions/media${query}`, controller.signal);
+                rows = await collectPages(`/api/subscriptions/media${query}`, controller.signal, item => item.id);
             }
             if (requestId !== state.mediaRequestId) return;
             await settleSkeleton(elements.mediaList);

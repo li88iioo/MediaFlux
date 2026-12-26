@@ -82,7 +82,7 @@ class AdmissionCancellationTests(unittest.IsolatedAsyncioTestCase):
         entered = asyncio.Event()
         request_ids = []
         async def bound_submit(*args, admission_id, before_submit, **kwargs):
-            self.assertEqual(before_submit(), "")
+            self.assertEqual(await before_submit(), "")
             rid, _ = download_requests_repo.create_download_request("bound-cancel", "magnet", admission_id=admission_id)
             download_requests_repo.update_download_request(rid, status="manual_review", qb_status="outcome_unknown")
             request_ids.append(rid)
@@ -118,7 +118,7 @@ class AdmissionCancellationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 finished.set()
         async def submit(*args, admission_id, before_submit, **kwargs):
-            self.assertEqual(before_submit(), "")
+            self.assertEqual(await before_submit(), "")
             await asyncio.to_thread(late_submit, admission_id)
         with patch("app.modules.media_subscriptions.get_indexer_service", return_value=object()), \
              patch("app.modules.media_subscriptions.download_indexer_result_public", side_effect=submit):

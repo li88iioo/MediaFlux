@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from types import MappingProxyType
@@ -1106,9 +1106,14 @@ def _register_candidate_lookup(conn: sqlite3.Connection) -> None:
 def current_subscription_candidate_ids(
     subscription_id: int, revision: int, ids: Iterable[int] | None, *,
     connection: sqlite3.Connection | None = None, include_submitted: bool = False,
+    exclude_available_media_keys: Collection[str] = (),
 ) -> set[int]:
     """在原巡检范围内核对候选。旧提醒没有成员编号时仅判断是否仍有可用项。"""
     params: list[Any] = [subscription_id, revision, include_submitted]
+    available_scope = ""
+    if exclude_available_media_keys:
+        available_scope = " AND c.media_key NOT IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(sorted(exclude_available_media_keys)))
     scope = " LIMIT 1"
     if ids is not None:
         scope = " AND c.id IN (SELECT value FROM json_each(?))"
@@ -1119,7 +1124,8 @@ def current_subscription_candidate_ids(
             "SELECT c.id FROM media_subscriptions s JOIN media_subscription_candidates c ON c.subscription_id=s.id "
             "WHERE s.id=? AND s.revision=? AND s.deleted_at IS NULL AND s.enabled=1 "
             "AND ((? AND c.status='submitted') OR (c.status='available' "
-            "AND datetime(c.expires_at)>datetime('now','localtime') AND result_available(c.result_id)))" + scope,
+            "AND datetime(c.expires_at)>datetime('now','localtime') AND result_available(c.result_id)"
+            + available_scope + "))" + scope,
             params,
         )}
 
