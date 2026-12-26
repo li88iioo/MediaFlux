@@ -192,17 +192,9 @@ def _snapshot(item) -> tuple:
     )
 
 
-def _verify_cloud_file(client, references: list[DeleteTarget], directories: dict, parents: dict, frozen_dirs=None):
-    file_id = references[0].file_id
-    item = client.file_info(file_id)
-    if item is None or item.is_dir or str(item.file_id) != file_id:
-        raise DirectoryScrapeConflictError("云端文件已不存在或类型变化；不会重试回收站删除")
-    identity = (item.name, str(item.etag), int(item.size))
-    if any(identity != (target.name, target.etag, target.size) for target in references):
-        raise DirectoryScrapeConflictError("云端文件与 STRM 索引不一致，请先同步核对")
-    current = item
+def _verified_ancestors(client, current, directories: dict, parents: dict, frozen_dirs=None) -> set[str]:
     ancestors = {"0"}
-    visited = {file_id}
+    visited = {current.file_id}
     while True:
         if frozen_dirs and current.file_id in frozen_dirs and _snapshot(current) != _snapshot(frozen_dirs[current.file_id]):
             raise DirectoryScrapeConflictError("作品目录归属或名称已变化，已停止删除")
@@ -224,6 +216,18 @@ def _verify_cloud_file(client, references: list[DeleteTarget], directories: dict
         current = parents[parent_id]
         if current is None or not current.is_dir or str(current.file_id) != parent_id:
             raise DirectoryScrapeConflictError("无法确认云端文件的父目录")
+    return ancestors
+
+
+def _verify_cloud_file(client, references: list[DeleteTarget], directories: dict, parents: dict, frozen_dirs=None):
+    file_id = references[0].file_id
+    item = client.file_info(file_id)
+    if item is None or item.is_dir or str(item.file_id) != file_id:
+        raise DirectoryScrapeConflictError("云端文件已不存在或类型变化；不会重试回收站删除")
+    identity = (item.name, str(item.etag), int(item.size))
+    if any(identity != (target.name, target.etag, target.size) for target in references):
+        raise DirectoryScrapeConflictError("云端文件与 STRM 索引不一致，请先同步核对")
+    ancestors = _verified_ancestors(client, item, directories, parents, frozen_dirs)
     if any(target.source_id not in ancestors for target in references):
         raise DirectoryScrapeConflictError("云端文件已离开已配置 STRM 来源，已取消删除")
     candidate = DeleteCandidate(item.file_id, item.name, item.parent_id, item.size, item.etag)
@@ -477,6 +481,19 @@ def execute_delete(payload: dict, expected: tuple[DeleteTarget, ...]) -> dict:
             removed.add(file_id)
         # 不调用递归目录删除。云端新增内容会让安全空目录删除拒绝，绝不会被顺带删除。
         organizer = Organizer(client=client, recognition_enabled=False)
+        frozen_dirs = parents | directories
+
+        def recheck_after_removal(current):
+            # 原本为空或成员由其他操作移走时，不能将时间变化归于本次回收。
+            members = inventories[current.file_id]
+            if not members or not removed.issuperset(members):
+                raise DirectoryScrapeConflictError("目录时间已变化，无法核实所有原成员均由本次回收，已保留")
+            _verified_ancestors(client, current, {}, {}, frozen_dirs)
+            live_protected, _ = _protected_directories()
+            if current.file_id in live_protected or prepare_delete(payload) != expected:
+                raise DirectoryScrapeConflictError("删除范围或保护配置已变化，已保留目录")
+            assert_guangya_download_delete_allowed(client, current)
+
         def depth(directory_id):
             count, current = 0, directory_id
             while current in directories:
@@ -491,10 +508,17 @@ def execute_delete(payload: dict, expected: tuple[DeleteTarget, ...]) -> dict:
             live_protected, _ = _protected_directories()
             report = organizer._clean_empty_dirs_report(
                 [(directory_id, 0)], protected_source_ids=protected | live_protected,
+                expected_locations={directory_id: (info.parent_id, info.name)},
+                audit_reason="Jellyfin 用户主动删除媒体后回收范围内的空目录",
+                recheck_after_removal=recheck_after_removal,
             )
+            if report["cleaned"]:
+                removed.add(directory_id)
             stats["empty_dirs_cleaned"] = stats.get("empty_dirs_cleaned", 0) + report["cleaned"]
             if report.get("reasons"):
                 stats.setdefault("directory_cleanup_reasons", []).extend(report["reasons"])
+            if report.get("blocked_before_delete"):
+                raise DirectoryScrapeConflictError("媒体已回收，但目录未通过写前核验，未提交该目录的回收请求")
             if any(report.get(key) for key in ("delete_failures", "unsupported", "unavailable")):
                 raise DirectoryScrapeConflictError("媒体已回收，但目录清理未完成；请核对删除审计")
             if directory_id in full_roots and not report["cleaned"]:

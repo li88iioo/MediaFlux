@@ -59,6 +59,18 @@ class DirectorySnapshotChangedError(RuntimeError):
     """分页期间目录发生变化；必须丢弃本轮数据并重新证明完整性。"""
 
 
+class EmptyDirectoryCheckFailed(RuntimeError):
+    """空目录回收的写前检查未通过，消息可用于审计。"""
+
+
+class EmptyDirectoryTimestampChanged(EmptyDirectoryCheckFailed):
+    """同一位置的空目录候选返回了较新的时间戳，供调用方只读复核。"""
+
+    def __init__(self, current: GuangYaFile) -> None:
+        super().__init__("目录更新时间已变化，已保留")
+        self.current = current
+
+
 class DirectoryTotalChangedError(DirectorySnapshotChangedError):
     """记录变化位置，区分全账号通配列表与指定目录（包括独立的根目录核验）。"""
 
@@ -2659,7 +2671,9 @@ class GuangYaClient:
         _validate_read_response(res)
         return res
 
-    def _file_detail_entry(self, file_id: str, *, deadline: float | None = None) -> GuangYaFile | None:
+    def _file_detail_entry(
+        self, file_id: str, *, deadline: float | None = None, require_parent: bool = False,
+    ) -> GuangYaFile | None:
         res = self._read_file_detail(file_id, deadline=deadline)
         payload = _detail_file_payload(res)
         if not payload:
@@ -2671,6 +2685,9 @@ class GuangYaClient:
             ):
                 return None
             raise RuntimeError("光鸭文件详情响应不完整，无法确认对象不存在")
+        if require_parent and _first_value(payload, ("parentId", "parentID")) is None:
+            # 空目录回收的位置校验不能把未提供的父 ID 当作根目录。
+            raise EmptyDirectoryCheckFailed("目录位置无法核实，已保留")
         return _to_file(payload)
 
     def file_info(self, file_id: str) -> Optional[GuangYaFile]:
@@ -2807,15 +2824,26 @@ class GuangYaClient:
     def _assert_empty_directory_snapshot(
         current: GuangYaFile | None,
         *,
+        file_id: str,
         expected_etag: str,
         expected_updated_at: int,
+        expected_location: tuple[str, str] | None,
     ) -> None:
         if current is None or not current.is_dir:
-            raise RuntimeError("目录状态已变化，已保留")
-        if expected_etag and (current.etag or "") != expected_etag:
-            raise RuntimeError("目录版本已变化，已保留")
+            raise EmptyDirectoryCheckFailed("目录状态已变化，已保留")
+        if expected_location is not None and (
+            current.file_id != file_id or (current.parent_id, current.name) != expected_location
+        ):
+            raise EmptyDirectoryCheckFailed("目录身份或位置已变化，已保留")
+        if (expected_etag or expected_location is not None) and (current.etag or "") != expected_etag:
+            raise EmptyDirectoryCheckFailed("目录版本已变化，已保留")
         if expected_updated_at and (current.updated_at or 0) != expected_updated_at:
-            raise RuntimeError("目录更新时间已变化，已保留")
+            if (
+                expected_location is not None and not expected_etag and not current.etag
+                and (current.updated_at or 0) > expected_updated_at
+            ):
+                raise EmptyDirectoryTimestampChanged(current)
+            raise EmptyDirectoryCheckFailed("目录更新时间已变化，已保留")
 
     def delete_empty_directory(
         self,
@@ -2823,47 +2851,63 @@ class GuangYaClient:
         *,
         expected_etag: str = "",
         expected_updated_at: int = 0,
+        expected_location: tuple[str, str] | None = None,
     ) -> bool:
-        """复核空目录身份后移入回收站，优先使用 Provider 原子接口。"""
-        normalized_id = (file_id or "").strip()
-        expected_etag = (expected_etag or "").strip()
-        try:
-            expected_updated_at = max(0, (expected_updated_at or 0))
-        except (TypeError, ValueError):
-            expected_updated_at = 0
-        if not normalized_id:
-            raise RuntimeError("空目录标识无效")
-        if not expected_etag and not expected_updated_at:
-            raise RuntimeError("目录缺少可验证的版本信息，已保留")
-
+        """复核空目录后移入回收站，调用方可额外锁定父 ID 与名称。"""
         with self._token_lock:
-            if self._invalidate_if_stale():
-                raise RuntimeError("光鸭登录凭证已撤销，请重新登录")
-            self._ensure_fresh_token()
-            raw = self._raw
-            if raw is None:
-                raise RuntimeError("光鸭未登录，请先扫码或使用短信登录")
-            conditional_delete = getattr(raw, "fs_delete_empty", None)
-            fallback_delete = getattr(raw, "fs_delete", None)
-            if not callable(conditional_delete) and not callable(fallback_delete):
-                raise RuntimeError("当前光鸭 Provider 不支持空目录删除，已保留")
-
-            def verify_empty() -> None:
-                self._assert_empty_directory_snapshot(
-                    self.file_info(normalized_id),
-                    expected_etag=expected_etag,
-                    expected_updated_at=expected_updated_at,
-                )
+            try:
+                normalized_id = (file_id or "").strip()
+                expected_etag = (expected_etag or "").strip()
                 try:
-                    children = self.list_dir(normalized_id)
-                except DirectorySnapshotChangedError as exc:
-                    # 仅标记写前读取，回收请求本身的异常绝不能自动重放。
-                    setattr(exc, "provider_write_not_started", True)
-                    raise
-                if children:
-                    raise RuntimeError("目录已包含内容，已保留")
+                    expected_updated_at = max(0, (expected_updated_at or 0))
+                except (TypeError, ValueError):
+                    expected_updated_at = 0
+                if not normalized_id:
+                    raise EmptyDirectoryCheckFailed("空目录标识无效")
+                if not expected_etag and not expected_updated_at:
+                    raise EmptyDirectoryCheckFailed("目录缺少可验证的版本信息，已保留")
+                if expected_location is not None and not all(expected_location):
+                    raise EmptyDirectoryCheckFailed("目录位置无效，已保留")
+                if self._invalidate_if_stale():
+                    raise EmptyDirectoryCheckFailed("光鸭登录凭证已撤销，请重新登录")
+                self._ensure_fresh_token()
+                raw = self._raw
+                if raw is None:
+                    raise EmptyDirectoryCheckFailed("光鸭未登录，请先扫码或使用短信登录")
+                conditional_delete = getattr(raw, "fs_delete_empty", None)
+                fallback_delete = getattr(raw, "fs_delete", None)
+                if not callable(conditional_delete) and not callable(fallback_delete):
+                    raise EmptyDirectoryCheckFailed("当前光鸭 Provider 不支持空目录删除，已保留")
 
-            verify_empty()
+                def verify_empty() -> None:
+                    current = (
+                        self.file_info(normalized_id) if expected_location is None
+                        else self._file_detail_entry(normalized_id, require_parent=True)
+                    )
+                    self._assert_empty_directory_snapshot(
+                        current,
+                        file_id=normalized_id,
+                        expected_etag=expected_etag,
+                        expected_updated_at=expected_updated_at,
+                        expected_location=expected_location,
+                    )
+                    if self.list_dir(normalized_id):
+                        raise EmptyDirectoryCheckFailed("目录已包含内容，已保留")
+
+                verify_empty()
+                if not callable(conditional_delete):
+                    # 旧版 SDK 无条件删除前再次复核版本与内容，尽量缩短竞态窗口。
+                    verify_empty()
+            except (EmptyDirectoryCheckFailed, DirectorySnapshotChangedError, GuangYaReadRejected, GuangYaLoginRequired) as exc:
+                # 只标记写前检查。请求发出后的异常必须交给审计读回，不能重放。
+                setattr(exc, "provider_write_not_started", True)
+                raise
+            except Exception as exc:
+                # 网络异常正文可能带有请求参数。
+                failure = EmptyDirectoryCheckFailed(f"光鸭目录回收前核验失败（{type(exc).__name__}），已保留")
+                setattr(failure, "provider_write_not_started", True)
+                raise failure from exc
+
             if callable(conditional_delete):
                 result = conditional_delete(
                     normalized_id,
@@ -2872,12 +2916,9 @@ class GuangYaClient:
                 )
                 failure_prefix = "光鸭原子空目录删除失败"
             else:
-                # 旧版 SDK 无条件删除前再次复核版本与内容，尽量缩短竞态窗口。
-                verify_empty()
                 assert callable(fallback_delete)
                 result = fallback_delete([normalized_id])
                 failure_prefix = "光鸭空目录回收站删除失败"
-
             if result is False:
                 raise RuntimeError(f"{failure_prefix}，目录已保留")
             try:

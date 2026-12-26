@@ -41,8 +41,8 @@ from app import database as db
 from app.repositories import media_probe as media_probe_repo
 from app.repositories.organize_history import has_settled_release_video
 from app.clients.guangya import (
-    DirectorySnapshotChangedError, GuangYaClient, GuangYaFile, GuangYaLoginRequired,
-    close_guangya_client, file_info_or_none, guangya_login_required,
+    DirectorySnapshotChangedError, EmptyDirectoryTimestampChanged, GuangYaClient,
+    GuangYaFile, GuangYaLoginRequired, close_guangya_client, file_info_or_none, guangya_login_required,
 )
 from app.config import get, get_int
 from app.database import add_organize_log, add_organize_log_items
@@ -383,6 +383,7 @@ class _DirectoryCandidate:
     source_id: str
     release: bool
     trigger: str
+    reason: str
     unread_targets: Mapping[str, str | None] | None = None
     awaiting_children: frozenset[str] = frozenset()
     frozen_promos: frozenset[tuple[str, str, str, int, str, int]] | None = None
@@ -7923,7 +7924,8 @@ class Organizer:
 
     def _settle_empty_directory(
         self, dir_id: str, candidate: _DirectoryCandidate, cancel_check: Callable[[], bool] | None,
-        report: dict, *, current: GuangYaFile | None = None, compensating: bool = False,
+        report: dict, *, current: GuangYaFile | None = None,
+        recheck_after_removal: Callable[[GuangYaFile], None] | None = None,
     ) -> Literal["retry", "cleaned", "not_empty", "unavailable", "missing_receipt"]:
         """回收推广文件后和批末都从首页重新判空；只对未发起写入的旧读返回 retry。"""
         while current is None:
@@ -7965,6 +7967,15 @@ class Organizer:
         if not expected_etag and expected_updated_at <= 0:
             raise RuntimeError("目录版本信息缺失，已保留")
 
+        def recycle(stamp: int):
+            # 落盘审计或复核范围期间也可能收到停止。
+            if cancel_check is not None and cancel_check():
+                raise OrganizeOperationCancelled("任务已停止，已保留剩余空目录")
+            location = {"expected_location": (candidate.parent_id, candidate.name)} if recheck_after_removal else {}
+            return self.client.delete_empty_directory(
+                dir_id, expected_etag=expected_etag, expected_updated_at=stamp, **location,
+            )
+
         def delete_operation():
             if cancel_check is not None and cancel_check():
                 raise OrganizeOperationCancelled("任务已停止，已保留剩余空目录")
@@ -7972,27 +7983,30 @@ class Organizer:
                 self._verify_cleanup_scope(
                     dir_id, candidate.source_id, candidate.protected, release_cleanup=candidate.release,
                 )
-            # 审计落盘期间也可能收到停止；真正发请求前仍须检查。
-            if cancel_check is not None and cancel_check():
-                raise OrganizeOperationCancelled("任务已停止，已保留剩余空目录")
-            return self.client.delete_empty_directory(
-                dir_id,
-                expected_etag=expected_etag,
-                expected_updated_at=expected_updated_at,
-            )
+            try:
+                return recycle(expected_updated_at)
+            except EmptyDirectoryTimestampChanged as exc:
+                if recheck_after_removal is None or not getattr(exc, "provider_write_not_started", False):
+                    raise
+                # 刚移走的子项可能使父目录时间稍后才更新。仍在同一条审计意图内，
+                # 复核原范围后仅接受这一次观测到的新时间，再由客户端从头核验版本和内容。
+                try:
+                    recheck_after_removal(exc.current)
+                except Exception as rejected:
+                    failure = DirectoryScrapeConflictError(safe_organize_failure(rejected))
+                    setattr(failure, "provider_write_not_started", True)
+                    raise failure from rejected
+                stamp = exc.current.updated_at
+            return recycle(stamp)
 
         try:
             execute_recycle_bin_delete(
-                self.client, trigger=candidate.trigger,
-                reason=(
-                    "整理失败补偿：清理本次创建且仍为空的目标目录"
-                    if compensating else "整理完成后清理本次扫描确认的空目录"
-                ),
+                self.client, trigger=candidate.trigger, reason=candidate.reason,
                 candidate=DeleteCandidate(file_id=dir_id, name=candidate.name, parent_id=candidate.parent_id),
                 delete_operation=delete_operation,
             )
         except DirectorySnapshotChangedError as exc:
-            if not getattr(exc, "provider_write_not_started", False) or compensating or not candidate.source_id:
+            if not getattr(exc, "provider_write_not_started", False) or not candidate.source_id:
                 raise
             return "retry"
         return "cleaned"
@@ -8084,10 +8098,12 @@ class Organizer:
         cancel_check: Callable[[], bool] | None = None,
         expected_locations: dict[str, tuple[str, str]] | None = None,
         trigger: str = "empty_dir_cleanup",
+        audit_reason: str = "整理完成后清理本次扫描确认的空目录",
         source_dir_id: str = "",
         release_source_id: str = "",
         rechecks: dict[str, _DirectoryCandidate] | None = None,
         departed_targets: dict[str, str | None] | None = None,
+        recheck_after_removal: Callable[[GuangYaFile], None] | None = None,
     ) -> dict:
         """安全清理空目录，并返回不泄露目录标识的结构化保留原因。"""
         counts = Counter(cleaned=0, delete_failures=0, protected=0, not_empty=0, unavailable=0, unsupported=0)
@@ -8171,7 +8187,7 @@ class Organizer:
                     continue
                 candidate = _DirectoryCandidate(
                     current.parent_id, current.name, frozenset(f.file_id for f in (files or ())),
-                    protected, cleanup_source_id, bool(promos), trigger,
+                    protected, cleanup_source_id, bool(promos), trigger, audit_reason,
                     unread_targets=departed if files is None and release_source_id else None,
                     awaiting_children=awaiting,
                 )
@@ -8187,7 +8203,7 @@ class Organizer:
                     self._recycle_promos(dir_id, candidate, promos, cancel_check, counts)
                 outcome = self._settle_empty_directory(
                     dir_id, candidate, cancel_check, counts, current=None if files else current,
-                    compensating=expected_locations is not None,
+                    recheck_after_removal=recheck_after_removal,
                 )
                 if outcome == "retry":
                     pending[dir_id] = candidate
@@ -8200,6 +8216,8 @@ class Organizer:
                 break
             except Exception as exc:
                 counts["delete_failures"] += 1
+                if getattr(exc, "provider_write_not_started", False):
+                    counts["blocked_before_delete"] += 1
                 reason = " ".join(redact_sensitive_text(str(exc) or type(exc).__name__).split())[:160]
                 failures[reason] += 1
 
@@ -8238,7 +8256,7 @@ class Organizer:
                 protected_source_ids=protected | {target_root_id, source_root_id},
                 cancel_check=cancel_check,
                 expected_locations={item.file_id: (item.parent_id, item.name) for item in created},
-                trigger=trigger,
+                trigger=trigger, audit_reason="整理失败补偿：清理本次创建且仍为空的目标目录",
             )
         except Exception as exc:
             logger.warning("整理失败后回收本次新建的空目标目录失败 type=%s", type(exc).__name__)

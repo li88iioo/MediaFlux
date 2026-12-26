@@ -14,17 +14,13 @@ from app import config
 from app import database as db
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import strm as strm_repo
-from app.clients.guangya import GuangYaFile
+from app.clients.guangya import GuangYaClient, GuangYaFile
 from app.modules import jellyfin_delete as deletion
 from app.modules import organize_rules, strm
 from app.modules.directory_scrape_errors import DirectoryScrapePublicError
 from app.repositories.strm import list_strm_path_owners
 from tests import test_jellyfin_delete as legacy
 from tests.support import IsolatedDatabaseTestCase
-
-
-class _GuardedDirectoryConflict(RuntimeError):
-    provider_write_not_started = True
 
 
 class _Cloud:
@@ -42,6 +38,7 @@ class _Cloud:
                 "logged_in",
                 "file_info",
                 "list_dir",
+                "list_recycle",
                 "delete",
                 "delete_empty_directory",
                 "supports_guarded_empty_directory_delete",
@@ -50,10 +47,19 @@ class _Cloud:
         )
         self.provider.logged_in = True
         self.provider.supports_guarded_empty_directory_delete = True
-        self.provider.supports_atomic_empty_directory_delete = True
+        self.provider.supports_atomic_empty_directory_delete = False
         self.provider.file_info.side_effect = self.info
         self.provider.list_dir.side_effect = self.list_dir
+        self.provider.list_recycle.return_value = []
         self.provider.delete.side_effect = self.delete
+        # 和现用 SDK 一样只提供 fs_delete。让真实客户端执行版本检查、判空和异常分类。
+        self.raw = Mock(spec=("fs_delete", "fs_detail"))
+        self.raw.fs_delete.side_effect = self.recycle_directory
+        self.raw.fs_detail.side_effect = self.directory_detail
+        self.client = GuangYaClient(token_file=fixture.root / "unused.json")
+        case.addCleanup(self.client.close)
+        self.client._raw = self.raw
+        self.client.list_dir = self.provider.list_dir
         self.provider.delete_empty_directory.side_effect = self.delete_empty_directory
         fixture.provider = self.provider
         fixture.factory.return_value = self.provider
@@ -72,6 +78,15 @@ class _Cloud:
         if self.after_list is not None:
             self.after_list(parent_id)
         return snapshot
+
+    def directory_detail(self, file_id):
+        item = self.info(file_id)
+        if item is None:
+            return {"code": 149}
+        return {"code": 0, "data": {"fileInfo": {
+            "fileId": item.file_id, "fileName": item.name, "parentId": item.parent_id,
+            "isDir": item.is_dir, "etag": item.etag, "utime": item.updated_at,
+        }}}
 
     def bump(self, file_id):
         item = self.nodes.get(file_id)
@@ -118,11 +133,9 @@ class _Cloud:
         if self.after_delete is not None:
             self.after_delete(file_id)
 
-    def delete_empty_directory(
-        self, file_id, *, expected_etag="", expected_updated_at=0
-    ):
+    def delete_empty_directory(self, file_id, **guards):
         self.case.assertTrue(
-            expected_etag or expected_updated_at, "空目录删除必须携带版本凭据"
+            guards.get("expected_etag") or guards.get("expected_updated_at"), "空目录删除必须携带版本凭据"
         )
         pending = [
             row
@@ -132,21 +145,15 @@ class _Cloud:
         self.case.assertEqual(len(pending), 1, "空目录回收前必须已有真实 pending 审计")
         if self.before_empty_delete is not None:
             self.before_empty_delete(file_id)
-        # 模拟真实 provider 的版本检查与双重空目录复核，不让测试桩掩盖递归删除。
-        for _ in range(2):
-            current = self.provider.file_info(file_id)
-            if (
-                current is None
-                or not current.is_dir
-                or (expected_etag and current.etag != expected_etag)
-                or (expected_updated_at and current.updated_at != expected_updated_at)
-            ):
-                raise _GuardedDirectoryConflict("目录版本变化，已保留")
-            if self.provider.list_dir(file_id):
-                raise _GuardedDirectoryConflict("目录非空，已保留")
+        return self.client.delete_empty_directory(file_id, **guards)
+
+    def recycle_directory(self, ids):
+        file_id, = ids
+        self.case.assertTrue(self.nodes[file_id].is_dir)
+        self.case.assertFalse(self.listings.get(file_id), "不得递归回收有内容的目录")
         self.events.append(("directory", file_id))
         self.remove(file_id)
-        return True
+        return {"code": 0}
 
     @property
     def deleted_files(self):
@@ -1012,6 +1019,24 @@ class JellyfinScopedDeleteTests(IsolatedDatabaseTestCase):
                 self.assertTrue({"movie", "nfo"} <= self.cloud.nodes.keys())
                 self.cloud.provider.delete_empty_directory.assert_not_called()
 
+    def test_cleanup_does_not_adopt_a_move_between_scope_validation_and_empty_listing(self):
+        path, root = self.movie()
+
+        def move_after_listing(directory_id):
+            self.cloud.after_list = None
+            self.fx.change_node(directory_id, parent_id="source-b")
+
+        def after_recycle(_):
+            self.cloud.after_list = move_after_listing
+
+        self.cloud.after_delete = after_recycle
+        result = self.execute(self.payload("movie", root, path))
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(self.cloud.nodes["movie"].parent_id, "source-b")
+        self.cloud.provider.delete_empty_directory.assert_not_called()
+        self.assertEqual([row["file_id"] for row in self.fx.audits()], ["movie-video"])
+        self.fx.assert_retired("source-a")
+
     def test_guarded_empty_directory_delete_rechecks_new_children_and_versions(self):
         for change in ("new-child", "version"):
             with self.subTest(change=change):
@@ -1032,6 +1057,9 @@ class JellyfinScopedDeleteTests(IsolatedDatabaseTestCase):
                 self.assertEqual(self.cloud.deleted_directories, [])
                 self.assertIn("movie", self.cloud.nodes)
                 self.cloud.provider.delete_empty_directory.assert_called_once()
+                self.cloud.raw.fs_delete.assert_not_called()
+                self.cloud.provider.list_recycle.assert_not_called()
+                self.assertIn("未提交", result["error"])
                 if change == "new-child":
                     self.assertIn("late-file", self.cloud.nodes)
                 self.assertTrue(
@@ -1041,6 +1069,127 @@ class JellyfinScopedDeleteTests(IsolatedDatabaseTestCase):
                     )
                 )
                 self.fx.assert_retired("source-a")
+
+    def test_directory_time_settles_after_movie_recycle_with_only_one_submission(self):
+        for change_at in ("first_detail", "second_detail"):
+            with self.subTest(change_at=change_at):
+                self.reset_case()
+                path, root = self.movie()
+                self.cloud.after_delete = lambda _: self.fx.change_node("movie", etag="", updated_at=10)
+
+                def advance(directory_id):
+                    self.cloud.after_list = None
+                    self.fx.change_node(directory_id, updated_at=11)
+
+                def before(directory_id, *, change_at=change_at):
+                    self.cloud.before_empty_delete = None
+                    if change_at == "first_detail":
+                        advance(directory_id)
+                    else:
+                        self.cloud.after_list = advance
+
+                self.cloud.before_empty_delete = before
+                result = self.execute(self.payload("movie", root, path))
+                self.assert_success(result, {"movie-video"})
+                self.assertEqual(result["stats"]["empty_dirs_cleaned"], 1)
+                self.assertEqual(self.cloud.events, [("file", "movie-video"), ("directory", "movie")])
+                self.cloud.raw.fs_delete.assert_called_once_with(["movie"])
+                self.cloud.provider.list_recycle.assert_not_called()
+                self.assertEqual([row["status"] for row in self.fx.audits()], ["success", "success"])
+
+    def test_directory_time_can_settle_on_series_after_its_seasons_were_recycled(self):
+        first, second, third = self.show()
+
+        def recycle(ids):
+            result = self.cloud.recycle_directory(ids)
+            if not self.cloud.listings.get("show") and "show" in self.cloud.nodes:
+                self.fx.change_node("show", etag="", updated_at=10)
+            return result
+
+        def advance(directory_id):
+            if directory_id == "show":
+                self.fx.change_node("show", updated_at=11)
+
+        self.cloud.raw.fs_delete.side_effect = recycle
+        self.cloud.before_empty_delete = advance
+        result = self.execute(self.payload("series", first.parent.parent, first, second, third))
+        self.assert_success(result, {"episode-1", "episode-2", "episode-3"})
+        self.assertCountEqual(self.cloud.deleted_directories, ["season-1", "season-2", "show"])
+        self.assertEqual(self.cloud.deleted_directories[-1], "show")
+        self.assertEqual(self.cloud.raw.fs_delete.call_count, 3)
+
+    def test_directory_time_recheck_requires_original_scope_and_stable_empty_contents(self):
+        for change in ("unstable", "new-child", "download", "detached", "moved", "protected", "already-empty"):
+            with self.subTest(change=change):
+                self.reset_case()
+                path, root = self.movie()
+                directory = self.directory("extra", "Extra", "movie") if change == "already-empty" else "movie"
+                self.cloud.after_delete = lambda _: self.fx.change_node(directory, etag="", updated_at=10)
+
+                def race(file_id, *, change=change):
+                    now = self.cloud.nodes[file_id].updated_at + 1
+                    self.fx.change_node(file_id, updated_at=now)
+                    if change != "unstable" or now >= 12:
+                        self.cloud.before_empty_delete = None
+                    if change == "new-child":
+                        # 新文件已列出，但目录时间尚未再次变化。
+                        self.fx.store_node(GuangYaFile("late", "late.mkv", False, parent_id=file_id))
+                    elif change == "download":
+                        self.fx.request_download(source_id=file_id)
+                    elif change == "detached":
+                        self.cloud.listings["source-a"].clear()
+                    elif change == "moved":
+                        self.fx.change_node("source-a", parent_id="0")
+                    elif change == "protected":
+                        self.fx.values["GY_ORGANIZE_TARGET_DIR"] = file_id
+
+                self.cloud.before_empty_delete = race
+                result = self.execute(self.payload("movie", root, path))
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["completed"], 1)
+                self.cloud.provider.delete.assert_called_once_with(["movie-video"])
+                self.cloud.raw.fs_delete.assert_not_called()
+                self.cloud.provider.list_recycle.assert_not_called()
+                self.assertIn(directory, self.cloud.nodes)
+                self.assertEqual([row["status"] for row in self.fx.audits()], ["success", "blocked"])
+                self.fx.assert_retired("source-a")
+
+    def test_lost_directory_response_never_resubmits_or_assumes_success(self):
+        for recycled in (False, True):
+            with self.subTest(recycled=recycled):
+                self.reset_case()
+                path, root = self.movie()
+                self.cloud.after_delete = lambda _: self.fx.change_node("movie", etag="", updated_at=10)
+                self.cloud.before_empty_delete = lambda did: self.fx.change_node(did, updated_at=11)
+
+                def lose_response(ids, *, recycled=recycled):
+                    if recycled:
+                        self.cloud.provider.list_recycle.return_value = [self.cloud.info("movie")]
+                        self.cloud.recycle_directory(ids)
+                    raise ConnectionResetError("private-detail")
+
+                self.cloud.raw.fs_delete.side_effect = lose_response
+                result = self.execute(self.payload("movie", root, path))
+                self.assertEqual(result["ok"], recycled, result)
+                self.assertEqual(result["completed"], 1)
+                self.cloud.raw.fs_delete.assert_called_once_with(["movie"])
+                self.cloud.provider.list_recycle.assert_called_once()
+                self.assertEqual([row["status"] for row in self.fx.audits()],
+                                 ["success", "success" if recycled else "interrupted"])
+                self.assertNotIn("private-detail", json.dumps(result))
+                self.fx.assert_retired("source-a")
+
+    def test_failed_directory_read_before_recycle_does_not_report_an_unknown_write(self):
+        path, root = self.movie()
+        self.cloud.raw.fs_detail.side_effect = OSError("private-detail")
+        result = self.execute(self.payload("movie", root, path))
+        self.assertFalse(result["ok"], result)
+        self.assertIn("未提交", result["error"])
+        self.cloud.raw.fs_delete.assert_not_called()
+        self.cloud.provider.list_recycle.assert_not_called()
+        audit = self.fx.audits()[-1]
+        self.assertEqual(audit["status"], "blocked")
+        self.assertNotIn("private-detail", json.dumps([result, audit]))
 
     def test_provider_without_guarded_cleanup_retains_empty_directory_not_recursive_delete(
         self,
