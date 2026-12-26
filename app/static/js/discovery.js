@@ -134,7 +134,7 @@
         activeCard: null,
         resourceResultsEnabled: root.dataset.resourceResultsEnabled !== 'false',
         selectedResourceIds: new Set(),
-        pendingResourceSelectionKeys: new Set(),
+        pendingResourceSelections: new Map(),
         resourceResults: new Map(),
         activeResourceSiteId: '',
         resourceSort: 'relevance_desc',
@@ -1550,7 +1550,7 @@
         cancelResourceSearch();
         hideDialogNotification();
         state.selectedResourceIds.clear();
-        state.pendingResourceSelectionKeys.clear();
+        state.pendingResourceSelections.clear();
         state.resourceResults.clear();
         state.activeResourceSiteId = '';
         state.resourceSort = 'relevance_desc';
@@ -1828,7 +1828,7 @@
             return true;
         }
         if (state.selectedResourceIds.has(resultId)) return true;
-        if (state.selectedResourceIds.size + state.pendingResourceSelectionKeys.size >= RESOURCE_SELECTION_LIMIT) {
+        if (state.selectedResourceIds.size + state.pendingResourceSelections.size >= RESOURCE_SELECTION_LIMIT) {
             const message = resourceSelectionLimitMessage();
             renderResourceNotice({type: 'warning', message});
             announce(message);
@@ -2014,7 +2014,7 @@
             .filter((resultId) => !resourceResultTerminal(resultId))
             .slice(0, RESOURCE_SELECTION_LIMIT);
         const selectedCount = state.selectedResourceIds.size;
-        const pendingCount = state.pendingResourceSelectionKeys.size;
+        const pendingCount = state.pendingResourceSelections.size;
         const readySelectedIds = [...state.selectedResourceIds].filter((resultId) => {
             return isDownloadableResult(state.resourceResults.get(resultId))
                 && !resourceResultTerminal(resultId)
@@ -2086,8 +2086,8 @@
         selectAll.append(icon('check-square'), node('span', '', '全选当前页'));
         selectAll.addEventListener('click', () => {
             state.resourceBatchSummary = '';
-            if (state.pendingResourceSelectionKeys.size) {
-                state.pendingResourceSelectionKeys.clear();
+            if (state.pendingResourceSelections.size) {
+                state.pendingResourceSelections.clear();
                 syncResourceControls();
                 return;
             }
@@ -2738,7 +2738,7 @@
     }
 
     async function submitResourceBatch(target, trigger = null) {
-        if (state.resourceBatchBusy || state.pendingResourceSelectionKeys.size) return;
+        if (state.resourceBatchBusy || state.pendingResourceSelections.size) return;
         const detailRequestId = state.detailRequestId;
         const selectedResultIds = [...state.selectedResourceIds].filter((resultId) => {
             return isDownloadableResult(state.resourceResults.get(resultId))
@@ -2759,20 +2759,44 @@
             syncResourceControls();
             return;
         }
+        const selection = resultIds.map((id) => state.resourceResults.get(id));
+        const rowIds = new Map(selection.map((item) => [item.downloadResultId || item.result_id, item.result_id]));
         const targetLabel = target === 'qb' ? 'qBittorrent' : target === 'guangya' ? '光鸭' : 'qBittorrent 与光鸭';
-        const confirmed = await window.appConfirm?.({
+        const message = [`目标：${targetLabel}`, ...selection.map((item) =>
+            `${resourceSiteName(resourceSiteKey(item), item.site_name)} · ${item.title || '未命名资源'}`,
+        )].join('\n');
+        const confirmation = window.appConfirm?.({
             trigger,
             kicker: '资源下载',
             title: `提交 ${resultIds.length} 条资源？`,
-            message: target === 'both'
-                ? '将同时提交到 qBittorrent 与光鸭。'
-                : `目标：${targetLabel}`,
+            message,
             confirmText: `提交到${target === 'both' ? '两者' : target === 'qb' ? ' qB' : '光鸭'}`,
             icon: 'send',
         });
+        const confirmationMessage = document.getElementById('appConfirmMessage');
+        if (confirmationMessage) {
+            confirmationMessage.style.maxHeight = 'min(45vh, 320px)';
+            confirmationMessage.style.overflowY = 'auto';
+            confirmationMessage.tabIndex = 0;
+        }
+        let confirmed;
+        try {
+            confirmed = await confirmation;
+        } finally {
+            if (confirmationMessage) {
+                confirmationMessage.style.removeProperty('max-height');
+                confirmationMessage.style.removeProperty('overflow-y');
+                confirmationMessage.removeAttribute('tabindex');
+            }
+        }
         if (!confirmed || state.detailRequestId !== detailRequestId || state.resourceBatchBusy
-            || !resultIds.every((id) => state.selectedResourceIds.has(id) && !resourceResultSubmitting(id))) return;
-        const rowIds = new Map(resultIds.map((id) => [state.resourceResults.get(id)?.downloadResultId || id, id]));
+            || state.pendingResourceSelections.size || !selection.every((item) => {
+                const id = item.result_id;
+                const current = state.resourceResults.get(id);
+                return state.selectedResourceIds.has(id) && !resourceResultSubmitting(id)
+                    && !resourceTargetSubmitted(id, target) && isDownloadableResult(current)
+                    && (current.downloadResultId || id) === (item.downloadResultId || id);
+            })) return;
         const resultKeys = new Map(resultIds.map((id) => [id, resourceResultKey(id)]));
         const submission = beginResourceSubmission(detailRequestId, resultKeys.values());
         state.resourceBatchBusy = true;
@@ -2951,6 +2975,7 @@
         checkbox.addEventListener('change', () => {
             if (!result.result_id) return;
             state.resourceBatchSummary = '';
+            if (checkbox.checked) state.pendingResourceSelections.delete(result.resource_key);
             setResourceSelected(result.result_id, checkbox.checked);
             syncResourceControls();
         });
@@ -3265,13 +3290,13 @@
                         // 首批到达时才冻结当前选择，后续翻页也能找回相同资源。
                         if (resort && sameSearchContext) {
                             state.selectedResourceIds.forEach((id) => {
-                                const key = state.resourceResults.get(id)?.resource_key;
-                                if (key && !resourceResultTerminal(id)) {
-                                    state.pendingResourceSelectionKeys.add(key);
+                                const result = state.resourceResults.get(id);
+                                if (result?.resource_key && !resourceResultTerminal(id)) {
+                                    state.pendingResourceSelections.set(result.resource_key, resourceSiteKey(result));
                                 }
                             });
                         } else {
-                            state.pendingResourceSelectionKeys.clear();
+                            state.pendingResourceSelections.clear();
                         }
                         state.resourceResults.clear();
                         state.resourceSourceOrder.clear();
@@ -3300,14 +3325,18 @@
                 receivedResultIds.add(resultId);
                 snapshotIds.add(resultId);
                 const previous = state.resourceResults.get(resultId);
+                const restoring = isDownloadableResult(incoming)
+                    && state.pendingResourceSelections.get(incoming.resource_key) === resourceSiteKey(incoming)
+                    && !state.selectedResourceIds.has(resultId) && !resourceResultTerminal(resultId)
+                    && !resourceResultSubmitting(resultId);
                 if (previous && isDownloadableResult(previous)
-                    && (!isDownloadableResult(incoming) || resourceSiteKey(previous) !== resourceSiteKey(incoming))) return;
+                    && (!isDownloadableResult(incoming) || (!restoring && resourceSiteKey(previous) !== resourceSiteKey(incoming)))) return;
                 // 稳定行 ID 保留勾选与提交状态；向服务端提交本轮最新的有效结果引用。
                 const result = resultId === incoming.result_id ? incoming
                     : {...incoming, result_id: resultId, downloadResultId: incoming.result_id};
                 state.resourceResults.set(resultId, result);
-                if (isDownloadableResult(result) && state.pendingResourceSelectionKeys.delete(result.resource_key)
-                    && !resourceResultTerminal(resultId)) {
+                if (restoring) {
+                    state.pendingResourceSelections.delete(result.resource_key);
                     setResourceSelected(resultId, true);
                 }
 

@@ -252,7 +252,10 @@ class ResourceConfirmLayerBrowserTests(unittest.TestCase):
                 trigger.click()
                 self.assert_frontmost(page, 'appConfirmModal')
                 self.assertEqual(page.locator('#appConfirmTitle').inner_text(), '提交 5 条资源？')
-                self.assertEqual(page.locator('#appConfirmMessage').inner_text(), '目标：光鸭')
+                self.assertEqual(
+                    page.locator('#appConfirmMessage').inner_text().splitlines(),
+                    ['目标：光鸭', *(f'BTBtla · 离线测试资源 {i}' for i in range(5))],
+                )
                 card = page.locator('.app-confirm-dialog').bounding_box()
                 assert card is not None
                 self.assertGreaterEqual(card['x'], 0)

@@ -1370,6 +1370,62 @@ class IndexerServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result.partial)
                 self.assertTrue(result.complete)
 
+    async def test_media_continuation_reads_both_open_aliases_after_site_narrowing(self):
+        first, alternate = "Harbor Lights", "Harbour Lantern"
+        request = IndexerMediaSearchRequest.create(title=alternate, original_title=first, year=2024)
+        adapter = FakeAdapter("nyaa")
+        service = self.service([adapter, FakeAdapter("mikan")])
+        def candidate(title, number):
+            return item("nyaa", title, magnet=f"magnet:?xt=urn:btih:{number:040x}")
+
+        calls = []
+        outage = True
+        async def read(query):
+            calls.append((query.query, query.page))
+            if query.page == 1:
+                row = candidate("Harbor Lights 2020 2160p", 11) if query.query == first else candidate("Harbour Lantern 2024 2160p", 21)
+                return IndexerPage([row], 1, True, True)
+            if query.query == alternate and outage:
+                raise IndexerUnavailable("fixture second alias unavailable")
+            row = candidate("Harbor Lights 2024 1080p", 12) if query.query == first else candidate("Harbour Lantern 2024 720p", 22)
+            return IndexerPage([row], 2, False, True)
+
+        with patch.object(adapter, "search", side_effect=read):
+            initial = await service.search_media(request)
+            self.assertEqual(initial.site_page_states["nyaa"].next_page, 2)
+            second = replace(request, page=2)
+            partial = await service.search_media(second, ("nyaa",))
+            self.assertTrue(partial.partial)
+            self.assertIsNone(partial.site_page_states["nyaa"].has_more)
+            self.assertEqual([entry.title for entry in partial.items], ["Harbor Lights 2024 1080p"])
+            outage = False
+            recovered = await service.search_media(second, ("nyaa",), retry=True)
+
+        self.assertEqual(calls, [(first, 1), (alternate, 1), (first, 2), (alternate, 2), (first, 2), (alternate, 2)])
+        self.assertFalse(recovered.partial)
+        self.assertIs(recovered.site_page_states["nyaa"].has_more, False)
+        self.assertCountEqual([row.title for row in recovered.items], ["Harbor Lights 2024 1080p", "Harbour Lantern 2024 720p"])
+
+    async def test_hard_picture_format_changes_alias_coverage_and_cache_identity(self):
+        first, alternate = "Harbor Lights", "Harbour Lantern"
+        request = IndexerMediaSearchRequest.create(title=first, original_title=alternate, year=2024)
+        adapter = QueryAwareAdapter("mikan", {
+            first: [item("mikan", "Harbor Lights 2024 1080p HDR10", magnet=f"magnet:?xt=urn:btih:{1:040x}")],
+            alternate: [item("mikan", "Harbour Lantern 2024 2160p SDR", magnet=f"magnet:?xt=urn:btih:{2:040x}")],
+        })
+        service = self.service([adapter])
+        unrestricted = await service.search_media(request, ("mikan",), scope="agent")
+        self.assertEqual(adapter.queries, [first])
+        self.assertEqual(len(unrestricted.items), 1)
+        quality = {"dynamic_range": "SDR"}
+        restricted = await service.search_media(request, ("mikan",), scope="agent", technical_filters=quality)
+        self.assertCountEqual([row.title for row in restricted.items], [
+            "Harbor Lights 2024 1080p HDR10", "Harbour Lantern 2024 2160p SDR",
+        ])
+        self.assertEqual(adapter.queries, [first, first, alternate])
+        self.assertTrue((await service.search_media(request, ("mikan",), scope="agent", technical_filters=quality)).cached)
+        self.assertEqual(adapter.queries, [first, first, alternate])
+
     async def test_has_more_is_true_when_any_successful_provider_has_more(self):
         rows = [item("nyaa", f"Demo {number}", magnet=f"magnet:?xt=urn:btih:{number:040x}")
                 for number in range(1, 64)]

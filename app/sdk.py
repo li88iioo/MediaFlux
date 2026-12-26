@@ -2580,8 +2580,10 @@ class Resources:
             episode=episode, page=page, sort_mode=sort_mode, resolution=resolution,
         )
         service = get_indexer_service()
-        result = run_indexer_awaitable_sync(service.search_media(request, site_ids=sites, scope="agent"),
-                                          cancelled=_CALL_CANCELLED.get())
+        result = run_indexer_awaitable_sync(
+            service.search_media(request, site_ids=sites, scope="agent", technical_filters=quality),
+            cancelled=_CALL_CANCELLED.get(),
+        )
         payload = search_payload(service, result)
         payload["items"], payload["technical_filter"] = filter_technical_candidates(payload["items"], quality)
         for item in payload["items"]:

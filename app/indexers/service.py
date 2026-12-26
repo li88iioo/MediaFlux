@@ -54,12 +54,14 @@ from .query_plan import build_site_queries, needs_bilingual_search
 from .ranking import (
     annotate_clusters,
     candidate_sort_key,
+    filter_technical_candidates,
     match_order,
     match_priority,
     published_timestamp,
     rank_item,
     rank_subscription_item,
     subscription_auto_match,
+    technical_filter_arguments,
 )
 from .registry import IndexerRegistry
 from .release import parse_indexer_release_position
@@ -73,6 +75,7 @@ class _CacheEntry:
     result: AggregatedIndexerResult
     expires_at: datetime
     invalidations: set[threading.Event]
+    variant_pages: dict[str, dict[str, bool]]
 
     def valid(self, now: datetime) -> bool:
         return self.expires_at > now and not any(event.is_set() for event in self.invalidations)
@@ -94,6 +97,8 @@ class _ProviderOutcome:
     attempts: int = 0
     duration_ms: int = 0
     cache_invalidations: set[threading.Event] = field(default_factory=set)
+    variant_pages: dict[str, bool] = field(default_factory=dict)
+    variant_coverage_missing: bool = False
 
 
 class _CloseAttempt:
@@ -235,6 +240,7 @@ class IndexerService:
         timeout_seconds: float | None = None,
         on_progress: Callable[[AggregatedIndexerResult], None] | None = None,
         retry: bool = False,
+        technical_filters: dict[str, Any] | None = None,
     ) -> AggregatedIndexerResult:
         if not isinstance(request, IndexerMediaSearchRequest):
             raise IndexerValidationError("invalid media search request")
@@ -242,9 +248,10 @@ class IndexerService:
         selected = self.select_sites(site_ids, scope=scope)
         plans = {site_id: build_site_queries(site_id, request) for site_id in selected}
         plan_identity = tuple((site_id, plans[site_id]) for site_id in selected)
+        quality = {key: value for key, value in technical_filter_arguments(technical_filters or {}).items() if value}
         cache_key = (
             "media",
-            request.cache_identity(),
+            (request.cache_identity(), tuple(sorted(quality.items()))),
             request.page,
             selected,
             plan_identity,
@@ -260,6 +267,7 @@ class IndexerService:
             on_progress=on_progress,
             timeout_seconds=timeout_seconds,
             retry=retry,
+            technical_filters=quality,
         )
 
     async def _search_plans(
@@ -275,6 +283,7 @@ class IndexerService:
         on_progress: Callable[[AggregatedIndexerResult], None] | None = None,
         timeout_seconds: float | None = None,
         retry: bool = False,
+        technical_filters: dict[str, Any] | None = None,
     ) -> AggregatedIndexerResult:
         self._ensure_open()
         if timeout_seconds is not None and timeout_seconds <= 0:
@@ -346,6 +355,7 @@ class IndexerService:
                         ranking_context=ranking_context,
                         sort_mode=sort_mode,
                         retry=retry,
+                        technical_filters=technical_filters,
                     )
                 )
                 self._inflight[inflight_key] = task
@@ -422,6 +432,7 @@ class IndexerService:
         ranking_context: IndexerMediaSearchRequest | None,
         sort_mode: str,
         retry: bool,
+        technical_filters: dict[str, Any] | None,
     ) -> AggregatedIndexerResult:
         cached = self._get_cached(cache_key, retry=retry)
         if cached is not None:
@@ -434,12 +445,16 @@ class IndexerService:
         snapshot: AggregatedIndexerResult | None = None
         cache_expires_at = None
         cache_invalidations: set[threading.Event] = set()
-        if page > 1 and not retry:
+        known_variants: dict[str, dict[str, bool]] = {}
+        if page > 1:
             # 两类既有缓存键的第三项都是页码，其余部分绑定查询、站点及计划。
             previous_key = (*cache_key[:2], page - 1, *cache_key[3:])
             with self._cache_lock:
                 previous = self._cache.get(previous_key)
-                if (previous is not None and previous.valid(self._clock())
+                now = self._clock()
+                if previous is not None and previous.valid(now):
+                    known_variants.update(previous.variant_pages)
+                if (previous is not None and previous.valid(now) and not retry
                         and previous.result.complete and not previous.result.partial):
                     for site_id, state in previous.result.site_page_states.items():
                         if (state.has_more is False and site_id in previous.result.sites_succeeded
@@ -447,10 +462,24 @@ class IndexerService:
                             outcomes[site_id] = _ProviderOutcome(
                                 site_id, page=IndexerPage([], page, False, state.pagination_supported),
                                 query=previous.result.site_queries.get(site_id, ""),
+                                variant_pages=known_variants.get(site_id, {}),
                             )
-                    if outcomes:
-                        cache_expires_at = previous.expires_at
-                        cache_invalidations.update(previous.invalidations)
+                if previous is not None and (outcomes or (
+                    not retry and any(not has_more for variants in known_variants.values() for has_more in variants.values())
+                )):
+                    cache_expires_at = previous.expires_at
+                    cache_invalidations.update(previous.invalidations)
+                if ranking_context is not None:
+                    # 缩小站点范围后仍需兑现已经看见的续页。只借开放分支，避免跨范围推导空页。
+                    for other_key, entry in reversed(self._cache.items()):
+                        if other_key[:3] != previous_key[:3] or not entry.valid(now):
+                            continue
+                        other_plans = dict(cast(tuple[tuple[str, tuple[str, ...]], ...], other_key[4]))
+                        for site_id, variants in entry.variant_pages.items():
+                            if site_id not in known_variants and plans.get(site_id) == other_plans.get(site_id):
+                                open_variants = {query: True for query, has_more in variants.items() if has_more}
+                                if open_variants:
+                                    known_variants[site_id] = open_variants
 
         def latest_snapshot() -> AggregatedIndexerResult:
             # 普通查询只保留进展，等到流订阅或有时限的调用者读取时再排序、签发引用。
@@ -498,10 +527,12 @@ class IndexerService:
                 )
             outcomes[outcome.site_id] = outcome
 
+        observed_variants: dict[str, dict[str, bool]] = {site: {} for site in selected}
         token = page_observer.set(observe)
         tasks = {site_id: asyncio.create_task(self._search_site_plan(
             site_id, plans[site_id], page, ranking_context=ranking_context, sort_mode=sort_mode,
-            retry=retry,
+            retry=retry, previous_variants=known_variants.get(site_id), technical_filters=technical_filters,
+            observed_variants=observed_variants[site_id],
         )) for site_id in selected if site_id not in outcomes}
         page_observer.reset(token)
         pending = set(tasks.values())
@@ -529,6 +560,11 @@ class IndexerService:
                     finish(_ProviderOutcome(
                         site_id, error=self._public_error(site_id, IndexerTimeout("total search timeout")),
                         query=plans[site_id][0],
+                        variant_pages=observed_variants[site_id].copy(),
+                        variant_coverage_missing=any(
+                            has_more and query not in observed_variants[site_id]
+                            for query, has_more in known_variants.get(site_id, {}).items()
+                        ),
                     ))
         finally:
             unfinished = [task for task in (*tasks.values(), notifier) if not task.done()]
@@ -554,7 +590,11 @@ class IndexerService:
                 if state.has_more is True and site not in failed_sites and not result.site_truncated_counts.get(site)
                 and not outcomes[site].cache_invalidations
             } if ranking_context is not None else set()
-            self._put_cached(cache_key, result, cache_ttl, cache_invalidations, open_sites)
+            variants = {
+                site: outcome.variant_pages for site, outcome in outcomes.items()
+                if len(plans[site]) > 1 and outcome.variant_pages
+            }
+            self._put_cached(cache_key, result, cache_ttl, cache_invalidations, open_sites, variants)
         return result.clone(cached=False)
 
     @staticmethod
@@ -657,10 +697,11 @@ class IndexerService:
                     if page_result
                     else adapter_pagination_supported),
                 requested_page=page,
-                has_more=page_has_more,
+                has_more=page_has_more if page_has_more or not outcome.variant_coverage_missing else None,
                 next_page=page + 1 if page_has_more else None,
                 coverage_complete=(
                     page_result.complete and outcome.error is None and not page_result.errors
+                    and not outcome.variant_coverage_missing
                     and all(row.status in {"success", "empty"} for row in page_result.source_statuses)
                 ),
             )
@@ -1045,6 +1086,9 @@ class IndexerService:
         ranking_context: IndexerMediaSearchRequest | None,
         sort_mode: str,
         retry: bool,
+        previous_variants: dict[str, bool] | None,
+        technical_filters: dict[str, Any] | None,
+        observed_variants: dict[str, bool],
     ) -> _ProviderOutcome:
         adapter = self.registry.get(site_id)
         timeout_overhead: Callable[[], float] | None = getattr(adapter, "search_timeout_overhead_seconds", None)
@@ -1069,6 +1113,17 @@ class IndexerService:
         attempts_made = 0
         duration_ms = 0
         cache_invalidations: set[threading.Event] = set()
+        previous_variants = previous_variants or {}
+        pending_variants = {query for query, has_more in previous_variants.items() if has_more}
+        observed_variants.update({
+            query: False for query, has_more in previous_variants.items() if not has_more and not retry
+        })
+        queries = tuple(query for query in queries if query not in observed_variants)
+        if not queries:
+            return _ProviderOutcome(
+                site_id, page=IndexerPage([], page, False, pagination_supported), variant_pages=observed_variants,
+            )
+        queries = tuple(sorted(queries, key=lambda query: query not in pending_variants))
         minimum_queries = 2 if site_id == "nyaa" and needs_bilingual_search(queries) else 1
         for attempts, query in enumerate(queries, start=1):
             remaining_seconds = plan_budget_seconds - (perf_counter() - plan_started)
@@ -1102,6 +1157,9 @@ class IndexerService:
             duration_ms += outcome.duration_ms
             if outcome.error is not None:
                 if outcome.error.code == "query_rejected":
+                    if query in pending_variants:
+                        last_error = outcome
+                        break
                     if last_outcome is None:
                         last_error = outcome
                     continue  # 输入问题不是站点故障，允许尝试下一个完整别名。
@@ -1120,6 +1178,11 @@ class IndexerService:
             last_outcome = outcome
             if outcome.page is None:
                 continue
+            if (outcome.page.complete and not outcome.page.errors
+                    and (outcome.page.total_items or 0) <= len(outcome.page.items)
+                    and all(status.status in {"success", "empty"} for status in outcome.page.source_statuses)):
+                observed_variants[query] = outcome.page.has_more
+                pending_variants.discard(query)
             if outcome.page.cache_invalidated is not None:
                 cache_invalidations.add(outcome.page.cache_invalidated)
             reported_omissions = max(reported_omissions, (outcome.page.total_items or 0) - len(outcome.page.items))
@@ -1141,10 +1204,11 @@ class IndexerService:
                 merged_items = self._merge_plan_items(merged_items, plan_items)
             if pause is not None:
                 break
-            if merged_items and attempts >= minimum_queries and self._site_plan_quality_satisfied(
+            if not pending_variants and merged_items and attempts >= minimum_queries and self._site_plan_quality_satisfied(
                 merged_items,
                 media=ranking_context,
                 fallback_query=query,
+                technical_filters=technical_filters,
             ):
                 break
             if (merged_items or has_more) and attempts < len(queries):
@@ -1184,6 +1248,8 @@ class IndexerService:
         outcome.attempts = attempts_made
         outcome.duration_ms = duration_ms
         outcome.cache_invalidations = cache_invalidations
+        outcome.variant_pages = observed_variants
+        outcome.variant_coverage_missing = bool(pending_variants)
         return outcome
 
     @staticmethod
@@ -1245,6 +1311,7 @@ class IndexerService:
         *,
         media: IndexerMediaSearchRequest | None,
         fallback_query: str,
+        technical_filters: dict[str, Any] | None = None,
     ) -> bool:
         if not items:
             return False
@@ -1252,6 +1319,11 @@ class IndexerService:
             return True
         if media.auto_download:
             return any(subscription_auto_match(rank_subscription_item(item, media), media) for item in items)
+        if technical_filters:
+            matching, _ = filter_technical_candidates(
+                [{"title": item.title, "item": item} for item in items], technical_filters,
+            )
+            items = [match["item"] for match in matching]
         ranked = [
             rank_item(item, media=media, fallback_query=fallback_query)
             for item in items
@@ -1471,6 +1543,7 @@ class IndexerService:
         ttl_seconds: float,
         invalidations: set[threading.Event],
         open_sites: set[str],
+        variant_pages: dict[str, dict[str, bool]],
     ) -> None:
         now = self._clock()
         cached_result = result.clone(cached=False)
@@ -1486,9 +1559,13 @@ class IndexerService:
                 cache_key
                 for cache_key, entry in self._cache.items()
                 if not entry.valid(now)
-                or (open_sites and cache_key[:2] == key[:2] and entry.result.page > result.page
-                    and any(site in open_sites and state.has_more is False
-                            for site, state in entry.result.site_page_states.items()))
+                or (open_sites and cache_key[:2] == key[:2] and entry.result.page > result.page and (
+                    any(site in open_sites and state.has_more is False
+                        for site, state in entry.result.site_page_states.items())
+                    or any(site in entry.result.site_page_states and has_more
+                           and not entry.variant_pages.get(site, {}).get(query, False)
+                           for site in open_sites for query, has_more in variant_pages.get(site, {}).items())
+                ))
             ]
             for cache_key in stale_keys:
                 self._cache.pop(cache_key, None)
@@ -1496,6 +1573,7 @@ class IndexerService:
                 result=cached_result,
                 expires_at=now + timedelta(seconds=ttl_seconds),
                 invalidations=invalidations,
+                variant_pages=variant_pages,
             )
             self._cache.move_to_end(key)
             while len(self._cache) > self.max_cache_entries:

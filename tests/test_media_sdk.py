@@ -259,7 +259,8 @@ def test_resource_search_keeps_complete_page_and_error_coverage():
                          detail_url=f"https://{'nyaa.si' if i == 61 else 'untrusted.invalid'}/view/{i}")
              for i in range(1, 62)]
 
-    async def search(request, *, site_ids, scope):
+    async def search(request, *, site_ids, scope, technical_filters):
+        assert technical_filters == {"resolution": "", "dynamic_range": "", "exclude_hdr": False}
         assert request.media_type == "tv" and scope == "agent" and site_ids == ["nyaa"]
         return AggregatedIndexerResult(
             query=request.title, page=request.page, items=items,
@@ -350,7 +351,8 @@ def test_resource_request_roundtrip_preserves_scope_and_filters():
     calls = []
     formats = ("1080p SDR", "1080p HDR10", "1080p", "2160p SDR", "2160p HDR10", "2160p")
 
-    async def search(request, *, site_ids, scope):
+    async def search(request, *, site_ids, scope, technical_filters):
+        assert technical_filters == {key: expected[key] for key in ("resolution", "dynamic_range", "exclude_hdr")}
         calls.append((request, site_ids, scope))
         return AggregatedIndexerResult(query=request.title, page=request.page, items=[
             IndexerItem("nyaa", "Nyaa", f"Demo S{request.season:02d}E01 {fmt}",
@@ -402,7 +404,8 @@ def test_resource_request_roundtrip_preserves_scope_and_filters():
 def test_unscoped_resource_request_can_be_replayed_with_all_public_arguments():
     requests = []
 
-    async def search(request, *, site_ids, scope):
+    async def search(request, *, site_ids, scope, technical_filters):
+        assert technical_filters == {"resolution": "1080p", "dynamic_range": "SDR", "exclude_hdr": True}
         requests.append((request, site_ids, scope))
         return AggregatedIndexerResult(query=request.title, page=request.page, items=[],
                                        sites_attempted=("nyaa",), sites_succeeded=("nyaa",))

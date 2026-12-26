@@ -1021,6 +1021,50 @@ class IndexerProgressBrowserTests(unittest.TestCase):
         self.assertEqual(page.evaluate("window.batchRequests"),
                          [{"result_ids": ["new-one", "new-two"], "target": "qb"}])
 
+    def test_resort_keeps_source_with_same_hash_and_freezes_batch_confirmation(self):
+        from playwright.sync_api import expect
+
+        page = self.enterContext(self.open_profile())
+        page.evaluate("""() => {
+            const fetch = window.fetch;
+            window.batchRequests = [];
+            window.appConfirm = async options => {
+                window.batchConfirmation = [options.title, options.message];
+                return true;
+            };
+            window.fetch = (url, options) => {
+                if (url !== '/api/indexers/download/batch') return fetch(url, options);
+                window.batchRequests.push(JSON.parse(options.body));
+                return Promise.resolve(new Response('{"items":[]}', {headers: {'Content-Type': 'application/json'}}));
+            };
+        }""")
+
+        def complete(index, page_number, site, result_id, title, *, more=False):
+            resource = {"result_id": result_id, "resource_key": "same-hash", "site_id": site,
+                        "title": title, "download_state": "ready"}
+            status = {"site_id": "nyaa", "status": "success", "requested_page": page_number,
+                      "has_more": more, "pagination_supported": True}
+            payload = self.progress_payload([resource], [status], complete=True)
+            self.push_event(page, index, "complete", payload | {"page": page_number, "has_more": more})
+            page.wait_for_function("i => window.__readerCancelCalls.includes(i)", arg=index)
+
+        complete(0, 1, "nyaa", "original", "第一来源", more=True)
+        page.locator("[data-resource-site-filter='nyaa']").click()
+        page.get_by_role("checkbox", name="选择资源 第一来源").check()
+        page.locator("[data-resource-sort]").select_option("size_asc")
+        complete(1, 1, "mikan", "mirror", "同一资源的另一来源", more=True)
+        target = page.locator("[data-resource-batch-target='qb']")
+        expect(page.locator("[data-resource-batch-summary]")).to_contain_text("待重新核对 1 条")
+        expect(target).to_be_disabled()
+        page.locator(".discovery-resource-load-more").click()
+        complete(2, 2, "nyaa", "restored", "第一来源")
+        expect(page.get_by_role("checkbox", name="选择资源 第一来源")).to_be_checked()
+        expect(target).to_be_enabled()
+        target.click()
+        page.wait_for_function("window.batchRequests.length === 1")
+        self.assertEqual(page.evaluate("window.batchConfirmation"), ["提交 1 条资源？", "目标：qBittorrent\nNyaa · 第一来源"])
+        self.assertEqual(page.evaluate("window.batchRequests"), [{"result_ids": ["restored"], "target": "qb"}])
+
     def test_json_response_remains_a_single_complete_snapshot(self):
         payload = {
             "items": [{"result_id": "json-result", "site_id": "alpha", "site_name": "Alpha", "title": "JSON 兼容结果"}],

@@ -79,7 +79,10 @@ class FakeIndexerService(IndexerService):
         assert scope == "agent"
         return self.result_store.get(result_id)
 
-    async def search_media(self, request, site_ids=None, *, scope="manual", timeout_seconds=None, on_progress=None, retry=False):
+    async def search_media(
+        self, request, site_ids=None, *, scope="manual", timeout_seconds=None, on_progress=None, retry=False,
+        technical_filters=None,
+    ):
         assert scope == "agent"
         self.search_calls.append((request, site_ids))
         return AggregatedIndexerResult(
