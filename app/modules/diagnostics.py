@@ -6,14 +6,15 @@
 
 from __future__ import annotations
 
+import heapq
 import re
 import sqlite3
 import time
-from collections import deque
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from datetime import date as calendar_date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from app import config, database as db
 from app.logger import LOG_DIR
@@ -173,20 +174,29 @@ def query_db(sql: str = "", limit: int = 50) -> dict[str, Any]:
     }
 
 
-def _log_file(day: str | None) -> Path:
-    active = Path(LOG_DIR) / "app.log"
-    if day and day != calendar_date.today().isoformat():
-        archived = active.with_name(f"{active.name}.{day}")
-        if archived.is_file():
-            return archived
-        # 午夜后的首次写入才会轮转，昨晚最后一条记录可能仍在活动日志中。
-        try:
-            last_write = datetime.fromtimestamp(active.stat().st_mtime).date().isoformat()
-        except FileNotFoundError:
-            return archived
-        if last_write != day:
-            return archived
-    return active
+def _log_windows(paths: tuple[Path, ...]) -> Iterator[tuple[str, str, bool]]:
+    """为活动日志与归档共用一个读取预算，小文件的剩余额度给另一文件。"""
+    with ExitStack() as stack:
+        opened: list[tuple[Path, BinaryIO, int]] = []
+        for path in paths:
+            if not path.is_file():
+                continue
+            try:
+                handle = stack.enter_context(path.open("rb"))
+            except FileNotFoundError:
+                continue
+            opened.append((path, handle, handle.seek(0, 2)))
+        if not opened:
+            return
+        share = _LOG_SCAN_BYTES // len(opened)
+        spare = _LOG_SCAN_BYTES - sum(min(size, share) for _, _, size in opened)
+        for path, handle, size in opened:
+            budget = min(size, share + spare)
+            spare -= max(0, budget - share)
+            handle.seek(size - budget)
+            raw = handle.read(budget)
+            text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+            yield path.name, text, len(raw) == size
 
 
 def _records(text: str, complete: bool) -> Iterator[tuple[str, str]]:
@@ -218,43 +228,54 @@ def search_logs(
             raw_date = calendar_date.fromisoformat(raw_date).isoformat()
         except ValueError as exc:
             raise ValueError("date 必须是 YYYY-MM-DD") from exc
-    path = _log_file(raw_date)
-    if not path.is_file():
+    active = Path(LOG_DIR) / "app.log"
+    paths = (active.with_name(f"{active.name}.{raw_date}"), active) if raw_date else (active,)
+    minimum = _LOG_LEVELS.index(level) if level else 0
+    needle = query.casefold()
+    matches: list[tuple[str, int, str]] = []
+    files: list[str] = []
+    complete = True
+    found_day = not raw_date
+    matched = 0
+    day_prefix = f"{raw_date} "
+    for filename, text, file_complete in _log_windows(paths):
+        files.append(filename)
+        complete = complete and file_complete
+        for severity, record in _records(text, file_complete):
+            if raw_date and (not severity or not record.startswith(day_prefix)):
+                continue
+            found_day = True
+            if level and (not severity or _LOG_LEVELS.index(severity) < minimum):
+                continue
+            if needle and needle not in record.casefold():
+                continue
+            matched += 1
+            # 指定日期时按记录时间合并，迟到写入可以早于归档中的最后一条。
+            entry = (record[:23] if raw_date else "", matched, record)
+            if len(matches) < limit:
+                heapq.heappush(matches, entry)
+            else:
+                heapq.heappushpop(matches, entry)
+    if not files or (complete and not found_day and raw_date != calendar_date.today().isoformat()):
         return {
             "ok": False,
             "status": "not_found",
             "summary": "该日期没有运行日志",
             "error": "日志只保留最近 14 天",
         }
-    minimum = _LOG_LEVELS.index(level) if level else 0
-    needle = query.casefold()
-    matches: deque[str] = deque(maxlen=limit)
-    with path.open("rb") as handle:
-        size = handle.seek(0, 2)
-        handle.seek(max(0, size - _LOG_SCAN_BYTES))
-        text = handle.read(_LOG_SCAN_BYTES).decode("utf-8", errors="replace").replace("\r\n", "\n")
-    complete = size <= _LOG_SCAN_BYTES
-    matched = 0
-    for severity, record in _records(text, complete):
-        if raw_date and not record.startswith(f"{raw_date} "):
-            continue
-        if level and (not severity or _LOG_LEVELS.index(severity) < minimum):
-            continue
-        if needle and needle not in record.casefold():
-            continue
-        matched += 1
-        matches.append(redact_sensitive_text(record))
     return {
         "ok": True,
         "status": "completed",
         "summary": f"返回 {len(matches)} 条日志（按时间顺序，取最近的 {limit} 条以内）",
-        "data": {"file": path.name, "records": list(matches), "matched_in_scan": matched,
+        "data": {"file": files[0], "files": files,
+                 "records": [redact_sensitive_text(record) for _, _, record in sorted(matches)],
+                 "matched_in_scan": matched,
                  "scan_complete": complete, "scan_byte_limit": _LOG_SCAN_BYTES,
                  "truncated": not complete or matched > limit},
         "evidence": [
             {
                 "source": "app_log",
-                "description": "读取 MediaFlux 运行日志文件末尾；凭据片段已打码。",
+                "description": "在总字节预算内读取日志末尾；指定日期时同时查活动日志及该日归档，凭据片段已打码。",
                 "collected_at": _now(),
             }
         ],

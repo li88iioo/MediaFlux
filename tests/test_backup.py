@@ -642,6 +642,8 @@ class BackupTests(unittest.TestCase):
             connection.commit()
             paths.env_file.write_text("WEB_PORT=12370\n", encoding="utf-8")
             paths.token_file.write_text('{"token":"secret"}', encoding="utf-8")
+            generation = paths.token_file.with_name(".guangya_token.json.generation")
+            generation.write_text("4", encoding="utf-8")
 
             archive = create_backup(paths, reason="unit", source_connection=connection)
             manifest = verify_backup(archive)
@@ -649,17 +651,19 @@ class BackupTests(unittest.TestCase):
                 manifest.payload["database_schema_version"],
                 database.SCHEMA_VERSION,
             )
-            self.assertEqual(len(manifest.entries), 3)
+            self.assertEqual(len(manifest.entries), 4)
 
             connection.close()
             sqlite3.connect(paths.database_path).execute("DROP TABLE sample").connection.close()
             paths.env_file.write_text("WEB_PORT=9999\n", encoding="utf-8")
             paths.token_file.unlink()
+            generation.write_text("17", encoding="utf-8")
 
             restored = restore_backup(paths, archive)
-            self.assertEqual(restored.payload["format_version"], 2)
+            self.assertEqual(restored.payload["format_version"], 3)
             self.assertEqual(paths.env_file.read_text(encoding="utf-8"), "WEB_PORT=12370\n")
             self.assertEqual(json.loads(paths.token_file.read_text(encoding="utf-8"))["token"], "secret")
+            self.assertEqual(generation.read_text(encoding="utf-8"), "4")
             check = sqlite3.connect(paths.database_path)
             try:
                 self.assertEqual(check.execute("SELECT value FROM sample").fetchone()[0], "before")

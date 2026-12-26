@@ -12,6 +12,11 @@ from app.modules import backup
 from tests.test_backup import HISTORY_TABLE, make_paths
 
 TOKEN = "data/guangya_token.json"
+GENERATION = "data/guangya_token.json.generation"
+
+
+def generation_file(paths):
+    return paths.token_file.with_name(".guangya_token.json.generation")
 
 
 def seed(root, value, *, token=None, env=True):
@@ -157,57 +162,110 @@ def test_corrupt_token_is_rejected_before_rotation_and_restore(tmp_path):
     assert state(target) == ("live", "SNAPSHOT='live'\n", "current")
 
 
-@pytest.mark.parametrize("old_token", [None, "later-token"])
-def test_full_snapshot_restores_token_absence_and_leaves_other_files_alone(tmp_path, old_token):
+@pytest.mark.parametrize("source_generation", [None, "8"])
+def test_full_snapshot_restores_logged_out_state_and_leaves_other_files_alone(tmp_path, source_generation):
     source = seed(tmp_path / "source", "new")
-    target = seed(tmp_path / "target", "old", token=old_token)
+    target = seed(tmp_path / "target", "old", token="later-token")
     unrelated = target.token_file.with_name("unmanaged.json")
-    generation = target.token_file.with_name(".guangya_token.json.generation")
+    generation = generation_file(target)
     unrelated.write_text("keep")
     generation.write_text("17")
+    if source_generation is not None:
+        generation_file(source).write_text(source_generation)
     archive = backup.create_backup(source)
     manifest = backup.verify_backup(archive).payload
-    assert manifest["format_version"] == 2 and manifest["scope"] == "full"
-    assert manifest["absent_entries"] == [TOKEN]
+    assert manifest["format_version"] == 3 and manifest["scope"] == "full"
+    assert manifest["absent_entries"] == ([TOKEN, GENERATION] if source_generation is None else [TOKEN])
     backup.restore_backup(target, archive)
     assert state(target) == ("new", "SNAPSHOT='new'\n", None)
-    assert unrelated.read_text() == "keep" and generation.read_text() == "17"
+    assert unrelated.read_text() == "keep"
+    assert (generation.read_text() if generation.exists() else None) == source_generation
     assert not backup.recover_pending_restore(target)
 
 
 def test_full_snapshot_with_token_replaces_target_token(tmp_path):
     source = seed(tmp_path / "source", "new", token="archived-token")
     target = seed(tmp_path / "target", "old", token="later-token")
+    generation_file(target).write_text("17")
     archive = backup.create_backup(source)
     assert backup.verify_backup(archive).payload["absent_entries"] == []
     backup.restore_backup(target, archive)
     assert state(target) == ("new", "SNAPSHOT='new'\n", "archived-token")
+    assert generation_file(target).read_text() == "0"
+
+
+def test_generation_must_be_valid_and_is_a_protected_backup_output(tmp_path):
+    source = seed(tmp_path / "source", "new", token="archived-token")
+    generation = generation_file(source)
+    generation.write_text("3")
+    archive = backup.create_backup(source)
+    original_archive = archive.read_bytes()
+    alias = tmp_path / "generation-alias"
+    alias.hardlink_to(generation)
+    for output in (generation, alias):
+        with pytest.raises(backup.BackupError, match="不能覆盖"):
+            backup.create_backup(source, output=output)
+        assert generation.read_text() == "3"
+    alias.unlink()
+    generation.write_text("-1")
+    with pytest.raises(backup.BackupError, match="登录世代文件无效"):
+        backup.create_backup(source, output=archive)
+    assert archive.read_bytes() == original_archive
 
 
 @pytest.mark.parametrize("include_settings", [True, False])
 def test_partial_snapshot_never_deletes_existing_config_or_token(tmp_path, include_settings):
     source = seed(tmp_path / "source", "new", env=not include_settings)
     target = seed(tmp_path / "target", "old", token="keep-token")
+    generation_file(source).write_text("5")
+    generation_file(target).write_text("5")
     archive = backup.create_backup(source, include_settings=include_settings)
     manifest = backup.verify_backup(archive).payload
     assert manifest["scope"] == "partial" and manifest["absent_entries"] == []
     backup.restore_backup(target, archive)
     assert state(target) == ("new", "SNAPSHOT='old'\n", "keep-token")
+    assert int(generation_file(target).read_text()) > 5
 
 
-def test_legacy_archive_missing_token_is_not_evidence_for_deletion(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_archive_missing_token_preserves_existing_absence_semantics(tmp_path, version):
     source = seed(tmp_path / "source", "new")
     target = seed(tmp_path / "target", "old", token="keep-token")
     archive = backup.create_backup(source)
 
     def legacy(manifest):
-        manifest["format_version"] = 1
-        del manifest["scope"], manifest["absent_entries"]
+        manifest["format_version"] = version
+        manifest["absent_entries"].remove(GENERATION)
+        if version == 1:
+            del manifest["scope"], manifest["absent_entries"]
 
     rewrite_manifest(archive, legacy)
-    assert backup.verify_backup(archive).payload["format_version"] == 1
+    assert backup.verify_backup(archive).payload["format_version"] == version
     backup.restore_backup(target, archive)
-    assert state(target) == ("new", "SNAPSHOT='new'\n", "keep-token")
+    assert state(target) == ("new", "SNAPSHOT='new'\n", "keep-token" if version == 1 else None)
+    assert int(generation_file(target).read_text()) > 0
+
+
+def test_interrupted_login_snapshot_restores_previous_token_and_generation(tmp_path):
+    source = seed(tmp_path / "source", "new", token="archived-token")
+    target = seed(tmp_path / "target", "old", token="original-token")
+    generation_file(source).write_text("3")
+    generation_file(target).write_text("17")
+    archive = backup.create_backup(source)
+    replace = backup.os.replace
+
+    def interrupt_after_generation(src, dst):
+        replace(src, dst)
+        if Path(dst) == generation_file(target):
+            raise KeyboardInterrupt("fixture after generation publication")
+
+    with patch.object(backup.os, "replace", side_effect=interrupt_after_generation), pytest.raises(KeyboardInterrupt):
+        backup.restore_backup(target, archive)
+    assert generation_file(target).read_text() == "3"
+    assert backup.recover_pending_restore(target)
+    assert state(target) == ("old", "SNAPSHOT='old'\n", "original-token")
+    assert generation_file(target).read_text() == "17"
+    assert not backup.recover_pending_restore(target)
 
 
 @pytest.mark.parametrize("changes", [
@@ -414,9 +472,12 @@ def test_pending_legacy_journal_still_recovers(tmp_path, version):
     journal_path = backup._restore_journal_path(target)
     journal = json.loads(journal_path.read_text())
     journal["version"] = version
+    journal["entries"] = [entry for entry in journal["entries"] if entry["name"] != GENERATION]
+    generation_file(target).unlink()
     journal_path.write_text(json.dumps(journal))
     assert backup.recover_pending_restore(target)
     assert state(target) == ("new", "SNAPSHOT='new'\n", "archived-token")
+    assert not generation_file(target).exists()
 
 
 @pytest.mark.parametrize("phase", ["prepared", "committed"])

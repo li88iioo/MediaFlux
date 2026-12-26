@@ -294,6 +294,41 @@ class SupportBundleTests(unittest.TestCase):
             self.assertEqual(capture["lines"], 2)
             self.assertTrue(capture["captured_at"])
 
+    @unittest.skipUnless(os.name == "posix", "支持包在 POSIX 收录日志内容")
+    def test_bundle_retains_complete_records_while_another_line_is_written(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = self._paths(root)
+            paths.log_dir.mkdir(parents=True)
+            log = paths.log_dir / "app.log"
+            complete = b"2026-12-08 00:00:00.001 | ERROR   | app.worker | complete\n"
+            later = "2026-12-08 00:00:01.001 | ERROR   | app.worker | 新记录\n".encode()
+            split = later.index("新".encode())
+            with patch("app.modules.support_bundle.run_diagnostics", return_value=DiagnosticReport(())):
+                for count in (split, split + 1, len(later)):
+                    with self.subTest(partial_bytes=count):
+                        log.write_bytes(complete + later[:count])
+                        output = create_support_bundle(paths, output=root / "support.zip", log_lines=1)
+                        with zipfile.ZipFile(output) as archive:
+                            content = archive.read("logs.txt")
+                            capture = json.loads(archive.read("runtime.json"))["log_capture"]
+                        finished = count == len(later)
+                        self.assertTrue(content.endswith(later if finished else complete))
+                        if not finished:
+                            self.assertNotIn(later[:split], content)
+                        self.assertEqual((capture["status"], capture["lines"]), ("captured", 1))
+                        expected_time = "2026-12-08 00:00:01.001" if finished else "2026-12-08 00:00:00.001"
+                        self.assertEqual(capture["last_record_time"], expected_time)
+                        self.assertTrue(capture["truncated"])
+
+                for invalid in (b"fully written invalid utf8 \xff\n", b"binary \x00\n"):
+                    with self.subTest(invalid=invalid):
+                        log.write_bytes(complete + invalid)
+                        output = create_support_bundle(paths, output=root / "support.zip", log_lines=300)
+                        with zipfile.ZipFile(output) as archive:
+                            capture = json.loads(archive.read("runtime.json"))["log_capture"]
+                        self.assertEqual((capture["status"], capture["lines"]), ("omitted", 0))
+
     @unittest.skipUnless(os.name == "posix", "符号链接保护仅在 POSIX 环境验证")
     def test_bundle_refuses_to_follow_log_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

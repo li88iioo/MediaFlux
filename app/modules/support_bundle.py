@@ -246,14 +246,18 @@ def _tail_redacted_log(path: Path, limit: int) -> _LogCapture:
         raw = raw.partition(b"\n")[2]
     if b"\x00" in raw:
         return _LogCapture("omitted", "[应用日志包含二进制内容，已跳过]\n")
+    complete_end = raw.rfind(b"\n") + 1
+    incomplete_tail = complete_end < len(raw)
     try:
-        decoded = raw.decode("utf-8", errors="strict")
+        decoded = raw[:complete_end].decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         return _LogCapture("omitted", "[应用日志不是有效 UTF-8，已跳过]\n")
 
     prefix = "[日志过长，已截取末尾内容]\n" if truncated else ""
+    if incomplete_tail:
+        prefix += "[末行尚未写完，已跳过]\n"
     lines = decoded.splitlines()
-    truncated = truncated or len(lines) > limit
+    truncated = truncated or incomplete_tail or len(lines) > limit
     selected = lines[-limit:]
     records: list[str] = []
     timestamps: list[str] = []

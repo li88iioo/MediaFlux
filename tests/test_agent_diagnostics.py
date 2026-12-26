@@ -233,6 +233,39 @@ def test_date_search_before_first_log_write_after_midnight(logs):
     assert search(date=today.isoformat())["data"]["records"] == []
 
 
+@pytest.mark.parametrize("rotated", [False, True])
+def test_date_search_merges_delayed_and_rotated_log_records(logs, rotated):
+    day = "2026-11-05"
+    older = f"{day} 23:59:40.000 | ERROR   | app.worker | delayed"
+    newer = f"{day} 23:59:58.000 | ERROR   | app.worker | before midnight"
+    other_day = "2026-11-06 00:00:02.000 | ERROR   | app.worker | after midnight"
+    archive = logs / f"app.log.{day}"
+    active = logs / "app.log"
+    if rotated:
+        archive.write_text(newer + "\n")
+        active.write_text(other_day + "\n" + older + "\n")
+    else:
+        active.write_text(older + "\n" + newer + "\n" + other_day + "\n")
+
+    data = search(date=day, level="ERROR")["data"]
+    assert data["records"] == [older, newer]
+    assert data["matched_in_scan"] == 2 and data["scan_complete"]
+    limited = search(date=day, level="ERROR", limit=1)["data"]
+    assert limited["records"] == [newer] and limited["truncated"]
+
+
+def test_date_search_uses_one_byte_limit_across_both_files(logs, monkeypatch):
+    day = "2026-11-05"
+    older = f"{day} 23:50:00.000 | ERROR   | app.worker | archive\n".encode()
+    newer = f"{day} 23:59:00.000 | ERROR   | app.worker | active\n".encode()
+    (logs / f"app.log.{day}").write_bytes(b"x" * 4096 + b"\n" + older)
+    (logs / "app.log").write_bytes(b"x" * 4096 + b"\n" + newer)
+    monkeypatch.setattr(diag, "_LOG_SCAN_BYTES", len(older) + len(newer) + 20)
+    data = search(date=day)["data"]
+    assert data["records"] == [older.decode().rstrip(), newer.decode().rstrip()]
+    assert not data["scan_complete"] and data["truncated"]
+
+
 def test_long_log_records_and_database_cells_are_complete_and_redacted(logs):
     detail = "堆栈" * 1000 + "\nValueError: 真正原因 " + SECRET
     (logs / "app.log").write_text("2026-11-03 10:00:00.000 | ERROR | app.x | " + detail)

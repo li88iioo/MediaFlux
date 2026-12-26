@@ -29,14 +29,14 @@ if TYPE_CHECKING:
     from app.modules.process_lock import CrossProcessLock
 
 
-BACKUP_FORMAT_VERSION = 2
+BACKUP_FORMAT_VERSION = 3
 _BACKUP_BUSY_SECONDS = 10.0
 _FULL_SNAPSHOT_REQUIRED = {"database/mediaflux.db", "config/user.env"}
-_ALLOWED_PAYLOADS = {
-    "database/mediaflux.db",
-    "config/user.env",
-    "data/guangya_token.json",
-}
+_GUANGYA_TOKEN = "data/guangya_token.json"
+_GUANGYA_GENERATION = "data/guangya_token.json.generation"
+_OPTIONAL_PAYLOADS = {_GUANGYA_TOKEN, _GUANGYA_GENERATION}
+_LEGACY_PAYLOADS = _FULL_SNAPSHOT_REQUIRED | {_GUANGYA_TOKEN}
+_ALLOWED_PAYLOADS = _FULL_SNAPSHOT_REQUIRED | _OPTIONAL_PAYLOADS
 
 
 class BackupError(RuntimeError):
@@ -77,6 +77,39 @@ def _safe_read_regular(path: Path) -> bytes | None:
             return handle.read()
     finally:
         os.close(descriptor)
+
+
+def _parse_guangya_generation(payload: bytes) -> int:
+    try:
+        generation = int(payload.decode("utf-8").strip())
+        if generation >= 0:
+            return generation
+    except ValueError:
+        pass
+    raise BackupError("光鸭登录世代文件无效")
+
+
+def _snapshot_guangya_credentials(paths: RuntimePaths) -> dict[str, bytes]:
+    from app.clients.guangya import _shared_token_process_lock
+
+    mapping = _restore_mapping(paths)
+    lock = _shared_token_process_lock(paths.token_file)
+    if not lock.acquire():
+        raise BackupError("无法锁定光鸭登录记录以创建备份")
+    try:
+        token = _safe_read_regular(mapping[_GUANGYA_TOKEN])
+        generation = _safe_read_regular(mapping[_GUANGYA_GENERATION])
+    finally:
+        lock.release()
+    credentials = {}
+    if token is not None:
+        credentials[_GUANGYA_TOKEN] = token
+        # 仍在使用早期登录文件的实例读到的是世代 0，也要明确记录。
+        if generation is None:
+            generation = b"0"
+    if generation is not None:
+        credentials[_GUANGYA_GENERATION] = generation
+    return credentials
 
 
 def _sqlite_backup_file(
@@ -131,13 +164,16 @@ def _snapshot_authorization(
         values = read_env_bytes(env.read_bytes()) if env is not None else None
     except (OSError, ValueError) as exc:
         raise BackupError("备份 user.env 无法解析") from exc
-    token = payloads.get("data/guangya_token.json")
+    token = payloads.get(_GUANGYA_TOKEN)
     if token is not None:
         try:
             if not isinstance(json.loads(token.read_text(encoding="utf-8")), dict):
                 raise ValueError("expected object")
         except (OSError, ValueError, RecursionError) as exc:
             raise BackupError("备份 guangya_token.json 无法解析为登录记录") from exc
+    generation = payloads.get(_GUANGYA_GENERATION)
+    if generation is not None:
+        _parse_guangya_generation(generation.read_bytes())
     database = payloads.get("database/mediaflux.db")
     if database is None:
         return None, values
@@ -199,6 +235,11 @@ def create_backup(
             raise BackupError("上次恢复尚未结束，请启动服务完成恢复后再创建备份")
         destination = (Path(output) if output is not None else _default_backup_path(paths, reason)).expanduser().resolve()
         protected = protected_runtime_output_target(paths, destination)
+        generation_path = _restore_mapping(paths)[_GUANGYA_GENERATION]
+        if destination == generation_path.resolve() or (
+            destination.exists() and generation_path.exists() and destination.samefile(generation_path)
+        ):
+            protected = generation_path
         if protected is not None:
             raise BackupError(f"备份输出不能覆盖 MediaFlux 运行文件：{protected.name}")
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -208,18 +249,22 @@ def create_backup(
         if schema_version is not None:
             payloads["database/mediaflux.db"] = database_snapshot
         if include_settings:
-            for name, source in (("config/user.env", paths.env_file),
-                                 ("data/guangya_token.json", paths.token_file)):
-                payload = _safe_read_regular(source)
-                if payload is not None:
-                    staged = Path(temporary) / Path(name).name
-                    staged.write_bytes(payload)
-                    payloads[name] = staged
+            settings = _snapshot_guangya_credentials(paths)
+            env = _safe_read_regular(paths.env_file)
+            if env is not None:
+                settings["config/user.env"] = env
+            for name, payload in settings.items():
+                staged = Path(temporary) / Path(name).name
+                staged.write_bytes(payload)
+                payloads[name] = staged
+        full_snapshot = _FULL_SNAPSHOT_REQUIRED <= payloads.keys()
+        if not full_snapshot and _GUANGYA_TOKEN not in payloads:
+            # 部分包不删除目标登录记录，也不能给目标账号安装源实例的世代。
+            payloads.pop(_GUANGYA_GENERATION, None)
         if not payloads:
             raise BackupError("没有可备份的 MediaFlux 数据")
 
         _snapshot_authorization(payloads)
-        full_snapshot = _FULL_SNAPSHOT_REQUIRED <= payloads.keys()
         if not full_snapshot and destination.exists():
             # 轮换只读取旧包中央目录，无需重新解压数据库。
             try:
@@ -306,8 +351,10 @@ def _verify_and_stage(
                 manifest = json.loads(archive.read("manifest.json"))
             except (ValueError, KeyError) as exc:
                 raise BackupError("备份 manifest 无效") from exc
-            if not isinstance(manifest, dict) or manifest.get("format_version") not in {1, BACKUP_FORMAT_VERSION}:
+            if not isinstance(manifest, dict) or manifest.get("format_version") not in {1, 2, BACKUP_FORMAT_VERSION}:
                 raise BackupError("不支持的备份格式版本")
+            version = manifest["format_version"]
+            allowed = _ALLOWED_PAYLOADS if version == BACKUP_FORMAT_VERSION else _LEGACY_PAYLOADS
             entries = manifest.get("entries")
             if not isinstance(entries, list) or not entries:
                 raise BackupError("备份 manifest 没有有效条目")
@@ -318,6 +365,8 @@ def _verify_and_stage(
                 name = _safe_archive_name(str(entry.get("name") or ""))
                 if name == "manifest.json" or name in expected_names:
                     raise BackupError("备份 manifest 条目重复")
+                if name not in allowed:
+                    raise BackupError(f"此备份版本不支持条目：{name}")
                 expected_names.add(name)
                 expected_size = int(entry.get("size", -1))
                 if archive.getinfo(name).file_size != expected_size:
@@ -333,28 +382,32 @@ def _verify_and_stage(
                 payloads[name] = staged
             if names != expected_names | {"manifest.json"}:
                 raise BackupError("备份内容与 manifest 不一致")
-            # v1 的缺条目仅表示未备份，不能据此删除目标。v2 完整快照
-            # 必须逐项覆盖受管文件；数据库和配置仍是完整恢复的必要输入。
+            # v1 缺条目仅表示未备份。后续版本的完整快照须覆盖该版本的受管文件。
             absent = manifest.get("absent_entries", [])
-            if manifest["format_version"] == 1:
+            if version == 1:
                 if "absent_entries" in manifest or "scope" in manifest:
                     raise BackupError("历史备份不能声明文件缺席")
             else:
                 scope = manifest.get("scope")
                 if scope not in {"full", "partial"} or not isinstance(absent, list):
                     raise BackupError("备份快照范围无效")
-                if any(not isinstance(name, str) or name not in _ALLOWED_PAYLOADS for name in absent):
+                if any(not isinstance(name, str) or name not in allowed for name in absent):
                     raise BackupError("备份缺席条目无效")
                 if len(absent) != len(set(absent)) or expected_names & set(absent):
                     raise BackupError("备份条目与缺席状态冲突")
                 if scope == "full":
                     if (
                         not _FULL_SNAPSHOT_REQUIRED <= expected_names
-                        or expected_names | set(absent) != _ALLOWED_PAYLOADS
+                        or expected_names | set(absent) != allowed
                     ):
                         raise BackupError("完整备份缺少受管文件状态")
                 elif absent:
                     raise BackupError("部分备份不能声明文件缺席")
+            if version == BACKUP_FORMAT_VERSION:
+                if _GUANGYA_TOKEN in payloads and _GUANGYA_GENERATION not in payloads:
+                    raise BackupError("备份登录记录缺少对应的光鸭登录世代")
+                if manifest["scope"] == "partial" and _GUANGYA_GENERATION in payloads and _GUANGYA_TOKEN not in payloads:
+                    raise BackupError("部分备份的光鸭世代缺少对应的登录记录")
             database_payload = payloads.get("database/mediaflux.db")
             if database_payload is not None:
                 actual_schema_version = _verify_sqlite(database_payload)
@@ -396,7 +449,8 @@ def _restore_mapping(paths: RuntimePaths) -> dict[str, Path]:
     return {
         "database/mediaflux.db": paths.database_path,
         "config/user.env": paths.env_file,
-        "data/guangya_token.json": paths.token_file,
+        _GUANGYA_TOKEN: paths.token_file,
+        _GUANGYA_GENERATION: paths.token_file.with_name(f".{paths.token_file.name}.generation"),
     }
 
 
@@ -521,7 +575,7 @@ def _validated_journal(paths: RuntimePaths, payload: Any) -> dict[str, Any]:
         if not isinstance(raw, dict) or set(raw) != {"name", "had_target", "old", "new"}:
             raise BackupError("恢复 journal 条目无效")
         name = str(raw.get("name") or "")
-        if name not in mapping or name in seen:
+        if name not in mapping or name in seen or version == 1 and name == _GUANGYA_GENERATION:
             raise BackupError("恢复 journal 包含未知或重复条目")
         seen.add(name)
         had_target = raw.get("had_target")
@@ -534,7 +588,7 @@ def _validated_journal(paths: RuntimePaths, payload: Any) -> dict[str, Any]:
             raise BackupError("恢复 journal 的旧文件指纹冲突")
         new = _validate_fingerprint(
             raw.get("new"),
-            allow_none=version >= 2 and name == "data/guangya_token.json",
+            allow_none=version >= 2 and name in _OPTIONAL_PAYLOADS,
         )
         entries.append({
             "name": name,
@@ -922,8 +976,32 @@ def _prepare_restored_database(
     _cleanup_database_sidecars(database_payload)
 
 
+def _stage_unbound_guangya_generation(paths: RuntimePaths, database: Path, staged: Path) -> None:
+    """没有源登录世代证据时，给恢复后的运行时分配独立世代，原回执保持待核验。"""
+    previous = _safe_read_regular(_restore_mapping(paths)[_GUANGYA_GENERATION])
+    current = 0
+    if previous is not None:
+        with suppress(BackupError):
+            current = _parse_guangya_generation(previous)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        columns = {column[1] for column in connection.execute("PRAGMA table_info(organize_operation_steps)")}
+        if {"action", "state_before_json"} <= columns:
+            retained, = connection.execute("""
+                SELECT MAX(generation) FROM (
+                    SELECT CASE WHEN json_valid(state_before_json)
+                        THEN json_extract(state_before_json, '$.credential_generation') END AS generation
+                      FROM organize_operation_steps WHERE action='delete'
+                ) WHERE typeof(generation)='integer'
+            """).fetchone()
+            current = max(current, retained or 0)
+    # 与其他实例的正常递增世代区分，并留出精确 JSON 整数范围内的后续递增空间。
+    fresh = (1 << 51) + (uuid.uuid4().int % (1 << 51))
+    with _open_private(staged) as handle:
+        handle.write(str(max(current, fresh) + 1).encode("ascii"))
+
+
 def restore_backup(paths: RuntimePaths, archive_path: Path) -> BackupManifest:
-    """完整验证后事务替换数据库、配置与 token。调用方必须先停止服务。"""
+    """完整验证后事务替换数据库、配置与光鸭登录快照。调用方必须先停止服务。"""
     with _offline_restore_guard(paths):
         _recover_pending_restore_unlocked(paths)
         transaction_id = uuid.uuid4().hex
@@ -943,8 +1021,14 @@ def restore_backup(paths: RuntimePaths, archive_path: Path) -> BackupManifest:
             # 重试都能定位未完成的文件，也不再在系统临时目录重复解包。
             _write_restore_journal(paths, journal)
             manifest, payloads, fence, env_values = _verify_and_stage(archive_path, staging_paths)
-            _prepare_restored_database(paths, manifest, payloads.get("database/mediaflux.db"), fence, env_values)
-            _publish_restore_files(paths, journal, payloads, manifest.payload.get("absent_entries", []))
+            database = payloads.get("database/mediaflux.db")
+            _prepare_restored_database(paths, manifest, database, fence, env_values)
+            absent = manifest.payload.get("absent_entries", [])
+            if _GUANGYA_GENERATION not in payloads and _GUANGYA_GENERATION not in absent:
+                generation = staging_paths[_GUANGYA_GENERATION]
+                _stage_unbound_guangya_generation(paths, staging_paths["database/mediaflux.db"], generation)
+                payloads[_GUANGYA_GENERATION] = generation
+            _publish_restore_files(paths, journal, payloads, absent)
             return manifest
         except Exception as exc:
             try:
