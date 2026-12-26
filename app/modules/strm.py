@@ -332,6 +332,8 @@ _STRM_STEM_BYTES = MAX_PATH_COMPONENT_BYTES - 48
 _SUBTITLE_EXTENSIONS = frozenset({"srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi", "sami"})
 DEFAULT_SCAN_WORKERS = 15
 MAX_SCAN_WORKERS = 32
+# 账号分页反复矛盾时，逐目录读取和复核每个目录至少需要两个请求。
+_MAX_UNSTABLE_SOURCE_DIRECTORIES = 512
 DEFAULT_VERIFY_WORKERS = 8
 MAX_VERIFY_WORKERS = 32
 DEFAULT_SCAN_MAX_DIRECTORIES = 100_000
@@ -3265,15 +3267,17 @@ def _sync_strm_impl(
         def read_snapshot(request_budget: int):
             try:
                 snapshot = client.read_directory_snapshot(
-                    request_budget=request_budget, max_items=max_entries,
+                    request_budget=request_budget, max_items=max_entries, source_id=initial_dir_id,
                     should_stop=page_scan_stop_requested,
+                    # 进入快照时没有其它目录在途；协调任务本身占一个扫描槽位。
+                    page_executor=executor if scan_worker_count >= 3 else None,
                 )
             except DirectoryTotalChangedError as exc:
                 # 只有账号通配列表的总数不稳才转入来源复核。来源自身的
                 # 分页、归属或内容异常一律终止，不能拿残缺页补全目录。
                 if not exc.account_wide:
                     raise
-                logger.info("光鸭全账号快照总数不稳定，改为逐目录扫描并复核来源 source=%s reason=%s",
+                logger.info("光鸭全账号分页总数不一致，检查来源复核范围 source=%s reason=%s",
                             source_dir_id, exc)
                 return None, True
             except DirectorySnapshotShortPage as exc:
@@ -3360,6 +3364,15 @@ def _sync_strm_impl(
                     break
                 if time.monotonic() > scan_deadline:
                     abort_scan("deadline", "云端目录扫描超过总时限")
+                    break
+                if recheck_required and (
+                    len(observed_dirs) + len(pending_dirs) + len(inflight) > _MAX_UNSTABLE_SOURCE_DIRECTORIES
+                ):
+                    stats["failed"] += 1
+                    abort_scan("total_changed", (
+                        f"光鸭分页返回的总数不一致，来源超过 {_MAX_UNSTABLE_SOURCE_DIRECTORIES} 个目录，"
+                        "已停止逐目录复核并保留现有 STRM，请稍后完整校准"
+                    ))
                     break
 
                 if not pending_dirs and not inflight:

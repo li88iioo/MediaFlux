@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 import unittest
 from copy import deepcopy
@@ -230,6 +232,29 @@ class GuangYaReadContractTests(unittest.TestCase):
         self.assertEqual(len(snapshot), 1001)
         self.assertEqual(client.raw.fs_files.call_count, 6)
 
+    def test_root_check_proves_membership_without_replaying_the_account(self):
+        directory = {"fileId": "d", "fileName": "Shows", "resType": 2}
+        video = {"fileId": "f", "fileName": "Movie.mkv", "size": 12, "gcid": "v1", "parentId": "0"}
+        account = {"data": {"list": [directory, video], "total": 2}}
+        for change, ok in (
+            ({}, True), ({"utime": 25}, False),
+            ({"fileId": "other"}, False), ({"fileName": "Other.mkv"}, False),
+            ({"size": 13}, False), ({"gcid": "v2"}, False), ({"resType": 2}, False),
+            ({"parentId": "elsewhere"}, False), ({"parentId": "0", "parentID": "elsewhere"}, False),
+        ):
+            with self.subTest(change=change):
+                client = ReadClient(None)
+                root = {"data": {"list": [{**video, **change}, directory], "total": 2}}
+                client.raw.fs_files.side_effect = lambda **kw: root if kw["parent_id"] is None else account
+                if ok:
+                    snapshot = client.read_directory_snapshot(request_budget=20, max_items=2)
+                    self.assertEqual(set(snapshot or {}), {"d", "f"})
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "根目录|归属"):
+                        client.read_directory_snapshot(request_budget=20, max_items=2)
+                self.assertEqual([call.kwargs["parent_id"] for call in client.raw.fs_files.call_args_list],
+                                 ["*", "*", None])
+
     def test_directory_snapshot_missing_parent_must_be_proven_by_root_listing(self):
         client = ReadClient(None)
         first = {"data": {"total": 1, "list": [{"fileId": "a", "fileName": "A"}]}}
@@ -344,6 +369,22 @@ class GuangYaReadContractTests(unittest.TestCase):
         assert shrunk.raw is not None
         shrunk.raw.fs_files.assert_called_once()
 
+    def test_empty_directory_acknowledgement_needs_matching_first_read(self):
+        empty = {"msg": "success", "data": {}}
+        client = ReadClient(empty)
+        self.assertEqual(list(client.iter_dir("p")), [])
+        self.assertEqual(client.recheck_directory("p", 0), [])
+        for expected_count, payload in (
+            (1, empty), (0, {"data": {}}), (0, {"msg": "success", "data": {"total": None}}),
+            (0, {"msg": "success", "data": {"hasMore": True}}),
+            (0, {**empty, "total": 1}), (0, {**empty, "hasMore": True}),
+            (0, {"code": 403, "data": {}}), (0, {"msg": "success", "data": {"list": [{"fileId": "a"}]}}),
+        ):
+            with self.subTest(payload=payload, expected=expected_count), self.assertRaises(RuntimeError):
+                ReadClient(payload).recheck_directory("p", expected_count)
+        with self.assertRaisesRegex(RuntimeError, "有效total"):
+            client.read_directory_snapshot(request_budget=3, max_items=10)
+
     def test_source_recheck_requires_complete_unique_membership_and_consistent_paging(self):
         a = {"fileId": "a", "parentId": "p"}
         b = {"fileId": "b"}
@@ -391,6 +432,33 @@ class GuangYaReadContractTests(unittest.TestCase):
             client.read_directory_snapshot(request_budget=2, max_items=2)
         assert client.raw is not None
         self.assertEqual(client.raw.fs_files.call_count, 1)
+
+    def test_inflight_pages_are_charged_and_drained_on_drift_or_stop(self):
+        # 首页缩到一条，之后五页一轮。12 次只够协商、双轮和根核验各一次。
+        for abort in ("changed", "cancel"):
+            with self.subTest(abort=abort), ThreadPoolExecutor(max_workers=4) as pool:
+                stop = threading.Event()
+                together = threading.Barrier(4)
+                completed = []
+                client = ReadClient(None)
+
+                def page_response(*, parent_id, page, page_size):
+                    if page:
+                        together.wait(timeout=2)
+                        if abort == "cancel":
+                            stop.set()
+                    completed.append(page)
+                    total = 6 if abort == "changed" and page == 1 else 5
+                    return {"data": {"total": total, "list": [{"fileId": f"item-{page}"}]}}
+
+                client.raw.fs_files.side_effect = page_response
+                message = "分页总数发生变化" if abort == "changed" else "取消"
+                with self.assertRaisesRegex(RuntimeError, message):
+                    client.read_directory_snapshot(
+                        request_budget=12, max_items=10, page_executor=pool, should_stop=stop.is_set,
+                    )
+                self.assertEqual(sorted(completed), [0, 0, 1, 2, 3, 4])
+                self.assertEqual(client.raw.fs_files.call_count, 6)
 
     def test_directory_terminal_page_without_total_checks_locked_count(self):
         enough = ReadClient(None)

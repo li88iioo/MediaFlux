@@ -1070,6 +1070,118 @@ class GuangYaSnapshotScanTests(unittest.TestCase):
                              [(0, 1000), (0, 100), (1, 100), (0, 100), (1, 100)])
             self.assertIn((None, 0), client.calls)
 
+    def test_account_omits_only_a_distinct_special_root_outside_the_verified_source(self):
+        client = _SnapshotTreeClient()
+        client.rows[0]["dirType"] = 1
+        special = {**client.row("special", "Special", "0", True), "dirType": 20}
+
+        def with_extra_root(**kwargs):
+            reply = client.files(**kwargs)
+            if kwargs["parent_id"] is None:
+                reply["data"]["list"].append(special.copy())
+                reply["data"]["total"] += 1
+            return reply
+
+        assert client.raw is not None
+        client.raw.fs_files.side_effect = with_extra_root
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            result = self.run_sync(root, client)
+            self.assertTrue(result["scan_bulk_used"])
+            self.assertEqual((result["failed"], result["generated"], result["scan_pages"]), (0, 64, 4))
+            self.assertEqual(client.calls, [("root", 0), ("*", 0), ("*", 0), (None, 0)])
+            before = {path: path.read_bytes() for path in Path(root).rglob("*.strm")}
+            client.rows[:] = [r for r in client.rows if r["fileId"] != "f1"]
+            for mutation in ({"dirType": 1}, {"dirType": 21}, {"dirType": 20.0}, {"resType": 1},
+                             {"parentId": "root"}, {"fileId": "d0"}):
+                with self.subTest(mutation=mutation), patch.dict(special, mutation):
+                    client.calls.clear()
+                    result = self.run_sync(root, client)
+                    self.assertTrue(result["scan_incomplete"] and result["clean_skipped"])
+                    self.assertEqual((result["generated"], result["cleaned"]), (0, 0))
+                    self.assertEqual(before, {path: path.read_bytes() for path in Path(root).rglob("*.strm")})
+                    self.assertEqual(len(client.calls), 4)
+            # 选中普通目录下的子目录时，仍能追溯到两边都已核实的同一个根。
+            nested = client.read_directory_snapshot(request_budget=5, max_items=200, source_id="d0")
+            self.assertIn("f0", nested or {})
+            # 断链或循环不能证明来源和保险箱无关。
+            client.rows.extend([client.row("a", "A", "b", True), client.row("b", "B", "a", True),
+                                client.row("other", "Other", "unlisted", True)])
+            for source_id in ("0", "special", "missing", "a", "other", "f0"):
+                with self.subTest(source=source_id), self.assertRaisesRegex(RuntimeError, "根目录"):
+                    client.read_directory_snapshot(request_budget=5, max_items=200, source_id=source_id)
+            with patch.dict(client.rows[0], dirType=True), self.assertRaisesRegex(RuntimeError, "根目录"):
+                client.read_directory_snapshot(request_budget=5, max_items=200, source_id="root")
+
+    def test_capped_snapshot_overlaps_pages_but_keeps_rounds_separate(self):
+        client = _SnapshotTreeClient()
+        second_page = threading.Event()
+        lock = threading.Lock()
+        active = peak = 0
+        completed: list[int] = []
+
+        def capped(**kwargs):
+            nonlocal active, peak
+            if kwargs["parent_id"] != "*":
+                return client.files(**kwargs)
+            size = kwargs["page_size"]
+            kwargs["page_size"] = 25
+            index = kwargs["page"]
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if size == 25:
+                    if index == 1:
+                        if not second_page.wait(2):
+                            raise RuntimeError("续页没有并行读取")
+                    if index == 2:
+                        second_page.set()
+                return client.files(**kwargs)
+            finally:
+                with lock:
+                    active -= 1
+                    if size == 25:
+                        completed.append(index)
+
+        assert client.raw is not None
+        client.raw.fs_files.side_effect = capped
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            result = self.run_sync(root, client, scan_workers=5)
+        self.assertTrue(result["scan_bulk_used"])
+        self.assertEqual((result["generated"], result["scan_pages"], result["directory_requests"]), (64, 15, 15))
+        self.assertGreaterEqual(peak, 2)
+        self.assertLessEqual(peak, 4)
+        self.assertEqual(active, 0)
+        self.assertEqual(sorted(completed[:6]), list(range(6)))
+        self.assertEqual(sorted(completed[6:]), list(range(6)))
+
+    def test_unstable_large_source_does_not_trigger_thousands_of_directory_reads(self):
+        from app.repositories import strm as strm_repo
+
+        client = _SnapshotTreeClient(512)
+        client.rows = [row for row in client.rows if row["fileId"] != "f0"]
+
+        def inconsistent_total(**kwargs):
+            reply = client.files(**kwargs)
+            if kwargs["parent_id"] == "*" and kwargs["page"] == 1:
+                reply["data"]["total"] += 1
+            return reply
+
+        assert client.raw is not None
+        client.raw.fs_files.side_effect = inconsistent_total
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            self.assertEqual(self.run_sync(root, _SnapshotTreeClient(1))["generated"], 1)
+            before = strm_repo.list_strm_index("guangya:root")
+            target = next(Path(root).rglob("*.strm"))
+            original = target.read_bytes()
+            stats = self.run_sync(root, client)
+            self.assertEqual(client.calls, [("root", 0)] + [("*", 0), ("*", 1)] * 3)
+            self.assertEqual(stats["scan_limit_reason"], "total_changed")
+            self.assertTrue(stats["scan_incomplete"] and stats["clean_skipped"])
+            self.assertEqual((stats["failed"], stats["generated"], stats["cleaned"]), (1, 0, 0))
+            self.assertEqual(strm_repo.list_strm_index("guangya:root"), before)
+            self.assertEqual(target.read_bytes(), original)
+
     def test_account_total_drift_after_page_cap_requires_a_stable_source_before_writing(self):
         from app import database as db
 

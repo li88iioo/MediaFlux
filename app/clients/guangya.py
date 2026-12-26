@@ -19,7 +19,9 @@ import re
 import tempfile
 import threading
 from base64 import b64decode
+from collections import deque
 from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -64,6 +66,34 @@ class DirectoryTotalChangedError(DirectorySnapshotChangedError):
         self.account_wide = account_wide
         scope = "全账号" if account_wide else ""
         super().__init__(f"光鸭{scope}目录分页总数发生变化，读取不完整（第 {page + 1} 页，{expected} → {received}）")
+
+
+@dataclass
+class _AccountPages:
+    """两轮清单和根核验共用一个预算。首页决定页宽，续页至多四页在途，仍按页码验收。"""
+
+    remaining: int
+    executor: ThreadPoolExecutor | None
+    root_types: dict[str, int] = field(default_factory=dict)
+    pending: deque[Future] = field(default_factory=deque)
+
+    def read(self, fetch: Callable[[int], Any], page: int, count: int):
+        if not self.pending and self.remaining <= 0:
+            raise RuntimeError("光鸭全账号目录快照超过请求预算")
+        if not self.executor or page == 0 or count <= 2:
+            self.remaining -= 1
+            return fetch(page)
+        while self.remaining > 0 and len(self.pending) < min(4, count - page):
+            self.remaining -= 1
+            self.pending.append(self.executor.submit(fetch, page + len(self.pending)))
+        return self.pending.popleft().result()
+
+    def finish_round(self) -> None:
+        # 丢弃的页同样消耗预算。不能让上一轮请求混进下一轮或来源复核。
+        running = [future for future in self.pending if not future.cancel()]
+        self.pending.clear()
+        if running:
+            wait(running)
 
 
 def _first(raw: dict[str, Any], *keys: str) -> object:
@@ -422,6 +452,7 @@ class GuangYaReadMetrics:
     read_wait_seconds: float = 0.0
     read_wait_max_seconds: float = 0.0
     read_wait_count: int = 0
+    _page_phase: str = field(default="", repr=False)
     _latencies_ms: list[float] = field(default_factory=list, repr=False)
     _latency_cursor: int = field(default=0, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -440,9 +471,15 @@ class GuangYaReadMetrics:
                     self._latency_cursor + 1
                 ) % _READ_METRICS_MAX_LATENCY_SAMPLES
 
-    def record_page(self) -> None:
+    def record_page(self, phase: str = "") -> None:
         with self._lock:
             self.pages += 1
+            self._page_phase = phase
+
+    def page_progress(self) -> tuple[int, str]:
+        """扫描进行中只读页数和所在阶段，不排序请求耗时样本。"""
+        with self._lock:
+            return self.pages, self._page_phase
 
     def record_retry(self, status_code: int, *, rate_limited: bool = False) -> None:
         with self._lock:
@@ -953,6 +990,35 @@ class GuangYaFile:
     mime_type: str = ""
     extension: str = ""
     md5: str = field(default="", compare=False)
+
+
+def _verify_snapshot_roots(
+    entries: dict[str, GuangYaFile], roots: dict[str, GuangYaFile],
+    root_types: dict[str, int], source_id: str,
+) -> None:
+    """独立根列表证明缺省父目录归属；普通根的比较规则与两轮快照一致。"""
+    expected = {key: item for key, item in entries.items() if item.parent_id == "0"}
+    if roots == expected:
+        return
+    # 保险箱（实测 dirType=20）可只在独立根列表出现。须证明它与本次
+    # 来源无关，且所选目录沿父链可达两份清单共同确认的普通根目录。
+    extra = roots.keys() - expected.keys()
+    if (
+        extra and source_id != "0"
+        and all(roots.get(key) == item for key, item in expected.items())
+        and all(roots[key].is_dir and root_types.get(key) == 20 and key not in entries for key in extra)
+        and not any(item.parent_id in extra for item in entries.values())
+    ):
+        current = entries.get(source_id)
+        seen: set[str] = set()
+        while current and current.is_dir and current.file_id not in seen:
+            if current.parent_id == "0" and root_types.get(current.file_id) == 1:
+                return
+            seen.add(current.file_id)
+            current = entries.get(current.parent_id)
+    raise DirectorySnapshotChangedError(
+        f"光鸭全账号快照与根目录列表不一致（清单 {len(expected)} 项，根目录 {len(roots)} 项），无法确认归属"
+    )
 
 
 @dataclass
@@ -2253,18 +2319,32 @@ class GuangYaClient:
         page_size: int,
         should_stop: Callable[[], bool] | None = None,
         *,
-        snapshot: Literal["account", "directory"] | None = None,
+        account: _AccountPages | None = None,
         expected_total: int | None = None,
-        max_pages: int | None = None,
     ) -> Generator[tuple[Iterator[GuangYaFile], int | None], None, None]:
         """普通浏览允许提前结束；快照和来源复核必须逐页核实成员及总数。"""
-        strict = snapshot is not None
-        scope = "全账号" if snapshot == "account" else "来源"
-        fallback_parent = "0" if snapshot == "account" else (parent_id or "0")
+        recheck = account is None and expected_total is not None
+        strict = account is not None or recheck
+        scope = "全账号" if account else "来源"
+        fallback_parent = "0" if account else (parent_id or "0")
         seen_ids: set[str] = set()
         yielded = 0
         directory_total = expected_total
         page = 0
+        phase = ""
+        if account:
+            phase = "root" if parent_id is None else "account" if expected_total is None else "verify"
+
+        def fetch(index: int):
+            response = self._call_read(
+                "list_dir",
+                lambda: self.raw.fs_files(parent_id=parent_id, page=index, page_size=page_size),
+                should_stop=should_stop,
+            )
+            metrics = self._active_read_metrics()
+            if metrics is not None:
+                metrics.record_page(phase)
+            return response
 
         def convert_page(items: list[dict]) -> Iterator[GuangYaFile]:
             nonlocal yielded
@@ -2272,13 +2352,16 @@ class GuangYaClient:
                 item = _to_file(raw_item, fallback_parent)
                 if strict and not item.file_id:
                     raise RuntimeError(f"光鸭{scope}目录快照条目缺少file_id")
-                if snapshot == "directory":
+                if strict:
                     # 父目录可省略，但明确返回的数字 0 代表根目录，不能被缺省值覆盖。
                     parents = (raw_item.get("parentId"), raw_item.get("parentID"))
-                    if item.file_id == fallback_parent or any(
-                        str(parent) != fallback_parent for parent in parents if parent not in (None, "")
+                    expected_parent = item.parent_id if parent_id == "*" else fallback_parent
+                    if (recheck and item.file_id == fallback_parent) or any(
+                        str(parent) != expected_parent for parent in parents if parent not in (None, "")
                     ):
-                        raise DirectorySnapshotChangedError("光鸭来源目录条目归属发生变化")
+                        raise DirectorySnapshotChangedError(f"光鸭{scope}目录条目归属发生变化")
+                    if account and parent_id is None and type(raw_item.get("dirType")) is int:
+                        account.root_types[item.file_id] = raw_item["dirType"]
                 if item.file_id and item.file_id in seen_ids:
                     if strict:
                         raise DirectorySnapshotChangedError(f"光鸭{scope}目录快照包含重复file_id")
@@ -2293,31 +2376,31 @@ class GuangYaClient:
                 if strict:
                     raise RuntimeError(f"光鸭{scope}目录快照已取消")
                 return
-            if max_pages is not None and page >= max_pages:
-                raise RuntimeError("光鸭全账号目录快照超过请求预算")
             try:
-                response = self._call_read(
-                    "list_dir",
-                    lambda page=page: self.raw.fs_files(
-                        parent_id=parent_id,
-                        page=page,
-                        page_size=page_size,
-                    ),
-                    should_stop=should_stop,
-                )
+                if account:
+                    count = math.ceil((directory_total or 0) / page_size) if parent_id == "*" else 1
+                    response = account.read(fetch, page, count)
+                else:
+                    response = fetch(page)
             except _ReadCancelled as exc:
                 if strict:
                     raise RuntimeError(f"光鸭{scope}目录快照已取消") from exc
                 return
 
-            metrics = self._active_read_metrics()
-            if metrics is not None:
-                metrics.record_page()
             payload = response.get("data", response) if isinstance(response, dict) else {}
             page_total = payload.get("total") if isinstance(payload, dict) else None
+            # 光鸭空目录实测返回 {msg: "success", data: {}}。仅允许复核
+            # 已经读为空的来源目录；非空、错误响应、全账号清单仍须核实总数。
+            if (
+                recheck and page == 0 and expected_total == 0
+                and isinstance(response, dict) and response.get("data") == {}
+                and "total" not in response and "hasMore" not in response
+                and _read_success_acknowledged(response)
+            ):
+                page_total = 0
             valid_total = type(page_total) is int and page_total >= 0
             # 逐目录复核锁定首页总数，续页可省略 total，但不能给出无效或矛盾的值。
-            inherited_total = snapshot == "directory" and page > 0 and isinstance(payload, dict) and "total" not in payload
+            inherited_total = recheck and page > 0 and isinstance(payload, dict) and "total" not in payload
             if strict and not valid_total and not inherited_total:
                 raise RuntimeError(f"光鸭{scope}目录快照缺少有效total")
             if valid_total:
@@ -2325,7 +2408,7 @@ class GuangYaClient:
                     directory_total = page_total
                 elif page_total != directory_total:
                     raise DirectoryTotalChangedError(
-                        page, directory_total, page_total, account_wide=snapshot == "account" and parent_id == "*",
+                        page, directory_total, page_total, account_wide=account is not None and parent_id == "*",
                     )
 
             items = self._extract_list(response)
@@ -2341,7 +2424,7 @@ class GuangYaClient:
                 response, count=len(items), seen=yielded, page_size=page_size,
                 known_total=directory_total,
             )
-            if snapshot == "account":
+            if account:
                 assert directory_total is not None
                 expected_pages = max(1, math.ceil(directory_total / page_size))
                 expected_count = max(0, min(page_size, directory_total - page * page_size))
@@ -2352,7 +2435,7 @@ class GuangYaClient:
                 if has_more != (page + 1 < expected_pages):
                     raise RuntimeError("光鸭全账号目录分页标记与total不一致")
             else:
-                if snapshot == "directory":
+                if recheck:
                     assert directory_total is not None
                     if yielded > directory_total:
                         raise DirectorySnapshotChangedError("光鸭目录分页条目数超过总数，读取不完整")
@@ -2402,7 +2485,7 @@ class GuangYaClient:
         """按首次清单的数量复核单个来源目录。允许服务端缩页，不能靠去重凑齐条数。"""
         pages = self._iter_directory_pages(
             None if parent_id == "0" else parent_id, 1000, should_stop,
-            snapshot="directory", expected_total=expected_count,
+            expected_total=expected_count,
         )
         return [item for files, _ in pages for item in files]
 
@@ -2412,42 +2495,36 @@ class GuangYaClient:
         request_budget: int,
         max_items: int,
         should_stop: Callable[[], bool] | None = None,
+        source_id: str = "0",
+        page_executor: ThreadPoolExecutor | None = None,
     ) -> dict[str, GuangYaFile] | None:
         """预算内取得连续两轮一致快照；分页漂移最多重新采集两次，绝不合并残片。"""
-        remaining = max(1, request_budget)
+        account = _AccountPages(max(1, request_budget), page_executor)
         last_change: DirectorySnapshotChangedError | None = None
         minimum_budget = 3
         account_page_size = 1000
 
         def read_round(parent_id, expected_total=None, *, estimate=False):
-            nonlocal remaining, minimum_budget
-            page_size = account_page_size if parent_id == "*" else 1000
+            nonlocal minimum_budget
             pages = self._iter_directory_pages(
-                parent_id, page_size, should_stop, snapshot="account",
-                expected_total=expected_total, max_pages=remaining,
+                parent_id, account_page_size, should_stop, account=account, expected_total=expected_total,
             )
             result: dict[str, GuangYaFile] = {}
-            page = 0
             try:
-                while True:
-                    if remaining <= 0:
-                        raise RuntimeError("光鸭全账号目录快照超过请求预算")
-                    remaining -= 1
-                    files, total = next(pages)
+                for index, (files, total) in enumerate(pages):
                     assert total is not None
                     if should_stop and should_stop():
                         raise RuntimeError("光鸭全账号目录快照已取消")
-                    required_pages = max(1, math.ceil(total / page_size))
-                    if estimate:
+                    if estimate and index == 0:
+                        required_pages = max(1, math.ceil(total / account_page_size))
                         minimum_budget = 2 * required_pages + 1
-                    if estimate and page == 0 and (total > max_items or 2 * required_pages + 1 > remaining + 1):
-                        return None, total
+                        if total > max_items or minimum_budget > account.remaining + 1:
+                            return None, total
                     result.update((item.file_id, item) for item in files)
-                    page += 1
-                    if page == required_pages:
-                        return result, total
+                return result, len(result)
             finally:
                 pages.close()
+                account.finish_round()
 
         changes = 0
         while True:
@@ -2460,10 +2537,7 @@ class GuangYaClient:
                 second, _ = read_round("*", total)
                 if first != second:
                     raise DirectorySnapshotChangedError("光鸭全账号目录两轮快照不一致")
-                roots, _ = read_round(None)
-                if roots != {fid: file for fid, file in first.items() if file.parent_id == "0"}:
-                    raise DirectorySnapshotChangedError("光鸭全账号快照与根目录列表不一致，无法确认缺省parentId的归属")
-                return first
+                break
             except DirectorySnapshotShortPage as exc:
                 # 协商页大小只占请求预算，不消耗目录变化的重试次数。
                 # 仅以首次非空首页为线索，丢弃后重新读两轮及独立根目录。
@@ -2472,16 +2546,22 @@ class GuangYaClient:
                 if account_page_size != 1000 or exc.page or not exc.received or exc.total > max_items:
                     raise
                 minimum_budget = 2 * math.ceil(exc.total / exc.received) + 1
-                if remaining < minimum_budget:
+                if account.remaining < minimum_budget:
                     raise
                 account_page_size = exc.received
             except DirectorySnapshotChangedError as exc:
                 last_change = exc
                 changes += 1
-                if changes >= 3 or remaining < minimum_budget:
+                if changes >= 3 or account.remaining < minimum_budget:
                     raise
                 logger.info("光鸭目录快照在分页期间变化，丢弃本轮重新核验 attempt=%s remaining=%s reason=%s",
-                            changes, remaining, exc)
+                            changes, account.remaining, exc)
+
+        # 根目录是独立的归属证明。它与通配列表的范围冲突不能靠重读全账号解决。
+        roots, _ = read_round(None)
+        assert roots is not None
+        _verify_snapshot_roots(first, roots, account.root_types, source_id)
+        return first
 
     def list_dir(self, parent_id: str = "0") -> list[GuangYaFile]:
         """完整读取目录全部分页，适合需要完整快照的调用方。"""
