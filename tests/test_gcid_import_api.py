@@ -159,11 +159,17 @@ class GCIDImportAPITests(InitializedWebTestCase):
     def preview(self, headers: dict[str, str], *, target: str = "target-1", manifest: dict | None = None) -> dict:
         response = self.client.post(
             "/api/tools/gcid/import/preview",
-            json={"manifest": _manifest() if manifest is None else manifest, "target_dir_id": target},
+            json=self.preview_body(headers, target, _manifest() if manifest is None else manifest),
             headers=headers,
         )
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    @staticmethod
+    def preview_body(headers: dict[str, str], target: str, manifest: dict) -> dict:
+        owner = headers["X-CSRF-Token"]
+        return {"manifest": manifest, "target_dir_id": target,
+                "directory_selection": gcid_import.directory_selection(owner, TEST_ACCOUNT_KEY, target)}
 
     @staticmethod
     def _run_body(preview: dict, operation_token: str) -> dict:
@@ -205,7 +211,7 @@ class GCIDImportAPITests(InitializedWebTestCase):
         payload = _manifest()
         for endpoint, data in (
             ("validate", payload),
-            ("import/preview", {"manifest": payload, "target_dir_id": "0"}),
+            ("import/preview", self.preview_body(headers, "0", payload)),
         ):
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             url = "/api/tools/gcid/" + endpoint
@@ -295,7 +301,7 @@ class GCIDImportAPITests(InitializedWebTestCase):
                 ) as lookup:
                     response = self.client.post(
                         "/api/tools/gcid/import/preview",
-                        json={"manifest": _manifest(), "target_dir_id": "target-1"},
+                        json=self.preview_body(headers, "target-1", _manifest()),
                         headers=headers,
                     )
                     self.assertEqual(response.status_code, status, response.text)
@@ -707,7 +713,7 @@ globalThis.document = {
 };
 globalThis.window = globalThis;
 globalThis.window.addEventListener = () => {};
-globalThis.openGuangYaDirectoryPicker = ({onSelect}) => onSelect({id: 'target-1', name: '目标'});
+globalThis.openGuangYaDirectoryPicker = ({onSelect}) => onSelect({id: 'target-1', name: '目标', directorySelection: 'test-selection'});
 globalThis.fetch = async url => {
     const replies = {
         '/api/tools/gcid/capabilities': {export: true, validate: true, cloud_only_import: true},
@@ -747,7 +753,7 @@ require('node:vm').runInThisContext(pageScript, {filename: 'gcid-page.js'});
         self.assertEqual(json.loads(result.stdout), [True, False, False])
         preview = self.client.post(
             "/api/tools/gcid/import/preview",
-            json={"manifest": manifest, "target_dir_id": "target-1"}, headers=headers,
+            json=self.preview_body(headers, "target-1", manifest), headers=headers,
         )
         self.assertEqual(preview.status_code, 200, preview.text)
         self.assertEqual(preview.json()["file_count"], 1)

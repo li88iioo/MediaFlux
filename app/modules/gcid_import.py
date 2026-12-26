@@ -20,12 +20,17 @@ from app.logger import get_logger
 from app.modules.gcid_manifest import GCIDManifest, GCIDManifestFile, normalize_manifest_v2
 from app.modules.guangya_gcid import GuangyaGCIDImporter
 from app.modules.process_lock import CrossProcessLock
+from app.modules.web_secret import signed_context_fingerprint
 
 logger = get_logger(__name__)
 
 
 class PreviewBindingError(ValueError):
     """预览不存在、过期或与当前用户/目标不一致。"""
+
+
+class DirectorySelectionChanged(PreviewBindingError):
+    """目录选择凭据缺失或已不属于当前账号和目录。"""
 
 
 class ImportCapabilityUnavailable(RuntimeError):
@@ -130,6 +135,7 @@ _operation_lock = threading.RLock()
 _RETRY_REPLAY_KEY = "gcid_import.retry_replays:v1"
 _RETRY_REPLAY_LIMIT = 512
 _RETRY_RECEIPTS_PREFIX = "gcid_import.retry_receipts:v1:"
+_VERIFICATION_PREFIX = "gcid_import.verify_upload:v1:"
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _LOGIN_REQUIRED = "请先登录光鸭账号，再选择导入目标目录"
 _ITEM_ERRORS = {
@@ -157,7 +163,7 @@ def importer_capability() -> dict[str, Any]:
     return {"available": available, "reason": "" if available else _LOGIN_REQUIRED}
 
 
-def _account_key(client: GuangYaClient) -> str:
+def gcid_account_key(client: GuangYaClient) -> str:
     try:
         return client.share_account_key()
     except Exception as exc:
@@ -165,11 +171,25 @@ def _account_key(client: GuangYaClient) -> str:
         raise ImportCapabilityUnavailable("无法核对光鸭账号，请检查登录状态后重试") from exc
 
 
-def _preview_account_key(target_dir_id: str) -> str:
+def directory_selection(owner_id: str, account_key: str, directory_id: str) -> str:
+    return signed_context_fingerprint([owner_id, account_key, directory_id], domain="gcid-directory")
+
+
+def require_directory_selection(selection: object, owner_id: str, account_key: str, directory_id: str) -> None:
+    if (
+        not isinstance(selection, str) or not re.fullmatch(r"[0-9a-f]{64}", selection)
+        or not secrets.compare_digest(selection, directory_selection(owner_id, account_key, directory_id))
+    ):
+        raise DirectorySelectionChanged("目录选择已失效或光鸭账号已变化，请重新选择目录")
+
+
+def _preview_account_key(target_dir_id: str, *, owner_id: str = "", selection: object = None) -> str:
     with closing(GuangYaClient()) as client:
         if not client.logged_in:
             return ""
-        account_key = _account_key(client)
+        account_key = gcid_account_key(client)
+        if selection is not None:
+            require_directory_selection(selection, owner_id, account_key, target_dir_id)
         if target_dir_id != "0":
             try:
                 directory = client.file_info(target_dir_id)
@@ -185,7 +205,7 @@ def _open_importer() -> Generator[tuple[GuangyaGCIDImporter, str], None, None]:
     with closing(GuangYaClient()) as client:
         if not client.logged_in:
             raise ImportCapabilityUnavailable(_LOGIN_REQUIRED)
-        yield GuangyaGCIDImporter(client), _account_key(client)
+        yield GuangyaGCIDImporter(client), gcid_account_key(client)
 
 
 def _safe_remote_file_id(value: object) -> str:
@@ -232,11 +252,14 @@ def _tree_for_files(files: tuple[GCIDManifestFile, ...]) -> tuple[list[dict[str,
     return [finish(child) for child in root.values()], truncated
 
 
-def create_preview(manifest: Any, *, target_dir_id: str, owner_id: str) -> dict[str, Any]:
+def create_preview(
+    manifest: Any, *, target_dir_id: str, owner_id: str, selection: object = None,
+) -> dict[str, Any]:
     normalized = normalize_manifest_v2(manifest)
+    account_key = _preview_account_key(target_dir_id.strip(), owner_id=owner_id, selection=selection)
     snapshot = _preview_store.create(
         normalized, target_dir_id=target_dir_id, owner_id=owner_id,
-        target_account_key=_preview_account_key(target_dir_id.strip()),
+        target_account_key=account_key,
     )
     tree, truncated = _tree_for_files(normalized.files)
     return {
@@ -328,7 +351,7 @@ def _claim_task_for_run(task_id: int, *, retry_token: str = "") -> Generator[boo
             conn.execute("BEGIN IMMEDIATE")
             replays = _read_retry_replays(conn) if retry_token else OrderedDict()
             key = (task_id, retry_token)
-            claimed = key not in replays and conn.execute(
+            claimed = key not in replays and not (retry_token and _may_have_legacy_upload(conn, task_id)) and conn.execute(
                 "UPDATE gcid_import_tasks SET status='running',error='',updated_at=? "
                 f"WHERE id=? AND {condition}",
                 (db.now(), task_id),
@@ -348,6 +371,7 @@ def _claim_task_for_run(task_id: int, *, retry_token: str = "") -> Generator[boo
 def _update_item(
     item_id: int, *, status: str, remote_file_id: str = "", error: str = "",
     completed_retry_task_id: int | None = None,
+    pending_upload: tuple[str, str] | None = None, verified: bool = False,
 ) -> None:
     with db.get_conn() as conn:
         updated = conn.execute(
@@ -357,8 +381,28 @@ def _update_item(
         ).rowcount
         if updated != 1:
             raise ImportTaskNotFound("GCID 导入明细不存在")
+        verification_key = f"{_VERIFICATION_PREFIX}{item_id}"
+        if pending_upload is not None:
+            db.kv_set_conn(conn, verification_key, json.dumps(pending_upload))
+        elif verified:
+            conn.execute("DELETE FROM settings_kv WHERE key=?", (verification_key,))
         if completed_retry_task_id is not None:
             db.kv_set_conn(conn, _retry_receipts_key(completed_retry_task_id), "complete")
+
+
+def _pending_uploads(conn: sqlite3.Connection, task_id: int, *, limit: int = -1) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT i.*,k.value AS upload_evidence FROM gcid_import_items i "
+        "JOIN settings_kv k ON k.key=? || i.id WHERE i.task_id=? AND i.status='running' ORDER BY i.id LIMIT ?",
+        (_VERIFICATION_PREFIX, task_id, limit),
+    ).fetchall()
+
+
+def _may_have_legacy_upload(conn: sqlite3.Connection, task_id: int) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM gcid_import_items WHERE task_id=? AND status='failed' AND error=? LIMIT 1",
+        (task_id, _ITEM_ERRORS["cancel_failed"]),
+    ).fetchone() is not None
 
 
 def _failed_samples(task_id: int, limit: int = 3) -> list[dict[str, Any]]:
@@ -422,14 +466,34 @@ def _settle_task_result(row: sqlite3.Row) -> tuple[sqlite3.Row, _ItemCounts | No
 
 
 def _resolve_running_task(row: sqlite3.Row) -> tuple[sqlite3.Row, _ItemCounts | None]:
-    if row["status"] != "running":
-        return row, None
     task_id = row["id"]
+    if row["status"] != "running":
+        if row["status"] not in {"failed", "partial_success"}:
+            return row, None
+        with db.get_conn() as conn:
+            if not _may_have_legacy_upload(conn, task_id):
+                return row, None
     lock = _task_lock(task_id)
     if not lock.acquire(blocking=False):
-        return row, None
+        return db.get_gcid_import_task(task_id) or row, None
     try:
-        return _settle_task_result(db.get_gcid_import_task(task_id) or row)
+        current = db.get_gcid_import_task(task_id) or row
+        if current["status"] in {"failed", "partial_success"}:
+            # 旧版本以固定错误文本保存取消未确认，保留其待核实状态。
+            with db.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                pending = conn.execute(
+                    "UPDATE gcid_import_items SET status='running' WHERE task_id=? AND status='failed' AND error=? "
+                    "RETURNING id", (task_id, _ITEM_ERRORS["cancel_failed"]),
+                ).fetchall()
+                if pending:
+                    for item in pending:
+                        db.kv_set_conn(conn, f'{_VERIFICATION_PREFIX}{item["id"]}', '["",""]')
+                    current = conn.execute(
+                        "UPDATE gcid_import_tasks SET status='running',error='',failed_count=0 WHERE id=? RETURNING *",
+                        (task_id,),
+                    ).fetchone()
+        return _settle_task_result(current)
     finally:
         lock.release()
 
@@ -441,6 +505,7 @@ def serialize_task(
     task_id = row["id"]
     status = "interrupted" if interrupted_progress is not None else row["status"]
     pending_count = unknown_count = 0
+    verification_required = False
     if row["status"] == "running":
         progress = interrupted_progress
         if progress is None:
@@ -449,6 +514,11 @@ def serialize_task(
         total, success_count, failed_count, unknown_count = progress
         pending_count = total - success_count - failed_count - unknown_count
         unknown_count += max(0, row["file_count"] - total)
+        if interrupted_progress is not None and unknown_count:
+            with db.get_conn() as conn:
+                verification_required = bool(_pending_uploads(conn, task_id, limit=1))
+            if verification_required:
+                status = "verification_required"
     else:
         success_count = row["success_count"]
         failed_count = row["failed_count"]
@@ -463,7 +533,10 @@ def serialize_task(
         "failed_count": failed_count,
         "pending_count": pending_count,
         "unknown_count": unknown_count,
-        "error": "导入已中断，请核对原光鸭账号的目标目录" if status == "interrupted" else row["error"] or "",
+        "error": {
+            "interrupted": "导入已中断，请核对原光鸭账号的目标目录",
+            "verification_required": "云端上传结果待核验，请检查原光鸭账号的目标目录",
+        }.get(status, row["error"] or ""),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "can_retry": failed_count > 0 and status in {"failed", "partial_success"},
@@ -483,16 +556,19 @@ def clear_finished_tasks() -> dict[str, int]:
     for row in running:
         _resolve_running_task(row)
 
-    finished = "status IN ('success','partial_success','failed')"
+    finished = (
+        "status IN ('success','partial_success','failed') AND NOT EXISTS "
+        "(SELECT 1 FROM gcid_import_items WHERE task_id=gcid_import_tasks.id AND status='failed' AND error=?)"
+    )
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         # 仅保留提交凭据，防止另一标签页重放旧请求时重新写入云盘。
         conn.execute(
             "INSERT INTO gcid_cleared_operations(operation_token) "
-            f"SELECT operation_token FROM gcid_import_tasks WHERE {finished}"
+            f"SELECT operation_token FROM gcid_import_tasks WHERE {finished}", (_ITEM_ERRORS["cancel_failed"],)
         )
         deleted_ids = {row[0] for row in conn.execute(
-            f"DELETE FROM gcid_import_tasks WHERE {finished} RETURNING id"
+            f"DELETE FROM gcid_import_tasks WHERE {finished} RETURNING id", (_ITEM_ERRORS["cancel_failed"],)
         )}
         if deleted_ids:
             replays = _read_retry_replays(conn)
@@ -534,6 +610,7 @@ def _execute_items(
             gcid=row["gcid"],
             md5=row["md5"],
         )
+        pending_upload = getattr(outcome, "pending_upload", None)
         error = ""
         if not outcome.success:
             if outcome.error_code == "not_matched" and not row["md5"]:
@@ -543,10 +620,11 @@ def _execute_items(
         # 同一事务保存最后一条重试回执和本轮完成凭据。
         _update_item(
             item_id,
-            status="success" if outcome.success else "failed",
+            status="success" if outcome.success else "running" if pending_upload is not None else "failed",
             remote_file_id=_safe_remote_file_id(outcome.remote_file_id) if outcome.success else "",
             error=error,
             completed_retry_task_id=task_id if retry and index == len(items) else None,
+            pending_upload=pending_upload,
         )
     return _finish_task(task_id)
 
@@ -576,7 +654,7 @@ def _run_task(
             task_id, db.list_gcid_import_items(task_id, "failed" if retry else "previewed"),
             importer=importer, target_dir_id=target_dir_id, retry=retry,
         )
-    if task["status"] != "interrupted":
+    if task["status"] not in {"interrupted", "verification_required"}:
         notifier.notify_gcid_import_finished(
             task_id=task_id,
             status=task["status"],
@@ -638,20 +716,68 @@ def run_preview(
 
 
 def retry_task(
-    task_id: int, *, operation_token: str
+    task_id: int, *, operation_token: str, verify_only: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     token = _validate_operation_token(operation_token)
     with _operation_lock:
         row, interrupted = _resolve_running_task(_require_task(task_id))
-        if row["status"] == "running":
-            return serialize_task(row, interrupted), True
         if _retry_was_recorded(task_id, token):
             return serialize_task(*_resolve_running_task(_require_task(task_id))), True
+        if row["status"] == "running":
+            if interrupted is not None and interrupted[3]:
+                return _verify_import_result(row, token)
+            return serialize_task(row, interrupted), True
+        if verify_only:
+            return serialize_task(row, interrupted), True
         if not db.list_gcid_import_items(task_id, "failed", limit=1):
             raise ValueError("任务没有可重试的失败项")
         with _open_importer() as (importer, account_key):
-            if not row["target_account_key"]:
-                raise PreviewBindingError("旧任务未记录目标账号，请重新预览并导入清单")
-            if row["target_account_key"] != account_key:
-                raise PreviewBindingError("请切换回该任务的光鸭账号后重试")
+            _require_original_account(row, account_key)
             return _run_task(task_id, importer, row["target_dir_id"], retry_token=token)
+
+
+def _require_original_account(row: sqlite3.Row, account_key: str, *, verifying: bool = False) -> None:
+    if not row["target_account_key"]:
+        message = "请在原光鸭账号核对目标目录" if verifying else "请重新预览并导入清单"
+        raise PreviewBindingError(f"旧任务未记录目标账号，{message}")
+    if row["target_account_key"] != account_key:
+        raise PreviewBindingError("请切换回该任务的光鸭账号后重试")
+
+
+def _verify_import_result(row: sqlite3.Row, token: str) -> tuple[dict[str, Any], bool]:
+    task_id = row["id"]
+    lock = _task_lock(task_id)
+    if not lock.acquire(blocking=False):
+        return serialize_task(_require_task(task_id)), True
+    try:
+        current = _require_task(task_id)
+        with db.get_conn() as conn:
+            pending = _pending_uploads(conn, task_id)
+        if not pending:
+            return serialize_task(*_settle_task_result(current)), True
+        with _open_importer() as (importer, account_key):
+            _require_original_account(current, account_key, verifying=True)
+            with db.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                replays = _read_retry_replays(conn)
+                key = (task_id, token)
+                if key in replays:
+                    return serialize_task(current, _count_task_items(conn, task_id)), True
+                replays[key] = None
+                _write_retry_replays(conn, replays)
+            for item in pending:
+                try:
+                    parent_id, upload_id = json.loads(item["upload_evidence"])
+                except (ValueError, TypeError):
+                    continue
+                if not all(isinstance(identity, str) and len(identity) <= 256 for identity in (parent_id, upload_id)):
+                    continue
+                file_id = importer.verify_landed(
+                    target_dir_id=current["target_dir_id"], path=item["path"], size=item["size"], gcid=item["gcid"],
+                    parent_id=parent_id, task_id=upload_id,
+                )
+                if file_id:
+                    _update_item(item["id"], status="success", remote_file_id=_safe_remote_file_id(file_id), verified=True)
+        return serialize_task(*_settle_task_result(current)), False
+    finally:
+        lock.release()

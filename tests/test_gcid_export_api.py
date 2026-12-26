@@ -21,6 +21,7 @@ EXPORT = "/api/tools/gcid/export"
 SOURCE = {"source_dir_id": "source-1", "source_name": "剧集"}
 OTHER_SOURCE = {"source_dir_id": "source-2", "source_name": "电影"}
 MD5 = "a" * 32
+ACCOUNT = "a" * 64
 
 
 class GCIDExportAPITests(InitializedWebTestCase):
@@ -40,6 +41,7 @@ class GCIDExportAPITests(InitializedWebTestCase):
         factory = self.enterContext(patch.object(tools_api, "GuangYaClient", spec=GuangYaClient))
         self.cloud = factory.return_value
         self.cloud.logged_in = True
+        self.cloud.share_account_key.return_value = ACCOUNT
         self.cloud.list_dir.side_effect = {
             "source-1": [GuangYaFile("season", "Season", True, parent_id="source-1")],
             "season": [GuangYaFile("file-1", "Episode.mkv", False, 42, "gcid-episode", "season", md5=MD5)],
@@ -51,9 +53,14 @@ class GCIDExportAPITests(InitializedWebTestCase):
         return export_manifest(self.cloud, source_id, source_name, on_progress=on_progress)
 
     def _start(self, headers):
-        response = self.client.post(EXPORT, json=SOURCE, headers=headers)
+        response = self.client.post(EXPORT, json=self._selection(headers, SOURCE), headers=headers)
         self.assertEqual(response.status_code, 202, response.text)
         return response.json()["task"]
+
+    @staticmethod
+    def _selection(headers, source):
+        token = gcid_import.directory_selection(headers["X-CSRF-Token"], ACCOUNT, source["source_dir_id"])
+        return {**source, "directory_selection": token}
 
     def _task(self):
         response = self.client.get(EXPORT)
@@ -125,7 +132,7 @@ class GCIDExportAPITests(InitializedWebTestCase):
             pending = self.client.get(download)
             self.assertEqual(pending.status_code, 409, pending.text)
             self.assertEqual(self._start(headers)["id"], task_id)
-            conflict = self.client.post(EXPORT, json=OTHER_SOURCE, headers=headers)
+            conflict = self.client.post(EXPORT, json=self._selection(headers, OTHER_SOURCE), headers=headers)
             self.assertEqual(conflict.status_code, 409, conflict.text)
 
             other_status = other_session.get(EXPORT)
@@ -139,7 +146,7 @@ class GCIDExportAPITests(InitializedWebTestCase):
         self.assertEqual((ready["directory_count"], ready["file_count"]), (2, 1))
         self.cloud.logged_in = False
         self.assertEqual(self._start(headers)["id"], task_id)
-        conflict = self.client.post(EXPORT, json=OTHER_SOURCE, headers=headers)
+        conflict = self.client.post(EXPORT, json=self._selection(headers, OTHER_SOURCE), headers=headers)
         self.assertEqual(conflict.status_code, 409, conflict.text)
         foreign_download = other_session.get(download)
         self.assertEqual(foreign_download.status_code, 404, foreign_download.text)
@@ -184,7 +191,6 @@ class GCIDExportAPITests(InitializedWebTestCase):
             for i in range(10_000)
         ]
         self.cloud.list_dir.side_effect = remote.__getitem__
-        self.cloud.share_account_key.return_value = "a" * 64
         headers = {**login(self.client), "Content-Type": "application/json"}
 
         task = self._start(headers)
@@ -199,7 +205,8 @@ class GCIDExportAPITests(InitializedWebTestCase):
         with patch.object(gcid_import, "GuangYaClient", return_value=self.cloud):
             for content in (downloaded.content, legacy):
                 with self.subTest(byte_count=len(content)):
-                    wrapped = b'{"manifest":' + content + b',"target_dir_id":"0"}'
+                    selection = gcid_import.directory_selection(headers["X-CSRF-Token"], ACCOUNT, "0")
+                    wrapped = b'{"manifest":' + content + b',"target_dir_id":"0","directory_selection":"' + selection.encode() + b'"}'
                     self.assertLess(len(wrapped), MAX_GCID_REQUEST_BYTES)
                     preview = self.client.post("/api/tools/gcid/import/preview", content=wrapped, headers=headers)
                     self.assertEqual(preview.status_code, 200, preview.text)

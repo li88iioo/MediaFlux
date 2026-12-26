@@ -26,6 +26,7 @@ class ExportError(Exception):
 class _Export:
     source_dir_id: str
     source_name: str
+    account_key: str
     id: str = field(default_factory=lambda: secrets.token_hex(16))
     status: str = "running"
     file_count: int = 0
@@ -60,20 +61,32 @@ class GCIDExports:
             job = self._jobs.get(owner)
             return job.snapshot() if job is not None else None
 
+    def replay_offline(self, owner: str, source_id: str, validate: Callable[[str], None]) -> dict:
+        """已有导出可在断开云盘后查看，凭据仍须绑定原任务。"""
+        with self._lock:
+            job = self._jobs.get(owner)
+            if job is None or job.status == "failed":
+                raise ExportError("请先登录光鸭账号", 503)
+            if job.source_dir_id != source_id:
+                raise ExportError("已有导出任务，请先下载当前清单", 409)
+            validate(job.account_key)
+            return job.snapshot()
+
     def start(
         self, owner: str, source_id: str, source_name: str,
         client_factory: Callable[[], GuangYaClient],
+        *, account_key: str = "",
     ) -> dict:
         with self._lock:
             previous = self._jobs.get(owner)
             if previous and previous.status != "failed":
-                if previous.source_dir_id == source_id:
+                if (previous.source_dir_id, previous.account_key) == (source_id, account_key):
                     return previous.snapshot()
                 raise ExportError("已有导出任务，请先下载当前清单", 409)
             if sum(job.status == "running" for job in self._jobs.values()) >= 4:
                 raise ExportError("同时导出的目录较多，请稍后重试", 429)
             client = client_factory()
-            job = _Export(source_id, source_name)
+            job = _Export(source_id, source_name, account_key)
             try:
                 if not client.logged_in:
                     raise ExportError("请先登录光鸭账号", 503)

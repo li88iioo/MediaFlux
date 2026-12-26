@@ -206,7 +206,9 @@ class GuangyaGCIDImporterTests(TestCase):
                 for status in statuses:
                     drive.reply(_STATUS, status)
 
-                self.assertEqual(self._import(drive), GCIDImportItemResult(False, error_code="verify_failed"))
+                self.assertEqual(self._import(drive), GCIDImportItemResult(
+                    False, error_code="verify_failed", pending_upload=("target", "task-1"),
+                ))
                 self.assertNotIn(_CANCEL, [operation for operation, _ in drive.calls])
                 self.assertFalse(drive.replies)
 
@@ -227,7 +229,8 @@ class GuangyaGCIDImporterTests(TestCase):
                     drive.reply(_FLASH, _ACK)
                 drive.reply(operation, body, status=status)
 
-                self.assertEqual(self._import(drive), GCIDImportItemResult(False, error_code=code))
+                pending = None if operation == _TOKEN and status == 429 else ("target", "" if operation == _TOKEN else "task-1")
+                self.assertEqual(self._import(drive), GCIDImportItemResult(False, error_code=code, pending_upload=pending))
                 self.assertEqual(drive.calls[-1][0], operation)
                 self.assertFalse(drive.replies)
 
@@ -239,7 +242,9 @@ class GuangyaGCIDImporterTests(TestCase):
             drive.reply(_STATUS, _PENDING)
         drive.reply(_CANCEL, {"code": 0}, status=503)
 
-        self.assertEqual(self._import(drive), GCIDImportItemResult(False, error_code="cancel_failed"))
+        self.assertEqual(self._import(drive), GCIDImportItemResult(
+            False, error_code="cancel_failed", pending_upload=("target", "task-1"),
+        ))
         self.assertEqual(drive.calls[-2:], [(_CANCEL, {"taskIds": ["task-1"]}), ("list_dir", "target")])
 
     def test_landing_during_cleanup_is_reported_as_success(self):
@@ -296,7 +301,9 @@ class GuangyaGCIDImporterTests(TestCase):
 
                 drive.reply(_TOKEN, return_completed)
 
-                self.assertEqual(self._import(drive), GCIDImportItemResult(False, error_code="verify_failed"))
+                self.assertEqual(self._import(drive), GCIDImportItemResult(
+                    False, error_code="verify_failed", pending_upload=("target", ""),
+                ))
                 self.assertEqual([operation for operation, _ in drive.calls], ["list_dir", _TOKEN])
 
     def test_raced_directory_creation_rereads_and_reuses_the_exact_directory(self):

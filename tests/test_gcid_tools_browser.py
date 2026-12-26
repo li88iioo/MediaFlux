@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from fastapi.testclient import TestClient
 
@@ -157,7 +157,14 @@ class GCIDToolsBrowserTests(InitializedWebTestCase):
                     )
                     return
             if url.path == "/api/guangya/dirs":
-                route.fulfill(json=DIRECTORIES)
+                query = parse_qs(url.query)
+                assert query.get("gcid") == ["true"]
+                current = query.get("parent_id", ["0"])[0]
+                route.fulfill(json={
+                    "items": [{**item, "directory_selection": "choice:" + str(item["file_id"])} for item in DIRECTORIES],
+                    "gcid_scope": "account-scope",
+                    "directory_selection": "choice:" + current,
+                })
                 return
             if url.path.startswith(API_ROOT + "/"):
                 endpoint = url.path.removeprefix(API_ROOT)
@@ -385,8 +392,8 @@ class GCIDToolsBrowserTests(InitializedWebTestCase):
         button.click()
         message.get_by_text("正在扫描 · 0 个目录 · 0 个文件").wait_for()
         self.assertEqual(self.calls["POST /export"], [
-            {"source_dir_id": "source", "source_name": "导出目录"},
-            {"source_dir_id": "target-b", "source_name": "目标乙"},
+            {"source_dir_id": "source", "source_name": "导出目录", "directory_selection": "choice:source"},
+            {"source_dir_id": "target-b", "source_name": "目标乙", "directory_selection": "choice:target-b"},
         ])
         self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
 
@@ -484,8 +491,8 @@ class GCIDToolsBrowserTests(InitializedWebTestCase):
         self.assertTrue(second.locator("#gcidChooseDir").is_disabled())
         self.assertEqual(self.export_revision, 1)
         self.assertEqual(self.calls["POST /export"], [
-            {"source_dir_id": "source", "source_name": "导出目录"},
-            {"source_dir_id": "target-b", "source_name": "目标乙"},
+            {"source_dir_id": "source", "source_name": "导出目录", "directory_selection": "choice:source"},
+            {"source_dir_id": "target-b", "source_name": "目标乙", "directory_selection": "choice:target-b"},
         ])
 
     def test_root_directory_selection_sends_string_zero_for_export_and_import(self) -> None:
@@ -502,7 +509,9 @@ class GCIDToolsBrowserTests(InitializedWebTestCase):
         page.clock.fast_forward(2000)
         with page.expect_download() as download:
             page.get_by_role("button", name="下载 JSON", exact=True).click()
-        self.assertEqual(self.calls["POST /export"], [{"source_dir_id": "0", "source_name": "根目录"}])
+        self.assertEqual(self.calls["POST /export"], [
+            {"source_dir_id": "0", "source_name": "根目录", "directory_selection": "choice:0"},
+        ])
 
         page.locator("#gcidImportFile").set_input_files(download.value.path())
         page.locator("#gcidImportChooseTarget").click()
@@ -511,7 +520,9 @@ class GCIDToolsBrowserTests(InitializedWebTestCase):
         page.locator("#gcidImportConfirm").fill("GCID")
         page.locator("#gcidImportRunBtn").click()
         page.locator("#gcidImportProgress").get_by_text("导入成功").wait_for()
-        self.assertEqual(self.calls["/import/preview"], [{"manifest": self.export_manifest, "target_dir_id": "0"}])
+        self.assertEqual(self.calls["/import/preview"], [
+            {"manifest": self.export_manifest, "target_dir_id": "0", "directory_selection": "choice:0"},
+        ])
         self.assertEqual(self.calls["/import/run"][0]["target_dir_id"], "0")
 
     def test_late_preview_and_changed_file_cannot_run_an_old_confirmation(self) -> None:
@@ -537,8 +548,8 @@ class GCIDToolsBrowserTests(InitializedWebTestCase):
         with page.expect_response("**/gcid/import/preview"):
             held[0].fulfill(json=held[1])
         self.assertEqual(self.calls["/import/preview"], [
-            {"manifest": legacy, "target_dir_id": "target-a"},
-            {"manifest": legacy, "target_dir_id": "target-b"},
+            {"manifest": legacy, "target_dir_id": "target-a", "directory_selection": "choice:target-a"},
+            {"manifest": legacy, "target_dir_id": "target-b", "directory_selection": "choice:target-b"},
         ])
         confirm.fill("GCID")
         self.assertTrue(run.is_enabled())
@@ -705,6 +716,30 @@ class GCIDToolsBrowserTests(InitializedWebTestCase):
             modal.locator("#appConfirmSubmit").click()
         interrupted.wait_for()
         self.assertEqual(self.history, [task])
+
+    def test_unconfirmed_upload_has_a_read_only_verification_action(self) -> None:
+        task = {
+            "id": 24, "status": "verification_required", "file_count": 2, "total_size": 42,
+            "success_count": 1, "failed_count": 0, "unknown_count": 1, "pending_count": 0,
+            "can_retry": False, "error": "云端上传结果待核验，请检查原光鸭账号的目标目录",
+        }
+        self.history[:] = [task]
+        page = self.open_page()
+        history = page.locator("#gcidImportHistory")
+        waiting = history.locator('[data-status="verification_required"]')
+        waiting.get_by_text("结果未知 1", exact=False).wait_for()
+        self.assertEqual(waiting.get_by_role("button", name="重试失败项").count(), 0)
+        endpoint = "/import/24/retry"
+        self.hold_gcid_requests.add(endpoint)
+        with page.expect_request("**/gcid/import/24/retry") as request:
+            waiting.get_by_role("button", name="核对上传结果").click()
+        body = request.value.post_data_json
+        assert isinstance(body, dict)
+        self.assertIs(body["verify_only"], True)
+        task.update(status="success", success_count=2, unknown_count=0, error="")
+        self.held_gcid_requests[endpoint].fulfill(json={"task": task, "replayed": False})
+        history.locator('[data-status="success"]').wait_for()
+        self.assertEqual(len(self.calls[endpoint]), 1)
 
     def test_clear_import_history_preserves_running_tasks_on_narrow_screen(self) -> None:
         common = {"file_count": 3, "total_size": 126, "can_retry": False}

@@ -6,6 +6,8 @@
         manifest: null,
         preview: null,
         previewRequest: null,
+        importDirectorySelection: '',
+        exportDirectorySelection: '',
         runToken: '',
         importing: false,
         importAvailable: false,
@@ -67,6 +69,7 @@
                 : fallback + '（HTTP ' + response.status + '）';
         const error = new Error(message);
         error.status = response.status;
+        error.code = data?.error_code;
         return error;
     }
 
@@ -140,7 +143,7 @@
         const nextLabel = ready ? (exportSlot.deliveredId === task.id ? '重试清理' : '下载 JSON') : '生成清单';
         if (label.textContent !== nextLabel) label.textContent = nextLabel;
         setBusy(button, Boolean(action) || running);
-        button.disabled = blocked || running || (!ready && (!state.exportAvailable || !sourceId));
+        button.disabled = blocked || running || (!ready && (!state.exportAvailable || !state.exportDirectorySelection));
         byId('gcidChooseDir').disabled = blocked || hasActiveExport() || !state.exportAvailable;
 
         const counts = task ? task.directory_count + ' 个目录 · ' + task.file_count + ' 个文件' : '';
@@ -182,6 +185,7 @@
         if (task && (task.status !== 'failed' || !sourceId.value)) {
             const name = task.source_name || task.source_dir_id;
             if (sourceId.value !== task.source_dir_id || sourceName.value !== name) {
+                state.exportDirectorySelection = '';
                 sourceId.value = task.source_dir_id;
                 sourceName.value = name;
                 setDirectoryLabel('gcidSourceValue', {id: task.source_dir_id, name});
@@ -230,8 +234,10 @@
             trigger: event.currentTarget,
             allowLogicalRoot: true,
             preserveWhileLoading: true,
+            gcidSelection: true,
             onSelect(directory) {
                 if (hasActiveExport() || !state.exportAvailable) return false;
+                state.exportDirectorySelection = directory.directorySelection;
                 byId('gcidSourceId').value = directory.id;
                 byId('gcidSourceName').value = directory.name;
                 setDirectoryLabel('gcidSourceValue', directory);
@@ -262,11 +268,15 @@
                 body: JSON.stringify({
                     source_dir_id: byId('gcidSourceId').value,
                     source_name: byId('gcidSourceName').value,
+                    directory_selection: state.exportDirectorySelection,
                 }),
             });
             if (!result.task) throw new Error('未收到导出任务');
             setExportTask(result.task);
         } catch (error) {
+            if (error.code === 'gcid_directory_changed') {
+                state.exportDirectorySelection = '';
+            }
             // 请求可能已经被服务器接受，或者当前槽位来自另一标签页。
             exportSlot.hasSnapshot = false;
             if (await readExportSlot() && (!exportSlot.task || exportSlot.task.id === oldTaskId) && !hasActiveExport()) {
@@ -387,7 +397,7 @@
         const pending = Boolean(state.previewRequest);
         setBusy(preview, pending);
         preview.disabled = pending || !state.importAvailable || !state.manifest ||
-            !byId('gcidImportTarget').value || Boolean(state.runToken);
+            !state.importDirectorySelection || Boolean(state.runToken);
         byId('gcidImportFile').disabled = state.importing;
         byId('gcidImportChooseTarget').disabled = !state.importAvailable || state.importing;
         const confirm = byId('gcidImportConfirm');
@@ -421,7 +431,7 @@
     function showSelectionStatus() {
         if (!state.importAvailable) setImportStatus(state.importReason);
         else if (!state.manifest) setImportStatus('请选择 v2 JSON 清单');
-        else if (!byId('gcidImportTarget').value) setImportStatus('请选择导入目标目录');
+        else if (!state.importDirectorySelection) setImportStatus('请选择导入目标目录');
         else setImportStatus('清单和目标已就绪，可以生成预览');
     }
 
@@ -459,10 +469,12 @@
             trigger: event.currentTarget,
             allowLogicalRoot: true,
             preserveWhileLoading: true,
+            gcidSelection: true,
             onSelect(directory) {
                 if (state.importing || !state.importAvailable) return false;
                 const target = byId('gcidImportTarget');
-                if (target.value === directory.id) return;
+                if (target.value === directory.id && state.importDirectorySelection === directory.directorySelection) return;
+                state.importDirectorySelection = directory.directorySelection;
                 target.value = directory.id;
                 setDirectoryLabel('gcidImportTargetValue', directory);
                 resetPreview('请为当前目标目录生成预览');
@@ -505,6 +517,7 @@
         if (byId('gcidImportPreviewBtn').disabled) return;
         const manifest = state.manifest;
         const targetId = byId('gcidImportTarget').value;
+        const selection = state.importDirectorySelection;
         resetPreview('正在生成预览…');
         const request = new AbortController();
         state.previewRequest = request;
@@ -513,7 +526,8 @@
         try {
             const preview = await jsonRequest('/api/tools/gcid/import/preview', {
                 method: 'POST',
-                body: '{"manifest":' + manifest.text + ',"target_dir_id":' + JSON.stringify(targetId) + '}',
+                body: '{"manifest":' + manifest.text + ',"target_dir_id":' + JSON.stringify(targetId)
+                    + ',"directory_selection":' + JSON.stringify(selection) + '}',
                 signal: request.signal,
             });
             if (state.previewRequest !== request) return;
@@ -534,6 +548,7 @@
             }
         } catch (error) {
             if (state.previewRequest !== request) return;
+            if (error.code === 'gcid_directory_changed') state.importDirectorySelection = '';
             resetPreview('请重新生成预览');
             setImportStatus(error.message);
         } finally {
@@ -583,7 +598,7 @@
             const task = result.task;
             const labels = {
                 success: '导入成功', partial_success: '部分成功', failed: '导入失败',
-                running: '正在导入', interrupted: '导入已中断',
+                running: '正在导入', interrupted: '导入已中断', verification_required: '上传结果待核验',
             };
             const label = labels[task?.status];
             if (!label) throw new Error('未收到可确认的任务结果');
@@ -596,7 +611,8 @@
                 state.preview = null;
                 state.runToken = '';
                 byId('gcidImportConfirm').value = '';
-                setImportStatus('任务已结束，可在历史中查看结果。');
+                setImportStatus(task.status === 'verification_required'
+                    ? '请在历史中核对云端上传结果。' : '任务已结束，可在历史中查看结果。');
             }
         } catch (error) {
             if (error.status === 400 || error.status === 409) {
@@ -618,7 +634,7 @@
     function statusLabel(status) {
         return {
             previewed: '已预览', running: '执行中', success: '成功',
-            partial_success: '部分成功', failed: '失败', interrupted: '已中断',
+            partial_success: '部分成功', failed: '失败', interrupted: '已中断', verification_required: '待核验',
         }[status] || status;
     }
 
@@ -641,7 +657,7 @@
             appendText(item, 'span', label);
             appendText(item, 'strong', String(value));
         }
-        if (task.status === 'interrupted') {
+        if (['interrupted', 'verification_required'].includes(task.status)) {
             appendText(article, 'div', '结果未知 ' + task.unknown_count +
                 ' · 尚未提交 ' + task.pending_count + ' · ' + task.error, 'gcid-failure-samples');
         }
@@ -653,8 +669,9 @@
         }
         const foot = appendText(article, 'div', '', 'gcid-history-foot');
         appendText(foot, 'span', task.updated_at || '');
-        if (task.can_retry) {
-            const button = appendText(foot, 'button', '重试失败项', 'jump-btn gcid-stable-button');
+        if (task.can_retry || task.status === 'verification_required') {
+            const label = task.can_retry ? '重试失败项' : '核对上传结果';
+            const button = appendText(foot, 'button', label, 'jump-btn gcid-stable-button');
             button.type = 'button';
             button.disabled = !state.importAvailable || Boolean(state.retryTokens.get(task.id)?.pending);
             button.title = state.importReason;
@@ -728,6 +745,7 @@
     }
 
     async function retryTask(task, button) {
+        const verifyOnly = task.status === 'verification_required';
         let operation = state.retryTokens.get(task.id);
         if (!operation) {
             operation = {token: operationToken(), pending: false};
@@ -737,25 +755,26 @@
         operation.pending = true;
         let recover = false;
         setBusy(button, true);
-        renderProgress('正在重试任务 #' + task.id, '任务历史会自动更新', 'running');
+        renderProgress((verifyOnly ? '正在核对任务 #' : '正在重试任务 #') + task.id, '任务历史会自动更新', 'running');
         loadHistory();
         try {
             const result = await jsonRequest('/api/tools/gcid/import/' + task.id + '/retry', {
                 method: 'POST',
-                body: JSON.stringify({confirm: 'GCID', operation_token: operation.token}),
+                body: JSON.stringify({confirm: 'GCID', operation_token: operation.token, ...(verifyOnly ? {verify_only: true} : {})}),
             });
             const current = result.task;
             // 已确认终态后，下次主动重试才创建新的操作令牌。
             if (current.status !== 'running') state.retryTokens.delete(task.id);
             renderProgress(
                 statusLabel(current.status),
-                '成功 ' + current.success_count + ' · 失败 ' + current.failed_count,
+                current.status === 'verification_required' ? current.error : '成功 ' + current.success_count + ' · 失败 ' + current.failed_count,
                 current.status,
             );
             recover = current.status === 'running';
         } catch (error) {
             const rejected = error.status >= 400 && error.status < 500 && error.status !== 408;
-            renderProgress(rejected ? '重试受阻' : '重试结果待确认', error.message, rejected ? 'failed' : 'idle');
+            const action = verifyOnly ? '核对' : '重试';
+            renderProgress(action + (rejected ? '受阻' : '结果待确认'), error.message, rejected ? 'failed' : 'idle');
             recover = !rejected;
         } finally {
             operation.pending = false;
@@ -770,7 +789,7 @@
         if (state.historyClearing || !state.historyTasks?.length) return;
         const confirmed = await appConfirm({
             title: '清除 GCID 导入记录',
-            message: '将清除全部已确认结果的导入记录，包括未显示的记录。已预览、执行中和中断的记录以及云盘文件会保留。',
+            message: '将清除全部已确认结果的导入记录，包括未显示的记录。已预览、执行中、待核验和中断的记录以及云盘文件会保留。',
             confirmText: '清除记录',
             danger: true,
             trigger: event.currentTarget,
@@ -790,7 +809,7 @@
         indicator.title = '';
         try {
             const {deleted, retained} = await jsonRequest(historyEndpoint, {method: 'DELETE'});
-            const active = retained ? state.historyTasks.filter(task => ['previewed', 'running', 'interrupted'].includes(task.status)) : [];
+            const active = retained ? state.historyTasks.filter(task => ['previewed', 'running', 'interrupted', 'verification_required'].includes(task.status)) : [];
             renderHistory(retained && !active.length ? null : active);
             window.showToast('已清除 ' + deleted + ' 条记录，保留 ' + retained + ' 条', 'success');
         } catch (error) {

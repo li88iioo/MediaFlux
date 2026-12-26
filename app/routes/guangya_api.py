@@ -19,7 +19,7 @@ from app.clients.guangya import (
     read_guangya_credential_generation,
 )
 from app.logger import get_logger
-from app.modules import guangya_login
+from app.modules import gcid_import, guangya_login
 from app.modules.directory_scrape_errors import (
     DirectoryScrapePublicError,
     public_error_message,
@@ -272,7 +272,7 @@ def search_files(
 
 
 @router.get("/dirs")
-def list_dirs(request: Request, parent_id: str = "0"):
+def list_dirs(request: Request, parent_id: str = "0", gcid: bool = False, gcid_scope: str = ""):
     """目录浏览（给选择器用）。?parent_id=xxx，默认根目录。"""
     require_api_login(request)
     c = GuangYaClient()
@@ -280,8 +280,25 @@ def list_dirs(request: Request, parent_id: str = "0"):
         if not c.logged_in:
             return _login_required(missing=True)
         video_exts = browser_video_extensions()
-        files = c.list_dir(parent_id)
-        return [browser_item(file, video_exts) for file in files]
+        if not gcid:
+            return [browser_item(file, video_exts) for file in c.list_dir(parent_id)]
+        owner = csrf_token(request)
+        account_key = gcid_import.gcid_account_key(c)
+        if gcid_scope:
+            gcid_import.require_directory_selection(gcid_scope, owner, account_key, "")
+        items = [browser_item(file, video_exts) for file in c.list_dir(parent_id)]
+        for item in items:
+            if item["is_dir"]:
+                item["directory_selection"] = gcid_import.directory_selection(owner, account_key, item["file_id"])
+        return JSONResponse({
+            "items": items,
+            "directory_selection": gcid_import.directory_selection(owner, account_key, parent_id),
+            "gcid_scope": gcid_import.directory_selection(owner, account_key, ""),
+        }, headers={"Cache-Control": "no-store"})
+    except gcid_import.DirectorySelectionChanged as exc:
+        return api_error(str(exc), 409)
+    except gcid_import.ImportCapabilityUnavailable as exc:
+        return api_error(str(exc), 503)
     except Exception as exc:
         if guangya_login_required(exc):
             return _login_required()

@@ -552,6 +552,8 @@
         let lifecycle = null;
         let closed = false;
         let instance = null;
+        let gcidScope = '';
+        let currentGcidSelection = '';
         let lastItems = [];
         let lastState = {path: [], isRoot: true};
         const stableLoading = options.preserveWhileLoading === true;
@@ -573,26 +575,24 @@
                 id: safeId,
                 name: String(node?.name || safeId || ''),
                 path: (node?.path || []).map((part) => ({...part})),
+                ...(options.gcidSelection ? {directorySelection: node?.directorySelection} : {}),
             };
         }
         function currentNode() {
             const state = navigator.state();
-            if (state.path.length) {
-                const last = state.path[state.path.length - 1];
-                return {...last, path: state.path};
-            }
             const fallbackId = options.rootId !== undefined && options.rootId !== null ? String(options.rootId) : '0';
             return {
-                id: fallbackId,
-                name: options.rootName || '根目录',
-                path: [],
+                ...(state.path[state.path.length - 1] || {id: fallbackId, name: options.rootName || '根目录'}),
+                path: state.path,
+                ...(options.gcidSelection ? {directorySelection: currentGcidSelection} : {}),
             };
         }
         function updateSelectionControls() {
             const current = currentNode();
             const isVirtual = isVirtualRootId(current.id, current.path);
             const isDisallowedRoot = !allowRoot && String(current.id) === String(options.rootId || '0');
-            const disabled = isVirtual || isDisallowedRoot || (stableLoading && isLoading);
+            const disabled = isVirtual || isDisallowedRoot || (stableLoading && isLoading)
+                || Boolean(options.gcidSelection && !current.directorySelection);
             selectCurrent.disabled = disabled;
             if (isVirtual) {
                 selectCurrent.title = '虚拟根入口不可选，请进入具体驱动器或目录';
@@ -631,6 +631,7 @@
             const value = normalizedNode(node);
             if (isVirtualRootId(value.id, value.path)) return;
             if (!allowRoot && value.id === String(options.rootId || '0')) return;
+            if (options.gcidSelection && !value.directorySelection) return;
             if (!multiple) {
                 commitSelection(value);
                 return;
@@ -667,6 +668,7 @@
                 const value = {
                     id: dirId,
                     name: dirName,
+                    ...(options.gcidSelection ? {directorySelection: directory.directory_selection} : {}),
                     path: [...state.path, {
                         id: dirId,
                         name: dirName,
@@ -698,10 +700,22 @@
         navigator = window.createGuangYaDirectoryNavigator({
             rootId: options.rootId || '0',
             fetchDirectory: options.fetchDirectory || (async (id, {signal} = {}) => {
-                const response = await fetch(`/api/guangya/dirs?parent_id=${encodeURIComponent(id)}`, {signal});
+                const suffix = options.gcidSelection ? `&gcid=true&gcid_scope=${encodeURIComponent(gcidScope)}` : '';
+                const response = await fetch(`/api/guangya/dirs?parent_id=${encodeURIComponent(id)}${suffix}`, {signal});
                 const data = await response.json();
-                if (!response.ok) throw new Error(data.error || '目录加载失败');
-                return data;
+                if (!response.ok) {
+                    if (options.gcidSelection && response.status === 409 && !signal?.aborted) currentGcidSelection = '';
+                    throw new Error(data.error || '目录加载失败');
+                }
+                if (!options.gcidSelection) return data;
+                if (!Array.isArray(data.items) || !data.directory_selection || !data.gcid_scope) {
+                    throw new Error('无法核对 GCID 目录，请重新打开选择器');
+                }
+                if (!signal?.aborted) {
+                    gcidScope = data.gcid_scope;
+                    currentGcidSelection = data.directory_selection;
+                }
+                return data.items;
             }),
             onLoading: () => {
                 if (stableLoading) {

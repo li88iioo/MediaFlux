@@ -22,7 +22,7 @@ from app.repositories import recognition as recognition_repo
 from app.concurrency import run_awaitable_sync
 from app.agent.model_catalog import fetch_ai_models
 from app.agent.rate_limit import agent_rate_limiter
-from app.clients.guangya import GuangYaClient
+from app.clients.guangya import GuangYaClient, close_guangya_client
 from app.clients.http import FixedHostHttpClient, HttpError
 from app.clients.openai_compatible import (
     PROTOCOLS,
@@ -699,10 +699,36 @@ def export_gcid_manifest(request: Request, data: dict | None = Body(default=None
     source_name = str(data.get("source_name") or "").strip()[:200]
     if not source_dir_id or len(source_dir_id) > 128:
         return api_error("请选择有效的源目录", 400)
+    owner = csrf_token(request)
+    client = GuangYaClient()
+    taken = False
+
+    def take_client() -> GuangYaClient:
+        nonlocal taken
+        taken = True
+        return client
+
+    def validate_source(account_key: str) -> None:
+        gcid_import.require_directory_selection(data.get("directory_selection"), owner, account_key, source_dir_id)
+
     try:
-        task = request.app.state.gcid_exports.start(csrf_token(request), source_dir_id, source_name, GuangYaClient)
+        if not client.logged_in:
+            task = request.app.state.gcid_exports.replay_offline(owner, source_dir_id, validate_source)
+            return api_response({"task": task}, 202)
+        account_key = gcid_import.gcid_account_key(client)
+        validate_source(account_key)
+        task = request.app.state.gcid_exports.start(
+            owner, source_dir_id, source_name, take_client, account_key=account_key,
+        )
+    except gcid_import.DirectorySelectionChanged as exc:
+        return api_response({"error": str(exc), "error_code": "gcid_directory_changed"}, 409)
+    except gcid_import.ImportCapabilityUnavailable as exc:
+        return api_error(str(exc), 503)
     except ExportError as exc:
         return api_error(str(exc), exc.status_code)
+    finally:
+        if not taken:
+            close_guangya_client(client)
     return api_response({"task": task}, 202)
 
 
@@ -783,7 +809,7 @@ def _require_gcid_confirmation(data: dict) -> Response | None:
 def preview_gcid_import(request: Request, data: Annotated[dict | None, Depends(_read_gcid_json)]):
     """只读解析 v2 清单并创建 owner/target/digest 绑定预览。"""
     data = data or {}
-    if set(data) - {"manifest", "target_dir_id"}:
+    if set(data) - {"manifest", "target_dir_id", "directory_selection"}:
         return api_error("请求包含不允许的字段", 400)
     target_dir_id = str(data.get("target_dir_id") or "").strip()
     if not target_dir_id or len(target_dir_id) > MAX_TARGET_DIR_ID_LENGTH:
@@ -793,7 +819,10 @@ def preview_gcid_import(request: Request, data: Annotated[dict | None, Depends(_
             data.get("manifest"),
             target_dir_id=target_dir_id,
             owner_id=_gcid_owner_id(request),
+            selection=data.get("directory_selection") or "",
         ))
+    except gcid_import.DirectorySelectionChanged as exc:
+        return api_response({"error": str(exc), "error_code": "gcid_directory_changed"}, 409)
     except gcid_import.ImportCapabilityUnavailable as exc:
         return api_error(str(exc), 503)
     except (ManifestValidationError, gcid_import.PreviewBindingError) as exc:
@@ -837,17 +866,20 @@ def run_gcid_import(request: Request, data: dict | None = Body(default=None)):
 def retry_gcid_import(
     request: Request, task_id: int = Path(..., ge=1), data: dict | None = Body(default=None)
 ):
-    """仅重试失败 item，原地保留已成功 item 的数据库 id。"""
+    """显式重试明确失败项，或只读核对已提交的上传。"""
     require_api_login(request)
     data = data or {}
-    if set(data) - {"confirm", "operation_token"}:
+    if set(data) - {"confirm", "operation_token", "verify_only"}:
         return api_error("请求包含不允许的字段", 400)
+    verify_only = data.get("verify_only", False)
+    if not isinstance(verify_only, bool):
+        return api_error("verify_only 无效", 400)
     confirmation_error = _require_gcid_confirmation(data)
     if confirmation_error:
         return confirmation_error
     try:
         task, replayed = gcid_import.retry_task(
-            task_id, operation_token=str(data.get("operation_token") or "")
+            task_id, operation_token=str(data.get("operation_token") or ""), verify_only=verify_only,
         )
         return api_response({"task": task, "replayed": replayed})
     except gcid_import.ImportCapabilityUnavailable as exc:

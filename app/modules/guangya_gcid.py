@@ -32,12 +32,19 @@ class GCIDImportItemResult:
     success: bool
     remote_file_id: str = ""
     error_code: str = ""
+    pending_upload: tuple[str, str] | None = None
 
 
 class _ImportFailure(Exception):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+class _UploadOutcomeUnknown(_ImportFailure):
+    def __init__(self, code: str, parent_id: str, task_id: str):
+        super().__init__(code)
+        self.pending_upload = (parent_id, task_id)
 
 
 def _failure_code(exc: Exception) -> str:
@@ -138,8 +145,41 @@ class GuangyaGCIDImporter:
                 else:
                     file_id = self._flash_file(parent_id, name, size, gcid, md5)
                 return GCIDImportItemResult(True, remote_file_id=file_id)
+        except _UploadOutcomeUnknown as exc:
+            return GCIDImportItemResult(False, error_code=exc.code, pending_upload=exc.pending_upload)
         except Exception as exc:
             return GCIDImportItemResult(False, error_code=_failure_code(exc))
+
+    def verify_landed(
+        self, *, target_dir_id: str, path: str, size: int, gcid: str, parent_id: str, task_id: str,
+    ) -> str:
+        """只核对原目标和已有任务，用文件事实确认落盘。"""
+        try:
+            *directories, name = _normalize_path(path, 0).split("/")
+            gcid = _normalize_gcid(gcid, 0).lower()
+            current = target_dir_id
+            if current != "0":
+                target = file_info_or_none(self.client.file_info, current)
+                if target is None or not target.is_dir or target.file_id != current:
+                    return ""
+            for directory in directories:
+                child = self._child(current, directory)
+                if child is None or not child.is_dir:
+                    return ""
+                current = child.file_id
+            if parent_id and current != parent_id:
+                return ""
+            landed = self._child(current, name)
+            if landed is not None:
+                return self._existing_file(landed, current, size, gcid)
+            if task_id:
+                file_id = _reported_file_id(self._request(_STATUS, {"taskId": task_id}))
+                if file_id:
+                    return self._verify_file(current, name, size, gcid, file_id)
+        except Exception:
+            # 读取失败、待上传和文件不匹配都无法证明原上传可以重试。
+            pass
+        return ""
 
     def _child(self, parent_id: str, name: str) -> GuangYaFile | None:
         matches = [item for item in self.client.list_dir(parent_id) if item.name.casefold() == name.casefold()]
@@ -204,8 +244,9 @@ class GuangyaGCIDImporter:
             raise _ImportFailure("verify_failed")
         return item.file_id
 
-    def _request(self, path: str, body: dict) -> dict:
-        reply = self.client.raw.request(_API + path, method="POST", json=body)
+    def _request(self, path: str, body: dict, *, raw=None) -> dict:
+        raw = self.client.raw if raw is None else raw
+        reply = raw.request(_API + path, method="POST", json=body)
         reply.raise_for_status()
         response = reply.json()
         if not isinstance(response, dict):
@@ -223,29 +264,51 @@ class GuangyaGCIDImporter:
         res: dict[str, int | str] = {"fileSize": size, "gcid": gcid}
         if md5:
             res["md5"] = md5
-        token = self._request(_TOKEN, {
-            "capacity": 2, "name": name, "res": res, "parentId": "" if parent_id == "0" else parent_id,
-        })
+        raw = self.client.raw
+        try:
+            token = self._request(_TOKEN, {
+                "capacity": 2, "name": name, "res": res, "parentId": "" if parent_id == "0" else parent_id,
+            }, raw=raw)
+        except (GuangYaReadRejected, GuangYaWriteRejected):
+            raise
+        except Exception as exc:
+            code = _failure_code(exc)
+            if code == "rate_limited":
+                raise
+            raise _UploadOutcomeUnknown(code, parent_id, "") from exc
+
         task_ids = {_reported_id(payload, "taskId") for payload in (token, _payload(token)) if "taskId" in payload}
         if len(task_ids) > 1:
-            raise _ImportFailure("verify_failed")
+            raise _UploadOutcomeUnknown("verify_failed", parent_id, "")
         task_id = next(iter(task_ids), "")
-        file_id = _reported_file_id(token)
-        miss_candidate = False
-        if str(token.get("code")) != "156" and not file_id:
-            if not task_id:
-                raise _ImportFailure("request_failed")
-            result = self._request(_FLASH, {"taskId": task_id, **res})
-            data = _payload(result)
-            reported_task_id = _reported_id(data, "taskId") or _reported_id(result, "taskId")
-            file_id = _reported_file_id(result)
-            miss_candidate = _can_confirm_miss(result)
-            if miss_candidate and any(
-                "taskId" in payload and _reported_id(payload, "taskId") != task_id
-                for payload in (result, data)
-            ):
-                raise _ImportFailure("verify_failed")
-            task_id = reported_task_id or task_id
+        try:
+            file_id = _reported_file_id(token)
+            miss_candidate = False
+            if str(token.get("code")) != "156" and not file_id:
+                if not task_id:
+                    raise _ImportFailure("request_failed")
+                result = self._request(_FLASH, {"taskId": task_id, **res})
+                data = _payload(result)
+                reported_task_id = _reported_id(data, "taskId") or _reported_id(result, "taskId")
+                file_id = _reported_file_id(result)
+                miss_candidate = _can_confirm_miss(result)
+                if miss_candidate and any(
+                    "taskId" in payload and _reported_id(payload, "taskId") != task_id
+                    for payload in (result, data)
+                ):
+                    raise _ImportFailure("verify_failed")
+                task_id = reported_task_id or task_id
+            return self._verify_flash_result(parent_id, name, size, gcid, task_id, file_id, miss_candidate)
+        except Exception as exc:
+            code = _failure_code(exc)
+            if code == "not_matched":
+                raise
+            raise _UploadOutcomeUnknown(code, parent_id, task_id) from exc
+
+    def _verify_flash_result(
+        self, parent_id: str, name: str, size: int, gcid: str, task_id: str,
+        file_id: str, miss_candidate: bool,
+    ) -> str:
         if file_id:
             return self._verify_file(parent_id, name, size, gcid, file_id)
 
