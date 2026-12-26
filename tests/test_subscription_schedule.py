@@ -77,7 +77,6 @@ class TmdbReplay:
 def tmdb(monkeypatch):
     replay = TmdbReplay()
     monkeypatch.setattr(schedule, "TMDBClient", replay.client)
-    monkeypatch.setattr(schedule, "calendar_dates", lambda: ("2026-12-31", "2026-12-28"))
     monkeypatch.setattr("app.services._configured_media_sources", list)
     return replay
 
@@ -200,11 +199,26 @@ def test_marker_repairs_missing_date_and_missing_row_without_guessing_other_date
 
     assert result["episodes"] == [
         {"season": 1, "episode": 2, "air_date": "2026-12-31", "name": "季表名称", "aired": True},
-        {"season": 1, "episode": 3, "air_date": "2027-01-02", "name": "预告的下一集"},
+        {"season": 1, "episode": 3, "air_date": "2027-01-02", "name": "预告的下一集", "aired": False},
     ]
     assert not result["schedule_complete"]
     assert "TMDB 部分分集缺少确切播出日期" in result["issues"]
     assert "TMDB 第 1 季分集清单不完整" not in result["issues"]
+
+
+def test_selected_delayed_season_is_read_with_priority_even_when_new_seasons_fill_budget(tmdb):
+    start, end = date(2027, 1, 1), date(2027, 1, 31)
+    tmdb.detail["seasons"] = [summary(1, 2, "2026-07-04"), summary(2, 1, "2026-12-30"), *[
+        summary(n, 1, f"2027-01-{n:02}") for n in range(3, 11)
+    ]]
+    tmdb.seasons = {n: season(n, episode(n, 1, f"2027-01-{n:02}")) for n in range(2, 11)}
+    tmdb.seasons[1] = season(1, episode(1, 1, "2026-07-04"), episode(1, 2, "2027-01-02"))
+
+    result = schedule.read_series_schedule(TMDB_ID, start, end, selected_seasons=(1,))
+
+    assert (result["episodes"][0]["season"], result["episodes"][0]["episode"]) == (1, 2)
+    assert tmdb.calls[:2] == ["detail", 1]
+    assert len(tmdb.calls) == 9 and not result["schedule_complete"]
 
 
 def test_conflicting_season_and_marker_ids_do_not_manufacture_aired_status(tmdb):

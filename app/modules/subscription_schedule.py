@@ -14,7 +14,6 @@ from app.clients.tmdb import (
     bounded_tmdb_reads,
     close_tmdb_client,
 )
-from app.discovery.calendar.service import calendar_dates
 from app.discovery.models import (
     ProviderAuthenticationError,
     ProviderError,
@@ -145,13 +144,15 @@ def _markers(
 
 def _season_scope(
     seasons: dict[int, _Season], markers: dict[tuple[int, int], tuple[_Episode, bool | None]],
-    start: date, end: date, issues: list[str],
+    start: date, end: date, selected_seasons: tuple[int, ...], issues: list[str],
 ) -> tuple[list[int], bool]:
     for season, _ in markers:
         if season not in seasons:
             seasons[season] = _Season()
             issues.append("TMDB 已播或下集标记指向未列出的季")
     dated = {season: info.first_air for season, info in seasons.items() if season and info.first_air is not None}
+    selected = {season for season in selected_seasons if season in seasons and
+                (season not in dated or dated[season] <= end)}
     previous = max((day for day in dated.values() if day < start), default=None)
     boundary = {season for season, day in dated.items() if day == previous}
     relevant = {season for season, day in dated.items() if start <= day <= end}
@@ -161,6 +162,7 @@ def _season_scope(
     )
     if 0 in seasons:
         relevant.add(0)  # 特辑季可能跨年，不能用概览中的首播日期限定覆盖范围。
+    relevant.update(selected)
     unknown = set(seasons) - dated.keys() - {0}
     anchors = (relevant | boundary) - {0}
     if anchors:
@@ -171,7 +173,7 @@ def _season_scope(
         issues.append("TMDB 其它季度是否与窗口重叠未核实")
     # 首播日只能排除晚于窗口开播的季。未查旧季仍限制窗口完整性。
     scope_complete = all(season in dated and dated[season] > end for season in omitted)
-    ordered = sorted(relevant) + sorted(boundary - relevant) + sorted(unknown - relevant - boundary)
+    ordered = sorted(selected) + sorted(relevant - selected) + sorted(boundary - relevant) + sorted(unknown - relevant - boundary)
     return ordered, scope_complete
 
 
@@ -213,7 +215,9 @@ def _provider_issue(exc: Exception, *, season: int | None = None) -> str:
     return f"{label}身份或响应结构未核实" if isinstance(exc, ProviderInvalidResponse) else f"{label}读取失败"
 
 
-def _read_airing(tmdb_id: str, start: date, end: date, include_specials: bool, result: dict) -> None:
+def _read_airing(
+    tmdb_id: str, start: date, end: date, include_specials: bool, selected_seasons: tuple[int, ...], result: dict,
+) -> None:
     issues: list[str] = result["issues"]
     deadline = monotonic() + _TMDB_SECONDS
     client = None
@@ -231,7 +235,7 @@ def _read_airing(tmdb_id: str, start: date, end: date, include_specials: bool, r
             )
             seasons = _season_manifest(details, include_specials, issues)
             markers = _markers(details, tmdb_id, include_specials, issues)
-            ordered, scope_complete = _season_scope(seasons, markers, start, end, issues)
+            ordered, scope_complete = _season_scope(seasons, markers, start, end, selected_seasons, issues)
             if len(ordered) > _MAX_SEASON_READS:
                 issues.append("TMDB 季度读取达到数量上限")
             found: dict[tuple[int, int], _Episode] = {}
@@ -253,8 +257,7 @@ def _read_airing(tmdb_id: str, start: date, end: date, include_specials: bool, r
     finally:
         close_tmdb_client(client)
 
-    today, _ = calendar_dates()
-    same_day: dict[tuple[int, int], bool] = {}
+    airing_markers: dict[tuple[int, int], bool] = {}
     for key, (marker, aired) in markers.items():
         recorded = found.get(key)
         if recorded is not None and not _compatible(recorded, marker):
@@ -264,8 +267,8 @@ def _read_airing(tmdb_id: str, start: date, end: date, include_specials: bool, r
             found[key] = marker
         elif recorded.air_date is None and marker.air_date is not None:
             found[key] = _Episode(recorded.name or marker.name, marker.air_date, recorded.id or marker.id)
-        if type(aired) is bool and marker.air_date is not None and marker.air_date.isoformat() == today:
-            same_day[key] = aired
+        if aired is not None and marker.air_date is not None:
+            airing_markers[key] = aired
     counts: dict[int, int] = {}
     episodes: list[dict[str, Any]] = []
     for key, fact in found.items():
@@ -273,8 +276,8 @@ def _read_airing(tmdb_id: str, start: date, end: date, include_specials: bool, r
         counts[season] = counts.get(season, 0) + 1
         if fact.air_date is not None and start <= fact.air_date <= end:
             row = {"season": season, "episode": episode, "name": fact.name, "air_date": fact.air_date.isoformat()}
-            if key in same_day:
-                row["aired"] = same_day[key]
+            if key in airing_markers:
+                row["aired"] = airing_markers[key]
             episodes.append(row)
     for season in read_seasons:
         count = seasons[season].count
@@ -320,12 +323,14 @@ def _read_inventory(tmdb_id: str, include_specials: bool, result: dict) -> None:
     result["inventory_complete"] = complete
 
 
-def read_series_schedule(tmdb_id: str, start: date, end: date, *, include_specials: bool = False) -> dict:
+def read_series_schedule(
+    tmdb_id: str, start: date, end: date, *, include_specials: bool = False, selected_seasons: tuple[int, ...] = (),
+) -> dict:
     """读取最长 31 天的闭区间，两个完整性标志分别限定排期和精确身份库存。
 
     未读取且可能与窗口重叠的季度会使排期完整性为假。
     部分库存仍可证明已收录。只有库存完整时，才可按不在库存推断相应集号缺失。
-    当天的 aired 仅来自与该集吻合的 TMDB 已播或下集标记。
+    aired 保留与该集日期吻合的 TMDB 标记，供日历按请求时的北京时间判定当天状态。
     """
     tmdb_id = normalize_tmdb_id(tmdb_id)
     if type(start) is not date or type(end) is not date or not 0 <= (end - start).days < 31:
@@ -334,7 +339,7 @@ def read_series_schedule(tmdb_id: str, start: date, end: date, *, include_specia
         "title": "", "poster_key": "", "status": "", "episodes": [], "inventory": set(),
         "inventory_complete": False, "schedule_complete": False, "issues": [],
     }
-    _read_airing(tmdb_id, start, end, include_specials, result)
+    _read_airing(tmdb_id, start, end, include_specials, selected_seasons, result)
     _read_inventory(tmdb_id, include_specials, result)
     result["issues"] = list(dict.fromkeys(result["issues"]))
     return result

@@ -7,6 +7,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
@@ -20,6 +21,7 @@ from app.repositories.subscription_calendar import calendar_sources
 logger = get_logger(__name__)
 _PARALLEL = 4
 _CACHE_SECONDS = 300
+_POSTER_LIMIT = 3
 
 
 def calendar_window(view: str, day: str) -> tuple[date, date, date]:
@@ -50,7 +52,9 @@ def _series(sources: dict) -> dict[str, dict]:
             group[kind] = row
             if kind == "media" and row["monitor_mode"] == "selected":
                 try:
-                    group["seasons"] = set(json.loads(row["seasons_json"]))
+                    group["seasons"] = {
+                        season for season in json.loads(row["seasons_json"]) if type(season) is int and season > 0
+                    }
                 except (TypeError, ValueError):
                     group["seasons"] = set()
             if row.get("default_season") == 0:
@@ -157,6 +161,7 @@ def _project(sources: dict, groups: dict, schedules: dict, start: date, end: dat
         elif not count:
             reason = "所选日期内暂无排期" if facts["schedule_complete"] else "本期未查到明确的播出日期"
             unscheduled.append({"key": key, "reason": reason})
+    rss_names = {row["id"]: row["name"] for row in sources["rss"]}
     for entry in sources["entries"]:
         key = entry["tmdb_id"] or f"rss-{entry['rss_item_id']}"
         if key not in profiles:
@@ -175,21 +180,48 @@ def _project(sources: dict, groups: dict, schedules: dict, start: date, end: dat
                 if linked else "unknown", "request_id": download.get("request_id") or entry.get("request_id"),
             }
         event = events[event_key]
-        if entry.get("poster_entry_id"):
-            event["poster_entry_id"] = entry["poster_entry_id"]
+        rss_id = entry["rss_item_id"]
+        if entry_id := entry.get("poster_entry_id"):
+            posters = event.setdefault("poster_candidates", {})
+            posters[rss_id] = [entry_id, *posters.pop(rss_id, [])][:_POSTER_LIMIT]
         if not linked:
             event.update({k: entry[k] for k in ("release_title", "release_episode", "resolution") if entry.get(k)})
         if "rss" not in event["sources"]:
             event["sources"].append("rss")
-        event["rss_id"] = entry["rss_item_id"]
-        event["published_at"] = max(event.get("published_at", ""), entry["published_at"])
+        event["rss_id"] = rss_id
+        event["published_at"] = entry["published_at"]
         event["rss_count"] = event.get("rss_count", 0) + 1
+        release = event.setdefault("rss_releases", {}).setdefault(rss_id, {
+            "id": rss_id, "name": rss_names[rss_id], "count": 0,
+        })
+        release["published_at"] = entry["published_at"]
+        release["count"] += 1
+    for event in events.values():
+        if releases := event.get("rss_releases"):
+            event["rss_releases"] = list(releases.values())
+        if posters := event.pop("poster_candidates", None):
+            feeds = list(reversed(posters.values()))
+            # 优先更换来源，再尝试同来源的其它发布。
+            candidates = [entries[0] for entries in feeds]
+            candidates.extend(entry for entries in feeds for entry in entries[1:])
+            candidates = candidates[:_POSTER_LIMIT]
+            event["poster_entry_id"] = candidates[0]
+            if len(candidates) > 1:
+                event["poster_fallback_ids"] = candidates[1:]
     return {
         "start": start.isoformat(), "end": end.isoformat(), "today": today_iso, "series": profiles,
         "events": list(events.values()), "unscheduled": unscheduled,
         "pending": sum(key.isdigit() and key not in schedules for key in groups),
         "issues": issues,
     }
+
+
+@dataclass
+class _WindowReads:
+    expires_at: float
+    requested: frozenset = frozenset()
+    complete: bool = False
+    tasks: dict[tuple, Future] = field(default_factory=dict)
 
 
 class SubscriptionCalendar:
@@ -199,7 +231,7 @@ class SubscriptionCalendar:
         self.poster_slots = asyncio.Semaphore(2)
         self._pool = ThreadPoolExecutor(max_workers=_PARALLEL, thread_name_prefix="subscription-calendar")
         self._lock = threading.Lock()
-        self._reads: dict[tuple, tuple[float, Future]] = {}
+        self._windows: dict[tuple, _WindowReads] = {}
 
     def close(self):
         self._pool.shutdown(cancel_futures=True)
@@ -211,33 +243,58 @@ class SubscriptionCalendar:
         revision = config.capture_runtime_config_snapshot().effective_digest
         now = time.monotonic()
         scope = (revision, start, end)
+        keys = [
+            (identity, bool(_labels(group, 0)), tuple(sorted(group.get("seasons", ()))))
+            for identity, group in groups.items() if identity.isdigit()
+        ]
+        requested = frozenset(keys)
         with self._lock:
-            self._reads = {
-                key: item for key, item in self._reads.items()
-                if not item[1].done() or (now - item[0] < _CACHE_SECONDS and not (refresh and key[:3] == scope))
+            self._windows = {
+                key: window for key, window in self._windows.items()
+                if (key == scope and not window.complete) or window.expires_at > now
+                or any(not task.done() for task in window.tasks.values())
             }
-            slots = _PARALLEL - sum(not task.done() for _, task in self._reads.values())
+            window = self._windows.setdefault(scope, _WindowReads(now + _CACHE_SECONDS))
+            window.tasks = {
+                key: task for key, task in window.tasks.items()
+                if not task.done() or (key in requested and not refresh)
+            }
+            if refresh or window.requested != requested:
+                window.requested = requested
+                window.complete = False
+            if not window.complete:
+                # 轮询仍在推进时保留已读批次，避免最早的剧过期后重新抢占名额。
+                window.expires_at = now + _CACHE_SECONDS
+            slots = _PARALLEL - sum(
+                not task.done() for cached in self._windows.values() for task in cached.tasks.values()
+            )
             current = {}
-            for identity, group in groups.items():
-                if not identity.isdigit():
-                    continue
-                key = (*scope, identity, bool(_labels(group, 0)))
-                if key not in self._reads and slots > 0:
-                    self._reads[key] = now, self._pool.submit(
-                        read_series_schedule, identity, start, end, include_specials=key[-1],
+            for key in keys:
+                identity, include_specials, selected_seasons = key
+                if key not in window.tasks and slots > 0:
+                    window.tasks[key] = self._pool.submit(
+                        read_series_schedule, identity, start, end,
+                        include_specials=include_specials, selected_seasons=selected_seasons,
                     )
                     slots -= 1
-                if key in self._reads:
-                    current[identity] = self._reads[key][1]
+                if key in window.tasks:
+                    current[key] = window.tasks[key]
         if current:
             wait(current.values(), timeout=0.25)
         ready = {}
-        for identity, task in current.items():
+        for key, task in current.items():
             if not task.done():
                 continue
+            identity = key[0]
             if exc := task.exception():
                 logger.warning("追更日历单剧读取失败 tmdb=%s type=%s", identity, type(exc).__name__)
                 ready[identity] = {"episodes": [], "schedule_complete": False, "issues": ["暂时无法读取排期和库存"]}
             else:
                 ready[identity] = task.result()
+        if len(ready) == len(keys):
+            with self._lock:
+                if (not window.complete and window.requested == requested and
+                        all(window.tasks.get(key) is task for key, task in current.items())):
+                    window.complete = True
+                    window.expires_at = time.monotonic() + _CACHE_SECONDS
         return _project(sources, groups, ready, start, end, today)

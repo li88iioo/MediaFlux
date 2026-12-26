@@ -91,7 +91,8 @@ window.createSubscriptionCalendar = function ({apiJSON, node, icon, mediaDetailU
     function artwork(series, row) {
         const cover = node('div', 'fc-cover');
         cover.append(icon('clapperboard'));
-        const urls = [series.poster_url, row.poster_url].filter(Boolean);
+        const fallbacks = (row.poster_fallback_ids || []).map(id => '/api/subscriptions/calendar/rss/' + id + '/poster');
+        const urls = [series.poster_url, row.poster_url, ...fallbacks].filter(Boolean);
         if (urls.length) {
             const image = node('img');
             image.alt = '';
@@ -128,9 +129,17 @@ window.createSubscriptionCalendar = function ({apiJSON, node, icon, mediaDetailU
         if (row.published_at) {
             const stamp = row.published_at.slice(11, 16);
             const label = 'RSS 发布' + (stamp ? ' ' + stamp : '') + (row.rss_count > 1 ? ' · ' + row.rss_count + ' 条' : '');
-            const release = node('a', 'fc-release', label);
-            release.href = '/rss?subscription_id=' + encodeURIComponent(row.rss_id) + '#rss';
-            (standalone ? foot : body).append(release);
+            const releases = row.rss_releases;
+            const container = standalone ? foot : body;
+            const multiple = releases.length > 1;
+            const links = multiple ? node('div', 'fc-card-foot') : container;
+            for (const release of releases) {
+                const count = release.count > 1 ? '（' + release.count + ' 条）' : '';
+                const link = node('a', 'fc-release', multiple ? release.name + count : label);
+                link.href = '/rss?subscription_id=' + encodeURIComponent(release.id) + '#rss';
+                links.append(link);
+            }
+            if (multiple) container.append(node('div', 'fc-facts', label), links);
         }
         if (!standalone) foot.append(node('span', '', row.sources.map(key => sources[key]).join(' · ')));
         if (published && !episode(row)) {
@@ -227,11 +236,12 @@ window.createSubscriptionCalendar = function ({apiJSON, node, icon, mediaDetailU
         controller?.abort();
     }
 
-    async function load(force = false, polling = false) {
+    async function load(force = false, polling = false, jumpToToday = false) {
         stop();
         if (!active) return;
         const {signal} = controller = new AbortController();
-        const params = new URLSearchParams({view, day: focus});
+        const params = new URLSearchParams({view});
+        if (!jumpToToday) params.set('day', focus);
         if (force) params.set('refresh', 'true');
         refresh.disabled = true;
         if (!polling) progress.textContent = '正在核对排期与库存…';
@@ -241,10 +251,18 @@ window.createSubscriptionCalendar = function ({apiJSON, node, icon, mediaDetailU
             if (signal.aborted) return;
             if (!result?.series || !Array.isArray(result.events)) throw new Error();
             failed = false;
+            const dateChanged = today !== result.today;
+            today = result.today;
+            if (jumpToToday) {
+                focus = today;
+                storeView();
+            }
+            if (jumpToToday || dateChanged) layout();
             // 同一日期范围刷新时保留完整画面，不让逐批返回的部分结果冲掉原卡。
-            if (!data || data.pending || !result.pending) {
+            if (!data || data.start !== result.start || data.end !== result.end || data.pending || !result.pending) {
                 data = result;
-                today = data.today;
+                render();
+            } else if (jumpToToday || dateChanged) {
                 render();
             }
             progress.textContent = result.pending ? '还有 ' + result.pending + ' 部正在核对' : '北京时间';
@@ -281,7 +299,7 @@ window.createSubscriptionCalendar = function ({apiJSON, node, icon, mediaDetailU
         if (!button) return;
         if (button.dataset.day) navigate(button.dataset.day);
         if (button.dataset.calendarView) navigate(focus, button.dataset.calendarView);
-        if (button === find('.fc-today')) navigate(today);
+        if (button === find('.fc-today')) void load(false, false, true);
         if (button === refresh) void load(true);
         if (button.dataset.calendarStep) {
             const delta = Number(button.dataset.calendarStep);

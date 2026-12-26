@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import Counter
 from datetime import date
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -64,11 +66,19 @@ class CalendarTests(IsolatedDatabaseTestCase):
         discovery.add_media_watchlist("tmdb", "42", "tv", "星海")
         discovery.add_media_watchlist("douban", "42", "tv", "同名待关联")
         feed = rss.add_rss_subscription("追番组", "https://example.invalid/feed", media_tmdb_id="42")
+        other_feed = rss.add_rss_subscription("字幕组", "https://example.invalid/alt", media_tmdb_id="42")
+        entries = []
         for index, day in enumerate((18, 18, 19)):
-            rss.add_rss_entry_with_media(
+            entries.append(rss.add_rss_entry_with_media(
                 feed, f"版本 {index}", f"key-{index}", pub_date=f"2026-12-{day}T03:30:00Z",
                 tmdb_id="42", media_key=build_media_key("42", "tv", 1, 11), season=1, episode=11,
-            )
+                payload=json.dumps({"link": f"{MIKAN_URL}Home/Episode/{index + 1:040x}"}),
+            ))
+        latest = rss.add_rss_entry_with_media(
+            other_feed, "晚间字幕", "key-late", pub_date="2026-12-18T12:30:00Z",
+            tmdb_id="42", media_key=build_media_key("42", "tv", 1, 11), season=1, episode=11,
+            payload=json.dumps({"link": f"{MIKAN_URL}Home/Episode/{4:040x}"}),
+        )
         self.read.return_value = facts([(1, 11, "2026-12-18"), (1, 12, "2026-12-18")], inventory={(1, 11)})
         self.platform.get_week.return_value = {"days": [{"date": "2026-12-18", "items": [
             {"tmdb_id": "42", "source_name": "腾讯视频", "events": [
@@ -78,7 +88,13 @@ class CalendarTests(IsolatedDatabaseTestCase):
         data = self.snapshot()
         self.platform.get_week.assert_called_with(cache_only=True)
         first, second, release = data["events"]
-        self.assertEqual((first["kind"], first["state"], first["rss_count"]), ("air", "present", 2))
+        self.assertEqual((first["kind"], first["state"], first["rss_count"]), ("air", "present", 3))
+        self.assertEqual(first["rss_releases"], [
+            {"id": feed, "name": "追番组", "count": 2, "published_at": "2026-12-18 11:30:00"},
+            {"id": other_feed, "name": "字幕组", "count": 1, "published_at": "2026-12-18 20:30:00"},
+        ])
+        self.assertTrue(first["poster_url"].endswith(f"/{latest['id']}/poster"))
+        self.assertEqual(first["poster_fallback_ids"], [entries[1]["id"], entries[0]["id"]])
         self.assertEqual(first["times"], ["腾讯视频会员 10:00"])
         self.assertEqual(first["sources"], ["watchlist", "rss"])
         self.assertEqual(second["state"], "missing")
@@ -90,9 +106,11 @@ class CalendarTests(IsolatedDatabaseTestCase):
             monitor_mode="selected", seasons=[2],
         )
         self.assertEqual(self.snapshot()["events"][0]["sources"], ["watchlist", "rss"])
-        self.read.assert_called_once_with("42", date(2026, 12, 14), date(2026, 12, 20), include_specials=False)
-        self.snapshot(refresh=True)
         self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(self.read.call_args.args, ("42", date(2026, 12, 14), date(2026, 12, 20)))
+        self.assertEqual(self.read.call_args.kwargs["selected_seasons"], (2,))
+        self.snapshot(refresh=True)
+        self.assertEqual(self.read.call_count, 3)
 
     def test_selected_seasons_unknown_inventory_and_unbound_rss(self):
         login(self.client)
@@ -246,3 +264,26 @@ class CalendarTests(IsolatedDatabaseTestCase):
         self.assertEqual((by_id["1"], by_id["2"], by_id["4"]), ("missing", "upcoming", "today"))
         self.assertEqual(data["issues"][0]["key"], "3")
         self.assertNotIn("private provider detail", str(data))
+
+    def test_slow_window_reaches_last_batch_and_then_expires_as_a_whole(self):
+        login(self.client)
+        for identity in range(1, 25):
+            discovery.add_media_watchlist("tmdb", str(identity), "tv", f"剧集 {identity}")
+        now = 0.0
+        self.enterContext(patch.object(calendar, "time", SimpleNamespace(monotonic=lambda: now)))
+        self.read.return_value = facts([(1, 1, "2026-12-20")])
+
+        result = self.snapshot()
+        for now in range(301, 6 * 301, 301):
+            result = self.snapshot()
+
+        self.assertEqual(result["pending"], 0)
+        self.assertEqual({row["key"] for row in result["events"]}, {str(i) for i in range(1, 25)})
+        self.assertEqual(Counter(call.args[0] for call in self.read.call_args_list),
+                         Counter(str(i) for i in range(1, 25)))
+        now += 299
+        self.assertEqual(self.snapshot()["pending"], 0)
+        self.assertEqual(self.read.call_count, 24)
+        now += 2
+        self.assertEqual(self.snapshot()["pending"], 20)
+        self.assertEqual(self.read.call_count, 28)
