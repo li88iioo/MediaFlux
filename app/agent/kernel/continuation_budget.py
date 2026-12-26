@@ -22,6 +22,14 @@ def reserve_budget_values(budget, value, now):
     # 新预算保留前台max_tool_calls的业务调用口径；旧签名记录不追溯减去发现次数。
     if "discovery_spent" in updated:
         updated["discovery_spent"] += value.get("discovery_spent", 0)
+    # 迟绑定前已经发出的模型请求属于事实，即使这会使旧任务超过上限。
+    incurred = value.get("incurred_model")
+    if incurred and incurred["turn_id"] != updated.get("incurred_model_turn_id"):
+        for kind in ("model", "token"):
+            key = kind + "_spent"
+            updated[key] = updated.get(key, 0) + incurred[key]
+        updated["incurred_model_turn_id"] = incurred["turn_id"]
+    stop = value.get("stop")
     for kind in BUDGET_COUNTERS:
         key, limit = kind + "_spent", updated[kind + "_limit"]
         amount = value.get(key, 0)
@@ -29,10 +37,9 @@ def reserve_budget_values(budget, value, now):
             raise ValueError("invalid budget debit")
         spent = updated.get(key, 0) + amount
         counted = spent - (updated.get("discovery_spent", 0) if kind == "tool" else 0)
-        if amount and limit is not None and counted > limit:
+        if (amount or not stop) and limit is not None and counted > limit:
             raise ValueError(kind + "_budget_exceeded")
         updated[key] = spent
-    stop = value.get("stop")
     since = updated.get("active_since")
     updated["active_spent"] = updated.get("active_spent", 0) + value.get("active_spent", 0) + (max(0, now - since) if since is not None else 0)
     updated["active_since"] = None if stop else now
@@ -44,6 +51,9 @@ def reserve_budget_values(budget, value, now):
             raise ValueError("invalid token reservation")
         # 每个预算同时只执行一个模型请求。新请求接替时保留上次未核实的预扣。
         updated["token_reservation"] = {"id": reservation["id"], "tokens": tokens}
+        updated.pop("model_reservation_block", None)
+    if block := value.get("model_reservation_block"):
+        updated["model_reservation_block"] = block
     budget.update(updated)
     if stop:
         budget.pop("token_reservation", None)

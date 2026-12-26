@@ -95,7 +95,10 @@ def recovery_view(state: Any, now: float, defaults: dict | None = None, *,
     if bound:
         remaining["active"] = active_remaining(budget, now)
     used_grants = len(record.get("budget_grants", []))
-    out = bound and exhausted(budget, now)
+    block = budget.get("model_reservation_block") or {}
+    next_model_tokens = block["tokens"] if active and block.get("checkpoint") == identity(task) else 0
+    reservation_blocked = remaining["token"] is not None and next_model_tokens > remaining["token"]
+    out = bound and (exhausted(budget, now) or reservation_blocked)
     if confirmation is None:
         # 事务内以会话指针为最后一道门槛；只有宿主可在持锁准入中撤下无效票据。
         confirmation = "pending" if state.pending_effect_plan_id else "none"
@@ -103,6 +106,9 @@ def recovery_view(state: Any, now: float, defaults: dict | None = None, *,
     remaining_grants = max(0, MAX_GRANTS - used_grants) if bound else 0
     can_advance = bound and all(limit is None or
         limit + (increment[kind] or 0) > spent[kind] for kind, limit in limits.items())
+    token_limit = limits["token"]
+    if reservation_blocked and token_limit is not None:
+        can_advance = can_advance and token_limit + (increment["token"] or 0) >= spent["token"] + next_model_tokens
     public_task = task_projection(task)
     reason = ("confirmation_" + confirmation if confirmation != "none" else "no_active_task" if not active
               else "runtime_unavailable" if not runtime_available else "budget_unavailable" if not bound
@@ -118,10 +124,12 @@ def recovery_view(state: Any, now: float, defaults: dict | None = None, *,
         "budget_exhausted": out,
         "reason": reason,
         **({"recovery_message": _RECOVERY_MESSAGES[reason]} if reason in _RECOVERY_MESSAGES else {}),
-        "budget": {"used": spent, "limit": limits, "remaining": remaining},
+        "budget": {"used": spent, "limit": limits, "remaining": remaining,
+                   **({"next_model_tokens": next_model_tokens} if reservation_blocked else {})},
         "grant": {"available": bool(reason == "budget_exhausted" and remaining_grants and can_advance),
                   "remaining_grants": remaining_grants,
-                  "blocked_reason": "configured_limit_below_spent" if out and not can_advance else "",
+                  "blocked_reason": (("next_model_reservation_unaffordable" if reservation_blocked
+                                      else "configured_limit_below_spent") if out and not can_advance else ""),
                   "increment": increment,
                   "max_total": {kind: None if limit is None else
                                 limit + (increment[kind] or 0) * remaining_grants

@@ -191,7 +191,12 @@ def continue_agent_library_patrol(
     }
     if stalls:
         expected_keys.add("stalled_tmdb_id")
-    if not isinstance(parsed, dict) or set(parsed) != expected_keys:
+    if not isinstance(parsed, dict):
+        raise ValueError("全库巡检累计投影无效")
+    revision = parsed.pop("source_revision", None)
+    if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)):
+        raise ValueError("全库巡检来源标识无效")
+    if set(parsed) != expected_keys:
         raise ValueError("全库巡检累计投影无效")
     timestamp = db.now()
     started_at = (cycle_started_at or timestamp)
@@ -231,7 +236,8 @@ def continue_agent_library_patrol(
         )
         if cur.rowcount != 1:
             return False
-        _queue_cycle_run(conn, raw)
+        # 调度断点的私有来源标识不进入任务运行结果。
+        _queue_cycle_run(conn, json.dumps(parsed, ensure_ascii=False, separators=(",", ":"), sort_keys=True))
         return True
 
 

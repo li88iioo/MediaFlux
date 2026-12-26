@@ -136,12 +136,14 @@ class AgentTurn:
         self.confirmation_rate_limited = False
         self.explaining = self.explain_plan_id is not None
         self.explanation_plan: EffectPlan | None = None
+        self.pending_download_edit: EffectPlan | None = None
         self.selected_tools: tuple[KernelToolSpec, ...] = ()
         self.selection_tool: KernelToolSpec | None = None
         self.model_calls = 0
         self.round_index = 0
         self._budget_task_id = ""
         self._task_focus_identity: dict | None = None
+        self._late_budget_denial: str | None = None
         self._pending_budget: dict[str, int] = {}
         self._local_budget = session.limits.budget()
         self.confirmed_result: dict[str, Any] | None = None
@@ -179,7 +181,8 @@ class AgentTurn:
                     "channel": self.agent_input.channel,
                     "generation": self.lease.generation,
                     "stream_display_enabled": (self.session.stream_display()) if self.session.stream_display else True,
-                    **({"kind": "confirmation"} if self.plan_id is not None else {}),
+                    **({"kind": "confirmation"} if self.plan_id is not None else
+                       {"kind": "candidate_preview"} if self.validated_selection is not None else {}),
                 })
                 if self.sensitive_input:
                     await self.publish(AgentEventType.TURN_FAILED, {
@@ -428,6 +431,11 @@ class AgentTurn:
                                     and binding.get("ref") == self.validated_selection.guard.ref):
                                 raise SelectionInvalidError("已有这批资源的待确认计划，请先确认或取消后再改选。")
                             pending_guard = self.session.pipeline.pending_guard(pending_state, pending_plan)
+                            if (pending_plan.tool_name == "resources.download" and not self.explaining
+                                    and self.validated_selection is None and self.candidate_context is None
+                                    and not self.agent_input.reply_context
+                                    and not self.agent_input.initial_read_tool):
+                                self.pending_download_edit = pending_plan
                     if pending_state.pending_effect_plan_id and pending_guard is None:
                         try:
                             await self.session.pipeline._cancel_effect_scoped(
@@ -509,6 +517,7 @@ class AgentTurn:
                 "model_limit": self.session.limits.max_model_rounds, "tool_limit": self.session.limits.max_tool_calls,
                 "budget": self.task_budget or self._local_budget},
             selection_arguments=self.validated_selection.arguments if self.validated_selection else None,
+            editing_effect_plan=self.pending_download_edit,
             resource_candidate_ref=self.candidate_context.guard.ref if self.candidate_context else "",
             unbound_candidate_ref=self.agent_input.metadata.get("candidate_context", "")
             if self.is_read_resume and self.candidate_context is None else "",
@@ -544,13 +553,17 @@ class AgentTurn:
             self._task_focus_identity = {key: task[key] for key in ("task_id", "epoch")}
         view = await self.session.task_recovery_from_state(self.state, own_turn_id=self.tool_context.turn_id)
         if view["budget_exhausted"]:
-            answer = "原任务的累计额度已用完；已保留检查点、证据和执行记录，本次未调用模型。"
+            answer = ("原任务剩余额度不足以发出下一次模型请求。" if view["budget"].get("next_model_tokens")
+                      else "原任务的累计额度已用完。")
+            answer += "已保留检查点、证据和执行记录，本次未调用模型。"
             if view["reason"] == "confirmation_pending":
                 answer += "请先查看并处理原确认卡。"
             elif view["reason"] == "confirmation_unavailable":
                 answer += "暂时无法核对确认计划，请稍后刷新任务状态。"
             elif view["grant"]["available"]:
                 answer += "可在任务恢复入口点击“追加额度并继续”，每次追加原额度一份，每个任务最多追加两次。"
+            elif view["grant"]["blocked_reason"] == "next_model_reservation_unaffordable":
+                answer += "追加一份仍不足以发出下一次模型请求，本次没有消耗追加次数。"
             else:
                 answer += ("当前上限已收紧，追加一份仍不足以继续；本次没有消耗追加次数。"
                     if view["grant"]["blocked_reason"] else "本任务已无可追加额度，可查看已完成和未完成项目，再决定后续目标。")
@@ -1265,10 +1278,12 @@ class AgentTurn:
                              arguments: Mapping[str, Any] | None = None, stop: bool = False,
                              task_operation: str | None = None, token_reservation_id: str = "") -> None:
         debit = {"model_spent": model, "tool_spent": tools, "token_spent": tokens}
-        self._pending_budget = {key: self._pending_budget.get(key, 0) + amount for key, amount in debit.items()}
         lease = self.tool_context.lease
         operation = task_operation
         control = not lease.continuation_id and operation in ("create", "cancel")
+        if self._late_budget_denial and not stop and not control:
+            raise ToolPipelineError("累计执行预算已用完，本次调用已停止。", code=self._late_budget_denial)
+        pending = {key: self._pending_budget.get(key, 0) + amount for key, amount in debit.items()}
         selected = False
         if (self.session.continuation_binding is not None and (tool is not None or operation is not None)
                 and not lease.continuation_id and not self._budget_task_id and not control):
@@ -1297,7 +1312,7 @@ class AgentTurn:
             value["token_reservation"] = {"id": token_reservation_id, "tokens": tokens}
         try:
             if budget is not None and not control:
-                value.update({} if stop else self._pending_budget)
+                value.update({} if stop else pending)
                 if selected:
                     reserve_budget_values(self._local_budget, {"stop": True}, self.session.state_store._clock())
                     value["active_spent"] = self._local_budget["active_spent"]
@@ -1308,15 +1323,32 @@ class AgentTurn:
                 self._pending_budget.clear()
             elif not control or budget is None:
                 reserve_budget_values(self._local_budget, {**value, **debit}, self.session.state_store._clock())
+                self._pending_budget = pending
         except ValueError as exc:
-            if selected:
-                self._budget_task_id = ""  # 未取得原任务预算，不能在收尾时改写它。
             reason = str(exc)
             code = (reason if reason in {"token_budget_exceeded", "active_time_budget_exceeded"}
                     else "task_budget_exceeded" if budget is not None
                     else "model_round_budget_exceeded" if model else "tool_budget_exceeded")
+            if selected:
+                if reason in {"model_budget_exceeded", "tool_budget_exceeded", "token_budget_exceeded", "active_time_budget_exceeded"}:
+                    await self.record_budget_boundary(incurred_model={"turn_id": lease.turn_id,
+                        "model_spent": pending["model_spent"] - model, "token_spent": pending["token_spent"] - tokens})
+                    self._pending_budget.clear()
+                    self._late_budget_denial = code
+                else:
+                    self._budget_task_id = ""
+            elif (reason == "token_budget_exceeded" and token_reservation_id and budget is not None
+                  and (task := self.state.metadata.get("task")) and task["status"] in {"partial", "blocked"}
+                  and (self.state.metadata.get("read_wait") or {}).get("budget") is budget):
+                await self.record_budget_boundary(model_reservation_block={"checkpoint": identity(task), "tokens": tokens})
             raise ToolPipelineError("累计执行预算已用完，本次调用已停止。", code=code) from exc
         self.sync_budget_context()
+
+    async def record_budget_boundary(self, **evidence: Any) -> None:
+        self.state = await self.session.state_store.commit(self.tool_context.lease, updates=(
+            _ContinuationAction("", {"operation": "reserve", "task_id": self._budget_task_id,
+                "stop": True, **evidence}, binding=self.session.continuation_binding),
+        ))
 
     async def settle_model_tokens(self, reservation_id: str, actual_tokens: int | None) -> None:
         if self.task_budget is None:

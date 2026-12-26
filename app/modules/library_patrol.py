@@ -108,13 +108,35 @@ def validate_persisted_patrol_projection(value: Any) -> dict[str, Any] | None:
 
 def _load_projection(raw: object, *, for_resume: bool = False) -> dict[str, Any] | None:
     try:
-        value = json.loads(str(raw or "{}"))
+        value = raw if isinstance(raw, dict) else json.loads(str(raw or "{}"))
     except (TypeError, ValueError):
         return None
     validated = validate_persisted_patrol_projection(value)
     if for_resume and validated is not None and "stalled_tmdb_id" in value:
         validated["stalled_tmdb_id"] = value["stalled_tmdb_id"]
     return validated
+
+
+def audit_source_revision() -> str:
+    """只绑定实际参加审计的媒体服务器，凭据和地址不进入任务状态。"""
+    from app.modules.media_server_profiles import list_configured_profiles
+    from app.modules.web_secret import signed_context_fingerprint
+
+    profiles = list_configured_profiles()
+    return signed_context_fingerprint(
+        [profile.fingerprint() for profile in profiles if profile.enabled and profile.configured],
+        domain="library-audit-source-revision",
+    )
+
+
+def unpack_patrol_cycle(raw: object) -> tuple[str, dict[str, Any]]:
+    try:
+        value = json.loads(str(raw or "{}"))
+    except (TypeError, ValueError):
+        return "", {}
+    if not isinstance(value, dict):
+        return "", {}
+    return value.pop("source_revision", ""), value
 
 
 def _safe_timestamp(value: object) -> str:
@@ -197,7 +219,8 @@ def project_library_patrol_status(row: Any, *, enabled: bool) -> dict[str, Any]:
             "options": [],
         }
     task_status = str(row["status"] or "pending")
-    cycle_projection = _load_projection(row["cycle_accumulator_json"])
+    _, cycle_progress = unpack_patrol_cycle(row["cycle_accumulator_json"])
+    cycle_projection = validate_persisted_patrol_projection(cycle_progress)
     continuation_pending = bool(str(row["cycle_as_of"] or "").strip())
     cycle_checked = (
         cycle_projection["checked_series_count"] if continuation_pending and cycle_projection is not None else 0

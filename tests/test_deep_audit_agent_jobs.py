@@ -19,6 +19,7 @@ from app.modules.library_audit_jobs import (
 )
 from app.modules.episode_audit import EpisodeAuditResult
 from app.modules.agent_jobs_scheduler import AgentJobsScheduler
+from app.modules.agent_library_patrol_scheduler import AgentLibraryPatrolScheduler
 from tests.support import isolated_test_database
 
 AS_OF = "2026-09-07"
@@ -35,20 +36,14 @@ def isolated_jobs():
         yield
 
 
-def create_job(*, checkpoint=None, projection=None):
+def create_job():
     row, created = agent_jobs_repo.create_agent_job(
         owner=OWNER,
         job_type="library_episode_audit",
         dedupe_key=f"{AS_OF}:2",
         input_json=json.dumps({"as_of": AS_OF, "max_series": 2}),
-        checkpoint_json=json.dumps(
-            checkpoint or {"as_of": AS_OF, "cursor": "", "stall_attempts": 0}
-        ),
-        projection_json=json.dumps(
-            projection
-            if projection is not None
-            else empty_patrol_projection(as_of=AS_OF)
-        ),
+        checkpoint_json=json.dumps({"as_of": AS_OF, "cursor": "", "stall_attempts": 0}),
+        projection_json=json.dumps(empty_patrol_projection(as_of=AS_OF)),
     )
     assert created
     return str(row["job_id"])
@@ -139,10 +134,21 @@ def test_job_distinguishes_full_scan_from_bounded_episode_sample(missing, return
     assert json.loads(load(job_id)["projection_json"])["findings_truncated"] is (missing > 20)
 
 
-def test_batch_cross_module_accumulates_prior_findings_after_restart():
+def checkpointed_job(*, checked=2, missing=3):
+    """让真实调度器持久化游标、统计和来源，重启时不重新推断旧断点的归属。"""
     job_id = create_job()
-    run_worker(Mock(return_value=batch(checked=2, missing=3, cursor="100")))
-    assert load(job_id)["status"] == "pending"
+    first = Mock(return_value=batch(checked=checked, missing=missing, cursor="100"))
+    run_worker(first)
+    first.assert_called_once_with({"as_of": AS_OF, "max_series": 2, "after_tmdb_id": ""})
+    row = load(job_id)
+    assert row["status"] == "pending" and row["progress_current"] == checked
+    checkpoint = json.loads(row["checkpoint_json"])
+    assert checkpoint["cursor"] == "100" and checkpoint["source_revision"]
+    return job_id
+
+
+def test_batch_cross_module_accumulates_prior_findings_after_restart():
+    job_id = checkpointed_job()
     second = Mock(return_value=batch(checked=1))
     worker = run_worker(second)  # 新 worker 实例只能从 SQLite 恢复上一批。
     second.assert_called_once_with(
@@ -160,15 +166,20 @@ def test_batch_cross_module_accumulates_prior_findings_after_restart():
 
 
 def test_restarted_job_never_spends_one_series_retries_on_its_successor():
-    # 旧版本只有次数，缺少作品编号。断点之前的进度仍应保留。
-    job_id = create_job(
-        checkpoint={"as_of": AS_OF, "cursor": "100", "stall_attempts": 2},
-        projection={**empty_patrol_projection(as_of=AS_OF), "checked_series_count": 1},
-    )
-    for tmdb_id in ("101", "101", "202"):
+    # 仅模拟有次数但缺作品编号的记录，保留首批真实的来源和统计。
+    job_id = checkpointed_job(checked=1, missing=0)
+    checkpoint = json.loads(load(job_id)["checkpoint_json"])
+    checkpoint["stall_attempts"] = 2
+    with db.get_conn() as conn:
+        conn.execute("UPDATE agent_jobs SET checkpoint_json=? WHERE job_id=?", (json.dumps(checkpoint), job_id))
+    db.init_db()
+    for tmdb_id, attempts in (("101", 1), ("101", 2), ("202", 1)):
         stalled = batch(checked=0, cursor="100", status="inconclusive")
         stalled.data["stalled_tmdb_id"] = tmdb_id
-        run_worker(Mock(return_value=stalled))
+        executor = Mock(return_value=stalled)
+        run_worker(executor)
+        executor.assert_called_once_with({"as_of": AS_OF, "max_series": 2, "after_tmdb_id": "100"})
+        assert json.loads(load(job_id)["checkpoint_json"])["stall_attempts"] == attempts
         visible = audit_job(owner=OWNER, job_id=job_id)["data"]
         assert visible["projection_valid"] and visible["progress_current"] == 1
         assert "stalled_tmdb_id" not in visible
@@ -199,18 +210,18 @@ def test_restart_repeat_cancelled_batch_never_publishes_or_reexecutes():
 
 
 def test_history_valid_checkpoint_preserves_prior_missing_count():
-    previous = empty_patrol_projection(as_of=AS_OF)
-    previous.update(
-        checked_series_count=2, updates_available_count=1, missing_episode_count=3
-    )
-    job_id = create_job(
-        checkpoint={"as_of": AS_OF, "cursor": "100", "stall_attempts": 0},
-        projection=previous,
-    )
+    job_id = checkpointed_job()
+    # 在第二批领取后中断，启动恢复必须收回旧租约并从同一游标接续。
+    claimed = agent_jobs_repo.claim_due_agent_job(job_type="library_episode_audit", current_time=str(NOW))
+    assert claimed is not None and claimed["job_id"] == job_id
     db.init_db()
+    assert load(job_id)["status"] == "retry_wait"
     executor = Mock(return_value=batch(checked=1))
     run_worker(executor)
-    projection = json.loads(load(job_id)["projection_json"])
+    executor.assert_called_once_with({"as_of": AS_OF, "max_series": 2, "after_tmdb_id": "100"})
+    row = load(job_id)
+    assert row["status"] == "succeeded" and row["lease_generation"] > claimed["lease_generation"]
+    projection = json.loads(row["projection_json"])
     assert projection["checked_series_count"] == 3
     assert projection["missing_episode_count"] == 3
     assert projection["patrol_status"] == "updates_available"
@@ -226,74 +237,106 @@ def test_history_valid_checkpoint_preserves_prior_missing_count():
 )
 def test_history_missing_progress_cannot_resume_past_unverified_series(invalid):
     """旧/损坏进度不可直接清零但保留游标，否则遗漏前批并误报完整。"""
-    job_id = create_job(
-        checkpoint={"as_of": AS_OF, "cursor": "100", "stall_attempts": 0},
-        projection=invalid,
-    )
+    job_id = checkpointed_job()
+    with db.get_conn() as conn:
+        conn.execute("UPDATE agent_jobs SET projection_json=? WHERE job_id=?", (json.dumps(invalid), job_id))
+    db.init_db()
     executor = Mock(return_value=batch(checked=1))
     run_worker(executor)
     row = load(job_id)
     assert row["status"] != "succeeded", "失去前批历史后不能仅凭尾批宣告全库完整"
-    assert row["error_code"]
+    assert row["error_code"] and row["status"] == "retry_wait"
+    assert json.loads(row["projection_json"]) == invalid
     executor.assert_not_called()
 
 
-def test_history_scheduled_patrol_missing_progress_never_publishes_completion():
-    """定时与手动巡检共用恢复验证，不得读尾批后把缺失历史当空白历史。"""
-    from app.modules.agent_library_patrol_scheduler import AgentLibraryPatrolScheduler
-
-    agent_library_patrol_repo.ensure_agent_library_patrol(next_run_at="2000-01-01 00:00:00")
+def test_history_job_without_source_cannot_reuse_a_valid_cursor():
+    job_id = checkpointed_job()
+    checkpoint = json.loads(load(job_id)["checkpoint_json"])
+    del checkpoint["source_revision"]
     with db.get_conn() as conn:
-        conn.execute(
-            "UPDATE agent_library_patrol SET cycle_as_of=?,"
-            "cycle_cursor_tmdb_id='100',cycle_accumulator_json='{}'",
-            (AS_OF,),
-        )
+        conn.execute("UPDATE agent_jobs SET checkpoint_json=? WHERE job_id=?", (json.dumps(checkpoint), job_id))
+    db.init_db()
+    executor = Mock()
+    run_worker(executor)
+    executor.assert_not_called()
+    row = load(job_id)
+    assert row["status"] == "failed" and row["error_code"] == "MediaSourcesChanged"
+    assert not audit_job(owner=OWNER, job_id=job_id)["data"]["coverage_complete"]
+
+
+def run_patrol(executor, *, now=NOW):
+    worker = AgentLibraryPatrolScheduler(audit_executor=executor, clock=lambda: now)
+    assert worker.run_once() == 1
+    row = agent_library_patrol_repo.get_agent_library_patrol()
+    assert row is not None
+    return row
+
+
+@pytest.fixture
+def patrol_cycle(monkeypatch):
+    monkeypatch.setenv("AGENT_LIBRARY_PATROL_ENABLED", "true")
+    monkeypatch.setenv("AGENT_LIBRARY_PATROL_MAX_SERIES", "2")
+    monkeypatch.setenv("AGENT_LIBRARY_PATROL_NOTIFY_ENABLED", "false")
+    first = Mock(return_value=(batch(checked=2, missing=3, cursor="100"), 0))
+    row = run_patrol(first, now=datetime.fromisoformat(AS_OF))
+    first.assert_called_once_with({"as_of": AS_OF, "max_series": 2})
+    assert row["cycle_as_of"] == AS_OF and row["cycle_cursor_tmdb_id"] == "100"
+    assert json.loads(row["cycle_accumulator_json"])["source_revision"]
+    return row
+
+
+def test_history_scheduled_patrol_missing_progress_never_publishes_completion(patrol_cycle):
+    """来源有效但丢失累计进度时，不得读尾批或发布完成。"""
+    saved = json.loads(patrol_cycle["cycle_accumulator_json"])
+    missing = json.dumps({"source_revision": saved["source_revision"]})
+    with db.get_conn() as conn:
+        conn.execute("UPDATE agent_library_patrol SET cycle_accumulator_json=?", (missing,))
+    db.init_db()
     executor = Mock(return_value=(batch(checked=1), 0))
-    worker = AgentLibraryPatrolScheduler(audit_executor=executor, clock=lambda: NOW)
-    with (
-        patch.object(worker, "_enabled", return_value=True),
-        patch("app.modules.agent_library_patrol_scheduler.patrol_notifications_enabled", return_value=False),
-    ):
-        assert worker.run_once() == 1
-    get_agent_library_patrol_result = agent_library_patrol_repo.get_agent_library_patrol()
-    assert get_agent_library_patrol_result is not None
-    row = dict(get_agent_library_patrol_result)
+    row = run_patrol(executor)
     assert row["outcome"] != "up_to_date"
     assert row["error_type"] and row["status"] == "retry_wait"
     assert row["cycle_cursor_tmdb_id"] == "100"
-    assert row["cycle_accumulator_json"] == "{}"
+    assert row["cycle_accumulator_json"] == missing
+    assert row["cycle_run_id"] == patrol_cycle["cycle_run_id"]
+    run = db.get_task_run(row["cycle_run_id"])
+    assert run is not None and run["status"] == "queued" and not run["finished_at"]
     executor.assert_not_called()
 
 
-def test_history_scheduled_patrol_valid_progress_preserves_prior_findings():
-    from app.modules.agent_library_patrol_scheduler import AgentLibraryPatrolScheduler
-
-    previous = empty_patrol_projection(as_of=AS_OF)
-    previous.update(
-        checked_series_count=2, updates_available_count=1, missing_episode_count=3
-    )
-    agent_library_patrol_repo.ensure_agent_library_patrol(next_run_at="2000-01-01 00:00:00")
-    with db.get_conn() as conn:
-        conn.execute(
-            "UPDATE agent_library_patrol SET cycle_as_of=?,"
-            "cycle_cursor_tmdb_id='100',cycle_accumulator_json=?",
-            (AS_OF, json.dumps(previous)),
-        )
+def test_history_scheduled_patrol_valid_progress_preserves_prior_findings(patrol_cycle):
+    claimed = agent_library_patrol_repo.claim_due_agent_library_patrol(current_time=str(NOW))
+    assert claimed is not None and claimed["cycle_run_id"] == patrol_cycle["cycle_run_id"]
+    db.init_db()
     executor = Mock(return_value=(batch(checked=1), 0))
-    worker = AgentLibraryPatrolScheduler(audit_executor=executor, clock=lambda: NOW)
-    with (
-        patch.object(worker, "_enabled", return_value=True),
-        patch.object(worker, "_max_series", return_value=2),
-        patch("app.modules.agent_library_patrol_scheduler.patrol_notifications_enabled", return_value=False),
-    ):
-        assert worker.run_once() == 1
+    row = run_patrol(executor)
     executor.assert_called_once_with(
         {"as_of": AS_OF, "max_series": 2, "after_tmdb_id": "100"}
     )
-    get_agent_library_patrol_result_2 = agent_library_patrol_repo.get_agent_library_patrol()
-    assert get_agent_library_patrol_result_2 is not None
-    row = dict(get_agent_library_patrol_result_2)
     assert row["outcome"] == "updates_available"
     assert row["checked_series_count"] == 3 and row["missing_episode_count"] == 3
     assert row["cycle_cursor_tmdb_id"] == ""
+    run = db.get_task_run(patrol_cycle["cycle_run_id"])
+    assert run is not None and run["status"] == "updates_available"
+
+
+def test_history_scheduled_patrol_without_source_restarts_from_first_series(patrol_cycle):
+    saved = json.loads(patrol_cycle["cycle_accumulator_json"])
+    del saved["source_revision"]
+    with db.get_conn() as conn:
+        conn.execute("UPDATE agent_library_patrol SET cycle_accumulator_json=?", (json.dumps(saved),))
+    db.init_db()
+    next_day = datetime.fromisoformat(AS_OF) + timedelta(days=1)
+    fresh = batch(checked=1)
+    fresh.data["as_of"] = next_day.date().isoformat()
+    executor = Mock(return_value=(fresh, 0))
+    reset = run_patrol(executor, now=next_day)
+    executor.assert_not_called()
+    assert reset["cycle_cursor_tmdb_id"] == "" and reset["cycle_accumulator_json"] == "{}"
+    old = db.get_task_run(patrol_cycle["cycle_run_id"])
+    assert old is not None and old["status"] == "cancelled"
+    row = run_patrol(executor, now=next_day)
+    executor.assert_called_once_with({"as_of": next_day.date().isoformat(), "max_series": 2})
+    assert row["outcome"] == "up_to_date" and row["as_of"] == next_day.date().isoformat()
+    assert row["checked_series_count"] == 1 and row["missing_episode_count"] == 0

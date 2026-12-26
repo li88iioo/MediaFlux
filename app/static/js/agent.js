@@ -756,6 +756,7 @@
         if (option) form.append('target', option.target);
         if (option && 'nsfw_source_id' in option) form.append('nsfw_source_id', option.nsfw_source_id);
         if (option && 'gy_target_dir' in option) form.append('expected_gy_target_dir', option.gy_target_dir);
+        if (option?.target_revision) form.append('expected_target_revision', option.target_revision);
         return form;
     }
 
@@ -1741,7 +1742,7 @@
             for (const item of resources) {
                 if (!item || !['object', 'string'].includes(typeof item)) continue;
                 const title = approvalListItem(item) || '未命名资源';
-                const site = String(item.site_name || '').trim();
+                const site = [item.site_name, item.size_text].filter(Boolean).join(' · ').trim();
                 const position = Number.isInteger(item.position) ? `#${item.position} · ` : '';
                 const destination = list.childElementCount < 8 ? list : remaining;
                 destination.append(element('li', '', `${position}${title}${site ? ` · ${site}` : ''}`));
@@ -3086,6 +3087,9 @@
         bar.setAttribute('role', 'status');
         const description = document.createElement('p');
         const grant = Boolean(task.budget_exhausted);
+        const budget = task.budget || {};
+        const reservationBlocked = Number.isFinite(budget.next_model_tokens);
+        const exhaustedDescription = reservationBlocked ? '剩余额度不足以下一次模型请求。' : '当前任务预算已用完。';
         const allowed = !recoveryNotice && (grant ? Boolean(task.grant?.available) : Boolean(task.can_resume));
         description.textContent = task.reason === 'confirmation_pending'
             ? '已有冻结计划等待确认，请先查看当前确认卡或取消计划。'
@@ -3093,8 +3097,11 @@
                 ? recoveryNotice
             : task.grant?.blocked_reason === 'configured_limit_below_spent'
                 ? '宿主已收紧任务限额，追加一轮仍不足以继续；本次未消耗追加次数。请调整预算设置或缩小剩余任务范围。'
+            : task.grant?.blocked_reason === 'next_model_reservation_unaffordable'
+                ? `${exhaustedDescription}追加一轮仍不足以继续。请查看已完成结果并缩小剩余任务范围。`
             : allowed
-            ? (grant ? '当前任务预算已用完。可明确追加一轮受限预算，从已保存进度继续。' : '任务已保存进度，可继续处理尚未完成的部分。')
+            ? (grant ? `${exhaustedDescription}可明确追加一轮受限预算，从已保存进度继续。` : '任务已保存进度，可继续处理尚未完成的部分。')
+            : reservationBlocked ? `${exhaustedDescription}当前不能再次追加。请查看已完成结果并缩小剩余任务范围。`
             : '当前任务预算已用完，不能再次追加。请查看已完成结果并缩小剩余任务范围。';
         if (allowed && grant) {
             const increment = task.grant?.increment || {};
@@ -3102,7 +3109,6 @@
                 .filter(([key]) => Number.isFinite(increment[key])).map(([key, label]) => `${label} ${increment[key]}`);
             if (additions.length) description.textContent += ` 本次追加上限：${additions.join('，')}。`;
         }
-        const budget = task.budget || {};
         const usage = [['model', '模型轮次'], ['tool', '工具调用'], ['token', '估算 Token 额度'], ['active', '活跃执行秒']]
             .filter(([key]) => Number.isFinite(budget.used?.[key]) && Number.isFinite(budget.limit?.[key]))
             .map(([key, label]) => `${label} ${Math.round(budget.used[key])}/${budget.limit[key]}`);
@@ -3389,6 +3395,7 @@
             turnId: '', pollTimer: null, observerController: null, observing: false,
             protected: false, cancelAccepted: false,
         };
+        ++sessionSnapshotRequest;
         activeRequest = active;
         setBusy(true);
         announce(responseStatus, 'Media Agent 正在执行已确认计划');
@@ -3854,7 +3861,10 @@
             active.turnId = active.turnId || String(payload.active_turn.turn_id || '');
             active.kernelGeneration = active.kernelGeneration ?? payload.active_turn.generation;
             active.pendingCard = pendingCard;
-            active.candidateGroup = candidateGroup;
+            const started = payload.active_turn.events?.find(event => event.type === 'turn.started'
+                && sameActiveTurn(event, active));
+            const candidatePreview = started?.payload?.kind === 'candidate_preview';
+            active.candidateGroup = candidatePreview ? candidateGroup : null;
             if (pendingCard) {
                 // 服务端仍返回pending_approval即尚未消费，不能伪装成已经确认。
                 active.kind = 'pending_approval';
@@ -3862,7 +3872,7 @@
                 active.turn.activePlanId = pendingCard.dataset.planId || '';
                 prepareActiveStatus(active, activeProgressText(payload.active_turn, active));
                 active.statusNode.dataset.agentActiveStatus = 'true';
-            } else if (candidateGroup) {
+            } else if (candidatePreview && candidateGroup) {
                 active.kind = 'candidate_preview';
                 active.statusNode = null;
                 prepareActiveStatus(active, activeProgressText(payload.active_turn, active));
@@ -4473,6 +4483,7 @@
             turnId: '', pollTimer: null, observerController: null, observing: false,
             protected: false, cancelAccepted: false,
         };
+        ++sessionSnapshotRequest;
         activeRequest = active;
         group.dataset.previewing = 'true';
         setBusy(true);

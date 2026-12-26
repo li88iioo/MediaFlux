@@ -13,6 +13,7 @@ from typing import Any, Callable
 from app.repositories import agent_jobs as agent_jobs_repo
 from app.modules.library_patrol import (
     advance_patrol_cursor,
+    audit_source_revision,
     build_persisted_patrol_projection,
     finalize_patrol_progress,
     load_patrol_progress,
@@ -149,16 +150,26 @@ class AgentJobsScheduler:
         checkpoint = self._load_checkpoint(
             job["checkpoint_json"], as_of=arguments["as_of"]
         )
+        source_revision = audit_source_revision()
+        has_progress = bool(checkpoint["cursor"] or checkpoint["stall_attempts"] or job["progress_current"])
+        if has_progress and checkpoint["source_revision"] != source_revision:
+            self._fail_terminal(job, error_code="MediaSourcesChanged",
+                summary="媒体库配置已变化或无法核对旧检查点的来源，请重新开始全库审计。")
+            return
         previous = load_patrol_progress(
             job["projection_json"],
             as_of=arguments["as_of"],
-            resumed=bool(checkpoint["cursor"]),
+            resumed=has_progress,
         )
         with self._lease_heartbeat(job_id, generation):
             result = self._audit_executor({
                 **arguments,
                 "after_tmdb_id": checkpoint["cursor"],
             })
+        if audit_source_revision() != source_revision:
+            self._fail_terminal(job, error_code="MediaSourcesChanged",
+                summary="媒体库配置在检查期间变化，请重新开始全库审计。")
+            return
         if not agent_runtime_generation_is_current(runtime_generation):
             agent_jobs_repo.release_agent_job_lease(
                 job_id,
@@ -210,6 +221,7 @@ class AgentJobsScheduler:
                     "as_of": arguments["as_of"],
                     "cursor": next_cursor,
                     "stall_attempts": stall_attempts,
+                    "source_revision": source_revision,
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -365,7 +377,7 @@ class AgentJobsScheduler:
             value = json.loads(str(raw or "{}"))
         except (TypeError, ValueError) as exc:
             raise ValueError("InvalidAgentJobCheckpoint") from exc
-        if not isinstance(value, dict) or set(value) != {
+        if not isinstance(value, dict) or set(value) - {"source_revision"} != {
             "as_of", "cursor", "stall_attempts"
         }:
             raise ValueError("InvalidAgentJobCheckpoint")
@@ -383,6 +395,7 @@ class AgentJobsScheduler:
             "as_of": as_of,
             "cursor": str(int(cursor)) if cursor else "",
             "stall_attempts": stalls,
+            "source_revision": value.get("source_revision", ""),
         }
 
     @staticmethod

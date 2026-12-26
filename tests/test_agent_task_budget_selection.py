@@ -28,6 +28,7 @@ from app.agent.kernel.sandbox import run_code_tool
 from app.agent.kernel.session import AgentSession, SessionLimits
 from app.agent.kernel.state_types import AgentInput
 from app.agent.kernel.task_state import proposal
+from app.agent.model_context_budget import estimated_tokens
 from tests.agent_task_native_helpers import task_call
 from tests.test_agent_kernel_core import ScriptedModel, collect, read_tool
 from tests.test_agent_task_cas import task_store as task_store
@@ -36,6 +37,23 @@ from tests.support import agent_llm_enabled as agent_llm_enabled  # noqa: PLC041
 
 OWNER, SID, GOAL = "budget-selection-owner", "budget-selection", "检查旧媒体库状态"
 READ = "library.inspect"
+
+
+def request_reservation(request):
+    return estimated_tokens({"system": request.system_prompt, "tools": request.tools,
+                             "messages": [message.to_dict() for message in request.messages]}) + request.max_output_tokens
+
+
+def assert_rejected_model_cost(before, after, requests, *, token_cost=None):
+    previous = before.metadata["read_wait"]["budget"]
+    current = dict(after.metadata["read_wait"]["budget"])
+    current.pop("incurred_model_turn_id", None)
+    assert current.pop("model_spent") == previous["model_spent"] + len(requests)
+    if token_cost is None:
+        token_cost = sum(map(request_reservation, requests))
+    assert current.pop("token_spent") == previous["token_spent"] + token_cost
+    assert current == {key: value for key, value in previous.items()
+                       if key not in {"incurred_model_turn_id", "model_spent", "token_spent"}}
 
 
 def _clocked_store(clock):
@@ -219,7 +237,7 @@ mf.media.search('after')'''
         assert [item["result"]["query"] for item in archived] == queried
         if not remaining:
             assert after.metadata["task"] == before.metadata["task"]
-            assert after.metadata["read_wait"]["budget"] == before.metadata["read_wait"]["budget"]
+            assert_rejected_model_cost(before, after, model.requests)
     asyncio.run(run())
 
 
@@ -470,6 +488,86 @@ async def old_task(store, *, exhaust="both", component=False, blocked=False):
     return state
 
 
+def test_positive_token_remainder_can_be_granted_after_cold_recovery(task_store):
+    async def run():
+        scope = {"owner": OWNER, "session_id": SID}
+        key_fields = ("task_id", "epoch", "revision")
+        before = await old_task(task_store, exhaust="none")
+        spent = before.metadata["read_wait"]["budget"]["token_spent"]
+        limits = SessionLimits(max_estimated_tokens=spent + 1_500)
+        first, denied_model = session(task_store, [])
+        first.limits = limits
+        view = await first.task_recovery(**scope)
+        assert view["can_resume"] and not view["grant"]["available"]
+        original_key = {key: view[key] for key in key_fields}
+        failed = await collect(first.resume_task(**scope, **original_key, request_id="first-resume", channel="web"))
+        assert failed[-1].payload["finish_reason"] == "token_budget_exceeded"
+        assert not denied_model.requests
+
+        cold_store = SQLiteKernelStore(secret_provider=lambda: "task-test-only")
+        observed = []
+        cold, model = session(cold_store, [calls((READ, {})), final()], observed)
+        cold.limits = limits
+        blocked = await cold.task_recovery(**scope)
+        assert not blocked["can_resume"] and blocked["grant"]["available"]
+        assert blocked["budget"]["used"]["token"] == spent
+        assert blocked["budget"]["remaining"]["token"] == 1_500
+        assert blocked["budget"]["next_model_tokens"] > 1_500
+        assert blocked["task"]["obligations"] == view["task"]["obligations"]
+        blocked_key = {key: blocked[key] for key in key_fields}
+        denied = await collect(cold.resume_task(**scope, **blocked_key, request_id="no-grant", channel="web"))
+        assert denied[-1].payload["code"] == "task_budget_exceeded" and not model.requests
+
+        accepted = await collect(cold.resume_task(**scope, **blocked_key, request_id="one-grant", channel="web", grant=True))
+        assert accepted[-1].payload["finish_reason"] == "stop"
+        assert len(model.requests) == 2 and len(observed) == 1
+        granted = await cold.task_recovery(**scope)
+        assert granted["grant"]["remaining_grants"] == 1
+        assert granted["budget"]["limit"]["token"] == 2 * limits.max_estimated_tokens
+        assert granted["budget"]["used"]["token"] == spent + sum(map(request_reservation, model.requests))
+        duplicate = await collect(cold.resume_task(**scope, **blocked_key, request_id="one-grant", channel="web", grant=True))
+        assert duplicate[-1].payload["code"] == "task_resume_already_applied"
+        assert await cold.task_recovery(**scope) == granted and len(observed) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("usage", [4_000, None], ids=["complete-usage", "missing-usage"])
+def test_same_task_late_budget_rejection_persists_provider_cost(task_store, usage):
+    async def run():
+        scope = {"owner": OWNER, "session_id": SID}
+        before = await old_task(task_store, exhaust="none")
+        spent = before.metadata["read_wait"]["budget"]["token_spent"]
+        limits = SessionLimits(max_estimated_tokens=spent + 1_500)
+        observed = []
+        first_round = calls((READ, {}))
+        if usage is not None:
+            first_round[-1] = replace(first_round[-1], usage={
+                "prompt_tokens": usage - 10, "completion_tokens": 10, "total_tokens": usage,
+            })
+        original, model = session(task_store, [first_round], observed)
+        # 先把原任务上限收紧，普通新回合仍使用其自身额度。
+        lease, _ = await task_store.begin_turn(**scope, request_id="narrow-old-budget")
+        before = await task_store.commit(lease, updates=(_ContinuationAction("", {
+            "operation": "reserve", "token_limit": limits.max_estimated_tokens, "stop": True,
+        }, binding=original.continuation_binding),))
+        events = await collect(original.run(AgentInput(**scope, message="继续原任务", request_id="late-bind")))
+        assert events[-1].payload["code"] == "token_budget_exceeded"
+        assert len(model.requests) == 1 and observed == []
+
+        cold_store = SQLiteKernelStore(secret_provider=lambda: "task-test-only")
+        after = await cold_store.load(**scope)
+        assert after.metadata["task"] == before.metadata["task"]
+        assert_rejected_model_cost(before, after, model.requests, token_cost=usage)
+        cold, further_model = session(cold_store, [final()], observed)
+        retry = await collect(cold.run(AgentInput(**scope, request_id="repeat-late", message="继续")))
+        assert retry[-1].payload["finish_reason"] == "task_budget_exceeded"
+        assert not further_model.requests and observed == []
+        new_topic = await collect(cold.run(AgentInput(**scope, request_id="new-topic", message="解释字幕后缀")))
+        assert new_topic[-1].payload["finish_reason"] == "stop" and len(further_model.requests) == 1
+        assert (await cold_store.load(**scope)).metadata["read_wait"]["budget"] == after.metadata["read_wait"]["budget"]
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("grant", [False, True], ids=["continue", "grant"])
 def test_running_task_keeps_its_reply_and_budget_when_a_second_resume_arrives(task_store, grant):
     async def run():
@@ -591,7 +689,8 @@ def test_continuing_old_business_cannot_refresh_budget_or_execute_before_reservi
             assert any(event.payload.get("code") == "task_budget_exceeded" for event in events)
             after = await task_store.load(owner=OWNER, session_id=SID)
             assert after.metadata["task"] == before.metadata["task"]
-            assert after.metadata["read_wait"]["budget"] == before.metadata["read_wait"]["budget"]
+            assert_rejected_model_cost(before, after, model.requests)
+            before = after
     asyncio.run(run())
 
 
@@ -603,13 +702,13 @@ def test_same_task_control_is_rejected_before_patch_when_old_budget_is_exhausted
                 else {**declaration(), "operation": operation})
         fresh, model = session(task_store, [calls(task_call(args)), final()])
         events = await collect(fresh.run(AgentInput(message=GOAL, owner=OWNER, session_id=SID)))
-        assert len(model.requests) == 2
+        assert len(model.requests) == 1
         result = next(event.payload["result"]["data"] for event in events if event.type.value == "tool.completed")
         assert result["exit_code"] != 0 and len(result["sdk_calls"]) == 1
         assert result["sdk_calls"][0]["status"] == "task_budget_exceeded"
         after = await task_store.load(owner=OWNER, session_id=SID)
         assert after.metadata["task"] == before.metadata["task"]
-        assert after.metadata["read_wait"]["budget"] == before.metadata["read_wait"]["budget"]
+        assert_rejected_model_cost(before, after, model.requests)
     asyncio.run(run())
 
 
@@ -666,7 +765,7 @@ def test_unknown_call_cost_can_exhaust_budget_before_first_business_handler(task
         assert any(event.payload.get("code") == "task_budget_exceeded" for event in events)
         after = await task_store.load(owner=OWNER, session_id=SID)
         assert after.metadata["task"] == before.metadata["task"]
-        assert after.metadata["read_wait"]["budget"] == before.metadata["read_wait"]["budget"]
+        assert_rejected_model_cost(before, after, model.requests)
     asyncio.run(run())
 
 
@@ -686,7 +785,7 @@ def test_parallel_read_batch_reserves_all_slots_before_any_handler(task_store, r
         if remaining == 1:
             assert len(model.requests) == 1 and observed == []
             assert any(event.payload.get("code") == "task_budget_exceeded" for event in events)
-            assert after.metadata["read_wait"]["budget"] == before.metadata["read_wait"]["budget"]
+            assert_rejected_model_cost(before, after, model.requests)
         else:
             assert events[-1].payload.get("status") == "success"
             assert len(model.requests) == 2 and len(observed) == 2

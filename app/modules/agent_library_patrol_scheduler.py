@@ -13,11 +13,13 @@ from app import config
 from app.repositories import agent_library_patrol as agent_library_patrol_repo
 from app.modules.library_patrol import (
     advance_patrol_cursor,
+    audit_source_revision,
     build_persisted_patrol_projection,
     finalize_patrol_progress,
     patrol_policy,
     load_patrol_progress,
     merge_patrol_progress,
+    unpack_patrol_cycle,
 )
 from app.agent.feature_gate import (
     AgentRuntimeDisabled,
@@ -180,6 +182,14 @@ class AgentLibraryPatrolScheduler:
 
     def _process(self, job, *, current: str, runtime_generation: int) -> None:
         cycle_as_of = str(job["cycle_as_of"] or "")
+        source_revision = audit_source_revision()
+        recorded_revision, progress = unpack_patrol_cycle(job["cycle_accumulator_json"])
+        if cycle_as_of and recorded_revision != source_revision:
+            # 新库必须从第一批起完整扫描。旧游标无法证明覆盖相同的媒体目录。
+            agent_library_patrol_repo.cancel_agent_library_patrol_lease(
+                next_run_at=current, expected_lease_generation=int(job["lease_generation"]),
+            )
+            return
         as_of = cycle_as_of or self._clock().date().isoformat()
         arguments = {
             "as_of": as_of,
@@ -189,10 +199,10 @@ class AgentLibraryPatrolScheduler:
         if cursor:
             arguments["after_tmdb_id"] = cursor
         previous = load_patrol_progress(
-            job["cycle_accumulator_json"], as_of=as_of, resumed=bool(cursor)
+            progress, as_of=as_of, resumed=bool(cursor or job["cycle_stall_attempts"]),
         )
         result, _elapsed_ms = self._audit_executor(arguments)
-        if not agent_runtime_generation_is_current(runtime_generation):
+        if not agent_runtime_generation_is_current(runtime_generation) or audit_source_revision() != source_revision:
             agent_library_patrol_repo.cancel_agent_library_patrol_lease(
                 next_run_at=current,
                 expected_lease_generation=int(job["lease_generation"]),
@@ -213,7 +223,8 @@ class AgentLibraryPatrolScheduler:
                 merged=merged,
             )
             accumulator_json = json.dumps(
-                merged, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+                {**merged, "source_revision": source_revision},
+                ensure_ascii=False, separators=(",", ":"), sort_keys=True,
             )
             updated = agent_library_patrol_repo.continue_agent_library_patrol(
                 expected_lease_generation=int(job["lease_generation"]),
@@ -263,9 +274,8 @@ class AgentLibraryPatrolScheduler:
             attempts = 0
             next_run_at = self._after(self._interval_seconds())
         if projection is None:
-            projection = load_patrol_progress(
-                job["cycle_accumulator_json"], as_of=str(job["cycle_as_of"] or "")
-            )
+            _, progress = unpack_patrol_cycle(job["cycle_accumulator_json"])
+            projection = load_patrol_progress(progress, as_of=str(job["cycle_as_of"] or ""))
             projection.pop("stalled_tmdb_id", None)
             projection["patrol_status"] = outcome
         projection_json = json.dumps(

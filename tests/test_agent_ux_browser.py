@@ -1829,6 +1829,73 @@ class AgentUXBrowserTests(unittest.TestCase):
         self.assertTrue(page.locator('[data-effect-confirm]').is_disabled())
         self.assertEqual(page.evaluate("window.__kernelCalls.filter(c => c.method === 'POST').length"), 0)
 
+    def test_cold_restore_uses_the_journal_to_place_active_progress(self):
+        for kind in ('query', 'candidate_preview'):
+            with self.subTest(kind=kind):
+                view = candidate_view()
+                current = active_turn('active-query', 'active-query-turn', detail='查询仍在后台进行')
+                rows = [('turn.started', {'kind': kind, 'stream_display_enabled': True})]
+                if kind == 'query':
+                    rows += [('model.delta', {'round': 1, 'delta': '当前回复片段'})]
+                current['events'] = [
+                    dict(harness._event(index, event, payload), session_id=SESSION_A,
+                         request_id=current['request_id'], turn_id=current['turn_id'])
+                    for index, (event, payload) in enumerate(rows, 1)
+                ]
+                payload = session_snapshot(SESSION_A, candidate=view, active_turn=current, messages=[
+                    {'role': 'assistant', 'content': '先前的搜索结果', 'candidate_view': view},
+                    {'role': 'user', 'content': '本轮新请求'},
+                ])
+                page = self.page({'sessionDetails': {SESSION_A: payload}}, stored_session=SESSION_A,
+                                 viewport={'width': 390, 'height': 844})
+                page.locator('#agentStopSession').wait_for()
+                old_group = page.locator('.agent-candidates')
+                self.assertEqual(old_group.get_attribute('data-candidate-view'), view['ref'])
+                if kind == 'query':
+                    page.get_by_text('当前回复片段', exact=True).wait_for()
+                    self.assertEqual(old_group.locator('[data-agent-active-status]').count(), 0)
+                else:
+                    self.assertIn('查询仍在后台进行', old_group.locator('[data-agent-active-status]').inner_text())
+                    self.assertEqual(old_group.get_attribute('data-previewing'), 'true')
+                self.assertEqual(page.evaluate("window.__kernelCalls.filter(call => call.method === 'POST').length"), 0)
+
+    def test_late_preconfirmation_history_cannot_restore_the_consumed_card(self):
+        approval = {'plan_id': 'plan-pending-until-click', 'tool_name': 'indexer.submit', 'effect': 'WRITE',
+                    'preview': {'summary': '提交离线资源'}, 'confirmation': {}, 'expires_at': time.time() + 900}
+        page = self.page({
+            'sessions': {'draft_scope': SCOPE, 'sessions': [{'session_id': SESSION_A, 'title': '离线会话'}]},
+            'sessionDetails': {SESSION_A: session_snapshot(SESSION_A, pending_approval=approval)},
+            'confirmEvents': [
+                harness._event(1, 'turn.started', {'kind': 'confirmation'}),
+                harness._event(2, 'effect.completed', {'plan_id': approval['plan_id'],
+                    'receipt': SUBMITTED_276_RECEIPT, 'result': SUBMITTED_276_RESULT}),
+                harness._event(3, 'turn.completed', {'status': 'success', 'answer': '离线提交回执已保存。'}),
+            ],
+        }, stored_session=SESSION_A)
+        confirm = page.locator('[data-effect-confirm]')
+        confirm.wait_for()
+        page.evaluate("""path => {
+            const originalFetch = window.fetch;
+            let hold = true;
+            window.fetch = async (url, options) => {
+                const response = await originalFetch(url, options);
+                if (hold && new URL(String(url), location.href).pathname === path) {
+                    hold = false;
+                    await new Promise(resolve => { window.releaseOldSession = resolve; });
+                }
+                return response;
+            };
+        }""", f'/api/agent/sessions/{SESSION_A}')
+        page.locator(f'.agent-session-item[data-session-id="{SESSION_A}"]').click()
+        page.wait_for_function('typeof window.releaseOldSession === "function"')
+        confirm.click()
+        page.get_by_text('离线提交回执已保存。', exact=True).wait_for()
+        page.wait_for_function("document.querySelector('#agentSend').getAttribute('aria-busy') === 'false'")
+        page.evaluate('async () => { window.releaseOldSession(); await new Promise(requestAnimationFrame); }')
+        self.assertTrue(page.get_by_text('离线提交回执已保存。', exact=True).is_visible())
+        self.assertEqual(confirm.count(), 0)
+        self.assertEqual(page.evaluate("window.__kernelCalls.filter(call => call.url === '/api/agent/actions/confirm').length"), 1)
+
     def test_running_restore_polls_without_rebuilding_nodes_or_resubmitting(self):
         current = {
             'request_id': 'active-request', 'turn_id': 'active-turn', 'generation': 2,
