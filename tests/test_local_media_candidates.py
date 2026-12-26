@@ -9,11 +9,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.modules.local_media_candidates import (
+    candidate_payload,
     discover_local_media_candidates,
     discover_local_media_directory_candidates,
     move_candidate_to_trash,
+    preview_candidate_trash,
 )
 from app.modules.local_media_cleanup import is_probable_sample_video
+from app.modules.local_path_mapping import PathMappingError
 from app.modules.local_storage import LocalFilesystemAdapter, LocalScanLimitExceeded
 from app.modules.special_media import is_sample_media_path
 
@@ -288,6 +291,8 @@ class LocalMediaCandidateTests(unittest.TestCase):
                 "device": info.st_dev,
                 "inode": info.st_ino,
             }
+            source = SimpleNamespace(local_root=str(root))
+            identity = preview_candidate_trash(source, candidate, identity)
             trash = root / ".mediaflux-trash"
             trash.mkdir()
             displaced = root / ".mediaflux-trash-pinned"
@@ -312,7 +317,7 @@ class LocalMediaCandidateTests(unittest.TestCase):
                 side_effect=swap_trash_then_move,
             ):
                 destination = move_candidate_to_trash(
-                    SimpleNamespace(local_root=str(root)), candidate, identity,
+                    source, candidate, identity,
                 )
 
             self.assertTrue(swapped)
@@ -320,6 +325,29 @@ class LocalMediaCandidateTests(unittest.TestCase):
             self.assertTrue(destination.exists())
             self.assertTrue((destination / "Movie.mkv").exists())
             self.assertEqual(list(outside.iterdir()), [])
+
+    def test_nested_file_created_during_recycle_is_restored_with_the_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            directory = root / "Show"
+            episode = directory / "Season 01" / "Ep01.mkv"
+            episode.parent.mkdir(parents=True)
+            episode.write_bytes(b"original")
+            source = SimpleNamespace(id=1, name="Source", local_root=str(root))
+            listed = candidate_payload(source, directory, organize_ready=False)
+            identity = preview_candidate_trash(source, directory, listed["identity"])
+            rename = os.replace
+
+            def write_then_rename(src, dst, **kwargs):
+                episode.with_name("Ep02.mkv").write_bytes(b"recent arrival")
+                return rename(src, dst, **kwargs)
+
+            with patch("app.modules.local_media_candidates.os.replace", side_effect=write_then_rename):
+                with self.assertRaisesRegex(PathMappingError, "发生变化"):
+                    move_candidate_to_trash(source, directory, identity)
+            self.assertEqual(episode.read_bytes(), b"original")
+            self.assertEqual(episode.with_name("Ep02.mkv").read_bytes(), b"recent arrival")
+            self.assertEqual(list((root / ".mediaflux-trash").iterdir()), [])
 
 
 if __name__ == "__main__":

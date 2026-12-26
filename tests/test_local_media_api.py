@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 import tempfile
 from contextlib import closing, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -714,9 +716,15 @@ class LocalMediaAPITests(IsolatedDatabaseTestCase):
             self.assertNotIn(ignored_name, listed.text)
 
         target = next(item for item in items if item["name"] == "Movie.2026")
+        payload = {"source_id": source_id, "path": target["path"], "identity": target["identity"]}
+        prepared = self.client.post(
+            "/api/local-media/items/delete", json={**payload, "preview_only": True}, headers=headers,
+        )
+        self.assertEqual(prepared.status_code, 200, prepared.text)
+        self.assertTrue(movie_dir.exists())
         deleted = self.client.post(
             "/api/local-media/items/delete",
-            json={"source_id": source_id, "path": target["path"], "identity": target["identity"]},
+            json={**payload, "identity": prepared.json()["identity"]},
             headers=headers,
         )
         self.assertEqual(deleted.status_code, 200, deleted.text)
@@ -899,6 +907,98 @@ class LocalMediaAPITests(IsolatedDatabaseTestCase):
         )
         self.assertEqual(nested.status_code, 400, nested.text)
         self.assertTrue(episode.exists())
+
+    def test_directory_recycle_preserves_configured_sources_and_archive_targets(self):
+        headers = {"X-CSRF-Token": self.login()}
+        source = local_media_repo.create_local_media_source("Main", "", "", str(self.local_root))
+        unrelated = self.local_root.parent / "unrelated"
+        unrelated.mkdir()
+        peer = local_media_repo.create_local_media_source("Peer", "", "", str(unrelated), enabled=False)
+        for case in ("nested-source", "target", "target-child", "target-added-after-preview"):
+            with self.subTest(case=case):
+                directory = self.local_root / case
+                episode = directory / "Season 01" / "Title.S01E01.mkv"
+                episode.parent.mkdir(parents=True)
+                episode.write_bytes(b"original")
+                if case == "nested-source":
+                    local_media_repo.create_local_media_source("Child", "", "", str(episode.parent))
+                elif case in {"target", "target-child"}:
+                    root = directory if case == "target" else episode.parent
+                    local_media_repo.upsert_local_library_target(peer, "default", str(root))
+                listed = self.client.get("/api/local-media/items", params={"source_id": source})
+                item = next(item for item in listed.json()["items"] if item["path"] == str(directory))
+                payload = {"source_id": source, "path": item["path"], "identity": item["identity"]}
+                preview = self.client.post(
+                    "/api/local-media/items/delete", json={**payload, "preview_only": True}, headers=headers,
+                )
+                if case == "target-added-after-preview":
+                    self.assertTrue(item["deletable"])
+                    self.assertEqual(preview.status_code, 200, preview.text)
+                    payload["identity"] = preview.json()["identity"]
+                    updated = self.client.put(
+                        f"/api/local-media/sources/{peer}",
+                        json={"targets": [{"category": "default", "path": str(episode.parent)}]}, headers=headers,
+                    )
+                    self.assertEqual(updated.status_code, 200, updated.text)
+                else:
+                    self.assertFalse(item["deletable"])
+                    self.assertIn("归档目标", item["delete_disabled_reason"])
+                    self.assertEqual(preview.status_code, 400, preview.text)
+                deleted = self.client.post("/api/local-media/items/delete", json=payload, headers=headers)
+                self.assertEqual(deleted.status_code, 400, deleted.text)
+                self.assertIn("归档目标", deleted.json()["error"])
+                self.assertEqual(episode.read_bytes(), b"original")
+        self.assertFalse((self.local_root / ".mediaflux-trash").exists())
+
+    def test_directory_recycle_freezes_nested_files_only_when_opened_for_confirmation(self):
+        headers = {"X-CSRF-Token": self.login()}
+        source = local_media_repo.create_local_media_source("Main", "", "", str(self.local_root))
+        for change in ("new-episode", "growing-episode", "unrelated-sibling"):
+            with self.subTest(change=change):
+                directory = self.local_root / change
+                episode = directory / "Season 01" / "Title.S01E01.mkv"
+                episode.parent.mkdir(parents=True)
+                episode.write_bytes(b"original")
+                listed = self.client.get("/api/local-media/items", params={"source_id": source})
+                item = next(item for item in listed.json()["items"] if item["path"] == str(directory))
+                self.assertNotIn("tree_digest", item["identity"])
+                payload = {"source_id": source, "path": item["path"], "identity": item["identity"]}
+                before_preview = self.client.post("/api/local-media/items/delete", json=payload, headers=headers)
+                self.assertEqual(before_preview.status_code, 400, before_preview.text)
+                self.assertTrue(episode.exists())
+                preview = self.client.post(
+                    "/api/local-media/items/delete", json={**payload, "preview_only": True}, headers=headers,
+                )
+                self.assertEqual(preview.status_code, 200, preview.text)
+                self.assertEqual(len(preview.json()["identity"]["tree_digest"]), 64)
+                original_mtime = directory.stat().st_mtime_ns
+                extra = episode.with_name("Title.S01E02.mkv")
+                sibling = self.local_root / "Other.mkv"
+                if change == "new-episode":
+                    extra.write_bytes(b"new episode")
+                elif change == "growing-episode":
+                    episode.write_bytes(b"original plus new bytes")
+                else:
+                    sibling.write_bytes(b"unrelated")
+                self.assertEqual(directory.stat().st_mtime_ns, original_mtime)
+                result = self.client.post("/api/local-media/items/delete", headers=headers, json={
+                    **payload, "identity": preview.json()["identity"],
+                })
+                if change != "unrelated-sibling":
+                    self.assertEqual(result.status_code, 400, result.text)
+                    self.assertIn("目录内容", result.json()["error"])
+                    self.assertEqual(
+                        episode.read_bytes(), b"original plus new bytes" if change == "growing-episode" else b"original",
+                    )
+                    if change == "new-episode":
+                        self.assertEqual(extra.read_bytes(), b"new episode")
+                    self.assertFalse((self.local_root / ".mediaflux-trash").exists())
+                else:
+                    self.assertEqual(result.status_code, 200, result.text)
+                    self.assertFalse(directory.exists())
+                    (recovered,) = (self.local_root / ".mediaflux-trash").rglob("Title.S01E01.mkv")
+                    self.assertEqual(recovered.read_bytes(), b"original")
+                    self.assertEqual(sibling.read_bytes(), b"unrelated")
 
     def test_scan_existing_media_starts_scheduler_and_enqueues_all_sources(self):
         csrf = self.login()
@@ -1249,6 +1349,66 @@ class LocalMediaAPITests(IsolatedDatabaseTestCase):
         self.assertIn("local_media_probe", task.rules_snapshot)
         self.assertFalse(video.exists())
         self.assertEqual(Path(preview["plans"][0]["target_path"]).read_bytes(), b"fixture video")
+
+    def test_manual_execute_reports_the_persisted_result_when_notification_read_fails(self):
+        from app.modules.local_media_service import LocalMediaService
+        from app.modules.organize import OrganizeRules
+        from app.modules.scraper import MatchResult, TMDBScraper
+        from tests.test_local_media_service import FakeScraper
+
+        headers = {"X-CSRF-Token": self.login()}
+        source_id = local_media_repo.create_local_media_source("Downloads", "", "", str(self.local_root))
+        local_media_repo.upsert_local_library_target(source_id, "default", str(self.default_target))
+        rules = OrganizeRules(media_probe_enabled=False, emby_refresh=False, small_file_mb=0)
+        service = LocalMediaService(scraper=cast(TMDBScraper, FakeScraper(MatchResult(
+            tmdb_id="7654", title="Fixture Movie", year="2026", media_type="movie", confidence=1.0,
+        ))))
+        self.addCleanup(service.close)
+        endpoint = "/api/local-media"
+        with (
+            patch.object(OrganizeRules, "from_config", return_value=rules),
+            patch("app.routes.local_media_api.get_local_media_service", return_value=service),
+            patch.dict("os.environ", {"GY_ORGANIZE_NOTIFY_ENABLED": "1", "GY_ORGANIZE_LIBRARY_NOTIFY": "1"}),
+            patch("app.modules.telegram_notification_center.publish_notification_thread") as sent,
+        ):
+            for mode in ("complete", "source-changed"):
+                with self.subTest(mode=mode):
+                    video = self.local_root / f"Fixture.Movie.2026.{mode}.mkv"
+                    video.write_bytes(b"fixture video")
+                    inspected = self.client.post(
+                        f"{endpoint}/inspect", headers=headers, json={"source_id": source_id, "path": str(video)},
+                    )
+                    self.assertEqual(inspected.status_code, 200, inspected.text)
+                    scope = {"inspection_id": inspected.json()["inspection_id"]}
+                    prepared = self.client.post(f"{endpoint}/preview", headers=headers, json={
+                        **scope, "tmdb_id": "7654", "media_type": "movie",
+                    })
+                    self.assertEqual(prepared.status_code, 200, prepared.text)
+                    preview = prepared.json()
+                    if mode == "source-changed":
+                        video.write_bytes(b"new content after preview")
+                    with patch.object(
+                        local_media_repo, "list_download_requests_for_local_media_task",
+                        side_effect=sqlite3.OperationalError("notification read failed"),
+                    ) as lookup:
+                        response = self.client.post(f"{endpoint}/execute", headers=headers, json={
+                            **scope, "preview_digest": preview["preview_digest"],
+                        })
+                    self.assertEqual(response.status_code, 200, response.text)
+                    receipt = response.json()
+                    lookup.assert_called_once_with(receipt["task_id"])
+                    sent.assert_not_called()
+                    task = local_media_repo.get_local_media_task(receipt["task_id"])
+                    assert task is not None
+                    if mode == "complete":
+                        self.assertEqual((receipt["status"], task.status), ("completed", "completed"))
+                        self.assertFalse(video.exists())
+                        self.assertEqual(Path(receipt["moved"][0]).read_bytes(), b"fixture video")
+                    else:
+                        self.assertEqual((receipt["status"], task.status), ("requires_manual", "requires_manual"))
+                        self.assertTrue(receipt["repreview_required"])
+                        self.assertEqual(video.read_bytes(), b"new content after preview")
+                        self.assertEqual(local_media_repo.list_local_media_operation_steps(task.id), [])
 
     def test_execute_without_preview_digest_requires_repreview_and_creates_no_task(self):
         csrf = self.login()

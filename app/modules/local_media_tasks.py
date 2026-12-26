@@ -185,6 +185,54 @@ def preview_local_task(task_id: int, **changes) -> dict:
     return _redacted({"task_id": task_id, **public_local_media_preview(result)})
 
 
+def _retry_card_details(task: dict, changes: dict, preview: dict | None, *, closeout: bool, preview_only: bool,
+                        interrupted: bool) -> dict:
+    if closeout:
+        return {"effects": ["重新排队原任务，按已保存的文件步骤核验并继续收尾"]}
+    effects = [
+        "重新排队原任务，来源处于仅预览模式。" if preview_only else "重新排队原任务，由本地整理调度器执行。"
+    ]
+    if interrupted:
+        effects.append("请先核验文件及 qB 状态，本次确认不会回放旧文件步骤。")
+    if preview is None:
+        effects.append("沿用已保存的识别与编号设置，重新检查来源文件。")
+        return {"effects": effects}
+
+    matches = preview.get("matches") or []
+    identities = {(match.get("tmdb_id"), match.get("media_type")) for match in matches}
+    tmdb_id, media_type = next(iter(identities)) if len(identities) == 1 else (None, None)
+    normalized = {
+        "tmdb_id": tmdb_id or str(changes.get("tmdb_id", "")).strip(),
+        "media_type": media_type or str(changes.get("media_type", "")).strip(),
+        "numbering_mode": preview["numbering_mode"],
+        **preview["position_overrides"],
+    }
+    differences = []
+    for key, label in (("tmdb_id", "TMDB"), ("media_type", "媒体类型"), ("season", "季"),
+                       ("episode", "集"), ("numbering_mode", "编号模式")):
+        if key not in changes:
+            continue
+        old = task.get(_POSITION_FIELDS.get(key, key))
+        new = normalized[key]
+        old_display = "自动识别" if old in (None, "") else old
+        new_display = "自动识别" if new in (None, "") else new
+        differences.append(f"{label} {old_display} → {new_display}" if old != new else f"{label} {new_display}")
+    if differences:
+        effects.append("、".join(differences))
+    effects.append("执行前重新核对这份文件预览。")
+
+    plans = preview["plans"]
+    action_labels = {"move": "归档", "replace": "替换", "skip": "保留"}
+    resources = [
+        {"title": f"{item['source_path']} → {item['target_path']}",
+         "site_name": action_labels.get(item["action"], item["action"])}
+        for item in plans[:5]
+    ]
+    if len(plans) > len(resources):
+        effects.append(f"共 {len(plans)} 项文件计划，已列出前 {len(resources)} 项。")
+    return {"effects": effects, "resources": resources}
+
+
 def _prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool,
                               replay_probe_evidence: dict | None = None, **changes) -> dict:
     if set(changes) - {"tmdb_id", "media_type", "numbering_mode", *_POSITION_FIELDS}:
@@ -213,6 +261,7 @@ def _prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool,
             raise ValueError(f"{key}必须为字符串")
     fields = {_POSITION_FIELDS.get(key, key): value
               for key, value in changes.items()}
+    raw = None
     if changes or (task["confirmation_actor"] and not interrupted):
         raw = _preview(task, changes, require_source_digest=bool(task["snapshot_digest"]),
                        replay_probe_evidence=replay_probe_evidence)
@@ -221,15 +270,13 @@ def _prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool,
         fields.update(preview_digest=raw["preview_digest"], rules_snapshot=raw["rules_snapshot"])
     fingerprint = signed_context_fingerprint({"snapshot": snapshot, "fields": fields,
         "confirm_interrupted_write": confirm_interrupted_write}, domain="local-task-retry")
+    preview_only = (snapshot["source"]["source"] or {}).get("mode") == "preview_only"
     return {"fingerprint": fingerprint, "snapshot": snapshot, "fields": fields,
             "preview": {"ok": True, "status": "confirmation_required", "summary": f"确认后重新排队本地任务 {task_id}",
                 "data": _redacted({"task_id": task_id, "version": task["version"], "current_status": task["status"],
                     "error": task["error"], "interrupted_write": interrupted, "changes": changes,
-                    "effects": ["重新排队原任务，按已保存的文件步骤核验并继续收尾"] if closeout else [
-                        "只重新排队原持久任务，不扩大来源或扫描范围；不直接移动文件",
-                        "使用原识别身份/季集映射、规则和来源模式；重新确认冻结的文件预览",
-                        "中断任务需人工核验文件及qB；本次确认不会回放旧文件步骤",
-                    ]})}}
+                    **_retry_card_details(task, changes, raw, closeout=closeout, preview_only=preview_only,
+                                          interrupted=interrupted)})}}
 
 
 def prepare_local_task_retry(task_id: int, *, confirm_interrupted_write: bool = False, **changes) -> dict:

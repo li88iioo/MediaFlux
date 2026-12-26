@@ -39,6 +39,7 @@ from app.modules.local_path_mapping import (
     LEGACY_SOURCE_PATH_ERROR,
     PathMappingError,
     assert_within,
+    configured_local_roots,
 )
 from app.modules.local_storage import LocalStorageError
 from app.modules.media_server_profiles import list_configured_profiles
@@ -79,12 +80,13 @@ def _optional_integer(
     return number
 
 
-def _candidate_payloads(source, candidates, *, organize_ready: bool, error: str, allow_nested: bool = False):
+def _candidate_payloads(source, candidates, *, organize_ready: bool, error: str, protected_roots, allow_nested: bool = False):
     items: list[dict] = []
     for candidate in candidates:
         try:
             items.append(candidate_payload(
                 source, candidate, organize_ready=organize_ready, allow_nested=allow_nested,
+                protected_roots=protected_roots,
             ))
         except (OSError, PathMappingError):
             error = error or "目录扫描不完整：部分条目在读取期间发生变化"
@@ -310,8 +312,14 @@ def list_media_items(request: Request, source_id: int = 0, path: str = ""):
     try:
         if path and source_id <= 0:
             raise ValueError("浏览目录时必须指定媒体来源")
+        sources = local_media_repo.list_local_media_sources(owner=_OWNER)
+        targets = local_media_repo.list_local_library_targets(owner=_OWNER)
+        protected_roots = configured_local_roots([
+            *(item.local_root for item in sources), *(item.path for item in targets),
+        ])
+        bound_sources = {target.source_id for target in targets}
         if source_id > 0:
-            source = local_media_repo.get_local_media_source(source_id, owner=_OWNER)
+            source = next((item for item in sources if item.id == source_id), None)
             if source is None:
                 return api_error("本地媒体来源不存在", 404)
             selected_path = payload_text({"path": path}, "path", max_length=4096) or source.local_root
@@ -320,10 +328,10 @@ def list_media_items(request: Request, source_id: int = 0, path: str = ""):
             )
             if current is None:
                 return api_error(error or "目录读取失败", 400)
-            targets = local_media_repo.list_local_library_targets(source.id, owner=_OWNER)
-            organize_ready = bool(targets) and source.mode != "preview_only"
+            organize_ready = source.id in bound_sources and source.mode != "preview_only"
             serialized, error = _candidate_payloads(
-                source, candidates, organize_ready=organize_ready, error=error, allow_nested=True,
+                source, candidates, organize_ready=organize_ready, error=error,
+                protected_roots=protected_roots, allow_nested=True,
             )
             root_candidate = Path(source.local_root).expanduser().absolute()
             root = assert_within(root_candidate, root_candidate)
@@ -353,12 +361,12 @@ def list_media_items(request: Request, source_id: int = 0, path: str = ""):
 
         items: list[dict] = []
         source_results: list[dict] = []
-        bound_sources = {target.source_id for target in local_media_repo.list_local_library_targets(owner=_OWNER)}
-        for source in local_media_repo.list_local_media_sources(owner=_OWNER):
+        for source in sources:
             candidates, error, _ = discover_local_media_directory_candidates(source)
             serialized, error = _candidate_payloads(
                 source, candidates,
                 organize_ready=source.id in bound_sources and source.mode != "preview_only", error=error,
+                protected_roots=protected_roots,
             )
             items.extend(serialized)
             source_results.append({
@@ -383,12 +391,11 @@ def delete_media_item(request: Request, data: dict | None = Body(default=None)):
         identity = payload.get("identity")
         if not isinstance(identity, dict):
             raise ValueError("条目快照无效，请刷新后重试")
-        destination = get_local_media_service().move_media_item_to_trash(
-            _OWNER,
-            source_id,
-            payload_text(payload, "path", required=True),
-            identity,
-        )
+        path = payload_text(payload, "path", required=True)
+        service = get_local_media_service()
+        if payload_boolean(payload, "preview_only", False):
+            return {"identity": service.preview_media_item_trash(_OWNER, source_id, path, identity)}
+        destination = service.move_media_item_to_trash(_OWNER, source_id, path, identity)
         logger.info("本地媒体条目已移入回收区 source_id=%s name=%s", source_id, destination.name)
         return {"deleted": True, "recoverable": True}
     except Exception as exc:
@@ -545,6 +552,8 @@ def execute_media(request: Request, data: dict | None = Body(default=None)):
     payload = data or {}
     qb_client = None
     notification_task_id: int | None = None
+    result = None
+    notification_error = ""
     try:
         if not payload_text(payload, "preview_digest", max_length=144):
             raise LocalMediaServiceError("缺少预览确认，请重新检查并生成预览后确认")
@@ -569,15 +578,23 @@ def execute_media(request: Request, data: dict | None = Body(default=None)):
                 logger.warning("手动整理qB客户端初始化失败 task=%s type=%s", task_id, type(exc).__name__)
                 raise LocalMediaServiceError(message) from exc
         result = service.execute_task(_OWNER, task_id, qb_client=qb_client)
-        notify_local_media_task(task_id, result, owner=_OWNER)
         if "preview" in result:
-            result["preview"] = public_local_media_preview(result["preview"])
+            return {**result, "preview": public_local_media_preview(result["preview"])}
         return result
     except Exception as exc:
-        if notification_task_id is not None:
-            notify_local_media_task(notification_task_id, owner=_OWNER, error=str(exc))
+        notification_error = str(exc)
         return _safe_error(exc)
     finally:
+        if notification_task_id is not None:
+            try:
+                if result is None:
+                    notify_local_media_task(notification_task_id, owner=_OWNER, error=notification_error)
+                else:
+                    notify_local_media_task(notification_task_id, result, owner=_OWNER)
+            except Exception as exc:
+                logger.warning(
+                    "手动整理通知失败 task=%s type=%s", notification_task_id, type(exc).__name__,
+                )
         close_qbittorrent_client(qb_client)
 
 

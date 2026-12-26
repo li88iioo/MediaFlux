@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 from collections import Counter, OrderedDict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from pathlib import Path
@@ -29,7 +29,12 @@ from app.modules.directory_media import (
 from app.modules.directory_scrape import DirectoryScrapeService, FixedMatchScraper
 from app.modules.directory_scrape_errors import DirectoryScrapeRequestError
 from app.modules.episode_mapping import NUMBERING_MODES, normalize_numbering_mode
-from app.modules.local_media_candidates import move_candidate_to_trash
+from app.modules.local_media_candidates import (
+    TRASH_CONFIGURED_ROOT_ERROR,
+    contains_configured_root,
+    move_candidate_to_trash,
+    preview_candidate_trash,
+)
 from app.modules.local_media_cleanup import (
     CleanupCandidate,
     classify_cleanup_items,
@@ -72,12 +77,16 @@ from app.modules.local_move_transaction import (
 )
 from app.modules.local_path_mapping import (
     CONFIGURED_LOCAL_QB_PROFILES,
+    LOCAL_ARCHIVE_MANUAL_ONLY,
     PathMappingError,
     assert_within,
+    configured_local_roots,
     in_place_source_roots,
+    local_media_roots_guard,
     require_container_absolute_path,
     is_windows_or_unc_path,
     normalize_qb_path,
+    overlaps_local_root,
     qb_file_relative_to_content,
     qb_import_sources,
     qb_source_mappings,
@@ -2032,7 +2041,7 @@ class LocalMediaService:
         from app.modules.media_refresh_coordinator import enqueue_media_refresh_paths
 
         warnings: list[str] = []
-        bound_paths: dict[tuple[str, str, str], set[str]] = {}
+        bound_paths: dict[tuple[str, str, str, str], set[str]] = {}
         unbound_paths: set[str] = set()
         for item in plans:
             provider = item.provider.strip().lower()
@@ -2058,7 +2067,7 @@ class LocalMediaService:
                     )
                     continue
             bound_paths.setdefault(
-                (provider, library_id, library_name), set(),
+                (provider, library_id, library_name, "server" if server_path else "local"), set(),
             ).add(target_parent)
 
         queued = False
@@ -2073,10 +2082,10 @@ class LocalMediaService:
 
         # 文件已落盘：先保存绑定和映射后的路径，再由统一消费者查询/校验媒体库。
         # 此处不做网络 I/O，媒体服务器临时不可用也不会丢掉刷新意图。
-        for (provider, library_id, library_name), paths in sorted(bound_paths.items()):
+        for (provider, library_id, library_name, path_space), paths in sorted(bound_paths.items()):
             receipt = enqueue_media_refresh_paths(
                 sorted(paths), providers=(provider,),
-                library_binding={"id": library_id, "name": library_name},
+                library_binding={"id": library_id, "name": library_name, "path_space": path_space},
             )
             label = {"jellyfin": "Jellyfin", "emby": "Emby"}.get(provider, provider)
             if receipt.get(label) == "queued":
@@ -2372,6 +2381,19 @@ class LocalMediaService:
             raise _LocalQBWriteBlocked("其他已完成的 qB 种子仍引用整理路径或文件清单无法核验，已保留源文件")
 
     @_local_media_operation
+    def preview_media_item_trash(
+        self, owner: str, source_id: int, path: Path | str, expected_identity: dict[str, Any],
+    ) -> dict[str, Any]:
+        source = local_media_repo.get_local_media_source(source_id, owner=owner)
+        if source is None:
+            raise LocalMediaServiceError("本地媒体来源不存在")
+        root = require_container_absolute_path(source.local_root, label="来源目录")
+        selected = assert_within(Path(path), root)
+        if contains_configured_root(selected, _local_media_recycle_roots(owner)):
+            raise LocalMediaServiceError(TRASH_CONFIGURED_ROOT_ERROR)
+        return preview_candidate_trash(source, selected, expected_identity)
+
+    @_local_media_operation
     def move_media_item_to_trash(
         self,
         owner: str,
@@ -2388,6 +2410,8 @@ class LocalMediaService:
             selected = assert_within(Path(path), root)
             if selected == root or selected.parent != root:
                 raise LocalMediaServiceError("仅允许删除来源根目录下的一级媒体条目")
+            if contains_configured_root(selected, _local_media_recycle_roots(owner)):
+                raise LocalMediaServiceError(TRASH_CONFIGURED_ROOT_ERROR)
             self._assert_no_active_task_path_overlap(owner, selected)
             with qb_control_write_lease():
                 settings = self._qb_path_guard_settings(source)
@@ -2403,7 +2427,13 @@ class LocalMediaService:
                             touched_paths={selected},
                         )
                     self._assert_qb_move_paths_available({selected}, protected)
-                return move_candidate_to_trash(source, selected, expected_identity)
+                with local_media_roots_guard():
+                    if local_media_repo.get_local_media_source(source_id, owner=owner) != source:
+                        raise LocalMediaServiceError("媒体来源已变化，请刷新后重试")
+                    if contains_configured_root(selected, _local_media_recycle_roots(owner)):
+                        raise LocalMediaServiceError(TRASH_CONFIGURED_ROOT_ERROR)
+                    self._assert_no_active_task_path_overlap(owner, selected)
+                    return move_candidate_to_trash(source, selected, expected_identity)
 
     @_local_media_operation
     def execute_task(self, owner: str, task_id: int, *, qb_client=None) -> dict[str, Any]:
@@ -2411,6 +2441,12 @@ class LocalMediaService:
             return self._execute_task_under_writer(
                 owner, task_id, qb_client=qb_client,
             )
+
+    @staticmethod
+    def _assert_automatic_source_available(owner: str, path: str) -> None:
+        targets = local_media_repo.list_local_library_targets(owner=owner)
+        if overlaps_local_root(path, configured_local_roots(target.path for target in targets)):
+            raise LocalMediaServiceError(LOCAL_ARCHIVE_MANUAL_ONLY)
 
     @staticmethod
     def _completed_qb_snapshot(
@@ -2957,6 +2993,7 @@ class LocalMediaService:
         if source is None:
             raise LocalMediaServiceError("本地媒体来源不存在")
         explicit_preview = task.snapshot_digest.startswith("preview:")
+        automatic = not explicit_preview and task.trigger in {"scan", "qb_completed"}
         review_error = db.local_media_write_review_error(task.error, task.warning)
         restored_plan = None
         if review_error:
@@ -2983,6 +3020,8 @@ class LocalMediaService:
         try:
             targets = local_media_repo.list_local_library_targets(task.source_id, owner=owner)
             in_place = self._uses_in_place_target(Path(source.local_root), targets)
+            if automatic and not in_place:
+                self._assert_automatic_source_available(owner, task.content_path)
             preview: dict[str, Any] = {}
             if not in_place or explicit_preview:
                 if task.qb_hash and qb_client is None:
@@ -2999,7 +3038,7 @@ class LocalMediaService:
                     preview = self.preview(
                         owner, inspection["inspection_id"], preview_tmdb_id, preview_media_type,
                         rules_snapshot=task.rules_snapshot,
-                        automatic=not explicit_preview and task.trigger in {"scan", "qb_completed"},
+                        automatic=automatic,
                         season_override=task.season_override, episode_override=task.episode_override,
                         numbering_mode=task.numbering_mode,
                     )
@@ -3110,6 +3149,9 @@ class LocalMediaService:
                     else:
                         conflict_skips += 1
             manage_qb = bool(task.qb_hash and (not in_place or executable_plans))
+            if automatic and manage_qb:
+                # 识别或探测期间可能有其他来源发布归档目标，先核对再控制 qB。
+                self._assert_automatic_source_available(owner, task.content_path)
             cleanup_candidates = list(preview.get("_cleanup_candidates") or [])
             writes_without_qb_hash = not task.qb_hash and bool(
                 executable_plans or (not in_place and (cleanup_candidates or rules.clean_empty))
@@ -3170,18 +3212,20 @@ class LocalMediaService:
                     qb_scope.close()
             else:
                 local_media_repo.update_local_media_task(task_id, owner=owner, status="moving")
-            if executable_plans:
-                result = LocalMoveTransaction(
-                    [Path(source.local_root)],
-                    [Path(item.path) for item in targets],
-                    task_id=task_id, owner=owner, operation_token=task.operation_token,
-                ).execute(executable_plans)
-                # LocalMoveTransaction 只有在全部移动完成并完成内部校验后才返回。
-                # 从此处开始，任何异常都属于提交后收尾失败，绝不能恢复 qB。
-                move_committed = True
-                committed_targets = [str(item.target) for item in result.moved]
-            else:
-                result = MoveTransactionResult(status="completed")
+            with local_media_roots_guard() if automatic else nullcontext():
+                if automatic:
+                    self._assert_automatic_source_available(owner, task.content_path)
+                if executable_plans:
+                    result = LocalMoveTransaction(
+                        [Path(source.local_root)],
+                        [Path(item.path) for item in targets],
+                        task_id=task_id, owner=owner, operation_token=task.operation_token,
+                    ).execute(executable_plans)
+                    # 文件已提交，后续异常只能进入收尾核验，不能恢复种子。
+                    move_committed = True
+                    committed_targets = [str(item.target) for item in result.moved]
+                else:
+                    result = MoveTransactionResult(status="completed")
             warnings = list(result.warnings)
             if conflict_skips:
                 warnings.append(f"{LOCAL_CONFLICT_SKIP_PREFIX}{conflict_skips} 项")
@@ -3457,6 +3501,12 @@ def _source_paths(
     return str(source), normalized_targets
 
 
+def _local_media_recycle_roots(owner: str) -> frozenset[Path]:
+    return configured_local_roots([
+        *(item.local_root for item in local_media_repo.list_local_media_sources(owner=owner)),
+        *(item.path for item in local_media_repo.list_local_library_targets(owner=owner)),
+    ])
+
 
 def local_sources() -> list[dict]:
     targets_by_source: dict[int, list] = {}
@@ -3532,10 +3582,12 @@ def _write_local_source(operation: str, source_id: int | None, plan: dict, cance
     if operation == "delete":
         if source_id is None:
             raise ValueError("必须提供source_id")
-        deleted = repository.delete_local_media_source(source_id, expected_snapshot=plan["snapshot"], cancelled=cancelled)
+        with local_media_roots_guard():
+            deleted = repository.delete_local_media_source(source_id, expected_snapshot=plan["snapshot"], cancelled=cancelled)
         return {"source_id": source_id, "deleted": deleted, "runtime_refreshed": _local_source_reload() if deleted else False}
-    saved_id = repository.save_local_media_source_bundle(source_id=source_id, owner="admin", **plan["payload"],
-                                                        expected_snapshot=plan["snapshot"], cancelled=cancelled)
+    with local_media_roots_guard():
+        saved_id = repository.save_local_media_source_bundle(source_id=source_id, owner="admin", **plan["payload"],
+                                                            expected_snapshot=plan["snapshot"], cancelled=cancelled)
     refreshed = _local_source_reload()
     try:
         saved_source = local_source(saved_id)

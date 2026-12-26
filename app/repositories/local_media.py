@@ -28,7 +28,7 @@ _LOCAL_MEDIA_TERMINAL_TASK_STATUSES = frozenset({"completed", "failed"})
 
 
 class LocalMediaQBPathBusy(ValueError):
-    """同一路径的活动任务暂不能交给本次 qB 入库。"""
+    """同一来源的活动任务暂时占用本次 qB 入库范围。"""
 
 
 def _local_media_owner(owner: str) -> str:
@@ -50,13 +50,14 @@ def _active_local_media_task_for_path(
     source_id: int,
     owner: str,
     content_path: str,
+    defer_same_source_overlap: bool = False,
 ) -> sqlite3.Row | None:
     """按规范路径查找唯一活动任务，并拒绝祖先/后代范围重叠。"""
     target = Path(content_path)
     ancestors = set(target.parents)
     match: sqlite3.Row | None = None
     exact_count = 0
-    overlaps = False
+    overlapping_sources: set[int] = set()
     for row in conn.execute(
         "SELECT id,source_id,qb_hash,qb_identity,content_path,trigger,status,operation_token,error,warning "
         "FROM local_media_tasks WHERE owner=? AND status NOT IN ('completed','failed')",
@@ -70,10 +71,13 @@ def _active_local_media_task_for_path(
             exact_count += 1
             match = row
         elif candidate in ancestors or target in candidate.parents:
-            overlaps = True
+            overlapping_sources.add(int(row["source_id"] or 0))
     if exact_count > 1:
         raise RuntimeError("同一路径存在多个活动本地媒体任务，请先完成或清理旧任务")
-    if overlaps:
+    if overlapping_sources:
+        if (defer_same_source_overlap and overlapping_sources == {source_id}
+                and (match is None or int(match["source_id"] or 0) == source_id)):
+            raise LocalMediaQBPathBusy("同一来源的活动任务暂时占用该路径范围")
         if match is None:
             raise ValueError("该路径与未完成的本地媒体任务范围重叠")
         raise RuntimeError("同一路径范围存在多个活动本地媒体任务，请先完成或清理旧任务")
@@ -906,6 +910,7 @@ def create_and_link_qb_local_media_task(
             source_id=source_id,
             owner=safe_owner,
             content_path=safe_path,
+            defer_same_source_overlap=True,
         )
         task_id, created = _admit_qb_local_media_task(
             conn, owner=safe_owner, source_id=source_id, qb_hash=normalized_hash,

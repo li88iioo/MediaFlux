@@ -1,9 +1,11 @@
 """本地媒体来源中独立媒体条目的只读发现与可恢复删除。"""
 from __future__ import annotations
 
+import hashlib
 import os
 import stat as stat_module
 import uuid
+from collections.abc import Collection
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,8 @@ LOCAL_MEDIA_TRASH_DIR = ".mediaflux-trash"
 
 _CANDIDATE_DISCOVERY_DEPTH_LIMIT = 16
 _DISCOVERY_INCOMPLETE_PREFIX = "目录扫描不完整："
+_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+TRASH_CONFIGURED_ROOT_ERROR = "该条目是已配置的媒体来源、归档目标或其上级目录"
 
 
 def _append_discovery_error(errors: list[str], value: object) -> None:
@@ -240,6 +244,7 @@ def discover_local_media_directory_candidates(
 
 def candidate_payload(
     source, candidate: Path, *, organize_ready: bool, allow_nested: bool = False,
+    protected_roots: Collection[Path] = (),
 ) -> dict[str, Any]:
     """生成供已登录前端使用的条目快照。"""
     root = _source_root(source)
@@ -258,6 +263,7 @@ def candidate_payload(
         kind = "video"
     else:
         raise PathMappingError("条目不是可整理的媒体内容")
+    protected = contains_configured_root(selected, protected_roots)
     return {
         "source_id": int(source.id),
         "source_name": str(source.name),
@@ -265,7 +271,8 @@ def candidate_payload(
         "path": str(selected),
         "relative_path": selected.relative_to(root).as_posix(),
         "kind": kind,
-        "deletable": selected.parent == root,
+        "deletable": selected.parent == root and not protected,
+        **({"delete_disabled_reason": TRASH_CONFIGURED_ROOT_ERROR} if protected else {}),
         "size": info.st_size if kind == "video" else None,
         "modified_at": datetime.fromtimestamp(info.st_mtime, tz=timezone.utc).isoformat(),
         "organize_ready": organize_ready,
@@ -273,128 +280,153 @@ def candidate_payload(
             # 文件身份是前端回传的透明快照。mtime_ns 与部分 NAS 文件系统的
             # inode/device 会超过 JavaScript Number 的安全整数范围，必须使用
             # 十进制字符串传输，避免浏览器 JSON 往返后被舍入并误报条目变化。
-            "size": str(info.st_size),
-            "mtime_ns": str(info.st_mtime_ns),
-            "device": str(info.st_dev),
-            "inode": str(info.st_ino),
+            key: str(value) for key, value in _entry_identity(info).items()
         },
     }
 
 
-def move_candidate_to_trash(source, path: Path | str, expected_identity: dict[str, Any]) -> Path:
-    """把来源根目录一级条目原子移动到应用回收区，避免直接永久删除。"""
+def contains_configured_root(path: Path, protected_roots: Collection[Path]) -> bool:
+    return any(root.is_relative_to(path) for root in protected_roots)
+
+
+def _entry_identity(info: os.stat_result) -> dict[str, int]:
+    return {"size": info.st_size, "mtime_ns": info.st_mtime_ns,
+            "device": info.st_dev, "inode": info.st_ino}
+
+
+def _directory_digest(name: str, parent_fd: int) -> str:
+    """目录整体移动会携带忽略项和链接本身，因此核对所有条目且不跟随链接。"""
+    walk = getattr(os, "fwalk", None)
+    if walk is None:
+        raise PathMappingError("当前运行环境不支持安全回收操作")
+    digest = hashlib.sha256()
+
+    def raise_read_error(exc: OSError) -> None:
+        raise LocalStorageError("无法完整核对目录内容，请刷新后重试") from exc
+
+    for directory, subdirs, files, directory_fd in walk(
+        name, dir_fd=parent_fd, onerror=raise_read_error, follow_symlinks=False,
+    ):
+        subdirs.sort()
+        relative = os.path.relpath(directory, name)
+        for entry in sorted(subdirs + files):
+            info = os.stat(entry, dir_fd=directory_fd, follow_symlinks=False)
+            digest.update(os.fsencode(os.path.join(relative, entry)) + b"\0")
+            digest.update((
+                f"{info.st_mode}:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}\n"
+            ).encode())
+    return digest.hexdigest()
+
+
+def _trash_selection(source, path: Path | str) -> tuple[Path, Path]:
     root = _source_root(source)
     selected = assert_within(Path(path), root)
     if selected == root or selected.parent != root:
         raise PathMappingError("仅允许删除来源根目录下的一级媒体条目")
     if is_ignored_local_media_directory(selected.name):
         raise PathMappingError("禁止操作系统目录、临时目录或 MediaFlux 回收区")
+    return root, selected
 
-    try:
-        info = selected.lstat()
-    except FileNotFoundError as exc:
-        raise FileNotFoundError("本地媒体条目不存在，请刷新后重试") from exc
-    if stat_module.S_ISLNK(info.st_mode):
-        raise PathMappingError("禁止删除符号链接")
-    is_directory = stat_module.S_ISDIR(info.st_mode)
-    is_video = stat_module.S_ISREG(info.st_mode) and LocalFilesystemAdapter.role_for(selected) == "video"
-    if not (is_directory or is_video):
-        raise PathMappingError("条目不是可删除的媒体内容")
 
-    current_identity = {
-        "size": info.st_size,
-        "mtime_ns": info.st_mtime_ns,
-        "device": info.st_dev,
-        "inode": info.st_ino,
-    }
-    normalized_expected: dict[str, int] = {}
-    for key in current_identity:
-        value: Any = expected_identity.get(key) if isinstance(expected_identity, dict) else None
-        if isinstance(value, bool):
+def _verify_trash_identity(info: os.stat_result, expected_identity: dict[str, Any]) -> None:
+    for key, current in _entry_identity(info).items():
+        value = expected_identity.get(key)
+        if value is None or isinstance(value, bool):
             raise PathMappingError("条目快照无效，请刷新后重试")
         try:
-            normalized_expected[key] = int(value)
-        except (TypeError, ValueError) as exc:
+            expected = int(value)
+        except (TypeError, ValueError, OverflowError) as exc:
             raise PathMappingError("条目快照无效，请刷新后重试") from exc
-    if normalized_expected != current_identity:
-        raise PathMappingError("条目在读取后发生变化，请刷新后重试")
+        if expected != current:
+            raise PathMappingError("条目在读取后发生变化，请刷新后重试")
 
+
+def preview_candidate_trash(source, path: Path | str, expected_identity: dict[str, Any]) -> dict[str, Any]:
+    root, selected = _trash_selection(source, path)
+    root_fd = os.open(root, _DIRECTORY_FLAGS)
+    try:
+        info = os.stat(selected.name, dir_fd=root_fd, follow_symlinks=False)
+        if not stat_module.S_ISDIR(info.st_mode):
+            raise PathMappingError("只有媒体目录需要生成回收预览")
+        _verify_trash_identity(info, expected_identity)
+        digest = _directory_digest(selected.name, root_fd)
+        _verify_trash_identity(os.stat(selected.name, dir_fd=root_fd, follow_symlinks=False), expected_identity)
+        return {**{key: str(value) for key, value in _entry_identity(info).items()}, "tree_digest": digest}
+    finally:
+        os.close(root_fd)
+
+
+def move_candidate_to_trash(source, path: Path | str, expected_identity: dict[str, Any]) -> Path:
+    """把与确认快照一致的一级条目原子移动到应用回收区。"""
+    root, selected = _trash_selection(source, path)
     trash_root = root / LOCAL_MEDIA_TRASH_DIR
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     run_name = f"{timestamp}-{uuid.uuid4().hex[:10]}"
     destination_name = selected.name
     destination = trash_root / run_name / destination_name
-    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    directory_flags |= getattr(os, "O_NOFOLLOW", 0)
     root_fd: int | None = None
     trash_fd: int | None = None
     run_fd: int | None = None
     run_created = False
-    moved = False
+    moved_directory: bool | None = None
     try:
-        root_fd = os.open(root, directory_flags)
-        fresh = os.stat(selected.name, dir_fd=root_fd, follow_symlinks=False)
-        if stat_module.S_ISLNK(fresh.st_mode):
+        root_fd = os.open(root, _DIRECTORY_FLAGS)
+        try:
+            info = os.stat(selected.name, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError("本地媒体条目不存在，请刷新后重试") from exc
+        if stat_module.S_ISLNK(info.st_mode):
             raise PathMappingError("禁止删除符号链接")
-        fresh_identity = {
-            "size": fresh.st_size,
-            "mtime_ns": fresh.st_mtime_ns,
-            "device": fresh.st_dev,
-            "inode": fresh.st_ino,
-        }
-        if fresh_identity != normalized_expected:
-            raise PathMappingError("条目在删除前发生变化，请刷新后重试")
+        is_directory = stat_module.S_ISDIR(info.st_mode)
+        is_video = stat_module.S_ISREG(info.st_mode) and LocalFilesystemAdapter.role_for(selected) == "video"
+        if not (is_directory or is_video):
+            raise PathMappingError("条目不是可删除的媒体内容")
+        _verify_trash_identity(info, expected_identity)
+        tree_digest = expected_identity.get("tree_digest")
+        if is_directory:
+            if not isinstance(tree_digest, str) or len(tree_digest) != 64:
+                raise PathMappingError("缺少目录回收预览，请重新打开确认")
+            if _directory_digest(selected.name, root_fd) != tree_digest:
+                raise PathMappingError("目录内容在确认期间发生变化，请重新打开确认")
         try:
             os.mkdir(LOCAL_MEDIA_TRASH_DIR, mode=0o700, dir_fd=root_fd)
         except FileExistsError:
             pass
-        trash_fd = os.open(LOCAL_MEDIA_TRASH_DIR, directory_flags, dir_fd=root_fd)
+        trash_fd = os.open(LOCAL_MEDIA_TRASH_DIR, _DIRECTORY_FLAGS, dir_fd=root_fd)
         # 每次回收独立短目录，条目保留完整原名，不给合法长 basename 加前缀。
         os.mkdir(run_name, mode=0o700, dir_fd=trash_fd)
         run_created = True
-        run_fd = os.open(run_name, directory_flags, dir_fd=trash_fd)
+        run_fd = os.open(run_name, _DIRECTORY_FLAGS, dir_fd=trash_fd)
         os.replace(
             selected.name,
             destination_name,
             src_dir_fd=root_fd,
             dst_dir_fd=run_fd,
         )
-        moved = True
+        moved_directory = is_directory
         published = os.stat(destination_name, dir_fd=run_fd, follow_symlinks=False)
-        published_identity = {
-            "size": published.st_size,
-            "mtime_ns": published.st_mtime_ns,
-            "device": published.st_dev,
-            "inode": published.st_ino,
-        }
-        if published_identity != normalized_expected:
-            move_entry_no_replace_at(
-                destination_name,
-                selected.name,
-                source_dir_fd=run_fd,
-                target_dir_fd=root_fd,
-                is_directory=is_directory,
-            )
-            moved = False
-            raise PathMappingError("条目移动到回收区时发生变化，已恢复原位置")
+        if _entry_identity(published) != _entry_identity(info) or (
+            is_directory and _directory_digest(destination_name, run_fd) != tree_digest
+        ):
+            raise PathMappingError("条目移动到回收区时发生变化，请重新核对")
         return destination
-    except (NotImplementedError, TypeError) as exc:
-        raise PathMappingError("当前运行环境不支持安全回收操作") from exc
-    except Exception:
-        if moved and root_fd is not None and run_fd is not None:
+    except Exception as exc:
+        if moved_directory is not None and root_fd is not None and run_fd is not None:
             try:
                 move_entry_no_replace_at(
                     destination_name,
                     selected.name,
                     source_dir_fd=run_fd,
                     target_dir_fd=root_fd,
-                    is_directory=is_directory,
+                    is_directory=moved_directory,
                 )
             except Exception as restore_exc:
                 logger.error(
                     "本地回收失败且未能恢复原位置，条目滞留回收区 trash=%s name=%s type=%s",
                     LOCAL_MEDIA_TRASH_DIR, f"{run_name}/{destination_name}", type(restore_exc).__name__,
                 )
+        if isinstance(exc, (NotImplementedError, TypeError)):
+            raise PathMappingError("当前运行环境不支持安全回收操作") from exc
         raise
     finally:
         if run_fd is not None:

@@ -21,7 +21,7 @@ from app.modules import (
     local_media_tasks,
     qb_control,
 )
-from app.modules.local_media_candidates import candidate_payload
+from app.modules.local_media_candidates import candidate_payload, preview_candidate_trash
 from app.modules.local_move_transaction import LocalMoveTransaction
 from app.modules.process_lock import CrossProcessLock
 from app.repositories import download_requests as downloads
@@ -245,7 +245,7 @@ def test_in_place_recycle_uses_the_same_qb_mapping(library, tmp_path, monkeypatc
     source = media.get_local_media_source(library.source_id)
     assert source is not None
     group = video.parent
-    identity = candidate_payload(source, group, organize_ready=True)["identity"]
+    identity = preview_candidate_trash(source, group, candidate_payload(source, group, organize_ready=True)["identity"])
     local_download = replace(qb_torrent_at(video, "a" * 40, state="downloading"),
                              progress=0.43, save_path=str(library.root))
     other_download = replace(local_download, content_path=str(other_copy), save_path=str(other_root))

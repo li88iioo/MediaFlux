@@ -12,7 +12,12 @@ from typing import Any
 from app import config
 from app.clients.base import close_media_server_client
 from app.logger import get_logger, redact_sensitive_text
-from app.modules.media_server_path_mapping import resolve_library_binding
+from app.modules.media_server_path_mapping import (
+    apply_media_server_path_mapping,
+    match_media_server_libraries,
+    media_server_path_key,
+    resolve_library_binding,
+)
 from app.modules.media_server_profiles import MediaRefreshIntent, configured_media_refresh_targets
 from app.modules.process_lock import CrossProcessLock
 from app.repositories.media_refresh_queue import (
@@ -264,13 +269,29 @@ class MediaRefreshCoordinator:
                 raise ValueError("媒体服务器已停用或配置不完整")
             allowed_ids = tuple(group.get("allowed_library_ids") or ())
             options: dict[str, Any] = {}
+            unverifiable_paths: set[str] = set()
             if binding := group.get("library_binding"):
                 folders = client.list_virtual_folders()
                 allowed_ids = resolve_library_binding(folders, binding, allowed_ids)
                 options["virtual_folders"] = folders
+                if binding.get("path_space") == "server":
+                    options["paths_on_server"] = True
+                elif not binding.get("path_space") and client.path_mappings:
+                    bound_folders = [folder for folder in folders if str(folder.get("id") or "").strip() in allowed_ids]
+                    for path in paths:
+                        mapped, mapping = apply_media_server_path_mapping(path, client.path_mappings)
+                        if (mapping is not None and media_server_path_key(mapped) != media_server_path_key(path)
+                                and match_media_server_libraries(path, bound_folders).candidates):
+                            unverifiable_paths.add(path)
+            eligible_paths = [path for path in paths if path not in unverifiable_paths]
             outcome = client.refresh_for_paths(
-                paths, allowed_library_ids=allowed_ids, skip_item_ids=recent_ids, **options,
-            )
+                eligible_paths, allowed_library_ids=allowed_ids, skip_item_ids=recent_ids, **options,
+            ) if eligible_paths else {"ok": False}
+            if unverifiable_paths:
+                outcome["ok"] = False
+                outcome["unmatched_paths"] = [*(outcome.get("unmatched_paths") or ()), *sorted(unverifiable_paths)]
+                reason = "历史刷新路径可能已映射，请核对归档位置后手动刷新"
+                outcome["fallback"] = "；".join(filter(None, [outcome.get("fallback"), reason]))
         except Exception as exc:
             outcome = {"ok": False, "fallback": redact_sensitive_text(str(exc)) or type(exc).__name__}
         finally:

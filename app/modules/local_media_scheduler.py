@@ -8,6 +8,7 @@ import threading
 import unicodedata
 import uuid
 from collections import deque
+from collections.abc import Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -40,9 +41,13 @@ from app.modules.local_media_service import (
     LocalMediaService,
 )
 from app.modules.local_path_mapping import (
+    LOCAL_ARCHIVE_MANUAL_ONLY,
     PathMappingError,
     assert_within,
+    configured_local_roots,
     in_place_source_roots,
+    local_media_roots_guard,
+    overlaps_local_root,
     qb_import_sources,
     require_container_absolute_path,
     strongest_qb_source_mappings,
@@ -114,10 +119,6 @@ def _source_path_error(source) -> str:
     except PathMappingError as exc:
         return str(exc)
     return ""
-
-
-def _overlaps_in_place(path: str | Path, roots: dict[int, Path]) -> bool:
-    return any(local_media_paths_overlap(path, root) for root in roots.values())
 
 
 class LocalMediaScheduler:
@@ -232,6 +233,7 @@ class LocalMediaScheduler:
         sources = local_media_repo.list_local_media_sources(owner=self.owner)
         targets = local_media_repo.list_local_library_targets(owner=self.owner)
         in_place_roots = in_place_source_roots(sources, targets)
+        archive_roots = configured_local_roots(target.path for target in targets)
         candidates = qb_import_sources(sources, in_place_roots)
         mappings = strongest_qb_source_mappings(raw_path, task.save_path, candidates, in_place_sources=in_place_roots)
         if not mappings:
@@ -260,7 +262,7 @@ class LocalMediaScheduler:
                 ),
                 candidate_mapping.local_root,
             )
-            if _overlaps_in_place(candidate_path, in_place_roots):
+            if overlaps_local_root(candidate_path, archive_roots):
                 # 同前缀的多个挂载仍按实际路径判断，允许独立来源的真实文件。
                 if candidate_path.exists():
                     return None
@@ -296,32 +298,36 @@ class LocalMediaScheduler:
         if not actual_matches:
             return None
         source, local_path = actual_matches[0]
-        with db.get_conn() as conn:
-            conn.execute("BEGIN")
-            expected_source = local_media_repo.local_media_source_snapshot(
-                conn, source.id, owner=self.owner,
-            )
-        source_row = expected_source["source"]
-        if (
-            source_row is None
-            or LocalMediaSource.from_row(source_row) != source
-            or [LocalLibraryTarget.from_row(row) for row in expected_source["targets"]]
-            != [target for target in targets if target.source_id == source.id]
-        ):
-            raise local_media_repo.LocalMediaSourceChanged("qB 路径匹配期间来源或归档目标已变化")
         identity = qb_torrent_identity(task, get("QB_URL", "") if qb_url is None else qb_url)
         if request_id is not None and not identity:
             raise ValueError("无法核对原 qB 下载任务的身份；可在本地整理中逐项预览确认")
-        if request_id is None:
-            task_id, _created = local_media_repo.admit_local_media_task(
-                source.id, task.hash, str(local_path), owner=self.owner,
-                trigger="qb_completed", qb_identity=identity, expected_source_snapshot=expected_source,
-            )
-        else:
-            task_id, _created = local_media_repo.create_and_link_qb_local_media_task(
-                request_id, source.id, task.hash, str(local_path), owner=self.owner,
-                qb_identity=identity, expected_source_snapshot=expected_source,
-            )
+        with local_media_roots_guard():
+            current_targets = local_media_repo.list_local_library_targets(owner=self.owner)
+            if overlaps_local_root(local_path, configured_local_roots(target.path for target in current_targets)):
+                return None
+            with db.get_conn() as conn:
+                conn.execute("BEGIN")
+                expected_source = local_media_repo.local_media_source_snapshot(
+                    conn, source.id, owner=self.owner,
+                )
+            source_row = expected_source["source"]
+            if (
+                source_row is None
+                or LocalMediaSource.from_row(source_row) != source
+                or [LocalLibraryTarget.from_row(row) for row in expected_source["targets"]]
+                != [target for target in targets if target.source_id == source.id]
+            ):
+                raise local_media_repo.LocalMediaSourceChanged("qB 路径匹配期间来源或归档目标已变化")
+            if request_id is None:
+                task_id, _created = local_media_repo.admit_local_media_task(
+                    source.id, task.hash, str(local_path), owner=self.owner,
+                    trigger="qb_completed", qb_identity=identity, expected_source_snapshot=expected_source,
+                )
+            else:
+                task_id, _created = local_media_repo.create_and_link_qb_local_media_task(
+                    request_id, source.id, task.hash, str(local_path), owner=self.owner,
+                    qb_identity=identity, expected_source_snapshot=expected_source,
+                )
         if wake:
             self.reload()
         return task_id
@@ -391,13 +397,12 @@ class LocalMediaScheduler:
                     candidate for candidate in candidates
                     if _candidate_matches_query(candidate, candidate_query)
                 ]
-            if in_place_roots:
-                safe_candidates = [
-                    candidate for candidate in candidates
-                    if not _overlaps_in_place(candidate, in_place_roots)
-                ]
+            if candidates:
+                current_targets = local_media_repo.list_local_library_targets(owner=self.owner)
+                archive_roots = configured_local_roots(target.path for target in current_targets)
+                safe_candidates = [candidate for candidate in candidates if not overlaps_local_root(candidate, archive_roots)]
                 if len(safe_candidates) < len(candidates):
-                    source_result["reason"] = _IN_PLACE_MANUAL_ONLY
+                    source_result["reason"] = LOCAL_ARCHIVE_MANUAL_ONLY
                     if not safe_candidates and not error:
                         continue
                     candidates = safe_candidates
@@ -617,7 +622,9 @@ class LocalMediaScheduler:
             error=review_error or error,
         )
 
-    def _claim_waiting_task(self, task, in_place_roots: dict[int, Path]) -> str | None:
+    def _claim_waiting_task(
+        self, task, in_place_roots: dict[int, Path], archive_roots: Collection[Path],
+    ) -> str | None:
         source = local_media_repo.get_local_media_source(task.source_id, owner=self.owner)
         error = ""
         if source is None:
@@ -630,11 +637,13 @@ class LocalMediaScheduler:
             )
             if not error and (
                 (source.id in in_place_roots and source.enabled)
-                or (not confirmed_preview and _overlaps_in_place(task.content_path, in_place_roots))
+                or (not confirmed_preview and overlaps_local_root(task.content_path, in_place_roots.values()))
             ):
                 error = _IN_PLACE_MANUAL_ONLY
             if not error and not confirmed_preview:
-                if task.trigger == "qb_completed" and not source.enabled:
+                if task.trigger in {"scan", "qb_completed"} and overlaps_local_root(task.content_path, archive_roots):
+                    error = LOCAL_ARCHIVE_MANUAL_ONLY
+                elif task.trigger == "qb_completed" and not source.enabled:
                     error = "该来源的 qB 完成自动接管已停用"
                 elif task.trigger == "scan" and not self._is_manual_scan_task(task):
                     error = "目录定时扫描已移除，请使用手动整理重新入队"
@@ -761,9 +770,9 @@ class LocalMediaScheduler:
                     )
             self._release_task_path(key)
 
-    def _process_waiting(self, task, in_place_roots: dict[int, Path]) -> bool:
+    def _process_waiting(self, task, in_place_roots: dict[int, Path], archive_roots: Collection[Path]) -> bool:
         try:
-            key = self._claim_waiting_task(task, in_place_roots)
+            key = self._claim_waiting_task(task, in_place_roots, archive_roots)
         except Exception as exc:
             # 保持旧语义：认领阶段异常同样进入统一失败落库与通知。
             return self._execute_claimed_task(task, "", prepare_error=exc)
@@ -790,7 +799,7 @@ class LocalMediaScheduler:
         return source is not None and (source.media_type or "") != "nsfw"
 
     def _run_parallel_planning_batch(
-        self, tasks: list, workers: int, in_place_roots: dict[int, Path],
+        self, tasks: list, workers: int, in_place_roots: dict[int, Path], archive_roots: Collection[Path],
     ) -> int:
         """支持并行的注入服务同样须提供 operation_lease 与 create_planning_worker。"""
         if not tasks:
@@ -836,7 +845,7 @@ class LocalMediaScheduler:
                     except StopIteration:
                         return
                     try:
-                        key = self._claim_waiting_task(task, in_place_roots)
+                        key = self._claim_waiting_task(task, in_place_roots, archive_roots)
                     except Exception as exc:
                         processed += int(self._execute_claimed_task(
                             task, "", prepare_error=exc,
@@ -889,17 +898,18 @@ class LocalMediaScheduler:
         tasks = local_media_repo.list_waiting_local_media_tasks(owner=self.owner, limit=500)
         if not tasks:
             return 0
+        targets = local_media_repo.list_local_library_targets(owner=self.owner)
         in_place_roots = in_place_source_roots(
-            local_media_repo.list_local_media_sources(owner=self.owner),
-            local_media_repo.list_local_library_targets(owner=self.owner),
+            local_media_repo.list_local_media_sources(owner=self.owner), targets,
         )
+        archive_roots = configured_local_roots(target.path for target in targets)
         workers = self._parallel_planning_worker_count()
         if workers <= 1:
             processed = 0
             for task in tasks:
                 if self._stop_event.is_set():
                     break
-                processed += int(self._process_waiting(task, in_place_roots))
+                processed += int(self._process_waiting(task, in_place_roots, archive_roots))
             return processed
 
         processed = 0
@@ -910,10 +920,10 @@ class LocalMediaScheduler:
             if self._task_supports_parallel_planning(task):
                 batch.append(task)
                 continue
-            processed += self._run_parallel_planning_batch(batch, workers, in_place_roots)
+            processed += self._run_parallel_planning_batch(batch, workers, in_place_roots, archive_roots)
             batch.clear()
-            processed += int(self._process_waiting(task, in_place_roots))
-        processed += self._run_parallel_planning_batch(batch, workers, in_place_roots)
+            processed += int(self._process_waiting(task, in_place_roots, archive_roots))
+        processed += self._run_parallel_planning_batch(batch, workers, in_place_roots, archive_roots)
         return processed
 
     def _loop(self, generation: int) -> None:

@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.modules.local_media_candidates import move_candidate_to_trash
+from app.modules.local_media_candidates import move_candidate_to_trash, preview_candidate_trash
 from app.modules.local_media_cleanup import delete_cleanup_items, discover_cleanup_candidates
 from app.modules.local_media_service import LocalMovePlan
 from app.modules.local_move_transaction import LocalMoveError, LocalMoveTransaction
@@ -79,7 +79,10 @@ class LocalMediaLongNameTests(unittest.TestCase):
                 info = selected.stat()
                 identity = {"size": str(info.st_size), "mtime_ns": str(info.st_mtime_ns),
                             "device": str(info.st_dev), "inode": str(info.st_ino)}
-                destination = move_candidate_to_trash(SimpleNamespace(local_root=str(root)), selected, identity)
+                source = SimpleNamespace(local_root=str(root))
+                if kind == "directory":
+                    identity = preview_candidate_trash(source, selected, identity)
+                destination = move_candidate_to_trash(source, selected, identity)
                 self.assertFalse(selected.exists())
                 self.assertEqual(destination.name, LONG_NAME)
                 archived = destination / "Movie.mkv" if kind == "directory" else destination

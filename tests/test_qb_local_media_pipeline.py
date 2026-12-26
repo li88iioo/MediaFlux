@@ -15,6 +15,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from requests.exceptions import ReadTimeout
 from starlette.middleware.sessions import SessionMiddleware
@@ -1009,6 +1010,93 @@ def test_qb_in_mixed_sources_keeps_the_nested_in_place_media(tmp_path, pipeline)
     assert protected.read_bytes() == b"protected"
 
 
+@pytest.mark.parametrize("introduced", ["configured", "queued", "planned"])
+def test_qb_import_cannot_consume_another_sources_archive(tmp_path, pipeline, monkeypatch, introduced):
+    tracker, scheduler, qb_reader, qb_writer = pipeline
+    incoming, archive = tmp_path / "incoming", tmp_path / "final"
+    established = incoming / "established"
+    source(incoming, archive)
+    established.mkdir()
+    video = established / "First.Movie.2026.mkv"
+    video.write_bytes(b"already archived")
+    seed = torrent(65, video.relative_to(incoming).as_posix())
+    request_id = request(seed)
+    qb_reader.list_torrents.return_value = [seed]
+
+    def configure_peer():
+        source(tmp_path / "peer", established, prefix="/qb-peer", enabled=False)
+
+    if introduced == "configured":
+        configure_peer()
+    assert tracker.run_once() == 1
+    if introduced == "queued":
+        configure_peer()
+    elif introduced == "planned":
+        preview = scheduler.service.preview
+
+        def plan_then_configure(*args, **kwargs):
+            result = preview(*args, **kwargs)
+            configure_peer()
+            return result
+
+        monkeypatch.setattr(scheduler.service, "preview", plan_then_configure)
+    assert scheduler.run_once() == 0
+    row = downloads.get_download_request(request_id)
+    assert row is not None
+    if introduced == "configured":
+        assert row["local_import_status"] == "skipped" and not row["local_import_target"]
+        assert media.list_local_media_tasks() == []
+    else:
+        (task,) = media.list_local_media_tasks()
+        assert task.status == "failed" and "归档目录重叠" in task.error
+        assert media.list_local_media_operation_steps(task.id) == []
+    assert video.read_bytes() == b"already archived"
+    assert list(archive.rglob("*.mkv")) == []
+    qb_writer.pause_torrents.assert_not_called()
+    qb_writer.delete_torrents.assert_not_called()
+
+
+@pytest.mark.parametrize("layout", ["one-way", "cycle"])
+def test_repeated_batch_scan_does_not_pick_up_a_configured_archive(tmp_path, pipeline, layout):
+    _, scheduler, _, _ = pipeline
+    first, second, final = (tmp_path / name for name in ("first", "second", "final"))
+    original = first / "First.Movie.2026.mkv"
+    source(first, second, enabled=False)
+    source(second, final if layout == "one-way" else first, enabled=False)
+    original.write_bytes(b"video")
+    scan = scheduler.enqueue_manual_scan_candidates(silent=True)
+    assert scan["queued_count"] == (1 if layout == "one-way" else 0)
+    assert scheduler.run_once() == (1 if layout == "one-way" else 0)
+    assert scheduler.enqueue_manual_scan_candidates(silent=True)["queued_count"] == 0
+    assert scheduler.run_once() == 0
+    preserved_root = second if layout == "one-way" else first
+    (preserved,) = preserved_root.rglob("*.mkv")
+    assert preserved.read_bytes() == b"video"
+    assert list(final.rglob("*.mkv")) == []
+
+
+def test_batch_scan_rechecks_an_archive_configured_during_discovery(tmp_path, pipeline, monkeypatch):
+    _, scheduler, _, _ = pipeline
+    incoming, final = tmp_path / "incoming", tmp_path / "final"
+    source(incoming, final, enabled=False)
+    archive = incoming / "newly-configured"
+    archive.mkdir()
+    video = archive / "First.Movie.2026.mkv"
+    video.write_bytes(b"archive")
+    discover = scheduler._source_candidates
+
+    def discover_then_configure(selected_source):
+        result = discover(selected_source)
+        source(tmp_path / "peer", archive, prefix="/other", enabled=False)
+        return result
+
+    monkeypatch.setattr(scheduler, "_source_candidates", discover_then_configure)
+    result = scheduler.enqueue_manual_scan_candidates(silent=True)
+    assert result["queued_count"] == 0 and not result["task_ids"]
+    assert result["sources"][0]["skipped"] and "归档目录重叠" in result["sources"][0]["reason"]
+    assert video.read_bytes() == b"archive" and not list(final.iterdir())
+
+
 def test_queued_tasks_cannot_run_after_restart_with_in_place_configuration(tmp_path, pipeline):
     tracker, scheduler, qb_reader, qb_writer = pipeline
     incoming = tmp_path / "downloads"
@@ -1802,7 +1890,7 @@ def test_same_root_requires_the_independent_web_preview_to_confirm(tmp_path, pip
     target = Path(preview["plans"][0]["target_path"])
     assert target.is_relative_to(root)
     rejected = local_media_api.execute_media(web_request, {**selection, "preview_digest": "wrong"})
-    assert rejected.status_code == 400
+    assert isinstance(rejected, JSONResponse) and rejected.status_code == 400
     assert video.read_bytes() == b"manual" and not target.exists()
 
     result = local_media_api.execute_media(web_request, {**selection, "preview_digest": preview["preview_digest"]})

@@ -15,6 +15,7 @@ import time
 import unicodedata
 from itertools import islice
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Optional
@@ -42,6 +43,7 @@ _MAX_MEDIA_ITEMS_FOR_PRECISE_REFRESH = 100_000
 _TV_TYPES = frozenset({"season", "series"})
 _LEAF_TYPES = frozenset({"movie", "episode"})
 _NON_LIBRARY_VIEWS = frozenset({"playlists", "boxsets", "folders", "livetv"})
+_REFRESH_SUBMISSIONS: ContextVar[dict[str, str] | None] = ContextVar("refresh_submissions", default=None)
 
 
 def _sum_known_counts(counts: Iterable[int | None]) -> int | None:
@@ -1319,10 +1321,13 @@ class MediaServerClient:
             mode, replace_images, regenerate_trickplay, server=self._REFRESH_SERVER,
         )
         endpoint = f"/Items/{library_id}/Refresh"
+        submission = "not_sent"
         try:
+            headers = self._headers()
+            submission = "unknown"
             resp = self._session.post(
                 self.url + endpoint,
-                headers=self._headers(),
+                headers=headers,
                 params=params,
                 timeout=15,
             )
@@ -1336,13 +1341,19 @@ class MediaServerClient:
                 "text/html", "application/xhtml+xml",
             } and resp.content:
                 raise ValueError("刷新接口返回网页")
+            submission = "accepted"
             return True
         except Exception as exc:
+            if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                submission = "rejected"
             logger.error(
                 "%s 刷新目标失败 target=%s type=%s",
                 self.display_name, library_id, type(exc).__name__,
             )
             return False
+        finally:
+            if (submissions := _REFRESH_SUBMISSIONS.get()) is not None:
+                submissions[library_id] = submission
 
     @staticmethod
     def _normalize_media_path(path: object) -> str:
@@ -1554,6 +1565,8 @@ class MediaServerClient:
         allow_library_fallback: bool = True,
         skip_item_ids: tuple[str, ...] = (),
         virtual_folders: list[dict] | None = None,
+        paths_on_server: bool = False,
+        path_overrides: Mapping[str, tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         """按变化路径执行最小范围刷新。
 
@@ -1579,12 +1592,18 @@ class MediaServerClient:
         sources_for_target: dict[str, list[str]] = {}
         local_root_for_source: dict[str, str] = {}
         for raw in source_paths:
-            try:
-                mapped, mapping = apply_media_server_path_mapping(raw, self.path_mappings)
-            except Exception:
-                mapped, mapping = self._normalize_media_path(raw), None
-            if mapping is not None:
-                local_root_for_source[raw] = mapping.local_prefix
+            override = path_overrides.get(raw) if path_overrides is not None else None
+            if override is not None:
+                mapped, local_root_for_source[raw] = override
+            elif paths_on_server:
+                mapped = raw
+            else:
+                try:
+                    mapped, mapping = apply_media_server_path_mapping(raw, self.path_mappings)
+                except Exception:
+                    mapped, mapping = self._normalize_media_path(raw), None
+                if mapping is not None:
+                    local_root_for_source[raw] = mapping.local_prefix
             normalized_source = self._normalize_media_path(raw)
             normalized_target = self._normalize_media_path(mapped)
             if not normalized_target:
@@ -1592,8 +1611,8 @@ class MediaServerClient:
             mapping_rows.append({
                 "source": normalized_source,
                 "target": normalized_target,
-                "applied": mapping is not None,
-                "mode": "explicit" if mapping is not None else "none",
+                "applied": raw in local_root_for_source,
+                "mode": "server" if paths_on_server else "explicit" if raw in local_root_for_source else "none",
             })
             mapped_targets.append(normalized_target)
             sources_for_target.setdefault(normalized_target, []).append(raw)
@@ -1613,6 +1632,8 @@ class MediaServerClient:
             "path_mappings": mapping_rows,
             "scope": "none",
             "endpoints": [],
+            "post_attempts": 0,
+            "unknown_target_ids": [],
             "skipped": False,
             "retryable": False,
             "deduplicated": 0,
@@ -1739,12 +1760,20 @@ class MediaServerClient:
 
                 # 映射命中时以映射的本地前缀为根；未配置任何映射时本机与媒体服务器同路径
                 # 空间，以媒体库目录为根；配置了映射却未命中的路径只在服务端可见，不判断删除。
+                def local_presence(raw: str, location: str) -> tuple[str, int]:
+                    present = self._local_presence(raw, local_root_for_source.get(raw) or (
+                        "" if self.path_mappings or paths_on_server else location
+                    ))
+                    # 来自已归档任务的绑定路径描述已知的服务端目标。缺少本地
+                    # 文件不足以把这次手动刷新改判为删除事件。
+                    if path_overrides is not None and raw in path_overrides and present[0] == "missing":
+                        return "unknown", 0
+                    return present
+
                 presence = {
                     target: next((
                         state for state in (
-                            self._local_presence(raw, local_root_for_source.get(raw) or (
-                                "" if self.path_mappings else location
-                            ))
+                            local_presence(raw, location)
                             for raw in sources_for_target.get(target, [target])
                         ) if state[0] != "unknown"
                     ), ("unknown", 0))
@@ -1865,13 +1894,18 @@ class MediaServerClient:
             return self._finish_unlocatable_refresh(result, "无法定位任何刷新目标")
 
         ordered_ids = [*item_ids, *folder_ids, *library_ids]
-        outcomes: list[bool] = []
         succeeded_ids: list[str] = []
-        for item_id in ordered_ids:
-            ok = self.refresh_library(item_id)
-            outcomes.append(ok)
-            if ok:
-                succeeded_ids.append(item_id)
+        submissions: dict[str, str] = {}
+        submission_scope = _REFRESH_SUBMISSIONS.set(submissions)
+        try:
+            for item_id in ordered_ids:
+                ok = self.refresh_library(item_id)
+                # 外部实现未提供提交证据时，失败仍视为已尝试且回执未知。
+                submissions.setdefault(item_id, "accepted" if ok else "unknown")
+                if ok:
+                    succeeded_ids.append(item_id)
+        finally:
+            _REFRESH_SUBMISSIONS.reset(submission_scope)
 
         result["items"] = item_ids
         result["folders"] = folder_ids
@@ -1884,7 +1918,10 @@ class MediaServerClient:
             if item_id in succeeded_set
             for source in sources_for_target[target]
         ])
-        result["endpoints"] = [f"/Items/{item}/Refresh" for item in ordered_ids]
+        attempted = [item for item, submission in submissions.items() if submission != "not_sent"]
+        result["endpoints"] = [f"/Items/{item}/Refresh" for item in attempted]
+        result["post_attempts"] = len(attempted)
+        result["unknown_target_ids"] = [item for item, submission in submissions.items() if submission == "unknown"]
         active_scopes = sum(bool(group) for group in (item_ids, folder_ids, library_ids))
         if active_scopes > 1:
             result["scope"] = "mixed"
@@ -1913,13 +1950,17 @@ class MediaServerClient:
             reasons.append(
                 f"{unmatched_without_ambiguity} 个变化路径未匹配媒体库，已安全跳过"
             )
-        failed_endpoints = len(outcomes) - len(succeeded_ids)
+        failed_endpoints = len(ordered_ids) - len(succeeded_ids)
+        unknown = len(result["unknown_target_ids"])
+        if unknown:
+            reasons.append(f"{unknown} 个刷新请求回执未知")
+            failed_endpoints -= unknown
         if failed_endpoints:
             reasons.append(f"{failed_endpoints} 个刷新请求失败")
         result["fallback"] = "；".join(reasons)
-        result["retryable"] = bool(failed_item_listings or failed_endpoints)
+        result["retryable"] = bool(failed_item_listings or failed_endpoints or unknown)
         result["ok"] = (
-            bool(outcomes) and all(outcomes)
+            bool(ordered_ids) and not failed_endpoints and not unknown
             and not unmatched_targets and not failed_item_listings
         )
         return result

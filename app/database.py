@@ -3662,3 +3662,12 @@ def claim_agent_action_lease(lease_key: str, *, ttl_seconds: int = 90) -> str | 
             (normalized, token, current + ttl, now()),
         )
         return token if cur.rowcount == 1 else None
+
+
+def release_agent_action_lease(lease_key: str, lease_token: str) -> bool:
+    """只释放本次领取的租约，旧回执不能撤销后来者。"""
+    with get_conn() as conn:
+        return conn.execute(
+            "DELETE FROM agent_action_leases WHERE lease_key=? AND lease_token=?",
+            (lease_key, lease_token),
+        ).rowcount == 1

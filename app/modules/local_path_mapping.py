@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generator
 
 if TYPE_CHECKING:
     from app.modules.local_media_models import LocalLibraryTarget, LocalMediaSource
@@ -25,6 +26,7 @@ LEGACY_SOURCE_PATH_ERROR = (
 _DRIVE_RE = re.compile(r"^[A-Za-z]:/")
 _WINDOWS_OR_UNC_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]{2})")
 CONFIGURED_LOCAL_QB_PROFILES = frozenset({"", "qb", "configured:qb", "default"})
+LOCAL_ARCHIVE_MANUAL_ONLY = "该条目与已配置的归档目录重叠，请逐项手动预览并确认"
 
 
 def is_windows_or_unc_path(raw_path: str) -> bool:
@@ -178,6 +180,43 @@ def in_place_source_roots(
         if root is not None and (in_place_root := target.in_place_root(root)) is not None:
             in_place[target.source_id] = in_place_root
     return in_place
+
+
+def configured_local_roots(paths: Iterable[str]) -> frozenset[Path]:
+    """本地配置的声明路径与实际路径均属于保护范围。"""
+    roots: set[Path] = set()
+    for value in paths:
+        try:
+            root = require_container_absolute_path(value)
+        except PathMappingError:
+            continue  # 旧 Windows/UNC 来源不能指向容器内条目。
+        roots.add(root)
+        try:
+            roots.add(root.resolve())
+        except (OSError, RuntimeError):
+            pass  # 仍保护声明位置，尤其是暂时离线的旧挂载。
+    return frozenset(roots)
+
+
+def overlaps_local_root(path: str | Path, roots: Collection[Path]) -> bool:
+    if not roots:
+        return False
+    selected = Path(path).resolve()
+    return any(selected.is_relative_to(root) or root.is_relative_to(selected) for root in roots)
+
+
+@contextmanager
+def local_media_roots_guard() -> Generator[None, None, None]:
+    """与媒体库映射配置共用锁；文件写入可能已持 qB 锁，无需全局配置锁。"""
+    from app.modules.process_lock import CrossProcessLock
+
+    lock = CrossProcessLock("media-library-mappings")
+    if not lock.acquire():
+        raise PathMappingError("媒体库目录正在更新，请稍后重试")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def qb_import_sources(

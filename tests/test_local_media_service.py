@@ -893,7 +893,7 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                     source_id, "", str(sibling), owner="admin", trigger="manual",
                 )
                 info = selected.lstat()
-                destination = service.move_media_item_to_trash(
+                preview = service.preview_media_item_trash(
                     "admin",
                     source_id,
                     selected,
@@ -903,6 +903,10 @@ class LocalMediaServiceTests(IsolatedDatabaseTestCase):
                         "device": info.st_dev,
                         "inode": info.st_ino,
                     },
+                )
+                self.assertTrue(preview["tree_digest"])
+                destination = service.move_media_item_to_trash(
+                    "admin", source_id, selected, preview,
                 )
                 self.assertFalse(selected.exists())
                 self.assertTrue(destination.exists())

@@ -17,6 +17,7 @@ import pytest
 
 from app import database as db, sdk
 from app.agent.confirmation import SQLiteConfirmationStore
+from app.agent.kernel.adapters import ApprovalView
 from app.agent.kernel.bootstrap import build_tool_catalog
 from app.agent.errors import ToolPipelineError
 from app.agent.kernel import sandbox
@@ -28,6 +29,7 @@ from app.agent.kernel.ports.mediaflux_policy import MediaFluxAuthorizationPolicy
 from app.agent.kernel.ports.sdk_effects import local_task_tools
 from app.agent.kernel.state_types import CancellationToken
 from app.agent.kernel.tool_calls import ToolCallContext
+from app.bot.agent_adapter import _preview_lines
 from app.clients.base import SeriesCandidate, SeriesSearchResult, SeriesEpisodeInventory
 from app.modules import local_media_tasks as tasks, local_media_library as library
 from app.modules.local_media_scan_runs import record_local_media_scan
@@ -134,7 +136,10 @@ class PreviewService:
         self.previews.append((owner, inspection_id, changes))
         return {"status": "planned", "preview_digest": "preview:" + self.digest + ":" + str(changes["season_override"]) + str(changes["episode_override"]),
                 "rules_snapshot": "{}", "candidates": [{"tmdb_id": str(i), "title": f"title-{i}"} for i in range(9)],
-                "plans": [{"source_path": f"nested/source-{i}.mkv", "target_name": f"target-{i}.mkv", "action": "move"} for i in range(71)]}
+                "numbering_mode": changes["numbering_mode"],
+                "position_overrides": {"season": changes["season_override"], "episode": changes["episode_override"]},
+                "plans": [{"source_path": f"nested/source-{i}.mkv", "target_name": f"target-{i}.mkv",
+                           "target_path": f"library/target-{i}.mkv", "action": "move"} for i in range(71)]}
 
 
 def test_inspect_preview_and_recognition_override_keep_all_facts_without_ttl_protocol(backend, monkeypatch):
@@ -178,6 +183,58 @@ def test_cold_sqlite_retry_preserves_identity_qb_and_is_once_only(backend):
         with pytest.raises(ToolPipelineError):
             await executor().execute_confirmed(plan.plan_id, context=context)
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("mode", ["move", "preview_only"])
+def test_retry_card_shows_the_frozen_reidentified_episode_and_archive_path(backend, monkeypatch, mode):
+    source_id = source(backend, "incoming", mode=mode)
+    video = backend.directory / "incoming" / "原剧名.S01E24.mkv"
+    video.write_bytes(b"episode 24")
+    scraper = cast(TMDBScraper, FakeScraper(MatchResult(
+        tmdb_id="153869", title="紫川", year="2021", media_type="tv", confidence=1.0,
+    )))
+    rules = OrganizeRules(region_split=False, year_split=False, media_probe_enabled=False, small_file_mb=0, emby_refresh=False)
+    monkeypatch.setattr(OrganizeRules, "from_config", lambda: rules)
+    service = LocalMediaService(scraper=scraper)
+    try:
+        monkeypatch.setattr(tasks, "get_local_media_service", lambda: service)
+        task_id, _ = repository.admit_local_media_task(source_id, "", str(video), trigger="scan")
+        digest = service.inspect_source("admin", source_id, video)["digest"]
+        repository.update_local_media_task(
+            task_id, status="requires_manual", tmdb_id="42", media_type="tv",
+            season_override=1, episode_override=24, snapshot_digest=digest, error="待人工识别",
+        )
+        before = current_task(task_id)
+        changes = {"task_id": task_id, "tmdb_id": "153869", "media_type": "tv", "season": 2, "episode": 3}
+        preview = tasks.preview_local_task(**changes)
+        (file_plan,) = preview["plans"]
+        target = Path(file_plan["target_path"])
+        assert target.name == "紫川.2021.S02E03.mkv"
+
+        async def check():
+            effects = executor()
+            context = await context_for(effects)
+            plan = (await effects.prepare("local.retry", changes, context=context)).effect_plan
+            assert plan is not None
+            public = plan.public_approval_dict()
+            card = ApprovalView(**{key: public[key] for key in (
+                "plan_id", "tool_name", "preview", "result", "effect", "expires_at", "confirmation",
+            )})
+            assert card.preview["data"]["resources"] == [
+                {"title": f"{video.name} → {target}", "site_name": "归档"},
+            ]
+            rendered = "\n".join(_preview_lines(card))
+            for fact in ("TMDB 42 → 153869", "季 1 → 2", "集 24 → 3", video.name, target.name):
+                assert fact in rendered
+            assert ("仅预览模式" in rendered) == (mode == "preview_only")
+            assert "使用原识别身份" not in rendered
+
+        asyncio.run(check())
+        assert current_task(task_id) == before
+        assert repository.list_local_media_operation_steps(task_id) == []
+        assert video.read_bytes() == b"episode 24" and not target.exists()
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize("episodes,change", [
@@ -405,7 +462,11 @@ def test_refresh_cold_confirmation_freezes_binding_config_and_paths(backend, med
         if change == "none":
             result = await executor().execute_confirmed(plan.plan_id, context=context)
             assert result.outcome.public_content["status"] == "completed"
-            client.refresh_for_paths.assert_called_once_with(["/nas/Shows/Show/Season 2/E24.mkv"], allowed_library_ids=("real-library-id",), allow_library_fallback=False)
+            local_path = str(backend.target / "Show/Season 2/E24.mkv")
+            client.refresh_for_paths.assert_called_once_with(
+                [local_path], allowed_library_ids=("real-library-id",), allow_library_fallback=False,
+                path_overrides={local_path: ("/nas/Shows/Show/Season 2/E24.mkv", str(backend.target))},
+            )
         else:
             with pytest.raises(ToolPipelineError):
                 await executor().execute_confirmed(plan.plan_id, context=context)

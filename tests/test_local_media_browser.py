@@ -302,6 +302,39 @@ class LocalMediaSourceEditorBrowserTests(unittest.TestCase):
         save = dialog.get_by_role('button', name='保存来源', exact=True)
         self.assertTrue(save.is_visible())
 
+    def test_phone_recycle_confirms_the_directory_snapshot_and_rejects_new_nested_files(self):
+        with self.source_browser(390) as (page, root, _client, _writes):
+            incoming = root / "下载"
+            local_media_repo.create_local_media_source("回收来源", "", "", str(incoming))
+            episode = incoming / "待回收" / "Season 01" / "Show.S01E01.mkv"
+            episode.parent.mkdir(parents=True)
+            episode.write_bytes(b"original")
+            page.goto("http://testserver/local-media#manual")
+            menu = page.get_by_role("button", name="打开 待回收 操作菜单")
+            menu.click()
+            page.locator('[data-item-action="delete"]').click()
+            confirmation = page.locator("#appConfirmModal")
+            confirmation.wait_for()
+            self.assertTrue(episode.exists())
+            self.assertTrue(confirmation.get_by_role("button", name="移入回收区").is_visible())
+            fresh = episode.with_name("Show.S01E02.mkv")
+            fresh.write_bytes(b"new after confirmation")
+            confirmation.get_by_role("button", name="移入回收区").click()
+            notification = page.locator("#appMessageModal")
+            notification.get_by_text("目录内容在确认期间发生变化", exact=False).wait_for()
+            self.assertEqual(episode.read_bytes(), b"original")
+            self.assertEqual(fresh.read_bytes(), b"new after confirmation")
+            self.assertFalse((incoming / ".mediaflux-trash").exists())
+            notification.get_by_role("button", name="知道了").click()
+
+            menu.click()
+            page.locator('[data-item-action="delete"]').click()
+            confirmation.get_by_role("button", name="移入回收区").click()
+            notification.get_by_text("已移入回收区", exact=True).wait_for()
+            self.assertFalse(episode.exists())
+            (recovered,) = (incoming / ".mediaflux-trash").rglob(fresh.name)
+            self.assertEqual(recovered.read_bytes(), b"new after confirmation")
+
     def test_no_target_edit_and_new_total_library(self):
         with self.source_browser(1280) as (page, root, client, writes):
             source_id = local_media_repo.create_local_media_source('浏览来源', 'qb', '', str(root / '下载'))

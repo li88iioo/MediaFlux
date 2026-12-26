@@ -102,7 +102,7 @@ class LocalMediaRefreshTests(TestCase):
         enqueue.assert_called_once_with(
             ["/media/Movies/Film"],
             providers=("jellyfin",),
-            library_binding={"id": "movies", "name": "电影"},
+            library_binding={"id": "movies", "name": "电影", "path_space": "local"},
         )
         client.refresh_for_paths.assert_not_called()
         client.refresh_library.assert_not_called()
@@ -137,7 +137,7 @@ class LocalMediaRefreshTests(TestCase):
         enqueue.assert_called_once_with(
             ["//NAS/Video/Anime/作品/Season 1"],
             providers=("jellyfin",),
-            library_binding={"id": "anime", "name": "动漫"},
+            library_binding={"id": "anime", "name": "动漫", "path_space": "server"},
         )
         client.refresh_for_paths.assert_not_called()
 

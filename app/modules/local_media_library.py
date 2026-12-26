@@ -174,15 +174,16 @@ def bound_local_task_library(task: Any) -> dict[str, Any]:
         library_id = str(folder.get("id") or "").strip()
         if not library_id:
             raise LocalMediaServiceError("媒体库绑定缺少可用标识")
+        refresh_paths = sorted({str(path) for _target, path in resolved})
         try:
+            path_overrides = {
+                str(path): (MediaServerPathMapping(target.path, target.server_path).apply(str(path)), target.path)
+                for target, path in resolved if str(getattr(target, "server_path", "") or "").strip()
+            }
             paths = sorted(
                 {
-                    MediaServerPathMapping(target.path, target.server_path).apply(
-                        str(path)
-                    )
-                    if str(getattr(target, "server_path", "") or "").strip()
-                    else str(path)
-                    for target, path in resolved
+                    path_overrides[path][0] if path in path_overrides else path
+                    for path in refresh_paths
                 }
             )
         except ValueError:
@@ -205,6 +206,8 @@ def bound_local_task_library(task: Any) -> dict[str, Any]:
             "task": task,
             "client": client,
             "paths": paths,
+            "refresh_paths": refresh_paths,
+            "path_overrides": path_overrides,
             "binding": binding,
             "server_label": (profile.label),
         }
@@ -260,23 +263,43 @@ def refresh_local_task_library(task_id: int, *, expected_fingerprint: str, cance
             "task_version": scope["task"].version, "server_config_digest": scope["binding"]["server_config_digest"],
             "library_id": scope["binding"]["library_id"], "paths_digest": scope["binding"]["paths_digest"]},
             sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-        if db.claim_agent_action_lease(lease_key, ttl_seconds=90) is None:
-            return {"ok": False, "status": "conflict", "summary": "相同任务/媒体库刷新刚刚已提交，请核验可见性",
+        lease_token = db.claim_agent_action_lease(lease_key, ttl_seconds=90)
+        if lease_token is None:
+            return {"ok": False, "status": "conflict", "summary": "相同任务的媒体库刷新正在处理或已有提交记录，请核验可见性",
                     "data": {**data, "refreshed": 0}}
         if cancelled is not None and cancelled():
+            db.release_agent_action_lease(lease_key, lease_token)
             return {"ok": False, "status": "cancelled", "summary": "精准刷新已取消", "data": data}
         try:
-            outcome = scope["client"].refresh_for_paths(scope["paths"], allowed_library_ids=(scope["binding"]["library_id"],),
-                                                        allow_library_fallback=False)
+            refresh_options = {"path_overrides": scope["path_overrides"]} if scope["path_overrides"] else {}
+            outcome = scope["client"].refresh_for_paths(
+                scope["refresh_paths"], allowed_library_ids=(scope["binding"]["library_id"],),
+                allow_library_fallback=False, **refresh_options,
+            )
         except Exception as exc:
             from app.sensitive_data import redact_sensitive_text
             return {"ok": False, "status": "outcome_unknown", "summary": "精准刷新回执未知，请核验媒体库，勿重复投递",
                     "data": {**data, "refreshed": 0}, "error": redact_sensitive_text(str(exc))}
-        ok = isinstance(outcome, dict) and bool(outcome.get("ok")) and not outcome.get("skipped") and outcome.get("scope") == "item"
+        outcome = outcome if isinstance(outcome, dict) else {}
+        ok = bool(outcome.get("ok")) and not outcome.get("skipped") and outcome.get("scope") == "item"
+        accepted = len(outcome.get("succeeded_target_ids") or ()) or int(ok)
+        unknown = bool(outcome.get("unknown_target_ids")) or not outcome
+        if outcome.get("post_attempts") == 0:
+            db.release_agent_action_lease(lease_key, lease_token)
+        if ok:
+            status, summary = "completed", "精准刷新请求已提交，可另行核验媒体可见性"
+        elif accepted:
+            status = "partial"
+            remaining = "其余请求回执未知，请先核验" if unknown else "其余目标未获受理"
+            summary = f"媒体服务器已受理 {accepted} 个刷新目标，{remaining}"
+        elif unknown:
+            status, summary = "outcome_unknown", "精准刷新回执未知，请核验媒体库"
+        else:
+            status, summary = "unavailable", "媒体服务器未接受精准刷新"
         from app.modules.local_media_tasks import _redacted
-        return {"ok": ok, "status": "completed" if ok else "unavailable", "summary": "精准刷新请求已提交，可另行核验媒体可见性" if ok else "媒体服务器未接受精准刷新",
-                "data": _redacted({**data, "refreshed": int(ok), "outcome": outcome}),
-                "error": "" if ok else "精准刷新未受理，不能回退为全库刷新"}
+        return {"ok": ok, "status": status, "summary": summary,
+                "data": _redacted({**data, "refreshed": accepted, "outcome": outcome}),
+                "error": "" if ok else summary}
     finally:
         close_media_server_client(scope["client"])
 

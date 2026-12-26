@@ -88,6 +88,7 @@
     let activeMediaItem = null;
     let activeContextItem = null;
     let activeContextTrigger = null;
+    let deleteConfirmationPending = false;
     let itemContextMenuOpenedAt = 0;
     const mediaItemMap = new Map();
     let taskDisplayLimit = 60;
@@ -662,7 +663,7 @@
         const sourceFilter = $('lmItemSourceFilter')?.value || '';
         const signature = JSON.stringify(mediaItems.map((item) => [
             item.source_id, item.name, item.path, item.kind, item.size, item.modified_at,
-            item.organize_ready, item.deletable, item.relative_path, item.identity,
+            item.organize_ready, item.deletable, item.delete_disabled_reason, item.relative_path, item.identity,
         ]));
         const filterSignature = `${query}\u0000${sourceFilter}`;
         if (!force && signature === itemSignature && filterSignature === renderedItemFilter) return;
@@ -1916,8 +1917,8 @@
         });
         const deleteButton = menu.querySelector('[data-item-action="delete"]');
         if (deleteButton) {
-            deleteButton.disabled = !item.deletable;
-            deleteButton.title = item.deletable ? '' : '仅来源根目录一级条目可移入回收区';
+            deleteButton.disabled = !item.deletable || deleteConfirmationPending;
+            deleteButton.title = item.deletable ? '' : (item.delete_disabled_reason || '仅来源根目录一级条目可移入回收区');
         }
         itemContextMenuOpenedAt = performance.now();
         menu.hidden = false;
@@ -1929,23 +1930,40 @@
         menu.querySelector('button:not(:disabled)')?.focus({preventScroll: true});
     }
 
-    async function deleteMediaItem(item) {
-        const ok = await appConfirm({
-            title: '删除本地媒体条目',
-            message: `“${item.name}”将移入该来源内的 MediaFlux 回收区，不会立即永久删除。正在下载或刚发生变化的条目会被安全拒绝。`,
-            confirmText: '移入回收区',
-            danger: true,
-        });
-        if (!ok) return;
+    async function deleteMediaItem(item, trigger) {
+        if (!item.deletable || deleteConfirmationPending) return;
+        deleteConfirmationPending = true;
+        const payload = {source_id: item.source_id, path: item.path, identity: item.identity};
         try {
+            if (item.kind === 'directory') {
+                const preview = await api('/api/local-media/items/delete', {
+                    method: 'POST',
+                    body: JSON.stringify({...payload, preview_only: true}),
+                });
+                payload.identity = preview.identity;
+            }
+            const ok = await appConfirm({
+                title: '删除本地媒体条目',
+                message: `“${item.name}”将移入该来源内的 MediaFlux 回收区。正在下载或确认期间发生变化的条目将保留原位。`,
+                confirmText: '移入回收区',
+                danger: true,
+                trigger,
+            });
+            if (!ok) return;
             await api('/api/local-media/items/delete', {
                 method: 'POST',
-                body: JSON.stringify({source_id: item.source_id, path: item.path, identity: item.identity}),
+                body: JSON.stringify(payload),
             });
             appAlert({type: 'success', title: '已移入回收区', message: `${item.name} 已从本地媒体条目中移除。`});
             await loadAll(false, {includeItems: true});
         } catch (error) {
             appAlert({type: 'error', title: '删除失败', message: error.message});
+        } finally {
+            deleteConfirmationPending = false;
+            if (activeContextItem) {
+                const button = $('lmItemContextMenu').querySelector('[data-item-action="delete"]');
+                if (button) button.disabled = !activeContextItem.deletable;
+            }
         }
     }
 
@@ -2238,7 +2256,7 @@
         closeItemContextMenu();
         if (action === 'search') await openScrapeForItem(item, {trigger});
         else if (action === 'auto') await openScrapeForItem(item, {automatic: true, trigger});
-        else if (action === 'delete') await deleteMediaItem(item);
+        else if (action === 'delete') await deleteMediaItem(item, trigger);
     });
 
     window.addEventListener('resize', closeItemContextMenuAfterViewportChange);

@@ -78,6 +78,7 @@ def test_detail_preserves_rolled_back_and_current_execution_attempts(tmp_path, p
     result = execute(inspection_id, new_digest)
     assert isinstance(result, dict)
     assert result["status"] == "completed"
+    assert isinstance(result["task_id"], int)
     detail = local_media_api.task_detail(result["task_id"], req)
     assert isinstance(detail, dict)
     task = detail["task"]

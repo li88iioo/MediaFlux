@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
 
-from app.modules.local_media_candidates import candidate_payload
+from app.modules.local_media_candidates import candidate_payload, preview_candidate_trash
 from app.modules.local_media_service import LocalMediaService, LocalMediaServiceError
 from app.modules.qb_control import qb_control_write_lease
 from app.modules.scraper import TMDBScraper
@@ -44,7 +44,7 @@ class LocalMediaTrashDownloadTests(IsolatedDatabaseTestCase):
         video = selected / "Movie.mkv"
         video.write_bytes(b"media")
         item = candidate_payload(self.source, selected, organize_ready=False)
-        return selected, video, item["identity"]
+        return selected, video, preview_candidate_trash(self.source, selected, item["identity"])
 
     @staticmethod
     def torrent(path="/qb/downloads/Movie", *, state="downloading", progress=0.5, save_path="/qb/downloads"):
