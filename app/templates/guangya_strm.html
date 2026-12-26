@@ -6,9 +6,11 @@
 {% block page_styles %}
 <script>
 (() => {
-    const initialTab = window.location.hash.slice(1);
-    if (new Set(['schedule', 'diagnostics']).has(initialTab)) {
-        document.documentElement.dataset.strmInitialTab = initialTab;
+    const fragment = window.location.hash.slice(1);
+    if (fragment === 'schedule' || fragment === 'strmSyncActions') {
+        document.documentElement.dataset.strmInitialTab = 'schedule';
+    } else if (['diagnostics', 'strmRunDetailCard', 'strmFailureLedgerCard'].includes(fragment)) {
+        document.documentElement.dataset.strmInitialTab = 'diagnostics';
     }
     try {
         const storedHeight = Number(sessionStorage.getItem('mediaflux:strm-source-height'));
@@ -303,7 +305,7 @@
                     </div>
 
                     <!-- Action Buttons -->
-                    <div class="strm-runtime-actions">
+                    <div class="strm-runtime-actions" id="strmSyncActions" role="group" aria-label="手动同步" tabindex="-1">
                         <button type="button" class="btn btn-primary" id="runStrmFullBtn">
                             <i data-lucide="scan-search"></i>完整校准
                         </button>
@@ -319,6 +321,31 @@
     <!-- Tab 3: Diagnostics & Failure Ledger (Clean Stacked Panels) -->
     <div class="strm-tab-panel" id="strmTab_diagnostics" role="tabpanel" aria-labelledby="strmTabButton_diagnostics" hidden>
         <div class="strm-stacked-grid">
+            <section class="card settings-section strm-settings-section strm-diagnostics-anchor" id="strmRunDetailCard" tabindex="-1" aria-labelledby="strmRunDetailTitle">
+                <header class="strm-index-diagnostic-head">
+                    <h3 id="strmRunDetailTitle"><i data-lucide="activity"></i>同步运行详情</h3>
+                    <button type="button" class="jump-btn" id="refreshStrmRunDetailBtn" disabled>
+                        <i data-lucide="refresh-cw"></i><span>刷新详情</span>
+                    </button>
+                </header>
+                <div id="strmRunDetailContent" aria-live="polite" aria-busy="true">
+                    <dl class="strm-run-detail-meta">
+                        <div><dt>状态</dt><dd id="strmRunDetailStatus">读取中</dd></div>
+                        <div><dt>任务号</dt><dd id="strmRunDetailId">—</dd></div>
+                        <div><dt>触发方式</dt><dd id="strmRunDetailTrigger">—</dd></div>
+                        <div><dt>运行时间</dt><dd id="strmRunDetailTime">—</dd></div>
+                    </dl>
+                    <div class="strm-run-detail-report">
+                        <ul id="strmRunDetailReasons" class="strm-run-detail-reasons"><li>正在读取运行详情…</li></ul>
+                        <p>
+                            <span id="strmRunDetailNext"></span>
+                            <a id="strmRunDetailSchedule" href="#strmSyncActions" hidden>前往自动调度与运行</a>
+                        </p>
+                    </div>
+                </div>
+                <p class="strm-run-detail-count" id="strmRunDetailFailures" role="status">正在读取待重试文件数…</p>
+            </section>
+
             <!-- Card 1: Index Isolation Diagnostics -->
             <section class="card settings-section strm-settings-section strm-index-diagnostic" id="strmIndexDiagnosticCard">
                 <header class="strm-index-diagnostic-head">
@@ -414,10 +441,10 @@
             </section>
 
             <!-- Card 2: Failure Ledger -->
-            <section class="card settings-section strm-settings-section strm-failure-ledger" id="strmFailureLedgerCard">
+            <section class="card settings-section strm-settings-section strm-failure-ledger strm-diagnostics-anchor" id="strmFailureLedgerCard" tabindex="-1" aria-labelledby="strmFailureLedgerTitle">
                 <header class="strm-failure-head">
                     <div class="strm-failure-head-left">
-                        <h3><i data-lucide="alert-triangle"></i>失败台账</h3>
+                        <h3 id="strmFailureLedgerTitle"><i data-lucide="alert-triangle"></i>失败台账</h3>
                         <div class="strm-failure-summary-badges" id="strmFailureSummary">
                             <span class="strm-stat-badge open"><i data-lucide="alert-circle"></i>待处理 <strong>—</strong></span>
                             <span class="strm-stat-badge resolved"><i data-lucide="check-circle-2"></i>已解决 <strong>—</strong></span>
@@ -425,6 +452,7 @@
                     </div>
                     <button type="button" class="jump-btn" id="refreshStrmFailuresBtn"><i data-lucide="refresh-cw"></i><span>刷新</span></button>
                 </header>
+                <a class="strm-run-detail-link" id="strmRunDetailLink" href="#strmRunDetailCard">查看同步运行详情</a>
 
                 <!-- Failure Ledger Toolbar -->
                 <div class="strm-failure-inline-bar">

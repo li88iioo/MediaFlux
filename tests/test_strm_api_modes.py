@@ -51,6 +51,41 @@ def test_fast_run_endpoint_only_processes_trusted_change_queue():
     assert response.status_code == 202
 
 
+def test_run_detail_pins_the_dashboard_run_and_returns_only_public_diagnostics():
+    with initialized_web_runtime(), TestClient(create_app(start_background=False)) as web:
+        url = "/api/strm/run-detail"
+        assert web.get(url).status_code == 401
+        login(web)
+        assert web.get(url).status_code == 404
+        other = db.add_task_run("organize", "manual")
+        assert web.get(url, params={"run_id": other}).status_code == 404
+        original = db.add_task_run("strm_sync", "telegram")
+        cleanup = scheduler.ROUND_CLEANUP_BLOCKED_REASON
+        sample = "扫描目录 9876543210：光鸭目录分页总数发生变化，读取不完整"
+        details = {
+            "stats": {"clean_skipped": True, "error_samples": [cleanup, f"整理/{sample}"]},
+            "sources": [{"id": "9876543210", "name": "整理", "local_dir": "/SECRET", "stats": {
+                "scan_incomplete": True, "scan_limit_reason": "directory_error", "error_samples": [sample],
+            }}],
+            "base_url": "https://SECRET.invalid", "strm_summary_chats": ["SECRET"],
+        }
+        db.finish_task_run(original, "partial", result=json.dumps(details), error="SECRET")
+        summary = db.get_dashboard_automation_summary()
+        assert summary["strm_last_run_id"] == original and summary["strm_failures"] == 0
+        new = db.add_task_run("strm_sync", "manual")
+        db.finish_task_run(new, "success", result="{}")
+        assert web.get(url).json()["run_id"] == new
+        response = web.get(url, params={"run_id": original})
+        assert response.status_code == 200
+        run = response.json()
+        assert (run["run_id"], run["status"], run["trigger_type"]) == (original, "partial", "telegram")
+        assert run["sources"] == [{"name": "整理", "reason": "scan_total_changed"}]
+        assert "round_cleanup_skipped" in run["reasons"]
+        assert "SECRET" not in response.text and "9876543210" not in response.text
+        for value in ("", "-1", "0", "10.2", "9" * 32):
+            assert web.get(url, params={"run_id": value}).status_code == 400
+
+
 def test_explicit_full_run_endpoint_requests_complete_calibration():
     scheduler, response = _call_with_scheduler(strm_api.run_full_now)
     scheduler.trigger.assert_called_once_with(

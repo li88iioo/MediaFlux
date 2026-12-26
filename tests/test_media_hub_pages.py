@@ -313,7 +313,7 @@ class MediaHubPageContractTests(InitializedWebTestCase):
             ("downloads", 2, "/downloads?view=issues", "查看 2 项下载及后处理异常"),
             ("rss", 3, "/rss#rss", "查看 3 项 RSS 处理失败"),
             ("organize", 4, "/logs?origin=guangya&amp;status=issues#organize", "查看 4 项光鸭历史整理异常"),
-            ("strm", 5, "/guangya/strm#diagnostics", "查看 5 项 STRM 失败任务"),
+            ("strm", 5, "/guangya/strm#strmFailureLedgerCard", "查看 5 项 STRM 待重试文件"),
             ("mixed", 7, "#dashboardAutomationStatus", "查看 7 项跨模块待处理问题"),
         )
 
@@ -322,6 +322,7 @@ class MediaHubPageContractTests(InitializedWebTestCase):
                 **base_summary,
                 "issues": issue_count,
                 "issue_source": source,
+                "strm_failures": issue_count if source == "strm" else 0,
                 "healthy": False,
             }
             with self.subTest(source=source), patch(

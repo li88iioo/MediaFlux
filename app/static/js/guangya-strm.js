@@ -21,6 +21,18 @@
     const cancelMetadataBtn=document.getElementById('cancelStrmMetadataBacklogBtn');
     let metadataCancelBusy=false;
     let metadataCancellable=0;
+    const runDetailCard=document.getElementById('strmRunDetailCard');
+    const failureLedgerCard=document.getElementById('strmFailureLedgerCard');
+    const syncActions=document.getElementById('strmSyncActions');
+    const runDetailContent=document.getElementById('strmRunDetailContent');
+    const runDetailStatus=document.getElementById('strmRunDetailStatus');
+    const runDetailId=document.getElementById('strmRunDetailId');
+    const runDetailReasons=document.getElementById('strmRunDetailReasons');
+    const runDetailNext=document.getElementById('strmRunDetailNext');
+    const runDetailFailures=document.getElementById('strmRunDetailFailures');
+    const runDetailLink=document.getElementById('strmRunDetailLink');
+    const runDetailRefreshBtn=document.getElementById('refreshStrmRunDetailBtn');
+    let runDetailGuidance=null;
     const diagnosticResult=document.getElementById('strmIndexDiagnosticResult');
     const diagnosticState=document.getElementById('strmIndexDiagnosticState');
     const diagnosticRefreshBtn=document.getElementById('refreshStrmIndexDiagnosticBtn');
@@ -82,6 +94,18 @@
         ensureStrmTabLoaded(normalized);
     }
 
+    function activateStrmFragment(){
+        const fragment=window.location?.hash?.slice(1)||'';
+        const target=[runDetailCard,failureLedgerCard,syncActions].find(card=>card?.id===fragment);
+        const tab=target===syncActions?'schedule':target?'diagnostics':fragment;
+        activateStrmTab(tab,{updateHash:false});
+        if(target)window.requestAnimationFrame(()=>{
+            if(window.location.hash!==`#${fragment}`)return;
+            target.focus({preventScroll:true});
+            target.scrollIntoView({block:target===syncActions?'center':'start'});
+        });
+    }
+
     function ensureStrmTabLoaded(tab){
         if(tab!=='diagnostics'&&!configReady())return;
         if(strmLoadedTabs.has(tab)){
@@ -91,7 +115,7 @@
         strmLoadedTabs.add(tab);
         if(tab==='config'&&!strmBaseUrlInput.value.trim())void loadStrmBaseUrlCandidates();
         if(tab==='schedule'){void validateCron();void loadStatus();}
-        if(tab==='diagnostics'){void loadIndexDiagnostics();void loadFailures();}
+        if(tab==='diagnostics'){void loadRunDetail();void loadIndexDiagnostics();void loadFailures();}
     }
 
     strmTabs.forEach((button,index)=>{
@@ -490,6 +514,110 @@
         if(document.hidden)stopStatusPolling({abort:true});
         else if(activeStrmTab==='schedule'&&configReady())void loadStatus({background:true});
     });
+
+    const runStates=new Map([
+        ['partial','部分完成'], ['partial_failed','部分完成'], ['failed','同步异常'],
+        ['error','同步异常'], ['revert_failed','同步异常'], ['skipped','已中止'],
+        ['stopped','已中止'], ['interrupted','已中止'], ['cancelled','已中止'],
+        ['success','已完成'], ['completed','已完成'], ['running','同步中'], ['started','同步中'], ['queued','等待中'],
+    ]);
+    const runTriggers=new Map([
+        ['manual','手动'], ['cron','定时'], ['organize','整理联动'], ['telegram','Telegram'], ['config-retirement','来源配置变更'],
+    ]);
+    const runReasons=new Map([
+        ['scan_total_changed','光鸭目录分页总数发生变化，读取不完整。'],
+        ['scan_incomplete','光鸭目录扫描不完整。'],
+        ['scan_entry_limit','光鸭目录条目超过本次扫描上限。'],
+        ['scan_timeout','光鸭目录扫描超过本次运行时限。'],
+        ['round_cleanup_skipped','整轮扫描未完整或存在异常，已跳过删除型清理、来源退役与空目录清理。'],
+        ['media_refresh_pending','媒体库刷新仍在等待后台处理。'],
+    ]);
+
+    function setRunReasonLines(lines){
+        runDetailReasons.replaceChildren(...lines.map(text=>{
+            const item=document.createElement('li');
+            item.textContent=text;
+            return item;
+        }));
+    }
+
+    function renderRunDetail(run){
+        const state=runStates.get(run.status)||'状态未知';
+        const warning=state==='部分完成'||state==='已中止';
+        runDetailStatus.textContent=state;
+        runDetailStatus.dataset.tone=warning?'warning':state==='同步异常'?'error':'';
+        runDetailId.textContent=`#${run.run_id}`;
+        runDetailLink.textContent=`${state} · 查看同步运行 #${run.run_id}`;
+        document.getElementById('strmRunDetailTrigger').textContent=runTriggers.get(run.trigger_type)||'未知';
+        const stamp=run.finished_at||run.started_at;
+        document.getElementById('strmRunDetailTime').textContent=typeof stamp==='string'&&/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/.test(stamp)
+            ? stamp.slice(0,19).replace('T',' '):'—';
+
+        const codes=new Set(Array.isArray(run.reasons)?run.reasons:[]);
+        const sourceCodes=new Set();
+        const lines=[];
+        for(const source of Array.isArray(run.sources)?run.sources:[]){
+            const name=typeof source?.name==='string'?source.name.trim().slice(0,80):'';
+            const reason=runReasons.get(source?.reason);
+            if(reason)sourceCodes.add(source.reason);
+            if(name||reason)lines.push(`光鸭来源${name?`「${name}」`:''}${reason?` · ${reason}`:''}`);
+        }
+        if(!lines.length)lines.push('来源 光鸭云盘');
+        for(const code of codes){
+            if(!sourceCodes.has(code)&&runReasons.has(code))lines.push(runReasons.get(code));
+        }
+
+        const allCodes=new Set([...codes,...sourceCodes]);
+        const abnormal=warning||state==='同步异常';
+        if(abnormal&&![...allCodes].some(code=>runReasons.has(code))){
+            lines.push('这次运行的记录未提供具体异常原因。');
+        }
+        const changed=allCodes.has('scan_total_changed');
+        const refreshPending=allCodes.has('media_refresh_pending')&&!changed;
+        document.getElementById('strmRunDetailSchedule').hidden=refreshPending||!(abnormal||changed);
+        if(changed){
+            runDetailGuidance='等云盘目录内容稳定后，再执行完整校准。';
+        }else if(refreshPending){
+            runDetailGuidance='请等待后台刷新，稍后查看媒体库状态。';
+        }else if(abnormal){
+            runDetailGuidance='请核对同步来源和配置，确认后可执行完整校准。';
+        }else runDetailGuidance='';
+        setRunReasonLines(lines);
+        runDetailNext.textContent=runDetailGuidance;
+    }
+
+    async function loadRunDetail(){
+        if(runDetailRefreshBtn.dataset.loading==='true')return;
+        const params=new URLSearchParams(window.location.search);
+        const selectedId=params.get('run_id');
+        const query=selectedId===null?'':`?${new URLSearchParams({run_id:selectedId})}`;
+        runDetailRefreshBtn.dataset.loading='true';
+        runDetailRefreshBtn.disabled=true;
+        runDetailContent.setAttribute('aria-busy','true');
+        try{
+            const response=await fetch(`/api/strm/run-detail${query}`);
+            if(!response.ok&&response.status!==404)throw new Error();
+            const run=response.ok?await response.json():null;
+            const runId=String(run?.run_id??'');
+            if(/^[1-9]\d*$/.test(runId)&&(selectedId===null||runId===selectedId)){
+                renderRunDetail(run);
+            }else if(runDetailGuidance===null){
+                runDetailStatus.textContent=selectedId===null?'暂无记录':'未找到运行';
+                setRunReasonLines([selectedId===null?'暂无 STRM 同步运行记录。':'未找到看板所指的 STRM 同步运行。']);
+            }else runDetailNext.textContent=`${runDetailGuidance} 运行记录当前不可用。`.trim();
+        }catch(_){
+            if(runDetailGuidance===null){
+                runDetailStatus.textContent='读取失败';
+                setRunReasonLines(['运行详情暂不可用，请点击「刷新详情」重读。']);
+            }else runDetailNext.textContent=`${runDetailGuidance} 详情刷新失败，请稍后重试。`.trim();
+        }finally{
+            runDetailRefreshBtn.dataset.loading='false';
+            runDetailRefreshBtn.disabled=false;
+            runDetailContent.setAttribute('aria-busy','false');
+        }
+    }
+    runDetailRefreshBtn.addEventListener('click',loadRunDetail);
+
     function getDiagnosticValue(data, key){
         if(!data||!key)return 0;
         if(key in data)return data[key];
@@ -589,6 +717,9 @@
         renderFailureSources(payload.summary||{});
         const openCount=Number(payload.summary?.open||0);
         const resolvedCount=Number(payload.summary?.resolved||0);
+        if(payload.summary?.open!=null){
+            runDetailFailures.textContent=openCount?`${openCount.toLocaleString()} 个文件待重试`:'暂无可单独重试的文件';
+        }
         const summaryBox=document.getElementById('strmFailureSummary');
         if(summaryBox){
             summaryBox.innerHTML=`<span class="strm-stat-badge open"><i data-lucide="alert-circle"></i>待处理 <strong>${openCount}</strong></span><span class="strm-stat-badge resolved"><i data-lucide="check-circle-2"></i>已解决 <strong>${resolvedCount}</strong></span>`;
@@ -728,6 +859,7 @@
             if(generation!==failureRequestGeneration||error?.name==='AbortError')return;
             failureList.setAttribute('aria-busy','false');
             failureState.textContent=error.message||'失败台账读取失败';
+            if(failureSummary.open==null)runDetailFailures.textContent='待重试文件数暂不可用';
         }finally{
             if(generation===failureRequestGeneration){
                 failureLoading=false;
@@ -999,7 +1131,7 @@
             return {pending,message};
         },
     });
-    activateStrmTab(window.location?.hash?.slice(1)||'',{updateHash:false});
-    window.addEventListener?.('hashchange',()=>activateStrmTab(window.location?.hash?.slice(1)||'',{updateHash:false}));
+    activateStrmFragment();
+    window.addEventListener?.('hashchange',activateStrmFragment);
     if(globalThis.__MEDIAFLUX_STRM_TEST_HOOK__)globalThis.__MEDIAFLUX_STRM_TEST_API__={renderFailures,retryFailures,loadFailures,clearFailures,renderStatus,snapshot:()=>failureSnapshot};
 })();

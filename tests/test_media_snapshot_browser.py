@@ -187,12 +187,38 @@ class MediaSnapshotBrowserTests(unittest.TestCase):
         self.assertNotIn("运行正常", page.locator(".dashboard-automation-status").inner_text())
         self.assertNotIn("队列运行正常", page.locator("body").inner_text())
         with patch("app.services.db.get_dashboard_automation_summary", return_value={
-            "strm_last_status": "partial", "strm_last_at": STAMP, "strm_failures": 0,
+            "strm_last_status": "failed", "strm_last_at": STAMP, "strm_last_run_id": 2714, "strm_failures": 0,
         }):
             page = self.open_page(self.dashboard_html(self.board()))
-        self.assertEqual(page.locator("[data-dashboard-issues-link]").get_attribute("href"), "/guangya/strm#diagnostics")
-        self.assertEqual(page.locator(".dashboard-automation-health").inner_text(), "1 项待处理")
-        self.assertIn("部分完成", page.locator(".dashboard-automation-status").inner_text())
+        link = page.locator("[data-dashboard-issues-link]")
+        self.assertEqual(link.get_attribute("href"), "/guangya/strm?run_id=2714#strmRunDetailCard")
+        self.assertEqual(link.get_attribute("title"), "STRM 同步异常 · 查看运行详情")
+        self.assertEqual(page.locator(".dashboard-automation-health").inner_text(), "同步需关注")
+        self.assertIn("STRM 同步异常", page.locator(".dashboard-automation-status").inner_text())
+
+    def test_dashboard_mixed_issues_scroll_to_the_active_server_panel(self):
+        from playwright.sync_api import expect
+
+        jellyfin = self.board()
+        emby = replace(jellyfin, server_type="emby", server_name="离线 Emby")
+        with patch("app.routes.pages.get_cached_dashboards_or_stubs", return_value=([jellyfin, emby], True)), patch(
+            "app.services.db.get_dashboard_automation_summary", return_value={"downloads_review": 2, "rss_failed": 3},
+        ):
+            response = self.fixture.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        page = self.open_page(response.text)
+        page.set_viewport_size({"width": 1440, "height": 520})
+        page.locator("[data-server-select]").select_option("emby")
+        active_status = page.locator('[data-server-panel="emby"] .dashboard-automation-status')
+        expect(active_status).to_be_visible()
+        expect(active_status).not_to_be_in_viewport()
+
+        page.get_by_role("link", name="查看 5 项跨模块待处理问题").click()
+
+        expect(page).to_have_url("http://mediaflux.test/#dashboardAutomationStatus")
+        expect(active_status).to_be_in_viewport()
+        expect(page.locator('[data-server-panel="jellyfin"]')).to_be_hidden()
+        self.assertEqual(self.navigations, ["http://mediaflux.test/"])
 
     def test_dashboard_expired_snapshot_reads_once_and_keeps_unchanged_cards(self):
         board = self.board(stale=True)

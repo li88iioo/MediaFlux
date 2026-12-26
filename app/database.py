@@ -3529,7 +3529,7 @@ def get_dashboard_automation_summary() -> dict:
             ).fetchone()[0]
         )
         last_strm = conn.execute(
-            "SELECT status,COALESCE(finished_at,started_at,'') AS happened_at "
+            "SELECT id,status,COALESCE(finished_at,started_at,'') AS happened_at "
             "FROM task_runs WHERE task_name='strm_sync' ORDER BY id DESC LIMIT 1"
         ).fetchone()
     return {
@@ -3542,6 +3542,7 @@ def get_dashboard_automation_summary() -> dict:
         "rss_failed": int((rss_row["failed"] if rss_row else 0) or 0),
         "organize_issues": organize_issues,
         "strm_failures": strm_failures,
+        "strm_last_run_id": int(last_strm["id"]) if last_strm else 0,
         "strm_last_status": str(last_strm["status"] or "") if last_strm else "",
         "strm_last_at": str(last_strm["happened_at"] or "") if last_strm else "",
     }

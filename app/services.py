@@ -48,6 +48,7 @@ def _empty_automation_summary(*, error: str = "") -> dict:
         "rss_failed": 0,
         "organize_issues": 0,
         "strm_failures": 0,
+        "strm_last_run_id": 0,
         "strm_last_status": "",
         "strm_last_at": "",
         "issues": 0,

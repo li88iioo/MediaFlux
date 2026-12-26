@@ -64,6 +64,7 @@ from app.modules.strm_notifications import (
 )
 from app.modules.strm_recovery import _source_dir_path, reconcile_historical_strm
 from app.notifier import NotificationEvent
+from app.sensitive_data import contains_sensitive_credential
 
 logger = get_logger(__name__)
 
@@ -3060,11 +3061,7 @@ def submit_strm_run(source_ids: list[str] | None = None, *, expected_fingerprint
                          "scoped": bool(state["selected"]), "source_count": len(state["sources"])}}
 
 
-def _public_strm_run(row: dict, runtime: dict) -> dict:
-    states = {"success": "completed", "completed": "completed", "partial": "partial", "failed": "failed",
-              "skipped": "stopped", "running": "running"}
-    raw_status = str(row.get("status") or "").strip().casefold()
-    status = states.get(raw_status, "unknown")
+def _strm_run_header(row: dict) -> dict:
     trigger = str(row.get("trigger_type") or "").strip().casefold()
     timestamps = {}
     for key in ("started_at", "finished_at"):
@@ -3074,6 +3071,69 @@ def _public_strm_run(row: dict, runtime: dict) -> dict:
             timestamps[key] = value if len(value) <= 40 else ""
         except ValueError:
             timestamps[key] = ""
+    return {"run_id": int(row["id"]), **timestamps,
+            "trigger_type": trigger if trigger in {"manual", "cron", "organize", "telegram", "config-retirement"} else "unknown"}
+
+
+def _scan_reason(stats: dict) -> str:
+    reason = str(stats.get("scan_limit_reason") or "")
+    if reason == "total_changed":
+        return "scan_total_changed"
+    # 旧记录只在错误样本中保留了分页异常。只取类别，不转发原文或目录 ID。
+    samples = stats.get("error_samples")
+    if isinstance(samples, list) and any(
+        isinstance(text, str) and text.endswith("：光鸭目录分页总数发生变化，读取不完整") for text in samples
+    ):
+        return "scan_total_changed"
+    if not stats.get("scan_incomplete"):
+        return ""
+    if reason == "deadline":
+        return "scan_timeout"
+    if reason in {"directories", "entries", "candidates"}:
+        return "scan_entry_limit"
+    return "scan_incomplete"
+
+
+def strm_run_detail(run_id: int | None = None) -> dict | None:
+    """只读看板定位的那次同步，不用最新一轮或当前失败文件数覆盖历史结果。"""
+    row = db.get_task_run(run_id) if run_id is not None else db.get_last_task_run(TASK_NAME)
+    if not row or row["task_name"] != TASK_NAME:
+        return None
+    record = STRMScheduler.run_record(row)
+    status = str(record["status"] or "").strip().casefold()
+    if status not in db.STRM_RUN_ATTENTION | db.STRM_RUN_ACTIVE | {"success", "completed"}:
+        status = "unknown"
+    result = record["result"] if isinstance(record["result"], dict) else {}
+    stats = result.get("stats") if isinstance(result.get("stats"), dict) else {}
+    reasons = []
+    sources = []
+    rows = result.get("sources")
+    for source in rows if isinstance(rows, list) else ():
+        if not isinstance(source, dict) or not isinstance(source.get("stats"), dict):
+            continue
+        reason = _scan_reason(source["stats"])
+        if not reason:
+            continue
+        name = source.get("name")
+        if (not isinstance(name, str) or name == str(source.get("id")) or "/" in name
+                or "\\" in name or contains_sensitive_credential(name)):
+            name = ""
+        sources.append({"name": name.strip()[:80], "reason": reason})
+    if not sources and (reason := _scan_reason(stats)):
+        reasons.append(reason)
+    samples = stats.get("error_samples")
+    if isinstance(samples, list) and ROUND_CLEANUP_BLOCKED_REASON in samples:
+        reasons.append("round_cleanup_skipped")
+    if result.get("refresh_pending") is True:
+        reasons.append("media_refresh_pending")
+    return {**_strm_run_header(record), "status": status, "sources": sources, "reasons": reasons}
+
+
+def _public_strm_run(row: dict, runtime: dict) -> dict:
+    states = {"success": "completed", "completed": "completed", "partial": "partial", "failed": "failed",
+              "skipped": "stopped", "running": "running"}
+    raw_status = str(row.get("status") or "").strip().casefold()
+    status = states.get(raw_status, "unknown")
     payload = row.get("result") or {}
     if isinstance(payload, str):
         try:
@@ -3094,9 +3154,8 @@ def _public_strm_run(row: dict, runtime: dict) -> dict:
     except (TypeError, ValueError, OverflowError):
         pass
     progress = runtime.get("progress") if status == "running" and runtime.get("current_run_id") == row["id"] else {}
-    return {"run_id": int(row["id"]), "status": status, "raw_status": raw_status if raw_status in states else "unknown",
-            "trigger_type": trigger if trigger in {"manual", "cron", "organize", "telegram", "config-retirement"} else "unknown",
-            **timestamps, "mode": mode if mode in {"full", "fast", "incremental", "fast_noop", "fast_partial", "full_fallback"} else "unknown",
+    return {**_strm_run_header(row), "status": status, "raw_status": raw_status if raw_status in states else "unknown",
+            "mode": mode if mode in {"full", "fast", "incremental", "fast_noop", "fast_partial", "full_fallback"} else "unknown",
             "elapsed_seconds": elapsed,
             "media_refresh": {"status": refresh.get("status"), "pending": bool(refresh.get("pending")),
                               "providers": {key: value for key, value in (refresh.get("providers") or {}).items()

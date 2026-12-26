@@ -4,11 +4,16 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
+
 from app import database as db
+from app.clients.base import DashboardData
+from app.main import create_app
 from app.repositories import local_media as local_media_repo
 from app.repositories import rss as rss_repo
 from app.services import build_automation_summary
 from tests.support import IsolatedDatabaseTestCase, isolated_test_database
+from tests.test_config_empty_values_api import login
 
 
 class DashboardAutomationSummaryTests(IsolatedDatabaseTestCase):
@@ -87,21 +92,20 @@ class DashboardTemplateContractTests(IsolatedDatabaseTestCase):
         self.assertIn("applyDashboardProgress(panel)", template)
         self.assertIn("Math.max(0,Math.min(100,raw))", template)
 
-    def test_pending_indicator_routes_to_the_actual_failure_module(self):
-        template = Path("app/templates/dashboard.html").read_text(encoding="utf-8")
+    def test_mixed_issues_keep_the_selected_run_link_in_each_media_server_panel(self):
+        boards = [DashboardData(server_name=title, server_type=server_type, online=True) for title, server_type in (
+            ("离线 Jellyfin", "jellyfin"), ("离线 Emby", "emby"),
+        )]
+        with isolated_test_database(), TestClient(create_app()) as client, patch(
+            "app.routes.pages.get_cached_dashboards_or_stubs", return_value=(boards, True),
+        ):
+            db.add_organize_log("光鸭", "/incoming", "/library", "整理失败", "failed")
+            run_id = db.add_task_run("strm_sync", "cron")
+            db.finish_task_run(run_id, "skipped")
+            login(client)
+            response = client.get("/")
 
-        self.assertIn("automation.issue_source == 'downloads'", template)
-        self.assertIn("automation.issue_source == 'rss'", template)
-        self.assertIn("automation.issue_source == 'organize'", template)
-        self.assertIn("url_for('pages.logs')", template)
-        self.assertNotIn("url_for('pages.organize')", template)
-        self.assertNotIn("整理待处理", template)
-        self.assertIn("automation.issue_source == 'strm'", template)
-        self.assertIn("automation.issue_source == 'mixed'", template)
-        self.assertIn("url_for('pages.guangya_strm') ~ '#diagnostics'", template)
-        self.assertIn("{% set issue_href = '#dashboardAutomationStatus' %}", template)
-        self.assertIn('id="dashboardAutomationStatus{% if not loop.first %}-{{ loop.index }}{% endif %}"', template)
-        self.assertIn("data-dashboard-issues-link", template)
-        self.assertIn("activePanel?.querySelector('.dashboard-automation-status')", template)
-        self.assertIn("{{ url_for('pages.guangya_strm') }}#diagnostics", template)
-        self.assertNotIn('<span class="dashboard-quick-status-item', template)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('id="dashboardAutomationStatus-2"', response.text)
+        self.assertEqual(response.text.count(f'href="/guangya/strm?run_id={run_id}#strmRunDetailCard"'), 2)
+        self.assertEqual(response.text.count("<strong>STRM 已中止</strong>"), 2)

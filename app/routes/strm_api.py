@@ -11,7 +11,7 @@ from app import database as db
 from app.logger import get_logger
 from app.modules.feature_config import normalize_boolean
 from app.modules.schedule_cron import INVALID_CRON, next_cron_run
-from app.modules.scheduler import STRMScheduler, get_scheduler
+from app.modules.scheduler import STRMScheduler, get_scheduler, strm_run_detail
 from app.modules.strm import retry_all_strm_failures, retry_strm_failures
 from app.web import api_error, api_response, config_write_api_error, require_api_login
 
@@ -262,6 +262,19 @@ def runs(request: Request):
     require_api_login(request)
     rows = db.list_task_runs("strm_sync", limit=30)
     return api_response([STRMScheduler.run_record(row) for row in rows])
+
+
+@router.get("/run-detail")
+def run_detail(request: Request, run_id: str | None = None):
+    require_api_login(request)
+    if run_id is not None and (
+        not run_id.isascii() or not run_id.isdecimal() or len(run_id) > 19 or not 0 < int(run_id) < 2**63
+    ):
+        return api_error("同步运行编号无效", 400)
+    detail = strm_run_detail(int(run_id) if run_id is not None else None)
+    if detail is None:
+        return api_error("未找到对应的 STRM 同步记录", 404)
+    return api_response(detail)
 
 
 def _metadata_owner(request: Request) -> str:

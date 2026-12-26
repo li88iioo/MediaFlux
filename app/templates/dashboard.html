@@ -20,6 +20,13 @@
     {% if automation.error %}<b>—</b>{% else %}<b data-count-target="{{ value }}">{{ value }}</b>{% endif %}
 {%- endmacro %}
 
+{% set strm_status = automation.strm_last_status|default('', true)|trim|lower %}
+{% set strm_attention = {'partial': '部分完成', 'partial_failed': '部分完成', 'failed': '同步异常', 'error': '同步异常', 'revert_failed': '同步异常', 'skipped': '已中止', 'interrupted': '已中止', 'cancelled': '已中止'} %}
+{% set strm_run_attention = strm_attention.get(strm_status) %}
+{% set strm_run_id = automation.strm_last_run_id|default(0)|int %}
+{% set strm_hash = 'strmFailureLedgerCard' if automation.strm_failures else 'strmRunDetailCard' if strm_run_attention else 'diagnostics' %}
+{% set strm_href = url_for('pages.guangya_strm') ~ ('?run_id=' ~ strm_run_id if strm_run_id > 0 else '') ~ '#' ~ strm_hash %}
+
 {% block workspace_bar %}
 <header class="dashboard-topbar">
     <button class="icon-btn workspace-menu-btn dashboard-mobile-menu" id="toggleSidebar" type="button" aria-label="打开导航" title="打开导航" aria-expanded="false"><i data-lucide="menu"></i></button>
@@ -35,6 +42,7 @@
             {% set issue_href = '#dashboardAutomationStatus' %}
             {% set issue_title = '当前无待处理问题，查看自动化状态' %}
             {% set issue_label = '待处理' %}
+            {% set issue_count = automation.issues %}
             {% if automation.error %}
                 {% set issue_title = automation.error %}
             {% elif automation.issue_source == 'downloads' %}
@@ -50,13 +58,20 @@
                 {% set issue_title = '查看 ' ~ automation.issues ~ ' 项光鸭历史整理异常' %}
                 {% set issue_label = '整理异常' %}
             {% elif automation.issue_source == 'strm' %}
-                {% set issue_href = url_for('pages.guangya_strm') ~ '#diagnostics' %}
-                {% set issue_title = '查看最近一次 STRM 同步' if automation.strm_last_status and not automation.strm_failures else '查看 ' ~ automation.issues ~ ' 项 STRM 失败任务' %}
-                {% set issue_label = 'STRM 待处理' %}
+                {% set issue_href = strm_href %}
+                {% if automation.strm_failures %}
+                    {% set issue_count = automation.strm_failures %}
+                    {% set issue_title = '查看 ' ~ issue_count ~ ' 项 STRM 待重试文件' ~ (' · STRM ' ~ strm_run_attention if strm_run_attention else '') %}
+                    {% set issue_label = 'STRM 待重试' %}
+                {% else %}
+                    {% set issue_count = none %}
+                    {% set issue_label = strm_run_attention or '同步异常' %}
+                    {% set issue_title = 'STRM ' ~ issue_label ~ ' · 查看运行详情' %}
+                {% endif %}
             {% elif automation.issue_source == 'mixed' %}
                 {% set issue_title = '查看 ' ~ automation.issues ~ ' 项跨模块待处理问题' %}
             {% endif %}
-            <a class="dashboard-quick-status-item {{ 'has-issues' if automation.issues else '' }}" href="{{ issue_href }}" title="{{ issue_title }}" aria-label="{{ issue_title }}" data-dashboard-issues-link><span class="dashboard-quick-status-icon"><i data-lucide="circle-alert"></i></span><span class="dashboard-quick-status-copy">{{ automation_count(automation.issues) }}<small>{{ issue_label }}</small></span></a>
+            <a class="dashboard-quick-status-item{% if automation.issues %} has-issues{% endif %}{% if automation.issue_source == 'strm' %} is-strm{% endif %}" href="{{ issue_href }}" title="{{ issue_title }}" aria-label="{{ issue_title }}" data-dashboard-issues-link><span class="dashboard-quick-status-icon"><i data-lucide="circle-alert"></i></span><span class="dashboard-quick-status-copy">{% if issue_count is none %}<b>STRM</b>{% else %}{{ automation_count(issue_count) }}{% endif %}<small>{{ issue_label }}</small></span></a>
         </div>
         {{ theme_toggle('dashboard') }}
         {% if dashboards %}
@@ -206,13 +221,38 @@
         <article class="dashboard-panel dashboard-node-facts dashboard-automation-status" id="dashboardAutomationStatus{% if not loop.first %}-{{ loop.index }}{% endif %}">
             <header class="dashboard-panel-head">
                 <div class="dashboard-panel-title"><i data-lucide="activity"></i><strong>自动化状态</strong><span>下载、订阅与同步任务</span></div>
-                <span class="dashboard-automation-health{% if not automation.healthy %} has-issues{% endif %}">{% if automation.error %}暂不可用{% elif automation.healthy %}运行正常{% else %}{{ automation.issues }} 项待处理{% endif %}</span>
+                <span class="dashboard-automation-health{% if not automation.healthy %} has-issues{% endif %}">{% if automation.error %}暂不可用{% elif automation.healthy %}运行正常{% elif automation.issue_source == 'strm' and not automation.strm_failures %}同步需关注{% else %}{{ automation.issues }} 项待处理{% endif %}</span>
             </header>
             <div class="dashboard-fact-list">
                 <a class="dashboard-fact-item" href="{{ url_for('pages.downloads') }}{% if automation.downloads_review %}?view=issues{% endif %}"><span class="dashboard-fact-icon"><i data-lucide="download"></i></span><div><strong>下载处理中 {{ '—' if automation.error else automation.downloads_active }} 项</strong><span>{% if automation.error %}{{ automation.error }}{% elif automation.downloads_review %}{{ automation.downloads_review }} 项下载或后处理异常{% else %}队列提交与转存状态正常{% endif %}</span></div><small>任务</small></a>
                 <a class="dashboard-fact-item" href="{{ url_for('pages.rss') }}"><span class="dashboard-fact-icon is-blue"><i data-lucide="rss"></i></span><div><strong>RSS 待处理 {{ '—' if automation.error else automation.rss_pending }} 项</strong><span>{% if automation.error %}{{ automation.error }}{% elif automation.rss_failed %}{{ automation.rss_failed }} 项处理失败{% else %}订阅队列暂无失败{% endif %}</span></div><small>订阅</small></a>
                 <a class="dashboard-fact-item" href="{{ url_for('pages.logs') }}?origin=guangya&amp;status=issues#organize" title="查看光鸭历史失败、中断、部分失败或回退失败记录"><span class="dashboard-fact-icon is-orange"><i data-lucide="folder-check"></i></span><div><strong>光鸭整理异常 {{ '—' if automation.error else automation.organize_issues }} 项</strong><span>{% if automation.error %}{{ automation.error }}{% elif automation.organize_issues %}历史异常日志，不代表待确认队列{% else %}光鸭整理记录暂无异常{% endif %}</span></div><small>整理</small></a>
-                <a class="dashboard-fact-item" href="{{ url_for('pages.guangya_strm') }}#diagnostics"><span class="dashboard-fact-icon"><i data-lucide="refresh-cw"></i></span><div><strong>STRM 待重试 {{ '—' if automation.error else automation.strm_failures }} 项</strong><span>{% if automation.error %}{{ automation.error }}{% elif automation.strm_last_at %}最近运行 {{ automation.strm_last_at[:16]|replace('T', ' ') }} · {{ {'partial': '部分完成', 'skipped': '已中止', 'failed': '失败', 'success': '成功', 'running': '进行中'}.get(automation.strm_last_status, automation.strm_last_status or '未知') }}{% else %}尚无同步运行记录{% endif %}</span></div><small>同步</small></a>
+                <a class="dashboard-fact-item" href="{{ strm_href }}">
+                    <span class="dashboard-fact-icon"><i data-lucide="refresh-cw"></i></span>
+                    <div>
+                        {% if automation.error %}
+                            <strong>STRM 同步</strong>
+                            <span>{{ automation.error }}</span>
+                        {% else %}
+                            {% set strm_at = automation.strm_last_at[:16]|replace('T', ' ') if automation.strm_last_at else '' %}
+                            {% if strm_run_attention and not automation.strm_failures %}
+                                <strong>STRM {{ strm_run_attention }}</strong>
+                                <span>待重试文件 0 项{% if strm_at %} · {{ strm_at }}{% endif %}</span>
+                            {% else %}
+                                <strong>STRM 待重试 {{ automation.strm_failures }} 项</strong>
+                                {% if strm_run_attention %}
+                                    <span>最近运行 · {{ strm_run_attention }}{% if strm_at %} · {{ strm_at }}{% endif %}</span>
+                                {% elif strm_at %}
+                                    {% set strm_run_state = {'success': '成功', 'completed': '成功', 'running': '进行中', 'started': '进行中', 'queued': '等待中'}.get(strm_status, '状态未知') %}
+                                    <span>最近运行 · {{ strm_run_state }} · {{ strm_at }}</span>
+                                {% else %}
+                                    <span>尚无同步运行记录</span>
+                                {% endif %}
+                            {% endif %}
+                        {% endif %}
+                    </div>
+                    <small>同步</small>
+                </a>
             </div>
         </article>
     </section>

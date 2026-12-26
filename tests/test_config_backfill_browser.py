@@ -7,6 +7,7 @@ user.env、路由、模板与 JS）；进程内对外 socket 连接被禁止。�
 """
 from __future__ import annotations
 
+import json
 import os
 import socket
 import unittest
@@ -16,7 +17,8 @@ from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
 
-from app import config
+from app import config, database as db
+from app.clients.base import DashboardData
 from app.defaults import DEFAULT_BOOL_CONFIG_VALUES
 from app.main import create_app
 from tests.support import FakeTelegramBot, initialized_web_runtime
@@ -808,25 +810,170 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
         config_requests = []
         diagnostics = []
         ledger = []
+        run_detail = []
         self.context.route("**/api/config", lambda route: config_requests.append(route))
         self.context.route("**/api/strm/index-diagnostics", lambda route: diagnostics.append(route))
         self.context.route("**/api/strm/failures*", lambda route: ledger.append(route))
+        self.context.route("**/api/strm/run-detail", lambda route: run_detail.append(route))
         page = self.context.new_page()
         page.on("pageerror", lambda error: self.errors.append(str(error)))
         page.set_default_timeout(5000)
-        with page.expect_request("**/api/strm/index-diagnostics"), page.expect_request("**/api/strm/failures*"):
+        with page.expect_request("**/api/strm/index-diagnostics"), page.expect_request("**/api/strm/failures*"), \
+                page.expect_request("**/api/strm/run-detail"):
             page.goto(ORIGIN + "/guangya/strm#diagnostics", wait_until="domcontentloaded")
         total = page.locator('[data-strm-diagnostic="video.total"]')
         expect(total).to_have_text("—")
         diagnostics.pop().fulfill(json={"video": {"total": 7, "existing": 7, "missing": 0}})
         ledger.pop().fulfill(json={"items": [], "summary": {}, "pagination": {"page": 1}})
+        run_detail.pop().fulfill(status=503, json={"error": "敏感详情不应出现在页面"})
         expect(total).to_have_text("7")
         expect(page.locator("#strmFailureList")).to_have_attribute("aria-busy", "false")
         config_requests.pop().fulfill(status=503, json={"error": "配置暂不可用"})
         expect(page.locator("#strmSaveState")).to_have_class("is-error")
         expect(total).to_have_text("7")
         expect(page.locator("#refreshStrmIndexDiagnosticBtn")).to_be_enabled()
+        expect(page.locator("#strmRunDetailReasons")).to_contain_text("运行详情暂不可用")
+        expect(page.locator("#strmRunDetailReasons")).not_to_contain_text("敏感详情")
+        expect(page.locator("#refreshStrmRunDetailBtn")).to_be_enabled()
         self.assertEqual(self.config_posts, [])
+
+    def _seed_strm_dashboard_run(self, *, failure_count=0):
+        board = DashboardData(
+            server_name="离线媒体库", server_type="jellyfin", online=True,
+            updated_at="2026-12-26T03:00:00+08:00",
+        )
+        self.enterContext(patch("app.routes.pages.get_cached_dashboards_or_stubs", return_value=([board], True)))
+        cleanup = "整轮扫描未完整或存在异常，已跳过删除型清理、来源退役与空目录清理"
+        scan_error = "光鸭目录分页总数发生变化，读取不完整"
+        raw_reference = "9000000000000000777"
+        result = {
+            "stats": {"failed": 1, "clean_skipped": True, "error_samples": [
+                cleanup, f"整理/扫描目录 {raw_reference}：{scan_error}",
+            ]},
+            "sources": [{"id": raw_reference, "name": "整理", "local_dir": "/private/fixture-strm", "stats": {
+                "failed": 1, "scan_incomplete": True, "scan_limit_reason": "directory_error",
+                "error_samples": [f"扫描目录 {raw_reference}：{scan_error}"],
+            }}],
+            "source_runtime": [{"id": raw_reference, "name": "整理", "status": "partial"}],
+            "base_url": "https://secret.example.invalid/fixture?token=DO_NOT_RENDER",
+            "mode": "full",
+        }
+        with db.get_conn() as conn:
+            conn.execute(
+                "INSERT INTO task_runs(id,task_name,trigger_type,status,started_at,finished_at,result) "
+                "VALUES(2714,'strm_sync','organize','partial','2026-12-26 03:00:00','2026-12-26 03:01:04',?)",
+                (json.dumps(result, ensure_ascii=False),),
+            )
+        for index in range(failure_count):
+            db.record_strm_failure(
+                source_id=raw_reference, source_name="整理", file_id=f"file-{index}", parent_id="parent",
+                filename=f"样例{index}.mkv", action="generate", rel_dir="", target_rel_path=f"样例{index}.strm",
+                error="生成失败",
+            )
+
+    def test_strm_dashboard_run_only_links_to_exact_details_on_desktop_and_mobile(self):
+        from playwright.sync_api import expect
+
+        self._seed_strm_dashboard_run()
+        held = []
+        detail_path = "/guangya/strm?run_id=2714#strmRunDetailCard"
+        self.context.route("**/api/strm/run-detail?run_id=2714", lambda route: held.append(route))
+        for width, selector in (
+            (1440, "[data-dashboard-issues-link]"),
+            (390, ".dashboard-automation-status .dashboard-fact-item[href*='/guangya/strm']"),
+            (320, ".dashboard-automation-status .dashboard-fact-item[href*='/guangya/strm']"),
+        ):
+            with self.subTest(width=width):
+                requests = []
+                page = self.context.new_page()
+                page.set_default_timeout(5000)
+                page.set_viewport_size({"width": width, "height": 844})
+                page.on("pageerror", lambda error: self.errors.append(str(error)))
+                page.on("request", lambda request: requests.append((request.method, urlsplit(request.url).path))
+                        if urlsplit(request.url).path.startswith("/api/strm/") else None)
+                page.goto(ORIGIN + "/")
+                link = page.locator(selector)
+                expect(link).to_contain_text("部分完成")
+                expect(link).to_have_attribute("href", detail_path)
+                self.assertNotIn("1 STRM", " ".join(link.inner_text().split()))
+                if width == 320:
+                    new_run_id = db.add_task_run("strm_sync", "manual")
+                    db.finish_task_run(new_run_id, "success", result="{}")
+                with page.expect_request("**/api/strm/run-detail?run_id=2714"):
+                    link.click()
+                page.wait_for_url(ORIGIN + detail_path)
+                detail = page.locator("#strmRunDetailCard")
+                expect(detail).to_be_focused()
+                expect(page.locator("#strmTabButton_diagnostics")).to_have_attribute("aria-selected", "true")
+                expect(detail).to_contain_text("正在读取运行详情")
+                expect(page.locator("#strmFailureList")).to_have_attribute("aria-busy", "false")
+                before = detail.bounding_box()
+                refresh_before = page.locator("#refreshStrmRunDetailBtn").bounding_box()
+                held.pop().fallback()
+                expect(detail).to_contain_text("#2714")
+                expect(detail).to_contain_text("2026-12-26 03:01:04")
+                expect(detail).to_contain_text("整理")
+                expect(detail).to_contain_text("光鸭目录分页总数发生变化，读取不完整")
+                expect(detail).to_contain_text("已跳过删除型清理、来源退役与空目录清理")
+                expect(detail).to_contain_text("暂无可单独重试的文件")
+                expect(detail).to_contain_text("目录内容稳定")
+                expect(detail).to_contain_text("完整校准")
+                expect(page.locator("#strmRunDetailReasons")).to_be_in_viewport(ratio=1)
+                self.assertNotRegex(detail.inner_html(), r"9000000000000000777|/private/fixture-strm|DO_NOT_RENDER")
+                self.assertEqual(page.locator("#refreshStrmRunDetailBtn").bounding_box(), refresh_before)
+                assert before is not None
+                after = detail.bounding_box()
+                assert after is not None
+                self.assertAlmostEqual(after["y"], before["y"], delta=2)
+                self.assertAlmostEqual(after["height"], before["height"], delta=2)
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                self.assertCountEqual(requests, [
+                    ("GET", "/api/strm/run-detail"), ("GET", "/api/strm/failures"),
+                    ("GET", "/api/strm/index-diagnostics"),
+                ])
+                detail.get_by_role("link", name="前往自动调度与运行").click()
+                expect(page.locator("#strmTabButton_schedule")).to_have_attribute("aria-selected", "true")
+                expect(page.locator("#runStrmFullBtn")).to_be_in_viewport(ratio=1)
+                page.go_back()
+                expect(detail).to_be_focused()
+                expect(detail).to_contain_text("#2714")
+                self.assertEqual(requests.count(("GET", "/api/strm/run-detail")), 1)
+                self.assertFalse([path for method, path in requests if method != "GET" and path != "/api/strm/schedule/validate"])
+                page.close()
+
+    def test_strm_dashboard_file_failures_lands_on_ledger_with_the_run_detail_link(self):
+        from playwright.sync_api import expect
+
+        self._seed_strm_dashboard_run(failure_count=2)
+        page = self._open("/")
+        requests = []
+        page.on("request", lambda request: requests.append((request.method, urlsplit(request.url).path))
+                if urlsplit(request.url).path.startswith("/api/strm/") else None)
+        path = "/guangya/strm?run_id=2714#strmFailureLedgerCard"
+        links = page.locator("[data-dashboard-issues-link]")
+        lower = page.locator(".dashboard-automation-status .dashboard-fact-item[href*='/guangya/strm']")
+        for link in (links, lower):
+            expect(link).to_have_attribute("href", path)
+        expect(links.locator("b")).to_have_text("2")
+        expect(lower).to_contain_text("STRM 待重试 2 项")
+        expect(lower).to_contain_text("部分完成")
+        page.set_viewport_size({"width": 390, "height": 844})
+        lower.click()
+        page.wait_for_url(ORIGIN + path)
+        ledger = page.locator("#strmFailureLedgerCard")
+        expect(ledger).to_be_focused()
+        expect(ledger.get_by_text("样例0.mkv")).to_be_in_viewport()
+        expect(ledger.get_by_text("样例1.mkv")).to_be_visible()
+        run_link = ledger.get_by_role("link", name="部分完成", exact=False)
+        expect(run_link).to_be_in_viewport()
+        run_link.click()
+        expect(page.locator("#strmRunDetailCard")).to_be_focused()
+        expect(page.locator("#strmRunDetailCard")).to_contain_text("#2714")
+        expect(page.locator("#strmRunDetailCard")).to_contain_text("2 个文件待重试")
+        self.assertCountEqual(requests, [
+            ("GET", "/api/strm/run-detail"), ("GET", "/api/strm/failures"),
+            ("GET", "/api/strm/index-diagnostics"),
+        ])
 
     def test_strm_threshold_defaults_to_10_and_saved_zero_survives_reload(self):
         page = self._open("/guangya/strm")
