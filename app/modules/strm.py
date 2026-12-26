@@ -14,6 +14,8 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
 import uuid
@@ -41,6 +43,7 @@ from app import database as db
 from app.repositories import strm as strm_repo
 from app.clients.guangya import (
     DirectoryEntryLimitError,
+    DirectorySnapshotShortPage,
     GuangYaClient,
     GuangYaFile,
     close_guangya_client,
@@ -48,6 +51,7 @@ from app.clients.guangya import (
 from app.config import get, get_bool, get_int
 from app.defaults import DEFAULT_STRM_METADATA_EXTS, DEFAULT_STRM_SKIP_THRESHOLD_MB, DEFAULT_STRM_VIDEO_EXTS
 from app.logger import get_logger, redact_sensitive_text
+from app.modules.local_storage import move_entry_no_replace_at
 from app.modules.process_lock import CrossProcessLock
 from app.modules.strm_notifications import append_change, relative_change
 from app.modules.strm_recovery import (
@@ -139,7 +143,7 @@ def _parent_path_text(path: str) -> str:
 
 def _record_changed_path(
     stats: dict, target: object,
-    *, on_refresh_paths: Callable[[list[str]], object] | None = None,
+    *, is_directory: bool = False, on_refresh_paths: Callable[[list[str]], object] | None = None,
 ) -> None:
     paths = stats.setdefault("changed_strm_paths", [])
     if not isinstance(paths, list):
@@ -152,7 +156,7 @@ def _record_changed_path(
             stats.get("changed_paths_omitted", 0) or 0
         ) + 1
         overflow_dirs = stats.setdefault("changed_overflow_dirs", [])
-        parent = _parent_path_text(path)
+        parent = path if is_directory else _parent_path_text(path)
         if not isinstance(overflow_dirs, list):
             raise ValueError("STRM 刷新目录集合无效")
         if parent in overflow_dirs:
@@ -709,7 +713,7 @@ def _metadata_queue_payload(
         "rel_dir": (rel_dir or ""),
         "target_rel_path": str(target.relative_to(Path(strm_root).expanduser().resolve())),
         "force": force,
-        "refresh_policy": asdict(refresh_policy or StrmRefreshPolicy(
+        "refresh_policy": asdict(replace(refresh_policy, run_id=None) if refresh_policy else StrmRefreshPolicy(
             media_root=str((Path(strm_root).expanduser() / STRM_SUBDIR).resolve()),
         )),
     }
@@ -726,15 +730,6 @@ def _copy_backup(path: Path) -> Optional[Path]:
     backup.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(path, backup)
     return backup
-
-
-def _restore_backup(path: Path, backup: Optional[Path]) -> None:
-    if backup is not None:
-        if backup.exists():
-            backup.replace(path)
-        return
-    if path.exists():
-        path.unlink()
 
 
 def _discard_backup(backup: Optional[Path]) -> None:
@@ -756,33 +751,85 @@ def _restore_installed_file(
     if not installed_fingerprint:
         _discard_backup(backup)
         return False
-    if not _fingerprint_matches(path, installed_fingerprint):
-        _discard_backup(backup)
-        logger.warning("%s回滚已跳过：目标在事务期间被外部修改 %s", action, path)
+    try:
+        installed = _detach_owned_file(
+            path, [{"content_fingerprint": installed_fingerprint}], action,
+        )
+    except _STRMOwnershipError:
+        logger.warning("%s回滚已跳过：目标在事务期间被外部修改 %s，原备份 %s", action, path, backup)
         return False
-    _restore_backup(path, backup)
-    return True
+    if installed is None:
+        return False
+    restored = backup is None or _restore_deleted_file(path, backup, action)
+    _discard_backup(installed)
+    return restored
 
 
 def _restore_deleted_file(path: Path, backup: Optional[Path], action: str) -> bool:
     """仅在本次确实删除且路径仍为空时恢复，避免覆盖随后创建的文件。"""
     if backup is None:
         return False
-    if path.exists():
-        _discard_backup(backup)
-        logger.warning("%s回滚已跳过：原路径已被外部重新创建 %s", action, path)
+    try:
+        move_entry_no_replace_at(backup, path)
+    except FileExistsError:
+        logger.warning("%s回滚已跳过：原路径已被外部重新创建 %s，备份保留在 %s", action, path, backup)
         return False
-    _restore_backup(path, backup)
     return True
 
 
 def _delete_owned_file(path: Path, rows, action: str) -> bool:
-    """在删除动作的最后一刻复核内容所有权。"""
-    if not path.is_file():
+    """摘下实际目录项，再删除已核实的事务副本。"""
+    staged = _detach_owned_file(path, rows, action)
+    if staged is None:
         return False
-    _require_owned_file(path, rows, action)
-    path.unlink()
+    try:
+        staged.unlink()
+    except OSError:
+        _restore_deleted_file(path, staged, action)
+        raise
     return True
+
+
+def _detach_owned_file(path: Path, rows, action: str) -> Path | None:
+    """原子摘下实际文件，在事务私有路径上核对身份与字节。"""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise _STRMOwnershipError(f"{action}：目标不是普通文件，已保留 {path}")
+    fd, name = tempfile.mkstemp(prefix=".mediaflux-", suffix=".backup", dir=path.parent)
+    os.close(fd)
+    staged = Path(name)
+    try:
+        path.replace(staged)
+    except FileNotFoundError:
+        _discard_backup(staged)
+        return None
+    except OSError:
+        _discard_backup(staged)
+        raise
+
+    fingerprints = {
+        _row_field(row, "content_fingerprint", "") for row in rows if row is not None
+    }
+    try:
+        before = staged.lstat()
+        if stat.S_ISREG(before.st_mode) and _content_fingerprint(staged) in fingerprints:
+            after = staged.lstat()
+            if (
+                before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns
+            ) == (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+            ):
+                return staged
+    except OSError:
+        _restore_deleted_file(path, staged, action)
+        raise
+    _restore_deleted_file(path, staged, action)
+    raise _STRMOwnershipError(
+        f"{action}：已停止，本地文件内容与 STRM 索引不一致，请人工核对 {path}"
+    )
 
 
 def _retained_indexed_paths(
@@ -1536,22 +1583,33 @@ def _install_metadata_candidate(
         row for row in existing_rows
         if _safe_indexed_path(_row_field(row, "strm_path"), strm_root) == expected
     ]
+    displaced_owners: list[sqlite3.Row] = []
+    if (not target_owners and expected.is_file()
+            and not _retained_indexed_paths([str(expected)], strm_root)):
+        root = Path(strm_root).expanduser().resolve()
+        roots = _cleanup_roots(source_key, strm_root)
+        displaced_owners = strm_repo.strm_metadata_handoff_owners(
+            source_key, _index_path_aliases(expected, strm_root), file,
+            str(expected.relative_to(root)), media_root=str(root / STRM_SUBDIR),
+        )
+        displaced_owners = [
+            owner for owner in displaced_owners
+            if _cleanup_location(owner["strm_path"], roots) == (root, expected)
+        ]
     prepared = prepared or prepare_metadata_download(
         file, rel_dir, strm_root, client,
         target=expected, download_url=download_url, should_stop=should_stop,
     )
     target_backup = previous_backup = None
     index_changed = False
-    state = {"installed_fingerprint": "", "previous_deleted": False}
+    installation = {"fingerprint": ""}
+    previous_deleted = False
     try:
         if prepared.target != expected:
             raise RuntimeError("元数据临时文件目标与任务不一致")
         # 历史伴随文件没有索引时，只能用本次云端完整下载逐字节证明同一内容。
         # 不覆盖、不改变原文件mtime；不同内容仍视为外部文件，不能自动认领。
         adopt = not target_owners and _fingerprint_matches(expected, prepared.fingerprint)
-        if not adopt:
-            _require_owned_file(expected, target_owners, "覆盖元数据")
-            target_backup = _copy_backup(expected)
         if previous_path and previous_path != expected:
             if not _retained_indexed_paths([str(previous_path)], strm_root, removing={(source_key, file.file_id)}):
                 if (current and _can_verify_legacy_metadata_path(current, file, previous_path, expected, strm_root)
@@ -1564,10 +1622,13 @@ def _install_metadata_candidate(
         if adopt:
             _require_file_snapshot(expected, prepared.fingerprint, "认领同内容元数据")
         else:
-            _require_owned_file(expected, target_owners, "覆盖元数据")
             _require_output_path(expected, strm_root)
-            prepared.temp.replace(expected)
-            state["installed_fingerprint"] = prepared.fingerprint
+            target_backup = _detach_owned_file(expected, target_owners or displaced_owners[:1], "覆盖元数据")
+            try:
+                move_entry_no_replace_at(prepared.temp, expected)
+            except FileExistsError as exc:
+                raise _STRMOwnershipError(f"覆盖元数据：目标已被本地写入，请人工核对 {expected}") from exc
+            installation["fingerprint"] = prepared.fingerprint
         strm_repo.upsert_strm_index(
             source_key, file.file_id, file.etag, file.size, file.name, str(expected),
             prepared.fingerprint,
@@ -1575,22 +1636,25 @@ def _install_metadata_candidate(
             metadata_claim=metadata_claim,
         )
         index_changed = True
-        cleaned = 0
-        if previous_path and previous_path != expected and not _retained_indexed_paths([str(previous_path)], strm_root):
+        if (previous_path and previous_path != expected
+                and not _retained_indexed_paths([str(previous_path)], strm_root)
+                and not _metadata_path_waits_for_replacement(source_key, previous_path, strm_root, file.file_id)):
             _require_output_path(previous_path, strm_root)
-            state["previous_deleted"] = _delete_owned_file(
-                previous_path, [current], "删除旧元数据"
-            )
-            cleaned = int(state["previous_deleted"])
+            previous_deleted = _delete_owned_file(previous_path, [current], "删除旧元数据")
+        # 索引完成且安装已通过所有写入边界后才确认。中断时旧凭据仍在，
+        # 恢复会识别已有新索引归属，不会把已接管路径删掉。
+        if displaced_owners:
+            strm_repo.delete_strm_path_cleanup([row["id"] for row in displaced_owners])
         _discard_backup(target_backup)
         _discard_backup(previous_backup)
-        return cleaned
+        return int(previous_deleted)
     except Exception:
         try:
-            _restore_installed_file(
-                expected, target_backup, state["installed_fingerprint"], "元数据"
-            )
-            if state["previous_deleted"] and previous_path:
+            if fingerprint := installation["fingerprint"]:
+                _restore_installed_file(expected, target_backup, fingerprint, "元数据")
+            elif target_backup is not None:
+                _restore_deleted_file(expected, target_backup, "元数据")
+            if previous_deleted and previous_path:
                 _restore_deleted_file(previous_path, previous_backup, "旧元数据")
             else:
                 _discard_backup(previous_backup)
@@ -1601,6 +1665,15 @@ def _install_metadata_candidate(
         raise
     finally:
         prepared.temp.unlink(missing_ok=True)
+
+
+def _metadata_path_waits_for_replacement(source_key: str, path: Path, strm_root: str, file_id: str) -> bool:
+    """退役旧路径前，检查同来源、同输出根和同路径的候补。"""
+    root = Path(strm_root).expanduser().resolve()
+    return bool(strm_repo.unsettled_strm_metadata_file_ids(
+        source_key.removeprefix("guangya-meta:"), str(path.relative_to(root)), {file_id},
+        media_root=str(root / STRM_SUBDIR),
+    ))
 
 
 def _prepare_strm_metadata_job_with_client(
@@ -1847,7 +1920,8 @@ def _remove_indexed_rows_at_root(
                 try:
                     if deleted:
                         _restore_deleted_file(path, backup, "失效 STRM")
-                    _discard_backup(backup)
+                    else:
+                        _discard_backup(backup)
                 except OSError as exc:
                     # 单项恢复失败不阻断其余文件；保留此副本供人工恢复。
                     rollback_errors.append(exc)
@@ -2192,6 +2266,21 @@ def _flush_failure_resolutions(
                 3,
             )
             items.clear()
+
+
+def _resolve_retired_metadata_failures(
+    stats: dict, source_id: str, absent_ids: set[str], snapshot: dict[str, sqlite3.Row],
+) -> None:
+    candidates = absent_ids & snapshot.keys()
+    if not candidates:
+        return
+    try:
+        db.resolve_strm_failures_for_items(
+            source_id, candidates, "metadata", expected_failures=snapshot, require_retired_metadata=True,
+        )
+    except Exception as exc:
+        stats["failure_ledger_failed"] += 1
+        _append_error_sample(stats, "确认已退役元数据失败记录", source_id, exc)
 
 
 def _sync_strm_incremental_impl(
@@ -2888,6 +2977,10 @@ def _sync_strm_incremental_impl(
                     namespace, strm_root, stats, valid_ids=active_ids, only_file_ids=scoped,
                     should_stop=should_stop, on_refresh_paths=on_refresh_paths,
                 )
+        if not stats["stopped"]:
+            _resolve_retired_metadata_failures(
+                stats, source_dir_id, removed_metadata_ids, failure_snapshots["metadata"],
+            )
     stats["generate_elapsed_seconds"] = round(
         time.monotonic() - generate_started, 3
     )
@@ -3092,6 +3185,8 @@ def _sync_strm_impl(
     progress = _BoundedProgress(on_progress)
     seen_ids: set[str] = set()
     metadata_seen_ids: set[str] = set()
+    verify_metadata_retirements = bool(metadata) and (clean_invalid or deferred_cleanup_actions is not None)
+    scanned_file_ids: set[str] = set()
     pending_metadata_targets: set[str] = set()
     scan_errors = 0
     consistency_errors = 0
@@ -3156,10 +3251,25 @@ def _sync_strm_impl(
         snapshot_attempted = False
 
         def read_snapshot(request_budget: int):
-            snapshot = client.read_directory_snapshot(
-                request_budget=request_budget, max_items=max_entries,
-                should_stop=page_scan_stop_requested,
-            )
+            try:
+                snapshot = client.read_directory_snapshot(
+                    request_budget=request_budget, max_items=max_entries,
+                    should_stop=page_scan_stop_requested,
+                )
+            except DirectorySnapshotShortPage as exc:
+                # 速查只用于减少请求；未消费的队列仍完整，走原逐目录扫描。
+                # 不接受以前后两种方式读到的矛盾结果，更不消费残缺页。
+                logger.info("光鸭全账号快照缺页，改用来源目录逐级核实 page=%s count=%s total=%s",
+                            exc.page, exc.received, exc.total)
+                for parent, fingerprint in observed_dirs.items():
+                    if page_scan_stop_requested():
+                        return None
+                    current = list(client.iter_dir(
+                        parent, should_stop=page_scan_stop_requested, max_items=max_entries,
+                    ))
+                    if _directory_fingerprint(current) != fingerprint:
+                        raise RuntimeError("光鸭已读取的来源目录在快照期间发生变化") from exc
+                return None
             return (
                 _source_snapshot_directories(snapshot, initial_dir_id, observed_dirs)
                 if snapshot is not None else None
@@ -3333,6 +3443,8 @@ def _sync_strm_impl(
                             ))
                             continue
                         stats["scanned_files"] += 1
+                        if verify_metadata_retirements:
+                            scanned_file_ids.add(file.file_id)
                         rel_dir = str(Path(*rel_parts)) if rel_parts else ""
                         ext = file.name.rsplit(".", 1)[-1].lower() if "." in file.name else ""
                         if ext in metadata:
@@ -3437,6 +3549,7 @@ def _sync_strm_impl(
             rel_prefix = stats["adopted_prefix"] = preferred
             logger.info("STRM 已核实并沿用迁入目录 source=%s prefix=%s files=%d", source_dir_id, preferred, len(verified))
 
+    # 截止、取消和失败扫描在进入落盘阶段前结束，无需访问失败台账。
     failure_snapshots = db.get_strm_failure_resolution_snapshot(source_dir_id)
     existing_rows = strm_repo.list_strm_index(source_key)
     existing_by_id, existing_by_path = _build_index_maps(existing_rows, strm_root)
@@ -3848,6 +3961,12 @@ def _sync_strm_impl(
                             metadata_source_key, strm_root, stats, valid_ids=metadata_seen_ids,
                             should_stop=should_stop, on_refresh_paths=on_refresh_paths,
                         )
+                        if not stats["stopped"]:
+                            _resolve_retired_metadata_failures(
+                                stats, source_dir_id,
+                                set(failure_snapshots["metadata"]) - scanned_file_ids,
+                                failure_snapshots["metadata"],
+                            )
                 if deferred_cleanup_actions is None:
                     reconcile_historical_strm(
                         strm_root, base_url,

@@ -76,6 +76,7 @@ _AGENT_CONTINUATION_STATE = "agent_continuation_reply"
 _PURGE_INTERVAL_SECONDS = 6 * 60 * 60
 _PURGE_RETRY_SECONDS = 60
 _PLAN_RECOVERY_INTERVAL_SECONDS = 30
+ORIGINAL_NOTIFICATION_EDIT = "_original_notification_edit"
 _maintenance_lock = threading.Lock()
 _next_purge_at = 0.0
 _next_plan_recovery_at = 0.0
@@ -104,6 +105,13 @@ class NotificationThreadSnapshot:
     message_id: int
     outbox_id: int
     last_error: str = ""
+    sent_at: str = ""
+
+    @property
+    def original_edit_target(self) -> tuple[int, int] | None:
+        if self.sent_at and self.message_id > 0 and self.delivered_revision > 0:
+            return self.outbox_id, self.message_id
+        return None
 
     @property
     def current_revision_delivered(self) -> bool:
@@ -283,6 +291,7 @@ def get_notification_thread_snapshot(
         delivered_revision=max(0, int(row.get("delivered_revision") or 0)),
         message_id=max(0, int(row.get("message_id") or 0)),
         last_error=str(row.get("last_error") or ""),
+        sent_at=str(row.get("sent_at") or ""),
     )
 
 
@@ -374,12 +383,14 @@ def _interaction_rejection(stored: dict) -> str:
     return ""
 
 
+def _allows_new_notification(item: dict) -> bool:
+    return allows_notification(str(item.get("importance") or "result"), topic=item.get("topic"))
+
+
 def _allows_dispatch(item: dict) -> bool:
-    importance = str(item.get("importance") or "result")
-    if allows_notification(importance):
+    if _allows_new_notification(item):
         return True
-    # 通知等级只决定是否创建新消息。已经投递过的生命周期线程必须允许
-    # 收敛终态并清除旧按钮；全局通知总开关关闭时仍不发送。
+    # 分类和等级限制新消息。总开关开启时，已有生命周期消息仍可原位收尾。
     from app.modules.telegram_notification_policy import notifications_enabled
 
     return bool(
@@ -708,6 +719,11 @@ def _dispatch_item(item: dict) -> bool:
                 reason="DownloadRequestCancelled",
             )
             return True
+        if stale == "strm_receipt_superseded":
+            return suppress_notification(
+                notification_id, lease_generation=generation, claimed_revision=claimed_revision,
+                reason="StrmReceiptSuperseded",
+            )
         if stale == "stale":
             retry_notification(
                 notification_id, lease_generation=generation, claimed_revision=claimed_revision,
@@ -716,6 +732,15 @@ def _dispatch_item(item: dict) -> bool:
             return False
 
     message_id = int(item.get("message_id") or 0)
+    original_edit = event.lifecycle.get(ORIGINAL_NOTIFICATION_EDIT)
+    if original_edit is not None and (
+        not isinstance(original_edit, list) or original_edit != [notification_id, message_id]
+        or message_id <= 0 or not item.get("sent_at") or not item.get("delivered_revision")
+    ):
+        return suppress_notification(
+            notification_id, lease_generation=generation, claimed_revision=claimed_revision,
+            reason="OriginalMessageUnavailable",
+        )
     if topic == NotificationTopic.CONFIRMATION.value and obsolete_confirmation_retry(
         str(item.get("thread_key") or ""), str(item.get("event_json") or ""), chat_id=chat_id,
     ):
@@ -771,13 +796,15 @@ def _dispatch_item(item: dict) -> bool:
             result = edit_event_result(event, chat_id=chat_id, message_id=message_id)
             if result.ok or not _edit_can_fallback_to_new_message(result):
                 return result
+            if original_edit is not None:
+                return TelegramSendResult(ok=False, error="OriginalMessageUnavailable", status_code=410)
             if not reject_notification_message(
                 notification_id, lease_generation=generation, message_id=message_id,
             ):
                 return TelegramSendResult(ok=False, error="NotificationLeaseLost")
         if edit_only:
             return TelegramSendResult(ok=False, error="HistoricalVerification", status_code=410)
-        if message_id > 0 and not agent_interaction and not allows_notification(str(item["importance"])):
+        if not agent_interaction and not _allows_new_notification(item):
             # 允许收尾旧卡的例外不能用来创建新消息。
             return TelegramSendResult(ok=False, error="NotificationPolicyDisabled", status_code=410)
         return send_event_result(event, **send_kwargs)
@@ -852,7 +879,9 @@ def _dispatch_item(item: dict) -> bool:
             except Exception as exc:
                 logger.warning("Telegram Agent 卡片终态读取失败 type=%s", type(exc).__name__)
         return completed
-    if outcome.status_code == 410 and outcome.error in {"HistoricalVerification", "NotificationPolicyDisabled"}:
+    if outcome.status_code == 410 and outcome.error in {
+        "HistoricalVerification", "NotificationPolicyDisabled", "OriginalMessageUnavailable",
+    }:
         return suppress_notification(
             notification_id, lease_generation=generation, claimed_revision=claimed_revision,
             reason=outcome.error,
@@ -944,6 +973,7 @@ def _publish(
     expected_download_state: DownloadNotificationState | None = None,
     expected_local_media_task: tuple[int, int | None] | None = None,
     update_existing_only: bool = False,
+    expected_edit_target: tuple[int, int] | None = None,
 ) -> NotificationPublishResult:
     normalized_importance = NotificationImportance(_importance(importance))
     normalized_topic = _topic(topic)
@@ -982,7 +1012,7 @@ def _publish(
     if update_existing_only and (not existing or not expected_revision):
         return NotificationPublishResult(False, status="invalid", event_key=key)
     allowed = agent_interaction or allows_notification(
-        normalized_importance, topic_enabled=topic_enabled,
+        normalized_importance, topic_enabled=topic_enabled, topic=normalized_topic,
     )
     if not allowed and existing:
         from app.modules.telegram_notification_policy import notifications_enabled
@@ -1010,6 +1040,10 @@ def _publish(
                 event = replace(event, actions=valid_actions)
         if thread:
             event = _bounded_thread_event(event)
+        if expected_edit_target is not None:
+            event = replace(event, lifecycle={
+                **event.lifecycle, ORIGINAL_NOTIFICATION_EDIT: list(expected_edit_target),
+            })
         if existing and delivery_route is None:
             # 生命周期更新只重建展示字段；物理话题地址沿用 outbox 中的原地址。
             delivery_route = json.loads(existing["event_json"]).get("_delivery_route")
@@ -1048,6 +1082,7 @@ def _publish(
         expected_revision=expected_revision,
         expected_download_state=expected_download_state,
         expected_local_media_task=expected_local_media_task,
+        expected_edit_target=expected_edit_target,
     )
     if row is None:
         return NotificationPublishResult(False, status="invalid", event_key=key)
@@ -1274,6 +1309,7 @@ def publish_notification_thread(
     expected_download_state: DownloadNotificationState | None = None,
     expected_local_media_task: tuple[int, int | None] | None = None,
     update_existing_only: bool = False,
+    expected_edit_target: tuple[int, int] | None = None,
 ) -> NotificationPublishResult:
     return _publish(
         thread_key,
@@ -1291,6 +1327,7 @@ def publish_notification_thread(
         expected_download_state=expected_download_state,
         expected_local_media_task=expected_local_media_task,
         update_existing_only=update_existing_only,
+        expected_edit_target=expected_edit_target,
     )
 
 

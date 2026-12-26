@@ -1450,6 +1450,34 @@ class TelegramNotificationCenterTests(IsolatedDatabaseTestCase):
             ).fetchone()[0]
         self.assertEqual(total, 0)
 
+    def test_bound_original_edit_refusal_does_not_publish_a_replacement(self) -> None:
+        thread = "download:original-receipt-test"
+        with (
+            patch.object(notification_center, "send_event_result", return_value=TelegramSendResult(
+                ok=True, message_id=86,
+            )) as send,
+            patch.object(notification_center, "edit_event_result", return_value=TelegramSendResult(
+                ok=False, error="Bad Request: message can't be edited", status_code=400,
+            )) as edit,
+        ):
+            self.assertTrue(publish_notification_thread(
+                thread, NotificationEvent("等待 STRM"), topic="download", chat_id="100",
+            ).delivered)
+            original = get_notification_thread_snapshot(thread, topic="download", chat_id="100")
+            assert original is not None and original.original_edit_target is not None
+            outcome = publish_notification_thread(
+                thread, NotificationEvent("STRM 完成"), topic="download", chat_id="100",
+                expected_revision=original.revision, expected_edit_target=original.original_edit_target,
+            )
+            self.assertEqual(outcome.status, "suppressed")
+            self.assertFalse(drain_telegram_notifications(event_key=outcome.event_key))
+        row = get_notification(outcome.event_key)
+        assert row is not None
+        self.assertEqual((row["message_id"], row["last_error"]), (86, "OriginalMessageUnavailable"))
+        send.assert_called_once()
+        edit.assert_called_once()
+        self.assertEqual(edit.call_args.kwargs, {"chat_id": "100", "message_id": 86})
+
     @patch("app.modules.telegram_notification_center.send_event_result")
     def test_dispatch_rechecks_level_and_suppresses_downgraded_detail(self, sender) -> None:
         with patch(
@@ -1480,6 +1508,71 @@ class TelegramNotificationCenterTests(IsolatedDatabaseTestCase):
         get_notification_result_6 = get_notification(outcome.event_key)
         assert get_notification_result_6 is not None
         self.assertEqual(get_notification_result_6["status"], "suppressed")
+
+    def test_strm_retry_rechecks_category_before_first_send(self) -> None:
+        settings = {"STRM_NOTIFY_ENABLED": True, "TG_NOTIFICATION_ENABLED": True}
+        with (
+            patch("app.modules.telegram_notification_policy.config.get_bool", side_effect=settings.get),
+            patch.object(db, "now", return_value="2026-12-25 23:59:55") as now,
+            patch.object(notification_center, "send_event_result", return_value=TelegramSendResult(
+                ok=False, error="TelegramRateLimited", status_code=429, retry_after_seconds=2,
+            )) as send,
+        ):
+            queued = publish_notification_thread(
+                "strm-run:36:manual", NotificationEvent("STRM 完成"),
+                topic=NotificationTopic.STRM, chat_id="100",
+            )
+            row = get_notification(queued.event_key)
+            assert row is not None and row["status"] == "retry_wait" and not row["message_id"]
+            now.return_value = "2026-12-26 00:00:20"
+            settings["STRM_NOTIFY_ENABLED"] = False
+            drain_telegram_notifications(event_key=queued.event_key)
+            row = get_notification(queued.event_key)
+            assert row is not None and row["status"] == "suppressed" and not row["message_id"]
+            self.assertEqual(row["delivered_revision"], 0)
+            settings["STRM_NOTIFY_ENABLED"] = True
+            db.init_db(default_notification_chat_id="100")
+            drain_telegram_notifications(event_key=queued.event_key)
+        send.assert_called_once()
+
+    def test_strm_category_off_keeps_existing_edit_but_prevents_new_message(self) -> None:
+        for editable in (True, False):
+            with self.subTest(editable=editable):
+                settings = {"STRM_NOTIFY_ENABLED": True, "TG_NOTIFICATION_ENABLED": True}
+                key = f"strm-run:{41 if editable else 42}:manual"
+                result = (
+                    TelegramSendResult(ok=True, message_id=21) if editable else
+                    TelegramSendResult(ok=False, error="Bad Request: message can't be edited", status_code=400)
+                )
+                with (
+                    patch("app.modules.telegram_notification_policy.config.get_bool", side_effect=settings.get),
+                    patch.object(notification_center, "send_event_result", return_value=TelegramSendResult(
+                        ok=True, message_id=21,
+                    )) as send,
+                    patch.object(notification_center, "edit_event_result", return_value=result) as edit,
+                ):
+                    sent = publish_notification_thread(
+                        key, NotificationEvent("媒体库已排队"), topic=NotificationTopic.STRM, chat_id="100",
+                    )
+                    self.assertTrue(sent.delivered)
+                    update = publish_notification_thread(
+                        key, NotificationEvent("媒体库已完成"), topic=NotificationTopic.STRM, chat_id="100",
+                        deliver_now=False,
+                    )
+                    settings["STRM_NOTIFY_ENABLED"] = False
+                    drain_telegram_notifications(event_key=update.event_key)
+                    completed = get_notification(update.event_key)
+                    assert completed is not None
+                    self.assertEqual(completed["status"], "sent" if editable else "suppressed")
+                    self.assertEqual(completed["revision"], 2)
+                    self.assertEqual(completed["delivered_revision"], 2 if editable else 1)
+                    if editable:
+                        self.assertEqual(completed["message_id"], 21)
+                    settings["STRM_NOTIFY_ENABLED"] = True
+                    drain_telegram_notifications(event_key=update.event_key)
+                send.assert_called_once()
+                self.assertEqual(edit.call_args.kwargs, {"chat_id": "100", "message_id": 21})
+                edit.assert_called_once()
 
     @patch("app.modules.telegram_notification_center.send_event_result")
     def test_retry_keeps_single_outbox_row(self, sender) -> None:

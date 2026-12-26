@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -31,8 +32,8 @@ from tests.support import assert_present, isolated_test_database, media_refresh_
 from tests.test_deep_audit_media_chain import MediaEndpoint, Response
 
 
-@pytest.mark.parametrize("settle_before_registration", [False, True])
-def test_background_outbox_ack_preserves_the_exact_foreground_receipt(tmp_path, settle_before_registration):
+@pytest.mark.parametrize("handoff", ["foreground", "ack", "settle"])
+def test_background_outbox_ack_preserves_the_exact_foreground_receipt(tmp_path, handoff):
     path = str(tmp_path / "Film.strm")
     endpoint = MediaEndpoint(tmp_path)
     worker = MediaRefreshCoordinator()
@@ -48,8 +49,9 @@ def test_background_outbox_ack_preserves_the_exact_foreground_receipt(tmp_path, 
         entries = enqueue_outbox(*args, **kwargs)
         tokens.append(entries[0]["event_token"])
         STRMMetadataWorker()._flush_media_refresh(force=True)
-        assert strm_repo.count_strm_refresh_paths() == 0
-        if settle_before_registration:
+        # 前台仍持锁时后台不能抢先交接。释放后允许后台先 ACK，甚至先拿到终态。
+        assert strm_repo.count_strm_refresh_paths() == (1 if handoff == "foreground" else 0)
+        if handoff == "settle":
             worker._process_group(claim())
         return entries
 
@@ -65,17 +67,18 @@ def test_background_outbox_ack_preserves_the_exact_foreground_receipt(tmp_path, 
         old_run = db.add_task_run("strm_sync", "manual")
         queue.register_media_refresh_handoff([], run_id=old_run)
         endpoint.fail = True
-        assert STRM_OPERATION_LOCK.acquire(blocking=False)
-        try:
+        with ExitStack() as stack:
+            if handoff == "foreground":
+                assert STRM_OPERATION_LOCK.acquire(blocking=False)
+                stack.callback(STRM_OPERATION_LOCK.release)
             with patch.object(strm_repo, "enqueue_strm_refresh_paths", side_effect=handoff_before_registration):
                 scheduler._refresh_media_servers(
                     changed_paths=[path], refresh_policy=policy, immediate=True, run_id=old_run,
                 )
             db.finish_task_run(old_run, "success", result="{}")
             scheduler._complete_refresh_handoff(old_run, strm_status="完成")
-        finally:
-            STRM_OPERATION_LOCK.release()
-        first_group = None if settle_before_registration else claim()
+        assert strm_repo.count_strm_refresh_paths() == 0
+        first_group = None if handoff == "settle" else claim()
 
         new_run = db.add_task_run("strm_sync", "manual")
         latest_entries = []

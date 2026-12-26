@@ -45,6 +45,14 @@ class DirectoryEntryLimitError(RuntimeError):
     """目录超过调用方读取预算；不是网络或目录损坏故障。"""
 
 
+class DirectorySnapshotShortPage(RuntimeError):
+    """全账号的速查页被截短，不得使用已读的快照片段。"""
+
+    def __init__(self, page: int, received: int, total: int):
+        super().__init__("光鸭全账号目录分页缺失或服务端缩页，读取不完整")
+        self.page, self.received, self.total = page, received, total
+
+
 class DirectorySnapshotChangedError(RuntimeError):
     """分页期间目录发生变化；必须丢弃本轮数据并重新证明完整性。"""
 
@@ -2314,8 +2322,10 @@ class GuangYaClient:
                 assert directory_total is not None
                 expected_pages = max(1, math.ceil(directory_total / page_size))
                 expected_count = max(0, min(page_size, directory_total - page * page_size))
+                if parent_id == "*" and len(items) < expected_count:
+                    raise DirectorySnapshotShortPage(page, len(items), directory_total)
                 if page >= expected_pages or len(items) != expected_count:
-                    raise RuntimeError("光鸭全账号目录分页缺失或服务端缩页，读取不完整")
+                    raise RuntimeError("光鸭全账号目录分页条数与total不一致")
                 if has_more != (page + 1 < expected_pages):
                     raise RuntimeError("光鸭全账号目录分页标记与total不一致")
             else:
@@ -2367,11 +2377,13 @@ class GuangYaClient:
         remaining = max(1, request_budget)
         last_change: DirectorySnapshotChangedError | None = None
         minimum_budget = 3
+        account_page_size = 1000
 
         def read_round(parent_id, expected_total=None, *, estimate=False):
             nonlocal remaining, minimum_budget
+            page_size = account_page_size if parent_id == "*" else 1000
             pages = self._iter_directory_pages(
-                parent_id, 1000, should_stop, strict=True,
+                parent_id, page_size, should_stop, strict=True,
                 expected_total=expected_total, max_pages=remaining,
             )
             result: dict[str, GuangYaFile] = {}
@@ -2385,7 +2397,7 @@ class GuangYaClient:
                     assert total is not None
                     if should_stop and should_stop():
                         raise RuntimeError("光鸭全账号目录快照已取消")
-                    required_pages = max(1, math.ceil(total / 1000))
+                    required_pages = max(1, math.ceil(total / page_size))
                     if estimate:
                         minimum_budget = 2 * required_pages + 1
                     if estimate and page == 0 and (total > max_items or 2 * required_pages + 1 > remaining + 1):
@@ -2411,6 +2423,17 @@ class GuangYaClient:
                 if roots != {fid: file for fid, file in first.items() if file.parent_id == "0"}:
                     raise DirectorySnapshotChangedError("光鸭全账号快照与根目录列表不一致，无法确认缺省parentId的归属")
                 return first
+            except DirectorySnapshotShortPage as exc:
+                # 仅首轮首页可作为服务端页上限的线索。丢弃这一页，重新从
+                # 首页读两轮及独立根目录；中途缺页绝不推算下一页偏移。
+                if last_change is not None:
+                    raise last_change
+                if attempt or exc.page or not exc.received or exc.total > max_items:
+                    raise
+                minimum_budget = 2 * math.ceil(exc.total / exc.received) + 1
+                if remaining < minimum_budget:
+                    raise
+                account_page_size = exc.received
             except DirectorySnapshotChangedError as exc:
                 last_change = exc
                 if attempt == 2 or remaining < minimum_budget:

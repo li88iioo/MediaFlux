@@ -226,10 +226,15 @@ raise AssertionError("historical unlink window not reached")
     def test_501_copies_register_two_batches_and_use_one_cleanup_consumer(self):
         from unittest.mock import patch
         from app.modules import strm_recovery
+        from app.modules.strm_metadata_worker import STRMMetadataWorker
+        from app.repositories.media_refresh_queue import media_refresh_queue_status
+        from tests.support import media_refresh_providers
+        from tests.test_deep_audit_media_chain import MediaEndpoint, drain_refresh
 
         payload = self.current.read_bytes()
         for index in range(500):
             (self.old.parent / f"Copy-{index:03d}.strm").write_bytes(payload)
+        copies = {path.name for path in self.old.parent.glob("*.strm")}
         actual = strm_repo.enqueue_strm_path_cleanup
         batch_sizes = []
 
@@ -238,6 +243,7 @@ raise AssertionError("historical unlink window not reached")
             return actual(items)
 
         with (
+            media_refresh_providers("jellyfin"),
             patch.object(strm_repo, "enqueue_strm_path_cleanup", side_effect=record),
             patch.object(
                 strm_recovery,
@@ -253,10 +259,59 @@ raise AssertionError("historical unlink window not reached")
         self.assertEqual(self.current.read_bytes(), payload)
         self.assertEqual(list(self.old.parent.glob("*.strm")), [])
         self.assertEqual(strm_repo.list_strm_path_cleanup("guangya:source"), [])
+        self.assertCountEqual([item["filename"] for item in stats["changes"] if item["action"] == "removed"], copies)
         self.assertIn(
             str(self.old.parent),
             {row["path"] for row in strm_repo.list_strm_refresh_entries()},
         )
+        with patch("app.modules.media_refresh_coordinator.get_media_refresh_coordinator"):
+            STRMMetadataWorker()._flush_media_refresh(force=True)
+        endpoint = MediaEndpoint(self.old.parent.parent, series={"legacy": self.old.parent})
+        _, groups = drain_refresh(endpoint)
+        self.assertEqual(endpoint.provider_posts, [("jellyfin", "/Items/legacy/Refresh")])
+        self.assertEqual(media_refresh_queue_status()["paths"], 0)
+        self.assertEqual([group["paths"] for group in groups], [[str(self.old.parent)]])
+        self.assertEqual(stats["changed_strm_paths"], [str(self.old.parent)])
+        self.assertEqual(strm_repo.count_strm_refresh_paths(), 0)
+
+    def test_historical_copy_refresh_keeps_root_files_and_nested_directories_separate(self):
+        from app.modules import strm
+
+        parent = self.old.parent
+        nested = parent / "Special"
+        nested.mkdir()
+        root_files = [parent.parent / name for name in ("A.strm", "B.strm")]
+        for path in [*root_files, parent / "Second.strm", nested / "A.strm", nested / "B.strm"]:
+            path.write_bytes(self.current.read_bytes())
+        # 根下两项占满精确路径额度。已合并的目录不能再向上提升一层。
+        with patch.object(strm, "_MAX_TRACKED_CHANGED_PATHS", 2):
+            stats = self.historical()
+        self.assertEqual(stats["cleaned"], 6)
+        self.assertCountEqual(stats["changed_strm_paths"], [str(path) for path in root_files])
+        self.assertCountEqual(stats["changed_overflow_dirs"], [str(parent), str(nested)])
+        self.assertCountEqual(
+            [entry["path"] for entry in strm_repo.list_strm_refresh_entries()],
+            [str(path) for path in [*root_files, parent, nested]],
+        )
+
+    def test_two_old_owners_of_one_path_report_one_removal(self):
+        from app.modules import strm
+
+        fingerprint = strm._content_fingerprint(self.old)
+        self.assertEqual(strm_repo.enqueue_strm_path_cleanup([
+            {"source": "guangya:source", "file_id": file_id,
+             "strm_path": str(self.old), "content_fingerprint": fingerprint}
+            for file_id in ("first", "successor")
+        ]), 2)
+        stats: dict = {"cleaned": 0}
+        self.assertTrue(strm.recover_pending_paths(
+            "guangya:source", str(self.root), stats, valid_ids=set(), on_refresh_paths=self.sink,
+        ))
+        self.assertFalse(self.old.exists())
+        self.assertEqual(stats["cleaned"], 1)
+        self.assertEqual([item["filename"] for item in stats["changes"]], [self.old.name])
+        self.assertEqual([entry["path"] for entry in strm_repo.list_strm_refresh_entries()], [str(self.old)])
+        self.assertEqual(strm_repo.list_strm_path_cleanup("guangya:source"), [])
 
     def test_zip_restore_after_process_loss_replays_refresh_without_deleting_again(
         self,

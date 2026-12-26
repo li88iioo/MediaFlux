@@ -387,6 +387,11 @@ class STRMMetadataWorker:
 
         try:
             entries = strm_repo.list_strm_refresh_entries(limit=20000)
+            if any(entry.get("run_id") for entry in entries):
+                if STRM_OPERATION_LOCK.acquire(blocking=False):
+                    STRM_OPERATION_LOCK.release()
+                else:
+                    entries = [entry for entry in entries if not entry.get("run_id")]
             if not entries:
                 return
             now = time.monotonic()
@@ -404,8 +409,15 @@ class STRMMetadataWorker:
 
     def _handoff_refresh_entries(self, entries: list[dict[str, Any]], *, force: bool) -> None:
         from app.modules.media_refresh_coordinator import enqueue_media_refresh_paths
+        from app.repositories.media_refresh_queue import register_media_refresh_handoff
 
         retry_pending = False
+        origins: dict[int, list[dict[str, Any]]] = {}
+        for entry in entries:
+            if run_id := entry.get("run_id"):
+                origins.setdefault(run_id, []).append(entry)
+        for run_id, group in origins.items():
+            register_media_refresh_handoff(group, run_id=run_id)
         for allow_emby in (False, True):
             batch = [entry for entry in entries if bool(entry["allow_emby"]) == allow_emby]
             paths = [str(entry["path"]) for entry in batch]

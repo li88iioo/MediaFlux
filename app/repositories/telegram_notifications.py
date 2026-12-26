@@ -142,6 +142,7 @@ def upsert_notification(
     expected_revision: int | None = None,
     expected_download_state: DownloadNotificationState | None = None,
     expected_local_media_task: tuple[int, int | None] | None = None,
+    expected_edit_target: tuple[int, int] | None = None,
 ) -> dict[str, Any] | None:
     """登记一次性事件或更新消息线程。
 
@@ -199,6 +200,12 @@ def upsert_notification(
             (key,),
         ).fetchone()
         if expected_revision is not None and (row["revision"] if row is not None else 0) != expected_revision:
+            return None
+        if expected_edit_target is not None and (
+            row is None or expected_edit_target[1] <= 0
+            or (row["id"], row["message_id"]) != expected_edit_target
+            or not row["sent_at"] or not row["delivered_revision"]
+        ):
             return None
         if expected_download_state is not None:
             outbox_id, request, verification = expected_download_state
@@ -1031,12 +1038,12 @@ def suppress_notification(
                 ),
             )
             return bool(cur.rowcount)
+        # 抑制只终结投递意图。已显示的卡片仍停留在最后一次收到回执的版本。
         cur = conn.execute(
             "UPDATE telegram_notification_outbox SET status='suppressed',"
-            "delivered_revision=?,last_error=?,updated_at=? "
+            "last_error=?,updated_at=? "
             "WHERE id=? AND status='sending' AND lease_generation=?",
             (
-                claimed_revision,
                 (reason or "NotificationPolicyDisabled")[:300],
                 stamp,
                 notification_id,
@@ -1065,7 +1072,7 @@ def _suppress_blocked_parts(conn: sqlite3.Connection, event_key: str, stamp: str
     except ValueError:
         return
     conn.execute(
-        "UPDATE telegram_notification_outbox SET status='suppressed',delivered_revision=revision,"
+        "UPDATE telegram_notification_outbox SET status='suppressed',"
         "last_error=?,updated_at=? "
         "WHERE event_key>=? AND event_key<? AND status IN ('pending','retry_wait') "
         f"AND CAST(substr(event_key,{_CONTINUATION_GROUP_LENGTH + 1}) AS INTEGER)>?",
@@ -1185,7 +1192,7 @@ def suppress_agent_continuation_group(
             return False
         group = _continuation_group(current["event_key"])
         conn.execute(
-            "UPDATE telegram_notification_outbox SET status='suppressed',delivered_revision=revision,"
+            "UPDATE telegram_notification_outbox SET status='suppressed',"
             "last_error=?,updated_at=? WHERE id=? OR (event_key>=? AND event_key<? "
             "AND status IN ('pending','retry_wait'))",
             ((reason or "InvalidAgentContinuationDelivery")[:300], stamp, notification_id, group, group + ":"),

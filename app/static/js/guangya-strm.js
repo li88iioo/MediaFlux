@@ -616,12 +616,13 @@
                 tr.dataset.id=String(row.id);
                 const isMetadata=row.action==='metadata';
                 const actionText=isMetadata?'元数据':'STRM 生成';
-                const statusText=row.status==='open'?'待处理':'已解决';
+                const retrying=row.status==='retrying';
+                const statusText=retrying?'重试中':row.status==='open'?'待处理':'已解决';
                 const stateClass=row.status==='open'?'paused':'running';
                 const failCountTag=Number(row.failure_count||0)>1?`<span class="dl-task-tag is-danger">失败 ${Number(row.failure_count)} 次</span>`:'';
                 const pathText=row.target_rel_path?`<div class="dl-task-path-text" title="${esc(row.target_rel_path)}"><i data-lucide="folder"></i>${esc(row.target_rel_path)}</div>`:'';
                 const singleRetryBtn=row.status==='open'?`<button type="button" class="rss-btn" style="padding:3px 8px;height:26px;font-size:11px;" title="重试该项" data-retry-single="${Number(row.id)}"><i data-lucide="rotate-cw" style="width:13px;height:13px;"></i><span>重试</span></button>`:'';
-                const singleDeleteBtn=`<button type="button" class="rss-btn is-danger" style="padding:3px 7px;height:26px;" title="清除此记录" data-delete-single="${Number(row.id)}"><i data-lucide="trash-2" style="width:13px;height:13px;"></i></button>`;
+                const singleDeleteBtn=`<button type="button" class="rss-btn is-danger" style="padding:3px 7px;height:26px;" title="${retrying?'重试结束后可清除':'清除此记录'}" data-delete-single="${Number(row.id)}" ${retrying?'disabled':''}><i data-lucide="trash-2" style="width:13px;height:13px;"></i></button>`;
 
                 tr.innerHTML=`<td class="dl-task-title-cell"><div class="qb-task-title-layout"><label class="qb-task-check" title="选择失败项"><input type="checkbox" value="${Number(row.id)}" ${isSelected?'checked':''}></label><div class="qb-task-copy"><div class="dl-task-main-title" title="${esc(row.filename)}">${esc(row.filename)}</div><div class="dl-task-tags"><span class="dl-task-tag">${esc(row.source_name||row.source_id)}</span><span class="dl-task-tag">${esc(actionText)}</span>${failCountTag}${pathText}</div></div></div></td><td><div class="download-attention-message" style="max-height:52px;overflow-y:auto;font-family:var(--font-mono,monospace);font-size:11px;color:var(--danger,#ef4444);" title="${esc(row.error||'未知错误')}">${esc(row.error||'未知错误')}</div></td><td style="white-space:nowrap;"><span class="status-pill ${stateClass}">${esc(statusText)}</span></td><td style="text-align:right;white-space:nowrap;"><div style="display:inline-flex;gap:4px;justify-content:flex-end;">${singleRetryBtn}${singleDeleteBtn}</div></td>`;
 
@@ -792,8 +793,8 @@
         syncFailureActions();
         try{
             const confirmed=await appConfirm({
-                title:action.name?'删除失败记录':`清除 ${action.count} 条记录`,
-                message:`确定从失败台账中清除${action.name?`「${action.name}」的`:action.all?'当前筛选条件下的全部':'选中的'} ${action.count} 条记录吗？不会删除云盘中的任何文件。`,
+                title:action.name?'删除失败记录':'清除筛选结果中的失败记录',
+                message:`确定清除${action.name?`「${action.name}」的 1 条记录`:action.all?`当前筛选范围内的 ${action.count} 条记录`:`选中的 ${action.count} 条记录`}吗？正在重试的记录会保留，云盘文件不受影响。`,
                 confirmText:'确认清除',
                 danger:true,
             });
@@ -808,7 +809,8 @@
             if(!response.ok||data.ok===false)throw new Error(data.error||'清除失败');
             for(const id of action.ids)selectedFailures.delete(id);
             await loadFailures();
-            failureState.textContent=`已成功清除 ${Number(data.deleted||0)} 条失败记录。`;
+            const deleted=Number(data.deleted||0);
+            failureState.textContent=deleted?`已清除 ${deleted} 条失败记录。正在重试的记录会保留。`:'本次未清除记录。正在重试的记录会保留。';
         }catch(error){
             failureState.textContent=error.message||'清除失败';
         }finally{

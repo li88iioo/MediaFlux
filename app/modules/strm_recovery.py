@@ -14,6 +14,7 @@ from pathlib import Path
 from app import database as db
 from app.repositories import strm as strm_repo
 from app.modules.media_refresh import plan_refresh_targets
+from app.modules.strm_notifications import append_change, relative_change
 
 # 只读小型指针文件，不把伪装成 .strm 的媒体文件加载进内存。
 MAX_POINTER_BYTES = 16 * 1024
@@ -153,6 +154,7 @@ def recover_pending_paths(
     protected_dirs: set[Path] = set()
     current = None
     reported_paths = set(stats.get("changed_strm_paths") or [])
+    grouped_copies: set[tuple[Path, str]] = set()
     after_id = 0
     pending_receipts = 0
     while True:
@@ -163,6 +165,7 @@ def recover_pending_paths(
         if _stopped(stats, should_stop) or not batch:
             return pending_receipts == 0
         after_id = int(batch[-1]["id"])
+        previous_groups, grouped_copies = grouped_copies, set()
         if roots is None:
             roots = _cleanup_roots(source_key, strm_root)
             if strm_root:
@@ -190,7 +193,8 @@ def recover_pending_paths(
                 sink = replace(sink, media_root=str(media_root))
             retained = strm._retained_indexed_paths((str(path) for path, _row in items), str(root))
             completed: list[int] = []
-            changed_paths: list[str] = []
+            removed_copies: dict[tuple[Path, str], set[str]] = {}
+            removed_paths: set[Path] = set()
             for path, row in items:
                 if _stopped(stats, should_stop):
                     break
@@ -199,6 +203,10 @@ def recover_pending_paths(
                     if str(path) in retained:
                         # 普通异常已回滚，或路径已被其他活跃对象复用；凭据不再适用。
                         completed.append(int(row["id"]))
+                        continue
+                    if source_key.startswith("guangya-meta:") and strm._metadata_path_waits_for_replacement(
+                        source_key, path, str(root), file_id,
+                    ):
                         continue
                     if path.exists() and file_id in valid_ids:
                         if current is None:
@@ -221,19 +229,42 @@ def recover_pending_paths(
                     deleted = strm._delete_owned_file(path, [row], "恢复旧 STRM 清理")
                     stats["metadata_cleaned" if source_key.startswith("guangya-meta:") else "cleaned"] += int(deleted)
                     # 已删但未确认的凭据同样重放路径变化，防止中断后媒体库漏刷新。
-                    if deleted or str(path) not in reported_paths:
-                        strm._track_change(stats, "removed", path, root, on_refresh_paths=sink)
-                        if len(reported_paths) < strm._MAX_TRACKED_CHANGED_PATHS:
-                            reported_paths.add(str(path))
-                    changed_paths.append(str(path))
+                    if path not in removed_paths:
+                        removed_paths.add(path)
+                        removed_copies.setdefault((path.parent, file_id), set()).add(str(path))
+                        if deleted or str(path) not in reported_paths:
+                            append_change(stats, relative_change("removed", path, root))
                     if _stopped(stats, should_stop):
                         break
                     completed.append(int(row["id"]))
                 except (OSError, RuntimeError, ValueError) as exc:
                     _blocked(stats, path, str(exc))
+            # 仅合并同一有效对象在同目录的历史副本。退役项、根下文件、嵌套子库
+            # 和已逐项登记的移动保留精确目标；前台与 outbox 复用同一批路径。
+            grouped_dirs: set[str] = set()
+            changed_paths: list[str] = []
+            for key, files in removed_copies.items():
+                parent, file_id = key
+                if (source_key.startswith("guangya:") and file_id in valid_ids and parent != media_root
+                        and files.isdisjoint(reported_paths) and (len(files) > 1 or key in previous_groups)):
+                    grouped_dirs.add(str(parent))
+                    grouped_copies.add(key)
+                else:
+                    changed_paths.extend(files)
+            changed_targets = plan_refresh_targets(
+                changed_paths, changed_dirs=grouped_dirs, media_roots=[str(media_root)], coalesce=False,
+            ).targets
+            for target in changed_targets:
+                if target not in reported_paths:
+                    strm._record_changed_path(
+                        stats, target, is_directory=target in grouped_dirs, on_refresh_paths=sink,
+                    )
+                    if stats.get("stop_stage") == "refresh-persist":
+                        return False
+                    if len(reported_paths) < strm._MAX_TRACKED_CHANGED_PATHS:
+                        reported_paths.add(target)
             # 刷新持久化和凭据确认都可重放，失败时保留凭据供下一轮继续交接。
             if completed:
-                changed_targets = plan_refresh_targets(changed_paths, media_roots=[str(media_root)]).targets
                 try:
                     if changed_targets and sink:
                         sink(list(changed_targets))

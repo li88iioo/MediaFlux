@@ -31,6 +31,7 @@ from app.modules.telegram_media_projection import (
     build_media_detail_blocks,
 )
 from app.modules.telegram_notification_center import (
+    ORIGINAL_NOTIFICATION_EDIT,
     NotificationPublishResult,
     get_notification_thread_event,
     get_notification_thread_snapshot,
@@ -72,6 +73,8 @@ _STATUS_LABELS = {
     "skipped": "已跳过",
     "failed": "失败",
 }
+
+_ORIGINAL_STRM_RECEIPT = "_original_strm_receipt"
 _ATTENTION_STATES = {"manual_review", "requires_manual"}
 _ERROR_STATES = {"failed", "partial", "stopped", "outcome_unknown"}
 _PROCESSING_STATES = {"pending", "submitting", "submitted", "downloading", "starting", "running", "queued", "settling", "planned"}
@@ -439,6 +442,17 @@ def _local_import_remains_failed(row) -> bool:
     )
 
 
+def _strm_receipt_identity(row: Any) -> list[int | str] | None:
+    if row is None or row["status"] in {"cancelled", "resubmitted"} or row["strm_status"] not in {
+        "completed", "partial", "failed", "stopped", "skipped",
+    }:
+        return None
+    run_id = safe_int(row["strm_run_id"], 0)
+    generation = safe_int(row["strm_generation"], 0)
+    task_id = str(row["organize_task_id"] or "")
+    return [run_id, generation, task_id] if run_id > 0 and generation > 0 and task_id else None
+
+
 def download_notification_obsolescence(item: Mapping[str, Any], event: NotificationEvent) -> str:
     """用请求台账核对待投递的生命周期卡，包括重启前已排队的旧卡。"""
     thread_key = str(item.get("thread_key") or "")
@@ -451,6 +465,11 @@ def download_notification_obsolescence(item: Mapping[str, Any], event: Notificat
     if not 0 < int(raw_id) < 2**63:
         return ""
     row = download_requests_repo.get_download_request(int(raw_id))
+    receipt = event.lifecycle.get(_ORIGINAL_STRM_RECEIPT)
+    if receipt is not None and (
+        _strm_receipt_identity(row) != receipt or _chat_id(row) != item.get("chat_id")
+    ):
+        return "strm_receipt_superseded"
     if event.lifecycle.get(download_requests_repo.LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY) is True:
         return "edit_only" if row is not None and _local_import_remains_failed(row) else "cancelled"
     staging_key = download_requests_repo.STAGING_NOTIFICATION_EDIT_ONLY
@@ -487,6 +506,8 @@ def publish_download_lifecycle(
     media_refresh: str = "",
     deliver_now: bool = True,
     expected_chat_id: str | None = None,
+    expected_strm_receipt: tuple[int, int, str] | None = None,
+    expected_edit_target: tuple[int, int] | None = None,
 ) -> NotificationPublishResult:
     thread_key = f"download:{request_id}"
     result = NotificationPublishResult(False, status="invalid")
@@ -497,9 +518,19 @@ def publish_download_lifecycle(
         chat_id = notification_target_chat_id(_chat_id(row))
         if expected_chat_id is not None and chat_id != expected_chat_id:
             return NotificationPublishResult(False, status="InvalidRoute")
+        strm_receipt = _strm_receipt_identity(row)
+        if expected_strm_receipt is not None and (
+            strm_receipt != list(expected_strm_receipt) or not expected_chat_id
+            or _chat_id(row) != expected_chat_id or expected_edit_target is None
+        ):
+            return NotificationPublishResult(False, status="StrmReceiptSuperseded")
         snapshot = get_notification_thread_snapshot(
             thread_key, topic=NotificationTopic.DOWNLOAD, chat_id=chat_id,
         )
+        if expected_edit_target is not None and (
+            snapshot is None or snapshot.original_edit_target != expected_edit_target
+        ):
+            return NotificationPublishResult(False, status="OriginalMessageUnavailable")
         edit_only_key = download_requests_repo.LOCAL_IMPORT_NOTIFICATION_EDIT_ONLY
         import_edit_only = _value(row, "notification_event_status") == edit_only_key
         staging_key = download_requests_repo.STAGING_NOTIFICATION_EDIT_ONLY
@@ -561,6 +592,12 @@ def publish_download_lifecycle(
             local_task_snapshot=local_task_snapshot,
         )
         event_lifecycle = dict(snapshot.event.lifecycle) if snapshot is not None else {}
+        if expected_strm_receipt is not None:
+            event_lifecycle[_ORIGINAL_STRM_RECEIPT] = strm_receipt
+        elif (_ORIGINAL_STRM_RECEIPT in event_lifecycle
+              and event_lifecycle[_ORIGINAL_STRM_RECEIPT] != strm_receipt):
+            event_lifecycle.pop(_ORIGINAL_STRM_RECEIPT)
+            event_lifecycle.pop(ORIGINAL_NOTIFICATION_EDIT, None)
         for key, active in ((edit_only_key, import_edit_only), (staging_key, staging_refresh)):
             if active:
                 event_lifecycle[key] = True
@@ -592,6 +629,7 @@ def publish_download_lifecycle(
                 dict(verification) if verification is not None else None,
             ),
             expected_local_media_task=(task_id, task.version if task is not None else None) if task_id else None,
+            expected_edit_target=expected_edit_target,
         )
         if result or result.status != "invalid":
             return result

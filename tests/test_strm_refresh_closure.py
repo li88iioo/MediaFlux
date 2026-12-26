@@ -254,10 +254,67 @@ def test_strm_relocation_keeps_old_path_playable_or_requests_calibration(tmp_pat
         assert indexed == expected
         assert repository.count_pending_strm_change_targets() == 0
         refresh_paths = {str(old), *(path for _, path in expected)}
-        if rename:
-            # 同目录改名的旧文件清理同时交接父目录，便于媒体库删除旧条目。
-            refresh_paths.add(str(old.parent))
+        # 新旧文件的原始目标一起交接，由客户端按实际媒体库定位删除与新增。
         _consume(providers=("jellyfin",), expected_paths=refresh_paths)
+
+
+@pytest.mark.parametrize("fail_child", [False, True])
+def test_strm_foreground_handoff_keeps_nested_library_receipts(tmp_path, monkeypatch, fail_child):
+    from app.modules.media_server_profiles import MediaServerProfile
+    from tests.test_local_media_refresh_delivery import MediaWire, folder, server_item
+
+    outer = tmp_path / strm.STRM_SUBDIR / "Mixed"
+    nested = outer / "Special"
+    tree = {
+        "s": [GuangYaFile("outer", "Mixed", True, parent_id="s")],
+        "outer": [
+            GuangYaFile("a", "Show.S01E01.mkv", False, 100, "v1", "outer"),
+            GuangYaFile("b", "Show.S01E02.mkv", False, 100, "v2", "outer"),
+            GuangYaFile("nested", "Special", True, parent_id="outer"),
+        ],
+        "nested": [GuangYaFile("c", "Bonus.mkv", False, 100, "v3", "nested")],
+    }
+    server_mapping = json.dumps([
+        {"local": str(outer), "server": "/remote/main"},
+        {"local": str(nested), "server": "/remote/special"},
+    ])
+    wires = {name: MediaWire(name) for name in ("jellyfin", "emby")}
+    create_client = MediaServerProfile.create_client
+    def offline_client(profile, **kwargs):
+        client = create_client(profile, **kwargs)
+        client._session.mount("http://", wires[profile.server_type])
+        return client
+
+    monkeypatch.setattr(MediaServerProfile, "create_client", offline_client)
+    for provider, wire in wires.items():
+        monkeypatch.setenv(f"{provider.upper()}_PATH_MAPPINGS", server_mapping)
+        monkeypatch.setenv(f"{provider.upper()}_USER_ID", "offline")
+        wire.folders = [folder("main", "主库", "/remote/main"), folder("special", "子库", "/remote/special")]
+        wire.items = {
+            "main": [server_item("main-series", "/remote/main")],
+            "special": [server_item("special-series", "/remote/special")],
+        }
+    if fail_child:
+        wires["emby"].post_behavior["special-series"] = "503"
+    with isolated_test_database(), _providers(*wires):
+        result = _run(tmp_path, tree=tree)
+        assert result["stats"]["generated"] == 3 and not result["refresh_pending"]
+        assert not repository.list_strm_refresh_entries()
+        coordinator = refresh.MediaRefreshCoordinator()
+        groups = claim_due_media_refreshes(owner=coordinator._owner, force=True)
+        assert {group["provider"] for group in groups} == set(wires)
+        for group in groups:
+            assert set(group["paths"]) == {str(path) for path in outer.rglob("*.strm")}
+            coordinator._process_group(group)
+        run = db.get_last_task_run("strm_sync")
+        assert run is not None
+        outcome = json.loads(run["result"])["media_refresh_results"]
+        assert outcome["providers"] == {"Jellyfin": "success", "Emby": "partial" if fail_child else "success"}
+        assert not outcome["pending"]
+        STRMMetadataWorker()._flush_media_refresh(force=True)
+        assert not claim_due_media_refreshes(owner=coordinator._owner, force=True)
+        for wire in wires.values():
+            assert sorted(wire.posts) == ["main-series", "special-series"]
 
 
 @pytest.mark.parametrize("level", ["essential", "standard"])

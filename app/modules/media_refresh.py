@@ -76,6 +76,7 @@ def plan_refresh_targets(
     *,
     media_roots: Iterable[object] | None = (),
     max_targets: int = MAX_REFRESH_TARGETS,
+    coalesce: bool = True,
 ) -> RefreshPlan:
     """把变化文件与溢出目录收敛成最小刷新目标集合。"""
     max_targets = _batch_size(max_targets)
@@ -96,15 +97,14 @@ def plan_refresh_targets(
     for parent, files in files_by_dir.items():
         files = list(dict.fromkeys(files))
         # 媒体根本身不能成为目标；根下直放的文件只能逐个精确定位。
-        candidates.extend([parent] if len(files) > 1 and allows(parent) else files)
+        candidates.extend([parent] if coalesce and len(files) > 1 and allows(parent) else files)
     unique = [item for item in dict.fromkeys(candidates) if allows(item)]
     if not unique:
         return RefreshPlan(reason="本轮没有可定位的变化目录")
 
     # 兄弟目录可能是不同作品；过早折叠会把本可精准刷新的目标放大成物理根
     # 扫描。整剧/物理根的取舍由客户端解析 Item 后统一决定。
-    compressed = _drop_descendants(unique)
-    ordered = sorted(compressed)
+    ordered = sorted(_drop_descendants(unique) if coalesce else unique)
     if len(ordered) <= max_targets:
         return RefreshPlan(targets=tuple(ordered), batch_size=max_targets)
     batch_count = (len(ordered) + max_targets - 1) // max_targets

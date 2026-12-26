@@ -34,6 +34,45 @@ def retry(mode, client, runtime, **kwargs):
                                    "test", client=client, runtime_config=runtime, **kwargs)
 
 
+@pytest.mark.parametrize("clear_by", ["ids", "filter"])
+def test_failure_clear_keeps_claimed_retries_until_they_finish(tmp_path, clear_by):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from tests.support import initialized_web_runtime
+    from tests.test_config_empty_values_api import login
+
+    with initialized_web_runtime(), TestClient(create_app(start_background=False)) as web:
+        headers = login(web)
+        cloud, runtime = seed(tmp_path, 2)
+        original = {row["id"] for row in db.list_strm_failures(status="open")}
+        cleared = []
+        held_at_clear = set()
+
+        def clear_during_retry(*_args):
+            claimed = {row["id"] for row in db.list_strm_failures(status="retrying")}
+            if cleared or not claimed:
+                return
+            held_at_clear.update(claimed)
+            db.record_strm_failure(source_id="other", source_name="Other", file_id="other",
+                parent_id="other", filename="Other.mkv", rel_dir="",
+                target_rel_path="Other.strm", action="generate", error="fixture failure")
+            [open_row] = db.list_strm_failures(status="open")
+            payload = ({"ids": [*sorted(claimed), open_row["id"]]} if clear_by == "ids"
+                       else {"all": True, "status": "all"})
+            response = web.post("/api/strm/failures/clear", headers=headers, json=payload)
+            cleared.append((response.status_code, response.json()["deleted"]))
+
+        result = retry("selected", cloud, runtime, on_progress=clear_during_retry)
+        assert held_at_clear <= original
+        assert cleared == [(200, 1 if clear_by == "ids" else 1 + len(original - held_at_clear))]
+        assert (result["resolved"], result["failed"]) == (2, 0)
+        assert len(list(tmp_path.rglob("*.strm"))) == 2
+        expected = original if clear_by == "ids" else held_at_clear
+        assert {row["id"] for row in db.list_strm_failures(status="resolved")} == expected
+        assert not db.list_strm_failures(status="open")
+
+
 @pytest.mark.parametrize("mode", ["selected", "all"])
 @pytest.mark.parametrize("stage", ["client", "lookup"])
 def test_retry_preparation_failure_keeps_items_available_without_restart(tmp_path, mode, stage):

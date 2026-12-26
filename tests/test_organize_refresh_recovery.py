@@ -101,12 +101,17 @@ def test_real_handoff_and_refresh_recovery(tmp_path, monkeypatch, fail_refresh, 
         monkeypatch.setattr("app.modules.strm_metadata_worker._worker.wake", lambda: None)
         monkeypatch.setattr(refresh, "get_media_refresh_coordinator", lambda: Mock())
 
+        committed_entries = []
+
         def sync(**kwargs):
             assert ready.wait(10), "parent result was not persisted"
             result = strm.sync_strm_incremental(client=cast(GuangYaClient, client), **kwargs)
+            committed_entries.extend(strm_repo.list_strm_refresh_entries())
             if change_root:
-                # 已落盘路径可由既有 worker 提前交接，随后配置才切换。
+                # 前台尚未交接时后台不能抢走本轮路径。随后切换配置，原路径仍须可恢复。
                 STRMMetadataWorker()._flush_media_refresh(force=True)
+                assert not enqueue_calls
+                assert strm_repo.list_strm_refresh_entries() == committed_entries
                 values["STRM_ROOT"] = str(tmp_path / strm.STRM_SUBDIR)
             return result
 
@@ -125,8 +130,8 @@ def test_real_handoff_and_refresh_recovery(tmp_path, monkeypatch, fail_refresh, 
         enqueue_calls = []
 
         def enqueue(*args, **kwargs):
-            enqueue_calls.append(args)
-            if fail_refresh and len(enqueue_calls) == (2 if change_root else 1):
+            enqueue_calls.append(kwargs["source_entries"])
+            if fail_refresh and len(enqueue_calls) == 1:
                 raise OSError("isolated transient refresh-queue write failure")
             return real_enqueue(*args, **kwargs)
 
@@ -173,10 +178,17 @@ def test_real_handoff_and_refresh_recovery(tmp_path, monkeypatch, fail_refresh, 
             entries_before = strm_repo.list_strm_refresh_entries()
             assert len(entries_before) == int(fail_refresh)
             assert len(list(tmp_path.rglob("*.strm"))) == 1
+            original_path = str(next(tmp_path.rglob("*.strm")))
+            assert len(committed_entries) == 1
+            assert committed_entries[0]["path"] == original_path
+            run = db.get_last_task_run("strm_sync")
+            assert run is not None and committed_entries[0]["run_id"] == run["id"]
+            assert enqueue_calls == [committed_entries]
             if fail_refresh:
                 from app.modules.telegram_organize_lifecycle import reconcile_organize_refresh_notifications
 
                 # 路径依据必须是实际入队项；运行中配置变化不能让未 ACK 的工作消失。
+                assert entries_before == committed_entries
                 assert reconcile_organize_refresh_notifications() == 0
             # 新 worker 实例从 SQLite 读取失败遗留项；不传入通知 ID 或伪造成功回调。
             STRMMetadataWorker()._flush_media_refresh(force=True)
@@ -195,6 +207,7 @@ def test_real_handoff_and_refresh_recovery(tmp_path, monkeypatch, fail_refresh, 
             with patch.object(coordinator, "_client_for", return_value=api):
                 claimed = claim_due_media_refreshes(owner=coordinator._owner, now_epoch=time.time() + 400)
                 assert len(claimed) == 1
+                assert claimed[0]["paths"] == [original_path]
                 coordinator._process_group(claimed[0])
             assert coordinator.status()["completed_session"] == 1
             assert media_refresh_queue_status() == {"queued": 0, "running": 0, "paths": 0, "recent": 0}
@@ -215,7 +228,8 @@ def test_real_handoff_and_refresh_recovery(tmp_path, monkeypatch, fail_refresh, 
             assert sender.call_count == 1
             STRMMetadataWorker()._flush_media_refresh(force=True)
             assert snapshot() == after_recovery  # 重复消费不能重复编辑或重跑 STRM。
-            assert len(enqueue_calls) == 1 + int(fail_refresh) + int(change_root)
+            # 即使运行期间换根，也只有前台一次尝试和失败后一次同令牌重试。
+            assert enqueue_calls == [committed_entries] * (1 + int(fail_refresh))
         finally:
             ready.set()
             for worker in (scheduler._worker, manager._worker):

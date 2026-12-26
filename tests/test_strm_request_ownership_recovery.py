@@ -12,18 +12,23 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from app import database as db
+from app.config import get_bool
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import strm as strm_repo
 from app.repositories import media_subscriptions as media_subscriptions_repo
 from app.repositories import strm_request_ownership as strm_request_ownership_repo
 from app.clients.guangya import GuangYaFile
-from app.modules import strm
-from app.modules.scheduler import STRMScheduler
+from app.modules import strm, telegram_notification_center as notification_center
+from app.modules.scheduler import STRMScheduler, _publish_linked_notification_threads
 from app.modules.strm_metadata_worker import STRMMetadataWorker
+from app.modules.telegram_download_lifecycle import publish_download_lifecycle
+from app.notifier import TelegramSendResult
 from app.repositories.organize_history import settle_organize_task_run
+from app.repositories.telegram_notifications import get_notification
 from tests.support import isolated_test_database, media_refresh_providers, persist_accepted_download_retry
 from tests.test_strm_hardening import _TreeClient
 
@@ -95,7 +100,7 @@ class STRMRequestOwnershipRecoveryTests(unittest.TestCase):
     def tearDown(self):
         self.network.assert_not_called()
 
-    def seed(self, episode=1):
+    def seed(self, episode=1, *, chat_id: str = ""):
         key = f"tmdb:991:tv:S01E{episode:03d}"
         candidate = seed_media_subscription_candidates(
             self.sub,
@@ -123,7 +128,9 @@ class STRMRequestOwnershipRecoveryTests(unittest.TestCase):
                 subscription_revision=1,
             )
         )
-        request, _ = download_requests_repo.create_download_request(key, "magnet", admission_id=admission)
+        request, _ = download_requests_repo.create_download_request(
+            key, "magnet", chat_id=chat_id, admission_id=admission,
+        )
         download_requests_repo.update_download_request(
             request,
             status="completed",
@@ -397,6 +404,85 @@ class STRMRequestOwnershipRecoveryTests(unittest.TestCase):
         media_subscriptions_repo.reconcile_media_download_admissions(self.sub, {key}, expected_revision=1)
         self.assertEqual(self.admission(admission)["status"], "completed")
         self.assertEqual(self.refresh.call_count, 1)
+
+    def test_cold_strm_recovery_edits_only_the_download_with_a_confirmed_original(self):
+        requests = [self.seed(episode, chat_id="100")[0] for episode in (1, 2, 3)]
+        self.queue(self.scheduler(), requests, [self.change(episode) for episode in (1, 2, 3)])
+
+        with (
+            patch("app.modules.scheduler._publish_linked_notification_threads", _publish_linked_notification_threads),
+            patch("app.modules.scheduler.get_bool", side_effect=lambda key, *args: (
+                key != "GY_ORGANIZE_EMBY_REFRESH" and get_bool(key, *args)
+            )),
+            patch.object(notification_center, "_dispatch_stop", Event()),
+            patch.object(notification_center, "send_event_result", side_effect=[
+                TelegramSendResult(ok=True, message_id=86),
+                TelegramSendResult(ok=False, status_code=408, error="ReadTimeout"),
+            ]) as send,
+            patch.object(notification_center, "edit_event_result", return_value=TelegramSendResult(
+                ok=True, message_id=86,
+            )) as edit,
+        ):
+            original = publish_download_lifecycle(requests[0], deliver_now=False)
+            unacknowledged = publish_download_lifecycle(requests[1], deliver_now=False)
+            self.assertTrue(original.queued, original)
+            self.assertTrue(unacknowledged.queued, unacknowledged)
+            self.assertTrue(notification_center.drain_telegram_notifications(event_key=original.event_key))
+            self.assertFalse(notification_center.drain_telegram_notifications(event_key=unacknowledged.event_key))
+            db.init_db()
+            resumed = self.scheduler()
+            result = self.execute(resumed, self.recovered_options(resumed))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["stats"]["generated"], 3)
+            self.assertEqual(len(list(self.root.rglob("*.strm"))), 3)
+            notification_center.drain_telegram_notifications()
+
+        self.assertEqual(send.call_count, 2)
+        edit.assert_called_once()
+        self.assertEqual(edit.call_args.kwargs, {"chat_id": "100", "message_id": 86})
+        self.assertEqual(dict(edit.call_args.args[0].fields)["STRM"], "完成")
+        known = get_notification(original.event_key)
+        unknown = get_notification(unacknowledged.event_key)
+        missing_key = notification_center.notification_thread_event_key(
+            f"download:{requests[2]}", topic="download", chat_id="100",
+        )
+        self.assertIsNone(get_notification(missing_key))
+        assert known is not None and unknown is not None
+        self.assertEqual((known["status"], known["message_id"]), ("sent", 86))
+        self.assertEqual((unknown["status"], unknown["message_id"]), ("outcome_unknown", None))
+
+    def test_queued_cold_strm_edit_cannot_override_a_new_download_generation(self):
+        request, _, _ = self.seed(chat_id="100")
+        change = self.change()
+        self.queue(self.scheduler(), [request], [change])
+        with (
+            patch("app.modules.scheduler._publish_linked_notification_threads", _publish_linked_notification_threads),
+            patch.object(notification_center, "_dispatch_stop", Event()) as stop,
+            patch.object(notification_center, "send_event_result", return_value=TelegramSendResult(
+                ok=True, message_id=86,
+            )) as send,
+            patch.object(notification_center, "edit_event_result") as edit,
+        ):
+            original = publish_download_lifecycle(request)
+            self.assertTrue(original.delivered)
+            db.init_db()
+            stop.set()
+            resumed = self.scheduler()
+            result = self.execute(resumed, self.recovered_options(resumed))
+            self.assertTrue(result["ok"], result)
+            scheduled = get_notification(original.event_key)
+            assert scheduled is not None
+            self.assertEqual(scheduled["status"], "pending")
+            strm_repo.enqueue_strm_change_targets([change], download_request_ids=[request])
+            stop.clear()
+            notification_center.drain_telegram_notifications(event_key=original.event_key)
+
+        send.assert_called_once()
+        edit.assert_not_called()
+        final = get_notification(original.event_key)
+        assert final is not None
+        self.assertEqual((final["status"], final["last_error"]), ("suppressed", "StrmReceiptSuperseded"))
+        self.assertEqual(final["message_id"], 86)
 
     def test_refresh_retry_clears_only_handoff_partial_without_asserting_library_presence(
         self,

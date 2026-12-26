@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 from app import database as db
 
 if TYPE_CHECKING:
+    from app.clients.guangya import GuangYaFile
     from app.modules.media_server_profiles import MediaRefreshIntent
 
 
@@ -42,6 +43,7 @@ class StrmRefreshPolicy:
     request_owners: Iterable[dict[str, Any]] | None = None
     enabled: bool = True
     refresh_targets: dict[str, MediaRefreshIntent] | None = None
+    run_id: int | None = None
 
     def with_current_targets(self) -> StrmRefreshPolicy:
         from app.modules.media_server_profiles import capture_media_refresh_intents
@@ -54,7 +56,7 @@ class StrmRefreshPolicy:
             return
         from app.modules.media_refresh import plan_refresh_targets
 
-        planned = plan_refresh_targets(changed_dirs=targets, media_roots=[self.media_root])
+        planned = plan_refresh_targets(changed_dirs=targets, media_roots=[self.media_root], coalesce=False)
         enqueue_strm_refresh_paths(planned.targets, policy=self)
 
     def record(self, conn: sqlite3.Connection, paths: Iterable[object] | None) -> None:
@@ -65,8 +67,8 @@ class StrmRefreshPolicy:
         paths = _normalize_refresh_paths(paths)
         # 历史任务未保存媒体根，保留其明确目标；新任务按冻结的根规划目录。
         planned = (
-            plan_refresh_targets(changed_paths=paths, media_roots=[self.media_root])
-            if self.media_root else plan_refresh_targets(changed_dirs=paths, media_roots=[self.media_root])
+            plan_refresh_targets(changed_paths=paths, media_roots=[self.media_root], coalesce=False)
+            if self.media_root else plan_refresh_targets(changed_dirs=paths, coalesce=False)
         )
         targets = planned.targets
         if paths and not targets:
@@ -75,6 +77,7 @@ class StrmRefreshPolicy:
             _enqueue_strm_refresh_paths(
                 conn, targets, stamp=db.now(), allow_emby=self.allow_emby, refresh_targets=self.refresh_targets,
                 request_owners=self.request_owners,
+                run_id=self.run_id,
             )
 
 
@@ -826,6 +829,7 @@ def _enqueue_strm_refresh_paths(
     allow_emby: bool,
     refresh_targets: dict[str, MediaRefreshIntent] | None,
     request_owners: Iterable[dict[str, Any]] | None = None,
+    run_id: int | None = None,
 ) -> list[dict[str, Any]]:
     from app.repositories.strm_request_ownership import (
         _attach_request_work,
@@ -833,7 +837,10 @@ def _enqueue_strm_refresh_paths(
     )
     if refresh_targets is not None and not allow_emby:
         refresh_targets = {key: value for key, value in refresh_targets.items() if key != "emby"}
-    intent_json = json.dumps(refresh_targets, separators=(",", ":")) if refresh_targets is not None else None
+    intent = refresh_targets
+    if run_id is not None:
+        intent = {**(refresh_targets or {}), "_strm_run_id": run_id}
+    intent_json = json.dumps(intent, separators=(",", ":")) if intent is not None else None
     entries: list[dict[str, Any]] = []
     for path in _normalize_refresh_paths(paths):
         token = uuid.uuid4().hex
@@ -845,7 +852,8 @@ def _enqueue_strm_refresh_paths(
             (path, int(allow_emby), token, stamp, stamp, intent_json),
         )
         _attach_request_work(conn, request_owners, "refresh", refresh_work_key(path, allow_emby))
-        entries.append({"path": path, "allow_emby": allow_emby, "event_token": token, "refresh_targets": refresh_targets})
+        entries.append({"path": path, "allow_emby": allow_emby, "event_token": token,
+                        "refresh_targets": refresh_targets, "run_id": run_id})
     return entries
 
 
@@ -862,6 +870,7 @@ def enqueue_strm_refresh_paths(
         return _enqueue_strm_refresh_paths(
             conn, paths, stamp=db.now(), allow_emby=policy.allow_emby,
             refresh_targets=policy.refresh_targets, request_owners=policy.request_owners,
+            run_id=policy.run_id,
         )
 
 
@@ -921,20 +930,24 @@ def resolve_strm_failure_with_refresh(
         return True
 
 
-def list_strm_refresh_entries(*, limit: int = 5000) -> list[dict[str, Any]]:
+def list_strm_refresh_entries(*, limit: int | None = 5000, run_id: int | None = None) -> list[dict[str, Any]]:
     """读取未被统一队列接管的事件快照，保留 provider 边界和条件 ACK 令牌。"""
-    safe_limit = max(1, min((limit or 5000), 20000))
+    safe_limit = -1 if limit is None else max(1, min((limit or 5000), 20000))
+    where = "WHERE json_extract(refresh_intent_json,'$._strm_run_id')=? " if run_id is not None else ""
+    params = (run_id, safe_limit) if run_id is not None else (safe_limit,)
     with db.get_conn() as conn:
         rows = conn.execute(
             "SELECT path,allow_emby,event_token,refresh_intent_json FROM strm_refresh_outbox "
-            "ORDER BY updated_at,path,allow_emby LIMIT ?",
-            (safe_limit,),
+            + where + "ORDER BY updated_at,path,allow_emby LIMIT ?",
+            params,
         ).fetchall()
-    return [
-        {"path": row["path"], "allow_emby": bool(row["allow_emby"]), "event_token": row["event_token"],
-         "refresh_targets": json.loads(row["refresh_intent_json"]) if row["refresh_intent_json"] is not None else None}
-        for row in rows
-    ]
+    entries = []
+    for row in rows:
+        intent = json.loads(row["refresh_intent_json"]) if row["refresh_intent_json"] is not None else None
+        origin = intent.pop("_strm_run_id", None) if intent is not None else None
+        entries.append({"path": row["path"], "allow_emby": bool(row["allow_emby"]), "event_token": row["event_token"],
+                        "refresh_targets": intent, "run_id": origin})
+    return entries
 
 
 def count_strm_refresh_paths() -> int:
@@ -1172,6 +1185,25 @@ def unsettled_strm_metadata_file_ids(
             + "AND target_rel_path=? AND file_id NOT IN (SELECT value FROM json_each(?))",
             ("guangya", source_id, media_root, target_rel_path, json.dumps(sorted(excluded_ids))),
         )}
+
+
+def strm_metadata_handoff_owners(
+    source: str, paths: tuple[str, str], file: GuangYaFile, target_rel_path: str, *, media_root: str,
+) -> list[sqlite3.Row]:
+    """旧路径凭据只给该来源、该根和当前快照已排队的候补使用。"""
+    with db.get_conn() as conn:
+        queued = conn.execute(
+            "SELECT 1 FROM strm_metadata_queue " + _PENDING_METADATA_TARGET
+            + "AND file_id=? AND target_rel_path=? AND parent_id=? AND filename=? AND etag=? AND size=?",
+            ("guangya", source.removeprefix("guangya-meta:"), media_root, file.file_id,
+             target_rel_path, file.parent_id or "", file.name, file.etag or "", max(0, file.size or 0)),
+        ).fetchone()
+        if queued is None:
+            return []
+        return conn.execute(
+            "SELECT * FROM strm_path_cleanup WHERE source=? AND strm_path IN (?,?) AND file_id<>? ORDER BY id DESC",
+            (source, *paths, file.file_id),
+        ).fetchall()
 
 
 def cancel_stale_strm_metadata_jobs(

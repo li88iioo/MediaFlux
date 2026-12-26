@@ -2701,6 +2701,7 @@ def resolve_strm_failures_for_items(
     *,
     expected_failures: dict[str, sqlite3.Row],
     chunk_size: int = 400,
+    require_retired_metadata: bool = False,
 ) -> int:
     """批量确认已验证的失败快照；保留被重试、更新或重建的后发失败。"""
     items = [
@@ -2714,6 +2715,20 @@ def resolve_strm_failures_for_items(
     safe_chunk = max(1, min((chunk_size or 400), 180))
     timestamp = now()
     updated = 0
+    retirement = ""
+    if require_retired_metadata:
+        retirement = (
+            " AND action='metadata' "
+            "AND NOT EXISTS (SELECT 1 FROM strm_index AS i "
+            "WHERE i.source='guangya-meta:' || strm_failures.source_id AND i.file_id=strm_failures.file_id) "
+            "AND NOT EXISTS (SELECT 1 FROM strm_path_cleanup AS p "
+            "WHERE p.source='guangya-meta:' || strm_failures.source_id AND p.file_id=strm_failures.file_id) "
+            "AND NOT EXISTS (SELECT 1 FROM strm_metadata_queue AS job "
+            "WHERE job.provider='guangya' AND job.source_id=strm_failures.source_id AND job.status<>'cancelled' "
+            "AND (job.file_id=strm_failures.file_id OR (job.target_rel_path<>'' "
+            "AND REPLACE(job.target_rel_path, CHAR(92), '/')=REPLACE(strm_failures.target_rel_path, CHAR(92), '/') "
+            "AND job.status IN ('queued','running','retry_wait','failed'))))"
+        )
     with get_conn() as conn:
         for offset in range(0, len(items), safe_chunk):
             chunk = items[offset : offset + safe_chunk]
@@ -2722,7 +2737,7 @@ def resolve_strm_failures_for_items(
                 "UPDATE strm_failures SET status='resolved',updated_at=?,resolved_at=? "
                 "WHERE source_id=? AND action=? AND status='open' "
                 "AND (file_id,id,failure_count,retry_count,updated_at) "
-                f"IN (VALUES {placeholders})",
+                f"IN (VALUES {placeholders})" + retirement,
                 [timestamp, timestamp, source_id, action,
                  *(value for item in chunk for value in item)],
             )
@@ -2807,8 +2822,8 @@ def delete_strm_failures(
     source_id: str = "",
     action: str = "",
 ) -> int:
-    """按 ID 列表或筛选条件清理 STRM 失败台账记录。"""
-    clauses: list[str] = []
+    """按 ID 或筛选条件清理；领取重试的记录由实际执行者结算。"""
+    clauses = ["status<>'retrying'"]
     values: list[object] = []
     if not all_items and ids is not None:
         normalized = list(dict.fromkeys(item for item in ids if item > 0))
@@ -2826,9 +2841,8 @@ def delete_strm_failures(
         if action:
             clauses.append("action=?")
             values.append(action)
-    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     with get_conn() as conn:
-        cur = conn.execute("DELETE FROM strm_failures" + where, values)
+        cur = conn.execute("DELETE FROM strm_failures WHERE " + " AND ".join(clauses), values)
         return (cur.rowcount or 0)
 
 

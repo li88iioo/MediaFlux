@@ -1049,6 +1049,68 @@ class GuangYaSnapshotScanTests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM strm_metadata_queue").fetchone()[0], 299)
             self.assertEqual(len(strm_repo.list_strm_index("guangya:root")), 1196)
 
+    def test_account_page_cap_restarts_two_complete_snapshots_at_the_smaller_size(self):
+        client = _SnapshotTreeClient()
+        requests = []
+
+        def capped(**kwargs):
+            requests.append((kwargs["parent_id"], kwargs["page"], kwargs["page_size"]))
+            if kwargs["parent_id"] == "*":
+                kwargs["page_size"] = min(kwargs["page_size"], 100)
+            return client.files(**kwargs)
+
+        assert client.raw is not None
+        client.raw.fs_files.side_effect = capped
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            result = self.run_sync(root, client)
+            self.assertFalse(result["scan_incomplete"])
+            self.assertTrue(result["scan_bulk_used"])
+            self.assertEqual(result["generated"], 64)
+            self.assertEqual([(page, size) for parent, page, size in requests if parent == "*"],
+                             [(0, 1000), (0, 100), (1, 100), (0, 100), (1, 100)])
+            self.assertIn((None, 0), client.calls)
+
+    def test_incomplete_account_tail_requires_complete_scoped_reads_before_writing(self):
+        client = _SnapshotTreeClient()
+        client.rows.extend(client.row(f"outside-{i}", f"Other-{i}.mkv", "0") for i in range(880))
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            self.assertEqual(self.run_sync(root, client)["generated"], 64)
+            before = {p: p.read_bytes() for p in Path(root).rglob("*.strm")}
+            client.rows[:] = [row for row in client.rows if row["fileId"] != "f1"]
+
+            def truncated(**kwargs):
+                response = client.files(**kwargs)
+                if kwargs["parent_id"] == "*" and kwargs["page"] == 1:
+                    response["data"]["list"] = []
+                    if failure == "root_changed":
+                        client.rows.append(client.row("late", "Later.mkv", "root"))
+                if kwargs["parent_id"] == "d0" and failure == "child_error":
+                    raise RuntimeError("读取来源目录失败")
+                return response
+
+            assert client.raw is not None
+            client.raw.fs_files.side_effect = truncated
+            for failure in ("root_changed", "child_error", None):
+                client.calls.clear()
+                result = self.run_sync(root, client)
+                self.assertFalse(result["scan_bulk_used"])
+                self.assertEqual(client.calls.count(("root", 0)), 2)
+                self.assertEqual(client.calls.count(("*", 0)), 1)
+                if failure == "root_changed":
+                    self.assertNotIn(("d0", 0), client.calls)
+                    self.assertEqual(client.rows.pop()["fileId"], "late")
+                else:
+                    self.assertIn(("d0", 0), client.calls)
+                self.assertEqual(result["scan_incomplete"], failure is not None)
+                self.assertEqual(result["clean_skipped"], failure is not None)
+                if failure:
+                    self.assertEqual((result["generated"], result["cleaned"]), (0, 0))
+                    self.assertEqual({p: p.read_bytes() for p in Path(root).rglob("*.strm")}, before)
+                else:
+                    self.assertEqual(result["failed"], 0)
+                    self.assertEqual(result["cleaned"], 1)
+                    self.assertEqual(len(list(Path(root).rglob("*.strm"))), 63)
+
     def test_snapshot_deadline_is_not_a_directory_error(self):
         client = _SnapshotTreeClient()
         def slow(parent, page):

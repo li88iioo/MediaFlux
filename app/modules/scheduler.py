@@ -150,6 +150,44 @@ def _strm_generation_partial(stats: dict) -> bool:
     )
 
 
+def _recovered_download_notification_scope(owners: list[dict[str, Any]]) -> dict[str, Any]:
+    """冻结已领工作对应的下载代次和已送达的物理消息。"""
+    if not owners or not get_bool("TG_NOTIFICATION_ENABLED") or not get_bool("GY_ORGANIZE_NOTIFY_ENABLED"):
+        return {}
+    from app.modules.telegram_download_lifecycle import _chat_id
+    from app.modules.telegram_notification_center import get_notification_thread_snapshot
+
+    receipts = {}
+    for owner in owners:
+        request_id = int(owner["request_id"])
+        if not owner["generation"] or not owner["organize_task_id"]:
+            continue
+        try:
+            row = download_requests_repo.get_download_request(request_id)
+            chat_id = _chat_id(row) if row is not None else ""
+            if not chat_id:
+                continue
+            snapshot = get_notification_thread_snapshot(
+                f"download:{request_id}", topic="download", chat_id=chat_id,
+            )
+        except Exception as exc:
+            logger.warning("STRM 恢复读取原下载消息失败 request=%s type=%s", request_id, type(exc).__name__)
+            continue
+        if snapshot is not None and (target := snapshot.original_edit_target) is not None:
+            receipts[str(request_id)] = {
+                "chat_id": chat_id, "outbox_id": target[0], "message_id": target[1],
+                "generation": owner["generation"], "organize_task_id": owner["organize_task_id"],
+            }
+    if not receipts:
+        return {}
+    return {
+        "download_request_ids": [int(request_id) for request_id in receipts],
+        "original_download_edits": receipts,
+        "uses_default_notification_scope": False,
+        "has_silent_notification_scope": True,
+    }
+
+
 def _refresh_notification_label(refresh: dict) -> str:
     if not refresh:
         return "未启用或无目标"
@@ -214,12 +252,21 @@ def _publish_foreground_linked_notification_threads(
     try:
         from app.modules.telegram_download_lifecycle import publish_download_lifecycle
 
+        original_edits = options.get("original_download_edits")
         for request_id in _request_ids(options):
-            accepted = bool(
-                publish_download_lifecycle(
-                    request_id, media_refresh=media_refresh,
+            if original_edits is None:
+                receipt = publish_download_lifecycle(request_id, media_refresh=media_refresh)
+            else:
+                original = original_edits.get(str(request_id))
+                if (not original or not strm_run_id or not get_bool("TG_NOTIFICATION_ENABLED")
+                        or not get_bool("GY_ORGANIZE_NOTIFY_ENABLED")):
+                    continue
+                receipt = publish_download_lifecycle(
+                    request_id, media_refresh=media_refresh, expected_chat_id=original["chat_id"],
+                    expected_edit_target=(original["outbox_id"], original["message_id"]),
+                    expected_strm_receipt=(strm_run_id, original["generation"], original["organize_task_id"]),
                 )
-            ) or accepted
+            accepted = bool(receipt) or accepted
     except Exception as exc:
         if raise_errors:
             raise
@@ -1105,6 +1152,7 @@ class STRMScheduler:
         trigger_type: str = "manual",
         *,
         on_progress=None,
+        on_run_started: Callable[[int], object] | None = None,
         organize_changes: list[dict[str, Any]] | None = None,
         force_full: bool = False,
         sync_mode: str = "auto",
@@ -1144,6 +1192,11 @@ class STRMScheduler:
                 # CLI/TG 同步执行也纳入 stop() 的工作线程追踪，避免应用
                 # 关闭时只等待 scheduler 自建线程而漏掉调用方线程。
                 self._worker = threading.current_thread()
+        if on_run_started is not None:
+            try:
+                on_run_started(run_id)
+            except Exception as exc:
+                logger.warning("STRM 运行回执关联失败 run_id=%s type=%s", run_id, type(exc).__name__)
         return self._execute_locked(trigger_type, run_id)
 
     def _persist_change_targets(
@@ -2003,6 +2056,10 @@ class STRMScheduler:
                 options["notification_scopes"] = merge_notification_scopes(
                     notification_scopes(options), probe_scopes_from_changes(claimed_changes),
                 )
+                if options.get("persisted_queue_only"):
+                    recovered_scope = _recovered_download_notification_scope(recovered_owners)
+                    if recovered_scope:
+                        options["notification_scopes"].append(recovered_scope)
                 if _claimed_changes_extend_notification_scope(
                     organize_changes, claimed_changes,
                 ):
@@ -2022,7 +2079,7 @@ class STRMScheduler:
                     "download_request_owners": options.get("download_request_owners") or [],
                     "correction_receipts": options["correction_receipts"],
                 })
-            refresh_policy = self._refresh_overflow_sink(strm_root)
+            refresh_policy = replace(self._refresh_overflow_sink(strm_root), run_id=run_id)
             use_incremental = bool(
                 (trigger_type == "organize" or requested_mode == "fast")
                 and organize_changes
@@ -2417,7 +2474,8 @@ class STRMScheduler:
         notification_options: dict[str, Any] | None = None,
     ) -> dict[str, str]:
         """统一规划并保存刷新意图；关停时仅落盘，不唤醒消费者。"""
-        if not has_changes:
+        entries = strm_repo.list_strm_refresh_entries(run_id=run_id, limit=None) if run_id is not None else []
+        if not has_changes and not entries:
             logger.debug("STRM 本轮无增量变化，跳过媒体库刷新")
             return {}
         if refresh_policy is None:
@@ -2432,10 +2490,11 @@ class STRMScheduler:
             changed_paths or [],
             changed_dirs or [],
             media_roots=[refresh_policy.media_root] if refresh_policy.media_root else [],
+            coalesce=False,
         )
         if plan.reason:
             logger.info("媒体库精准刷新规划 reason=%s", plan.reason)
-        if not plan.has_targets:
+        if not plan.has_targets and not entries:
             logger.info(
                 "本轮变化没有安全的媒体库刷新目标，跳过媒体库刷新 reason=%s",
                 plan.reason or "无变化目标",
@@ -2444,10 +2503,15 @@ class STRMScheduler:
 
         from app.modules.media_refresh_coordinator import enqueue_media_refresh_paths
 
-        targets = list(plan.targets)
-        # STRM 已经落盘，媒体库刷新必须独立交接。先写 durable outbox，再尝试
-        # 投递统一刷新队列；投递失败只重试刷新，绝不重新生成 STRM。
-        entries = strm_repo.enqueue_strm_refresh_paths(targets, policy=refresh_policy)
+        # 直接交接索引提交时写下的逐项令牌，补上只有统计阶段才得知的变化。
+        covered = {entry["path"] for entry in entries}
+        missing = [target for target in plan.targets if target not in covered]
+        targets = [str(entry["path"]) for entry in entries] + missing
+        if missing:
+            new_entries = strm_repo.enqueue_strm_refresh_paths(
+                missing, policy=replace(refresh_policy, run_id=run_id),
+            )
+            entries = [*entries, *new_entries] if entries else new_entries
         from app.repositories.media_refresh_queue import register_media_refresh_handoff
 
         options = notification_options or {}

@@ -63,6 +63,7 @@ def allows_notification(
     importance: NotificationImportance | str,
     *,
     topic_enabled: bool = True,
+    topic: NotificationTopic | str | None = None,
 ) -> bool:
     """判断一条主动通知是否允许发送。
 
@@ -70,6 +71,8 @@ def allows_notification(
     ``standard/detailed`` 成功信息等级限制。
     """
     if not notifications_enabled() or not topic_enabled:
+        return False
+    if topic == NotificationTopic.STRM and not config.get_bool("STRM_NOTIFY_ENABLED"):
         return False
     try:
         normalized = NotificationImportance(str(importance))

@@ -1733,8 +1733,12 @@ class StrmHardeningTests(IsolatedDatabaseTestCase):
                     GuangYaFile("same-id", "New.mkv", False, 120, "new-etag", source_id)
                 ]
 
+                old_inode = old_path.stat().st_ino
+                failed = []
+
                 def fail_old_unlink(path_obj, *args, **kwargs):
-                    if path_obj == old_path:
+                    if path_obj.is_file() and path_obj.stat().st_ino == old_inode:
+                        failed.append(path_obj)
                         raise OSError("old path unlink failed")
                     return original_unlink(path_obj, *args, **kwargs)
 
@@ -1742,6 +1746,7 @@ class StrmHardeningTests(IsolatedDatabaseTestCase):
                     result = sync_strm(source_id, "http://example", root, client=cast(GuangYaClient, client))
 
                 self.assertTrue(result["clean_skipped"])
+                self.assertEqual(len(failed), 1, "必须实际触发原文件删除失败")
                 self.assertTrue(old_path.exists())
                 self.assertEqual(old_path.read_text(encoding="utf-8"), old_text)
                 self.assertFalse(new_path.exists())

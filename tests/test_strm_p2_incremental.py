@@ -452,8 +452,12 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
             )
             client.files[small.file_id] = small
 
+            old_inode = old_path.stat().st_ino
+            failed = []
+
             def fail_old_unlink(path_obj, *args, **kwargs):
-                if path_obj == old_path:
+                if path_obj.is_file() and path_obj.stat().st_ino == old_inode:
+                    failed.append(path_obj)
                     raise OSError("threshold cleanup unlink failed")
                 return original_unlink(path_obj, *args, **kwargs)
 
@@ -466,6 +470,7 @@ class StrmP2IncrementalTests(IsolatedDatabaseTestCase):
                 )
 
             rows = strm_repo.list_strm_index(source_key)
+            self.assertEqual(len(failed), 1, "必须实际触发原文件删除失败")
             self.assertTrue(old_path.exists())
             self.assertEqual(old_path.read_text(encoding="utf-8"), old_content)
 

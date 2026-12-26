@@ -187,6 +187,10 @@ def _normalized_binding(value: dict[str, str] | None) -> dict[str, str]:
     binding = {key: (value.get(key) or "").strip() for key in ("id", "name")}
     if not any(binding.values()):
         raise ValueError("媒体库绑定不能为空")
+    if path_space := (value.get("path_space") or "").strip():
+        if path_space not in {"local", "server"}:
+            raise ValueError("媒体库刷新路径来源无效")
+        binding["path_space"] = path_space
     return binding
 
 

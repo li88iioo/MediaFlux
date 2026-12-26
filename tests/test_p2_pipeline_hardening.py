@@ -162,15 +162,21 @@ class P2StrmOwnershipTests(IsolatedDatabaseTestCase):
             with db.get_conn() as conn:
                 conn.execute("CREATE TRIGGER reject_cleanup BEFORE DELETE ON strm_index "
                              "BEGIN SELECT RAISE(FAIL, 'cleanup commit failed'); END")
-            replace = Path.replace
+            restore = strm.move_entry_no_replace_at
+            attempts = []
 
             def fail_first_restore(backup, target):
+                attempts.append(target)
                 if target == paths[0]:
                     raise PermissionError("first restore denied")
-                return replace(backup, target)
+                return restore(backup, target)
 
-            with patch.object(Path, "replace", fail_first_restore), self.assertRaises(ExceptionGroup):
+            with patch.object(strm, "move_entry_no_replace_at", fail_first_restore), \
+                    self.assertRaises(ExceptionGroup) as errors:
                 clean_invalid_strm(root, source_key="guangya:old", valid_ids=set(), clean_empty_dirs=False)
+            self.assertCountEqual(attempts, paths)
+            self.assertIsInstance(errors.exception.exceptions[0], sqlite3.IntegrityError)
+            self.assertIsInstance(errors.exception.exceptions[1], PermissionError)
             self.assertFalse(paths[0].exists())
             self.assertEqual(paths[1].read_bytes(), b"owned-1")
             backups = list(base.glob(".mediaflux-*.backup"))
@@ -985,15 +991,17 @@ class P2OwnershipRaceRegressionTests(IsolatedDatabaseTestCase):
                 source_key, remote.file_id, "etag-1", len(original), remote.name,
                 str(target), self._fingerprint(original),
             )
-            original_copy = strm_module._copy_backup
+            publish = strm_module.move_entry_no_replace_at
             changed_once = {"done": False}
 
-            def copy_then_modify(path):
-                backup = original_copy(path)
-                if Path(path) == target and not changed_once["done"]:
+            def save_before_install(source, destination):
+                if destination == target and source.suffix == ".part":
+                    # 原文件已移到事务备份。模拟编辑器在发布和补偿前抢先保存。
+                    self.assertFalse(target.exists())
+                    self.assertEqual(source.read_bytes(), b"new-poster")
                     target.write_bytes(b"user-during-download")
                     changed_once["done"] = True
-                return backup
+                return publish(source, destination)
 
             client = Client({source_id: [remote]})
             stats = sync_strm(
@@ -1003,7 +1011,7 @@ class P2OwnershipRaceRegressionTests(IsolatedDatabaseTestCase):
             worker = STRMMetadataWorker()
             worker._client = cast(GuangYaClient, client)
             with patch(
-                "app.modules.strm._copy_backup", side_effect=copy_then_modify
+                "app.modules.strm.move_entry_no_replace_at", side_effect=save_before_install
             ), patch("app.modules.strm.requests.get", return_value=Response()):
                 worked = _process_metadata_once(worker, root)
 
@@ -1013,8 +1021,11 @@ class P2OwnershipRaceRegressionTests(IsolatedDatabaseTestCase):
             self.assertEqual(stats["metadata_queued"], 1)
             self.assertEqual(stats["metadata_failed"], 0)
             self.assertEqual(target.read_bytes(), b"user-during-download")
+            self.assertEqual([p.read_bytes() for p in target.parent.glob(".mediaflux-*.backup")], [original])
+            self.assertFalse(list(target.parent.glob(".mediaflux-*.part")))
             row = strm_repo.list_strm_index(source_key)[0]
             self.assertEqual(row["etag"], "etag-1")
+            self.assertEqual(row["content_fingerprint"], self._fingerprint(original))
             self.assertEqual(
                 strm_repo.list_strm_metadata_queue()[0]["status"], "retry_wait"
             )
@@ -1024,8 +1035,6 @@ class P2OwnershipRaceRegressionTests(IsolatedDatabaseTestCase):
             self.assertEqual(len(failures), 1)
 
     def test_invalid_cleanup_rechecks_ownership_immediately_before_delete(self) -> None:
-        import app.modules.strm as strm_module
-
         source_id = f"cleanup-race-{uuid.uuid4().hex}"
         source_key = f"guangya:{source_id}"
         with tempfile.TemporaryDirectory() as root:
@@ -1037,22 +1046,23 @@ class P2OwnershipRaceRegressionTests(IsolatedDatabaseTestCase):
                 source_key, "stale", "etag", len(owned), "stale.mkv",
                 str(target), self._fingerprint(owned),
             )
-            original_require = strm_module._require_owned_file
+            replace = Path.replace
             checks = {"count": 0}
 
-            def modify_before_final_check(path, rows, action):
-                checks["count"] += 1
-                Path(path).write_bytes(b"user-before-delete")
-                return original_require(path, rows, action)
+            def modify_before_final_check(path, destination):
+                if path == target and destination.suffix == ".backup":
+                    checks["count"] += 1
+                    path.write_bytes(b"user-before-delete")
+                return replace(path, destination)
 
-            with patch(
-                "app.modules.strm._require_owned_file",
-                side_effect=modify_before_final_check,
-            ):
+            with patch.object(Path, "replace", modify_before_final_check):
                 result = clean_invalid_strm(
                     root, source_key=source_key, valid_ids=set()
                 )
 
+            self.assertEqual(checks["count"], 1)
             self.assertTrue(result["skipped"])
+            self.assertEqual(result["blocked_paths"], [str(target)])
+            self.assertEqual(result["removed_paths"], [])
             self.assertEqual(target.read_bytes(), b"user-before-delete")
             self.assertEqual(len(strm_repo.list_strm_index(source_key)), 1)
