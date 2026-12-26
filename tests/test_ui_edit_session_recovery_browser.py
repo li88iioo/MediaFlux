@@ -1261,7 +1261,7 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
         self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, ""), (GY_CLEAR, "")])
 
     def test_guangya_definitive_automatic_refresh_rejection_offers_explicit_scan(self):
-        self.replies[("POST", GY_VALIDATE)] = [(200, GY_EXPIRED)]
+        self.replies[("POST", GY_VALIDATE)] = [(200, GY_EXPIRED), (200, GY_EXPIRED)]
         self.replies[("POST", GY_REFRESH)] = [(409, GY_REQUIRED)]
         page = self.make_page("guangya", ready="#gyLoginReason")
         self.assertIn("已失效", page.locator("#gyLoginReason").inner_text())
@@ -1269,7 +1269,10 @@ class UiEditSessionRecoveryBrowserTests(unittest.TestCase):
         self.assertTrue(page.locator("#gyStatusLoggedIn").is_hidden())
         page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
         self.settle()
-        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, ""), (GY_REFRESH, "automatic=true")])
+        # 从缓存恢复时允许一次只读状态复核，不能再次刷新失效凭据或读取目录。
+        self.assertEqual(self.guangya_posts(), [(GY_VALIDATE, ""), (GY_REFRESH, "automatic=true"), (GY_VALIDATE, "")])
+        self.assertTrue(page.get_by_role("button", name="扫码登录").is_visible())
+        self.assertTrue(page.locator("#gyStatusLoggedIn").is_hidden())
         self.assertFalse(any(request["path"] == GY_DIRS for request in self.requests))
 
     def test_guangya_directory_error_waits_for_definitive_rejection_and_fences_old_status(self):

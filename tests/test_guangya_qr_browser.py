@@ -78,6 +78,7 @@ class GuangYaQrBrowserTests(unittest.TestCase):
     def setUp(self):
         self.qr_calls = []
         self.token_writes = []
+        self.sms_posts = []
         self.qr_replies = {"start": deque(), "poll": deque(), "cancel": deque()}
         self.dir_replies = {}
         self.dir_reads = []
@@ -126,6 +127,13 @@ class GuangYaQrBrowserTests(unittest.TestCase):
                     return
                 if path in (API + "/send_sms", API + "/login", API + "/token/clear"):
                     self.token_writes.append(path)
+                    if path.endswith("/send_sms"):
+                        self.sms_posts.append(("send", request.post_data_json))
+                        route.fulfill(json={"success": True, "expires_in": 300, "is_user": True})
+                        return
+                    if path.endswith("/login"):
+                        self.sms_posts.append(("login", request.post_data_json))
+                        self.enable_new_account()
                     self.has_token = False
                     route.fulfill(json={"success": True})
                     return
@@ -465,6 +473,92 @@ class GuangYaQrBrowserTests(unittest.TestCase):
                 expect(self.button("重新生成二维码")).to_be_enabled()
                 self.assertEqual(self.qr_calls[-2:], [("start", {}), ("poll", {"login_id": terminal})])
         self.assertEqual(len(self.qr_calls), 11)
+
+    def test_returning_to_login_after_other_device_authorized_opens_root(self):
+        self.open_page(390)
+        self.enable_new_account()
+        self.page.evaluate("""() => {
+            document.dispatchEvent(new Event('visibilitychange'));
+            window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
+        }""")
+        self.wait_for_root()
+        self.assertEqual(self.validations, 3)  # 首检、回页、重载后的首检。
+        self.assertEqual(self.dir_reads, ["parent_id=0"])
+        self.assertEqual(self.token_writes, [])
+
+    def test_stale_qr_after_other_device_authorized_opens_root(self):
+        self.open_page(390)
+        self.start("old-ticket")
+        self.enable_new_account()
+        self.qr_replies["poll"].append((200, status("stale")))
+        self.page.clock.fast_forward(2000)
+        self.wait_for_root()
+        self.assertEqual(self.qr_calls, [("start", {}), ("poll", {"login_id": "old-ticket"})])
+        self.assertEqual(self.dir_reads, ["parent_id=0"])
+        self.assertEqual(self.token_writes, [])
+
+    def test_late_passive_validation_yields_to_sms_login_intent(self):
+        self.open_page(390)
+        self.enable_new_account()
+        self.page.evaluate("""() => {
+            uiHoldReplies.push({path: '/api/guangya/token/validate', key: 'passive'});
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        self.wait_held("passive")
+        self.activate(self.button("短信登录"))
+        phone = self.page.get_by_label("手机号", exact=True)
+        phone.fill("13000000000")
+        self.release("passive")
+        expect(phone).to_have_value("13000000000")
+        expect(self.page.locator("#gyStatusLoggedOut")).to_be_visible()
+        self.assertTrue(self.page.evaluate("uiReplyGates.passive.aborted"))
+        self.assertEqual(self.dir_reads, [])
+        self.assertEqual(self.token_writes, [])
+
+    def test_editing_sent_phone_requires_a_fresh_sms_before_login(self):
+        self.open_page(390)
+        self.activate(self.button("短信登录"))
+        phone = self.page.get_by_label("手机号", exact=True)
+        code = self.page.locator("#gyCode")
+        phone.fill("13000000000")
+        self.activate(self.button("发送验证码"))
+        expect(code).to_be_visible()
+        code.fill("123456")
+        phone.fill("13100000000")
+        expect(code).to_be_hidden()
+        expect(code).to_have_value("")
+        expect(self.page.locator("#gyLoginBtn")).to_be_disabled()
+        expect(self.page.locator("#gyMsg")).to_contain_text("请重新发送验证码")
+        self.assertEqual(self.sms_posts, [("send", {"phone": "13000000000"})])
+
+        self.activate(self.button("发送验证码"))
+        expect(code).to_be_visible()
+        code.fill("654321")
+        self.activate(self.button("登录"))
+        self.wait_for_root()
+        self.assertEqual(self.sms_posts[1:], [
+            ("send", {"phone": "13100000000"}),
+            ("login", {"phone": "13100000000", "code": "654321"}),
+        ])
+
+    def test_editing_phone_during_send_discards_late_challenge_even_after_editing_back(self):
+        self.open_page(390)
+        self.activate(self.button("短信登录"))
+        phone = self.page.get_by_label("手机号", exact=True)
+        phone.fill("13000000000")
+        self.page.evaluate("uiHoldReplies.push({path: '/api/guangya/send_sms', key: 'sms'})")
+        self.activate(self.button("发送验证码"))
+        self.wait_held("sms")
+        phone.fill("13100000000")
+        phone.fill("13000000000")
+        self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        self.assertEqual(self.validations, 1)
+        self.release("sms")
+        expect(self.page.locator("#gyCode")).to_be_hidden()
+        expect(self.page.locator("#gyLoginBtn")).to_be_disabled()
+        expect(self.page.locator("#gyMsg")).to_contain_text("请重新发送验证码")
+        expect(self.button("发送验证码")).to_be_enabled()
+        self.assertEqual(self.sms_posts, [("send", {"phone": "13000000000"})])
 
     def test_leaving_page_sends_cancel_for_issued_ticket(self):
         # Chrome 卸载页面后可能不再把 keepalive 请求交给 Playwright 路由。

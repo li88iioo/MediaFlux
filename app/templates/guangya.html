@@ -620,7 +620,10 @@ function gyApplyValidation(data){
 }
 
 async function gyLoadStatus(manual=false){
-    if(gyTokenOperationPending || gyAuthView==='login') return;
+    const fromLogin=gyAuthView==='login';
+    const canRecheckLogin=()=>gyAuthView==='login'&&gyQrPageActive&&!document.hidden&&
+        gyLoginMethod==='qr'&&!gyQrAttempt&&gyQrState!=='completed'&&!gyTokenOperationPending;
+    if(gyTokenOperationPending || (fromLogin&&!canRecheckLogin())) return;
     const button=document.getElementById('gyValidateTokenBtn');
     if(manual) setGyTokenButtonLoading(button,true,'校验中...');
     if(gyStatusRequest) return;
@@ -628,12 +631,17 @@ async function gyLoadStatus(manual=false){
     gyStatusRequest=controller;
     const directoryReadVersion=gyDirectoryReadVersion;
     // 目录或搜索已成功读取时，先前启动的校验不能推翻该结果。
-    const isCurrent=()=>gyStatusRequest===controller && directoryReadVersion===gyDirectoryReadVersion;
+    const isCurrent=()=>gyStatusRequest===controller && directoryReadVersion===gyDirectoryReadVersion &&
+        (!fromLogin||canRecheckLogin());
     try{
-        const data=await gyApi('/token/validate',{method:'POST',signal:controller.signal});
-        if(isCurrent()) gyApplyValidation(data);
+        const data=await gyApi('/token/validate',{method:'POST',cache:'no-store',signal:controller.signal});
+        if(!isCurrent()) return;
+        if(fromLogin){
+            const status=data.validation_status ?? (data.valid?'valid':'unknown');
+            if(data.has_access_token&&status==='valid') gyCompleteLogin();
+        }else gyApplyValidation(data);
     }catch{
-        if(isCurrent()) gyShowUncertain(gyValidateToken);
+        if(!fromLogin&&isCurrent()) gyShowUncertain(gyValidateToken);
     }finally{
         if(gyStatusRequest===controller){
             gyStatusRequest=null;
@@ -654,6 +662,9 @@ const gyQrCountdown = document.getElementById('gyQrCountdown');
 const gyQrTime = document.getElementById('gyQrTime');
 const gySmsSendBtn = document.getElementById('gySendBtn');
 const gySmsLoginBtn = document.getElementById('gyLoginBtn');
+const gySmsPhoneInput = document.getElementById('gyPhone');
+const gySmsCode = document.getElementById('gyCode');
+const gySmsCodeRow = document.getElementById('gyCodeRow');
 const gySmsMessage = document.getElementById('gyMsg');
 const gySmsQrNotice = document.getElementById('gySmsQrNotice');
 const gyQrTerminalMessages = {
@@ -685,6 +696,10 @@ let gyLoginMethod='qr';
 let gyQrState='idle';
 let gyQrAttempt=null;
 let gyQrPageActive=true;
+let gySmsCurrentPhone=gySmsPhoneInput.value.trim();
+let gySmsPhoneRevision=0;
+let gySmsSentPhone='';
+let gySmsSending=false;
 
 function gySyncLoginControls(){
     const busy=gyTokenOperationPending||gyQrState==='completed';
@@ -699,13 +714,16 @@ function gySyncLoginControls(){
     gyQrCancelBtn.disabled=busy||!gyQrAttempt||Boolean(gyQrAttempt.stopReason);
     const writeBlocked=busy||Boolean(gyQrAttempt);
     gySmsSendBtn.disabled=writeBlocked;
-    gySmsLoginBtn.disabled=writeBlocked;
+    gySmsLoginBtn.disabled=writeBlocked||!gySmsSentPhone||gySmsSentPhone!==gySmsPhoneInput.value.trim();
     document.getElementById('gyClearLoginTokenBtn').disabled=writeBlocked;
 }
 
 function gySetLoginMethod(method){
     if(method===gyLoginMethod) return;
-    if(method==='sms') gyStopQr('switch');
+    if(method==='sms'){
+        gyCancelStatus();
+        gyStopQr('switch');
+    }
     gyLoginMethod=method;
     gyQrPanel.hidden=method!=='qr';
     gySmsPanel.hidden=method!=='sms';
@@ -759,6 +777,7 @@ function gyFinishQr(attempt, state){
     if(!gyQrPageActive) return;
     if(state==='completed') gyCompleteLogin();
     else if(attempt.stopReason==='replace' && gyLoginMethod==='qr') void gyStartQr();
+    else if(state==='stale'&&!attempt.stopReason) void gyLoadStatus();
 }
 
 async function gySettleQr(attempt){
@@ -851,6 +870,7 @@ async function gyPollQr(attempt){
 
 async function gyStartQr(){
     if(gyAuthView!=='login'||gyLoginMethod!=='qr'||gyQrStartBtn.disabled) return;
+    gyCancelStatus();
     const attempt={
         starting:true, loginId:'', controller:new AbortController(), deadline:Infinity,
         pollTimer:null, countdownTimer:null, stopReason:'', cancelPending:false, pollStatus:'',
@@ -887,56 +907,88 @@ gyQrStartBtn.addEventListener('click',event=>{
 });
 gyQrCancelBtn.addEventListener('click',()=>gyStopQr('cancelled'));
 
+function gyClearSmsChallenge(){
+    gySmsSentPhone='';
+    gySmsCode.value='';
+    gySmsCodeRow.hidden=true;
+    if(!gySmsSending) gySmsSendBtn.textContent='发送验证码';
+}
+
+function gyUpdateSmsPhone(){
+    const phone=gySmsPhoneInput.value.trim();
+    if(phone===gySmsCurrentPhone) return phone;
+    const needsResend=gySmsSending||Boolean(gySmsSentPhone);
+    gySmsCurrentPhone=phone;
+    gySmsPhoneRevision++;
+    gyClearSmsChallenge();
+    if(needsResend){
+        gySmsMessage.style.color='var(--danger)';
+        gySmsMessage.textContent='手机号已更改，请重新发送验证码。';
+    }
+    gySyncLoginControls();
+    return phone;
+}
+
+gySmsPhoneInput.addEventListener('input',gyUpdateSmsPhone);
+gySmsPhoneInput.addEventListener('change',gyUpdateSmsPhone);
+
 function gyResetSms(){
-    document.getElementById('gyPhone').value='';
-    document.getElementById('gyCode').value='';
-    document.getElementById('gyCodeRow').hidden=true;
+    gySmsPhoneInput.value='';
+    gySmsCurrentPhone='';
+    gySmsPhoneRevision++;
+    gyClearSmsChallenge();
     gySmsMessage.textContent='';
-    gySmsSendBtn.textContent='发送验证码';
+    gySyncLoginControls();
 }
 
 function gyCompleteLogin(){
     // 授权可能切换账号，重载页面后从根目录开始。
+    if(gyQrState!=='completed') gyRenderQr('completed');
     location.reload();
 }
 
 async function gySendSms(){
-    const phone=document.getElementById('gyPhone').value.trim();
+    const phone=gyUpdateSmsPhone();
     const button=gySmsSendBtn;
     const message=gySmsMessage;
     if(gyAuthView!=='login'||gyLoginMethod!=='sms'||button.disabled) return;
     message.style.color='var(--danger)';
     if(!phone){ message.textContent='请输入手机号'; return; }
     if(!gyBeginTokenOperation()) return;
+    const phoneRevision=gySmsPhoneRevision;
+    const isCurrent=()=>gyUpdateSmsPhone()===phone&&gySmsPhoneRevision===phoneRevision;
+    gySmsSending=true;
     button.textContent='发送中…';
     message.textContent='';
     try{
         const data=await gyApi('/send_sms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone})});
+        if(!isCurrent()) return;
         if(!data.success) throw new Error(data.error||'发送验证码失败');
-        document.getElementById('gyCodeRow').hidden=false;
-        const code=document.getElementById('gyCode');
-        code.value='';
-        code.focus({preventScroll:true});
+        gySmsSentPhone=phone;
+        gySmsCodeRow.hidden=false;
+        gySmsCode.value='';
+        gySmsCode.focus({preventScroll:true});
         message.style.color='var(--success)';
         message.textContent='验证码已发送（'+(data.is_user?'账号已注册':'新账号')+'，'+data.expires_in+'秒有效）';
-        button.textContent='重新发送验证码';
     }catch(error){
-        button.textContent='发送验证码';
-        message.textContent=error.message||'发送验证码失败，请重试';
+        if(isCurrent()) message.textContent=error.message||'发送验证码失败，请重试';
     }finally{
+        gySmsSending=false;
+        button.textContent=gySmsSentPhone?'重新发送验证码':'发送验证码';
         gyEndTokenOperation();
     }
 }
 
 async function gyLogin(){
-    const phone = document.getElementById('gyPhone').value.trim();
-    const code = document.getElementById('gyCode').value.trim();
+    const phone=gyUpdateSmsPhone();
+    const code=gySmsCode.value.trim();
     if(gyAuthView!=='login'||gyLoginMethod!=='sms'||gySmsLoginBtn.disabled) return;
     const message=gySmsMessage;
     message.style.color='var(--danger)';
     if(!code){ message.textContent='请输入验证码'; return; }
     message.style.color='';
     if(!gyBeginTokenOperation()) return;
+    gySmsPhoneInput.readOnly=true;
     message.textContent='登录中…';
     try{
         const data=await gyApi('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,code})});
@@ -944,6 +996,7 @@ async function gyLogin(){
         gyCompleteLogin();
         return;
     }catch(error){
+        gySmsPhoneInput.readOnly=false;
         message.style.color='var(--danger)';
         message.textContent=error.message||'登录失败，请重试';
     }
@@ -1476,6 +1529,7 @@ window.addEventListener('pageshow',event=>{
 });
 window.addEventListener('pagehide',()=>{
     gyQrPageActive=false;
+    gyCancelStatus();
     gyStopQr('leave');
     gyQrAttempt?.controller.abort();
     gyResetSms();
