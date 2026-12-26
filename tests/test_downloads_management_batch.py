@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from tests.support import assert_present
 
+import os
 import re
 import sqlite3
 import threading
@@ -176,6 +177,69 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
             with self.subTest(missing=missing):
                 response = self.client.post(f"/api/downloads/issues/{missing}/clear", headers=headers)
                 self.assertEqual(response.status_code, 404)
+
+    def test_issue_confirmation_clears_only_seen_failures_on_a_dual_download(self):
+        headers = self._headers()
+        for first, later, batch in (("qb", "guangya", True), ("guangya", "qb", False)):
+            with self.subTest(first=first, batch=batch):
+                request_id = self._attention(f"dual-clear:{first}")
+                fields = {"qb": "qb_status", "guangya": "gy_status"}
+                download_requests_repo.update_download_request(
+                    request_id, targets="both", status="downloading",
+                    **{fields[first]: "failed", fields[later]: "downloading"},
+                )
+                first_log = download_requests_repo.add_download_log(first, title="先失败", request_id=request_id, status="failed")
+                card = self.client.get("/api/downloads/issues").json()["items"][0]
+                self.assertEqual([stage["key"] for stage in card["stages"]], [first])
+                expected = card["attention_revisions"]
+
+                download_requests_repo.update_download_request(request_id, status="failed", **{fields[later]: "failed"})
+                later_log = download_requests_repo.add_download_log(later, title="后失败", request_id=request_id, status="failed")
+                if batch:
+                    response = self.client.post("/api/downloads/issues/batch/clear", headers=headers, json={
+                        "request_ids": [request_id], "expected_revisions": {str(request_id): expected},
+                    })
+                    self.assertEqual(response.json()["cleared"], 1)
+                else:
+                    response = self.client.post(f"/api/downloads/issues/{request_id}/clear", headers=headers,
+                                                json={"expected_revisions": expected})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(download_requests_repo.count_download_requests_requiring_attention(request_id), 1)
+                refreshed = self.client.get("/api/downloads/issues").json()["items"][0]
+                self.assertEqual([stage["key"] for stage in refreshed["stages"]], [later])
+                self.assertNotEqual(expected, refreshed["attention_revisions"])
+                row = assert_present(download_requests_repo.get_download_request(request_id))
+                self.assertFalse(row["attention_cleared_at"])
+                self.assertEqual((row["qb_status"], row["gy_status"]), ("failed", "failed"))
+                self.assertEqual(download_requests_repo.download_acknowledged_targets(row), {first})
+                with self.assertRaises(download_requests_repo.DownloadRequestRetryFenceError):
+                    download_requests_repo.create_download_request(
+                        f"repeat-acknowledged:{first}", "magnet", initial_targets=first,
+                        retry_source_request_id=request_id, retry_source_status="failed",
+                    )
+                self.assertIn(first_log, [row["id"] for row in download_requests_repo.list_download_logs()])
+                self.assertIn(later_log, [row["id"] for row in download_requests_repo.list_download_logs()])
+                self.assertEqual(self.client.post(f"/api/downloads/issues/{request_id}/clear", headers=headers,
+                    json={"expected_revisions": refreshed["attention_revisions"]}).status_code, 200)
+                self.assertEqual(download_requests_repo.count_download_requests_requiring_attention(request_id), 0)
+
+    def test_new_failure_after_unknown_outcome_cannot_be_cleared_by_old_snapshot(self):
+        request_id = self._attention("unknown-outcome")
+        headers = self._headers()
+        path = f"/api/downloads/issues/{request_id}/clear"
+        download_requests_repo.update_download_request(
+            request_id, targets="both", status="manual_review", qb_status="outcome_unknown", gy_status="completed",
+        )
+        card = self.client.get("/api/downloads/issues").json()["items"][0]
+        original = {"expected_revisions": card["attention_revisions"]}
+        self.assertEqual(self.client.post(path, headers=headers, json=original).status_code, 200)
+        row = assert_present(download_requests_repo.get_download_request(request_id))
+        self.assertEqual([stage["status"] for stage in download_requests_repo.download_request_review_stages(row)],
+                         ["outcome_unknown"])
+        download_requests_repo.update_download_request(request_id, status="completed", qb_status="failed")
+        self.assertEqual(self.client.post(path, headers=headers, json=original).status_code, 409)
+        current = self.client.get("/api/downloads/issues").json()["items"][0]
+        self.assertEqual([(stage["key"], stage["status"]) for stage in current["stages"]], [("qb", "failed")])
 
     def test_batch_clear_sql_failure_rolls_back_every_record(self):
         ids = [self._attention(f"clear-rollback:{index}") for index in range(3)]
@@ -393,6 +457,30 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
         self.assertEqual([item["id"] for item in page["items"]], [first])
         self.assertEqual(download_requests_repo.count_download_logs(), 2)
 
+    def test_resubmit_rechecks_displayed_target_before_first_and_each_later_request(self):
+        ids = [self._attention(f"batch-switch:{index}") for index in range(3)]
+        headers = self._headers()
+        endpoint = "/api/downloads/issues/batch/resubmit"
+        with patch.dict(os.environ, QB_URL="http://qb-a.invalid") as settings:
+            revision = self.client.get("/api/downloads/issues").json()["target_revisions"]["qb"]
+            choices = {"target": "qb", "expected_target_revision": revision}
+
+            def switch(request_id, target, *, qb_runtime_config, **kwargs):
+                self.assertEqual(qb_runtime_config["url"], "http://qb-a.invalid")
+                settings["QB_URL"] = "http://qb-b.invalid"
+                return {"ok": True, "request_id": 100, "status": "submitted", "succeeded": ["qb"]}
+
+            with patch("app.routes.downloads_api.resubmit_download_request", side_effect=switch) as retry:
+                response = self.client.post(endpoint, headers=headers, json={**choices, "request_ids": ids})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual([row["outcome"] for row in response.json()["items"]],
+                                 ["succeeded", "skipped", "skipped"])
+                single = f"/api/downloads/issues/{ids[1]}/resubmit"
+                self.assertEqual(self.client.post(single, headers=headers, json=choices).status_code, 409)
+                stale = self.client.post(endpoint, headers=headers, json={**choices, "request_ids": ids[1:]})
+                self.assertEqual(stale.status_code, 409)
+                retry.assert_called_once()
+
     def test_batch_resubmit_contains_partial_failures_and_skips(self):
         succeeded_id = self._attention("batch-resubmit:succeeded")
         disabled_id = self._attention("batch-resubmit:disabled")
@@ -410,7 +498,10 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
                 "both": {"enabled": enabled, "reason": reason},
             }
 
-        def resubmit(request_id: int, target: str):
+        def resubmit(request_id: int, target: str, *, qb_runtime_config, guangya_credential_generation, guangya_rules):
+            self.assertIsInstance(qb_runtime_config, dict)
+            self.assertIsNotNone(guangya_rules)
+            self.assertEqual(guangya_credential_generation, 0)
             self.assertEqual(target, "both")
             if request_id == succeeded_id:
                 return {
@@ -508,7 +599,6 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
             )
         receipts = []
         delivery = "full"
-        configured_get = download_dispatcher.get
 
         def submit(row, **_options):
             if row["title"].startswith("已受理"):
@@ -545,8 +635,7 @@ class DownloadManagementBatchApiTests(IsolatedDatabaseTestCase):
                           content_type=response.headers.get("content-type"))
 
         with (
-            patch.object(download_dispatcher, "get", side_effect=lambda key, default="":
-                         "http://qb.invalid" if key == "QB_URL" else configured_get(key, default)),
+            patch.dict(os.environ, {"QB_URL": "http://qb.invalid"}),
             patch.object(download_dispatcher, "_submit_qb", side_effect=submit) as submit_qb,
             sync_playwright() as playwright,
         ):

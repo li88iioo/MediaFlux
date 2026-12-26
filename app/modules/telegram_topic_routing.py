@@ -11,6 +11,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -40,21 +41,28 @@ def _thread(value: object) -> str:
     return normalized if _THREAD_RE.fullmatch(normalized) else ""
 
 
-def topic_mode_enabled(owner: str) -> bool:
-    return db.kv_get(f"telegram_topic_mode:v1:{_digest(owner)}") == "1"
+def topic_mode_enabled(owner: str, *, conn: sqlite3.Connection | None = None) -> bool:
+    key = f"telegram_topic_mode:v1:{_digest(owner)}"
+    if conn is None:
+        return db.kv_get(key) == "1"
+    row = conn.execute("SELECT value FROM settings_kv WHERE key=?", (key,)).fetchone()
+    return row is not None and row["value"] == "1"
 
 
 def set_topic_mode(owner: str, enabled: bool) -> None:
     db.kv_set(f"telegram_topic_mode:v1:{_digest(owner)}", "1" if enabled else "0")
 
 
-def telegram_session_scope(owner: str, thread_id: object) -> str:
-    """Append the private topic only while this owner's app isolation is on."""
+def telegram_session_scope(
+    owner: str, thread_id: object, *, is_forum: bool = False, conn: sqlite3.Connection | None = None,
+) -> str:
+    """区分论坛各话题，私聊仍由用户的应用开关决定。"""
     thread = _thread(thread_id)
-    owner_scope = owner
-    if thread and topic_mode_enabled(owner_scope):
-        return f"{owner_scope}\x1fthread:{thread}"
-    return owner_scope
+    if is_forum:
+        return f"{owner}\x1fforum:{thread if thread and thread != '1' else 'general'}"
+    if thread and topic_mode_enabled(owner, conn=conn):
+        return f"{owner}\x1fthread:{thread}"
+    return owner
 
 
 def expiry_is_live(value: Any) -> bool:
@@ -154,26 +162,32 @@ def resolve_session_callback_route(
 
 
 def bind_download_request_thread(
-    request_id: Any, thread_id: object, *, only_if_unbound: bool = False
+    request_id: Any, thread_id: object, *, only_if_unbound: bool = False,
+    conn: sqlite3.Connection | None = None,
 ) -> None:
-    _maybe_prune_expired_routes()
-    thread = _thread(thread_id)
+    """保存已核准的请求归属。显式 0 为 General，None 表示无来源。"""
+    thread = "0" if str(thread_id).strip() == "0" else _thread(thread_id)
     try:
         request = int(request_id)
     except (TypeError, ValueError):
         return
     if request <= 0 or not thread:
         return
+    if conn is None:
+        _maybe_prune_expired_routes()
     key = f"telegram_download_thread:v1:{request}"
     value = json.dumps(
         {"thread_id": thread, "expires_at": time.time() + _DOWNLOAD_ROUTE_TTL},
         separators=(",", ":"),
     )
     if not only_if_unbound:
-        db.kv_set(key, value)
+        if conn is None:
+            db.kv_set(key, value)
+        else:
+            db.kv_set_conn(conn, key, value)
         return
-    with db.get_conn() as conn:
-        conn.execute(
+    with (db.get_conn() if conn is None else nullcontext(conn)) as connection:
+        connection.execute(
             "INSERT OR IGNORE INTO settings_kv(key,value,updated_at) VALUES(?,?,?)",
             (key, value, db.now()),
         )
@@ -186,6 +200,7 @@ def download_request_thread(request_id: Any) -> int | None:
         return None
     if request <= 0:
         return None
+    _maybe_prune_expired_routes()
     key = f"telegram_download_thread:v1:{request}"
     try:
         route = json.loads(db.kv_get(key, "") or "{}")
@@ -193,8 +208,7 @@ def download_request_thread(request_id: Any) -> int | None:
         expires_at = float(route.get("expires_at") or 0) if isinstance(route, dict) else 0
     except (TypeError, ValueError):
         thread, expires_at = "", 0
-    if not thread or expires_at <= time.time():
-        _delete(key)
+    if not thread or not expiry_is_live(expires_at):
         return None
     return int(thread)
 

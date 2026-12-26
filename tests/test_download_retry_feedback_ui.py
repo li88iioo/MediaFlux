@@ -40,27 +40,46 @@ console.log(JSON.stringify(alerts));
         self.assertEqual(result[1]['type'], 'success')
         self.assertIn('已更新 1', result[1]['message'])
 
-    def test_skipped_retry_displays_backend_reason_without_changing_counts(self):
-        function = self.batch_retry_source()
+    def run_batch_retry(self, target, ids, status, receipt):
+        fixture = json.dumps({'target': target, 'ids': ids, 'status': status, 'receipt': receipt})
         result = self.run_js('''
-const selectedIssueIds=new Set([334]);
+const {target,ids,status,receipt}=''' + fixture + ''';
+const selectedIssueIds=new Set(ids);
 let issueBatchBusy=false;
 const issueActionBusy=new Set();
+let issueTargetRevisions={qb:'qb-original',guangya:'guangya-original'};
 const alerts=[];
-const appConfirm=async()=>true;
+const calls=[];
+const appConfirm=async()=>{
+    // 确认框打开期间刷新了列表，提交仍应核验原先看到的目标。
+    issueTargetRevisions={qb:'qb-new',guangya:'guangya-new'};
+    return true;
+};
 const appAlert=value=>alerts.push(value);
 const syncIssueSelectionControls=()=>{};
 const syncVisibleIssueActions=()=>{};
-const loadIssues=async()=>{};
 const loadOverview=async()=>{};
-const loadLogs=async()=>{};
-const downloadIssuePage=1,downloadLogPage=1;
-const api=async()=>({status:200,ok:true,json:async()=>({ok:false,succeeded:0,partial:0,failed:0,skipped:1,
-    items:[{source_request_id:334,outcome:'skipped',error:'光鸭任务仍在处理'}]})});
-''' + function + '''
-const accepted=await resubmitIssuesBatch('guangya');
-console.log(JSON.stringify({alerts,accepted,selected:[...selectedIssueIds]}));
+const api=async(path,options)=>{
+    calls.push({path,method:options.method,body:JSON.parse(options.body)});
+    if(receipt.transport_error)throw new Error('connection lost');
+    return {status,ok:status>=200&&status<300,json:async()=>receipt};
+};
+''' + self.batch_retry_source() + '''
+const accepted=await resubmitIssuesBatch(target);
+console.log(JSON.stringify({alerts,accepted,selected:[...selectedIssueIds],calls,posts:calls.length,busy:issueBatchBusy}));
 ''')
+        self.assertEqual(result['calls'], [{
+            'path': '/api/downloads/issues/batch/resubmit',
+            'method': 'POST',
+            'body': {'request_ids': ids, 'target': target, 'expected_target_revision': f'{target}-original'},
+        }])
+        return result
+
+    def test_skipped_retry_displays_backend_reason_without_changing_counts(self):
+        result = self.run_batch_retry('guangya', [334], 200, {
+            'ok': False, 'succeeded': 0, 'partial': 0, 'failed': 0, 'skipped': 1,
+            'items': [{'source_request_id': 334, 'outcome': 'skipped', 'error': '光鸭任务仍在处理'}],
+        })
         self.assertEqual(result['alerts'][0]['type'], 'warning')
         self.assertIn('跳过 1 条', result['alerts'][0]['message'])
         self.assertIn('请求 #334：光鸭任务仍在处理', result['alerts'][0]['message'])
@@ -68,7 +87,6 @@ console.log(JSON.stringify({alerts,accepted,selected:[...selectedIssueIds]}));
         self.assertEqual(result['selected'], [334])
 
     def test_batch_retry_deselects_accepted_and_unconfirmed_items(self):
-        function = self.batch_retry_source()
         cases = (
             (403, {'error': '凭据已过期'}, [334, 335, 336, 337], False, 'error'),
             (200, {'ok': False, 'failed': 4, 'items': [
@@ -92,25 +110,7 @@ console.log(JSON.stringify({alerts,accepted,selected:[...selectedIssueIds]}));
         )
         for status, receipt, selected, accepted, tone in cases:
             with self.subTest(receipt=receipt):
-                result = self.run_js('''
-const selectedIssueIds=new Set([334,335,336,337]);
-let issueBatchBusy=false;
-const issueActionBusy=new Set();
-const alerts=[];
-let posts=0;
-const appConfirm=async()=>true;
-const appAlert=value=>alerts.push(value);
-const syncIssueSelectionControls=()=>{};
-const syncVisibleIssueActions=()=>{};
-const loadOverview=async()=>{};
-const receipt=''' + json.dumps(receipt) + ''';
-const status=''' + str(status) + ''';
-const api=async()=>{posts++;if(receipt.transport_error)throw new Error('connection lost');
-    return {status,ok:status>=200&&status<300,json:async()=>receipt};};
-''' + function + '''
-const accepted=await resubmitIssuesBatch('qb');
-console.log(JSON.stringify({alerts,accepted,selected:[...selectedIssueIds],posts,busy:issueBatchBusy}));
-''')
+                result = self.run_batch_retry('qb', [334, 335, 336, 337], status, receipt)
                 self.assertEqual(result['selected'], selected)
                 self.assertEqual(result['accepted'], accepted)
                 self.assertEqual(result['alerts'][0]['type'], tone)

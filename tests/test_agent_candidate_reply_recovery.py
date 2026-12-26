@@ -133,7 +133,7 @@ def rig(native, monkeypatch):
         monkeypatch.setattr(native.service, "search_media", search)
         monkeypatch.setattr(downloads, "download_target_readiness", lambda target: {target: True})
         monkeypatch.setattr(downloads, "guangya_download_credential_generation", lambda: "isolated")
-        monkeypatch.setattr(downloads, "indexer_download_destination", lambda *_: {
+        monkeypatch.setattr(downloads, "indexer_download_destination", lambda *_, route=None: {
             "gy_target_dir": "isolated-folder", "gy_target_name": "隔离接收目录",
         })
         submit = AsyncMock(side_effect=AssertionError("no download may be submitted"))

@@ -33,7 +33,13 @@ from app.defaults import (
     MAX_DOWNLOAD_TORRENT_RETENTION_DAYS,
 )
 from app.logger import get_logger, log_throttled
-from app.modules.local_media_models import linked_local_media_task_id, qb_torrent_identity, qb_tracking_identities
+from app.modules.local_media_models import (
+    linked_local_media_task_id,
+    qb_submission_identity,
+    qb_torrent_identity,
+    qb_tracking_identities,
+)
+from app.modules.local_path_mapping import PathMappingError, normalize_qb_path, path_uses_casefold
 from app.modules.download_staging_cleanup import require_disposable_staging
 from app.modules.download_staging_snapshot import (
     STAGING_SETTLE_MAX_ATTEMPTS,
@@ -121,8 +127,36 @@ class _QBTaskIndex:
     def __init__(self, tasks: list, downloader_url: str = ""):
         self.downloader_url = downloader_url
         self.by_hash: dict[str, TorrentTask] = {}
+        self.by_submission: dict[str, TorrentTask | None] = {}
         for task in tasks:
             self.by_hash.setdefault(str(getattr(task, "hash", "") or "").lower(), task)
+            tag = getattr(task, "submission_tag", "")
+            if isinstance(tag, str) and (binding := qb_submission_identity(tag, downloader_url)):
+                self.by_submission[binding] = None if binding in self.by_submission else task
+
+
+def _qb_content_matches_save_path(row, task: TorrentTask) -> bool:
+    requested = str(row_value(row, "qb_save_path", "") or "").strip()
+    if not requested:
+        return True
+    try:
+        path = normalize_qb_path(requested)
+        if not path:
+            return False
+        windows = path_uses_casefold(path)
+        if windows:
+            path = path.casefold()
+        for value in (task.save_path, task.content_path):
+            if not value:
+                continue
+            candidate = normalize_qb_path(value)
+            if windows:
+                candidate = candidate.casefold()
+            if candidate != path and not candidate.startswith(path.rstrip("/") + "/"):
+                return False
+    except PathMappingError:
+        return False
+    return True
 
 
 class _GYTaskIndex:
@@ -397,33 +431,49 @@ class DownloadTracker:
             matched_qb_task = self._match_qb(row, qb_tasks)
             bindings = qb_tracking_identities(matched_qb_task, qb_tasks.downloader_url)
             frozen = str(row_value(row, "qb_completion_identity", "") or "")
+            awaiting_submission = frozen.startswith("submission:")
+            if awaiting_submission and matched_qb_task is not None and not tracking_completed_qb:
+                tagged_without_instance = frozen in bindings and not bindings.instance
+                tags_unavailable = (not getattr(matched_qb_task, "tags_reported", False)
+                                    and frozen.split(":", 2)[1] == bindings.endpoint.removeprefix("endpoint:")
+                                    and (not is_qb_torrent_complete(matched_qb_task.state, matched_qb_task.progress)
+                                         or _qb_content_matches_save_path(row, matched_qb_task)))
+                if tagged_without_instance or tags_unavailable:
+                    # 旧快照或元数据暂缺时等待下一轮；不凭哈希认领实例。
+                    matched_qb_task = None
             if not tracking_completed_qb and matched_qb_task and frozen and frozen not in bindings:
                 matched_qb_task = None
-                qb_error = "qB 下载器、种子添加时间或内容路径已变化或缺失，已停止跟踪，请核对原任务"
+                qb_error = (
+                    "当前 qB 种子缺少本次提交的归属标记或下载器已变化，已停止跟踪，请核对原任务"
+                    if awaiting_submission else "qB 下载器、种子添加时间或内容路径已变化或缺失，已停止跟踪，请核对原任务"
+                )
                 updates.update(qb_status="manual_review", error=qb_error)
             elif task := matched_qb_task:
                 qb_progress = max(0.0, min(float(task.progress or 0), 1.0))
                 state = (task.state or "").strip().lower()
-                updates["qb_task_id"] = task.hash
-                updates["qb_task_missing_since"] = None
-                if not tracking_completed_qb:
-                    if bindings.strongest and bindings.strongest != frozen:
-                        updates["qb_completion_identity"] = bindings.strongest
-                    if state in _QB_FAILURE_REASONS:
-                        updates["qb_status"] = "failed"
-                    else:
-                        updates["qb_status"] = (
-                            "completed"
-                            if is_qb_torrent_complete(state, qb_progress)
-                            else "downloading"
-                        )
+                complete = is_qb_torrent_complete(state, qb_progress)
+                if not tracking_completed_qb and complete and not _qb_content_matches_save_path(row, task):
+                    qb_error = "qB 种子的完成路径偏离本次投递目录，已停止跟踪，请核对原任务"
+                    updates.update(qb_status="manual_review", error=qb_error)
+                    matched_qb_task = None
+                else:
+                    updates.update(qb_task_id=task.hash, qb_task_missing_since=None)
+                    if not tracking_completed_qb:
+                        if bindings.strongest and bindings.strongest != frozen:
+                            updates["qb_completion_identity"] = bindings.strongest
+                        if state in _QB_FAILURE_REASONS:
+                            updates["qb_status"] = "failed"
+                        else:
+                            updates["qb_status"] = (
+                                "completed" if complete and (bindings.full or not awaiting_submission) else "downloading"
+                            )
             elif not tracking_completed_qb:
                 from app.modules.download_dispatcher import torrent_identity
 
                 identity = str(row_value(row, "qb_task_id", "") or torrent_identity(row)).lower()
                 if identity and not row_value(row, "qb_task_id", ""):
                     updates["qb_task_id"] = identity
-                if not identity:
+                if not identity and not awaiting_submission:
                     qb_error = (
                         "qB 未返回可跟踪任务标识，且无法从原始资源恢复身份；"
                         "请在下载器中核对，勿直接重复提交"
@@ -683,7 +733,7 @@ class DownloadTracker:
             self._record_local_import_probe_retry(row, task, exc)
             return
         except local_media_repo.LocalMediaQBPathBusy:
-            message = "同目录已有本地整理任务，等待其结束后自动继续"
+            message = "路径范围已有本地整理任务，等待其结束后自动继续"
             if row["local_import_status"] != "pending" or row["local_import_error"] != message:
                 apply_download_tracker_update(row, local_import_status="pending", local_import_error=message)
             return
@@ -1414,7 +1464,9 @@ class DownloadTracker:
         from app.modules.download_dispatcher import torrent_identity
 
         identity = str(row_value(row, "qb_task_id", "") or torrent_identity(row)).lower()
-        return index.by_hash.get(identity) if identity else None
+        if identity:
+            return index.by_hash.get(identity)
+        return index.by_submission.get(str(row_value(row, "qb_completion_identity", "") or ""))
 
     @staticmethod
     def _match_gy(row, tasks: list[dict] | _GYTaskIndex):

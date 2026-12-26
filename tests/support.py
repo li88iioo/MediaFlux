@@ -210,7 +210,8 @@ def persist_accepted_download_retry(request_id: int, target: str) -> int:
     )
     assert created and successor_id != request_id
     status_field = {"qb": "qb_status", "guangya": "gy_status"}[target]
-    assert repo.finalize_download_request_submission(successor_id, (target,), **{status_field: "submitted"}) == "submitted"
+    fields: dict[str, Any] = {status_field: "submitted"}
+    assert repo.finalize_download_request_submission(successor_id, (target,), **fields) == "submitted"
     return successor_id
 
 

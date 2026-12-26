@@ -1,6 +1,7 @@
 """下载日志与统一下载请求的数据访问。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -413,22 +414,36 @@ _DOWNLOAD_ATTENTION_FIELDS = (
     ("qb_status", "qb", "qB"),
     ("gy_status", "guangya", "光鸭"),
 )
-_DOWNLOAD_ATTENTION_BASE_WHERE = " OR ".join(
-    f"{field} IN ({','.join(repr(state) for state in _DOWNLOAD_ATTENTION_STATUSES)})"
-    for field, _key, _label in _DOWNLOAD_ATTENTION_FIELDS
-)
-
-
+_DOWNLOAD_ATTENTION_STATUS_SQL = "(" + ",".join(map(repr, _DOWNLOAD_ATTENTION_STATUSES)) + ")"
+_ATTENTION_NOTE_SQL = "CASE WHEN json_valid(attention_clear_note) THEN attention_clear_note ELSE '{}' END"
 _DOWNLOAD_ATTENTION_WHERE = (
-    f"({_DOWNLOAD_ATTENTION_BASE_WHERE}) AND COALESCE(attention_cleared_at,'')=''"
+    "COALESCE(attention_cleared_at,'')='' AND (" + " OR ".join(
+        f"(COALESCE({field},'') IN {_DOWNLOAD_ATTENTION_STATUS_SQL} AND NOT ("
+        f"COALESCE(json_extract({_ATTENTION_NOTE_SQL}, '$.stages.{key}.acknowledged'),0)=1 AND "
+        f"COALESCE(json_extract({_ATTENTION_NOTE_SQL}, '$.stages.{key}.status'),'')={field}))"
+        + (f" AND COALESCE(qb_status,'') NOT IN {_DOWNLOAD_ATTENTION_STATUS_SQL}"
+           f" AND COALESCE(gy_status,'') NOT IN {_DOWNLOAD_ATTENTION_STATUS_SQL}" if key == "request" else "")
+        for field, key, _label in _DOWNLOAD_ATTENTION_FIELDS
+    ) + ")"
 )
 
 
-def download_request_attention_stages(row) -> list[dict[str, str]]:
-    """待处理展示与重下载准入复用查询的下载层字段、状态和告警确认边界。"""
-    values = dict(row)
-    if values.get("attention_cleared_at"):
-        return []
+def _attention_note(row: Mapping[str, Any]) -> dict:
+    """既有审计列保存分目标告警；普通文案和历史整单确认仍可读取。"""
+    try:
+        note = json.loads(row.get("attention_clear_note") or "{}")
+    except (TypeError, ValueError):
+        return {"stages": {}}
+    if isinstance(note, dict) and isinstance(note.get("stages"), dict):
+        return note
+    return {"stages": {}}
+
+
+def _uses_target_attention(row: Mapping[str, Any]) -> bool:
+    return row.get("targets") == "both" or bool(row.get("qb_status") and row.get("gy_status"))
+
+
+def _raw_attention_stages(values: Mapping[str, Any]) -> list[dict[str, str]]:
     request_error = str(values.get("error") or "")
     stages = []
     for field, key, label in _DOWNLOAD_ATTENTION_FIELDS:
@@ -448,11 +463,61 @@ def download_request_attention_stages(row) -> list[dict[str, str]]:
     return [stage for stage in stages if stage["key"] != "request"] if len(stages) > 1 else stages
 
 
+def _acknowledged_attention_keys(values: Mapping[str, Any], stages: list[dict[str, str]]) -> set[str]:
+    if values.get("attention_cleared_at"):
+        return {stage["key"] for stage in stages}
+    notes = _attention_note(values)["stages"]
+    return {stage["key"] for stage in stages
+            if (entry := notes.get(stage["key"], {})).get("acknowledged")
+            and entry.get("status") == stage["status"]}
+
+
+def download_request_attention_stages(row) -> list[dict[str, str]]:
+    """待处理列表、计数和重新提交只看尚未确认的下载故障。"""
+    values = dict(row)
+    stages = _raw_attention_stages(values)
+    cleared = _acknowledged_attention_keys(values, stages)
+    return [stage for stage in stages if stage["key"] not in cleared]
+
+
+def download_acknowledged_targets(row) -> set[str]:
+    values = dict(row)
+    return _acknowledged_attention_keys(values, _raw_attention_stages(values)) & _DOWNLOAD_BACKEND_STATUS_FIELDS.keys()
+
+
+def _attention_revision(values: Mapping[str, Any], stage: Mapping[str, str], notes: dict) -> str:
+    key = stage["key"]
+    identity_fields = {"qb": ("qb_submitting_at", "qb_task_id"),
+                       "guangya": ("gy_submitting_at", "gy_task_id", "gy_task_ids")}
+    identity = [values["id"], key, stage["status"], notes.get(key, {}).get("revision"),
+                *(values.get(field) for field in identity_fields.get(key, ()))]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def download_attention_revisions(row) -> list[str]:
+    values = dict(row)
+    notes = _attention_note(values)["stages"]
+    return [_attention_revision(values, stage, notes) for stage in download_request_attention_stages(values)]
+
+
+def _attention_update_note(previous: sqlite3.Row, fields: dict) -> str | None:
+    values = dict(previous)
+    if values["attention_cleared_at"] or not _uses_target_attention({**values, **fields}):
+        return None
+    stages = {key: fields[field] for field, key, _label in _DOWNLOAD_ATTENTION_FIELDS
+              if field in fields and fields[field] != values[field] and fields[field] in _DOWNLOAD_ATTENTION_STATUSES}
+    if not stages:
+        return None
+    note = _attention_note(values)
+    for key, status in stages.items():
+        note["stages"][key] = {"status": status, "revision": uuid.uuid4().hex}
+    return json.dumps(note, ensure_ascii=False)
+
+
 def download_request_review_stages(row, *, target: str = "") -> list[dict[str, str]]:
     """目标受理未核实是交付事实，移出告警不会改变它。"""
     values = dict(row)
-    values.pop("attention_cleared_at", None)
-    review = [stage for stage in download_request_attention_stages(values)
+    review = [stage for stage in _raw_attention_stages(values)
               if stage["status"] in {"manual_review", "outcome_unknown"}]
     if target in {"qb", "guangya"}:
         selected = [stage for stage in review if stage["key"] == target]
@@ -460,7 +525,7 @@ def download_request_review_stages(row, *, target: str = "") -> list[dict[str, s
         if selected or values.get(field) or any(stage["key"] != "request" for stage in review):
             return selected
     if not review and values.get("status") == "manual_review":
-        return download_request_attention_stages({"status": "manual_review", "error": values.get("error")})
+        return _raw_attention_stages({"status": "manual_review", "error": values.get("error")})
     return review
 
 
@@ -985,7 +1050,8 @@ def create_download_request(request_key: str, kind: str, title: str = "",
         conn.execute("BEGIN IMMEDIATE")
         if retry_source_request_id is not None:
             source = conn.execute(
-                "SELECT id,origin,status,qb_status,gy_status,gy_batch_count,organize_status,qb_save_path "
+                "SELECT id,origin,status,qb_status,gy_status,gy_batch_count,organize_status,qb_save_path,"
+                "attention_cleared_at,attention_clear_note "
                 "FROM download_requests WHERE id=?",
                 (retry_source_request_id,),
             ).fetchone()
@@ -1002,6 +1068,10 @@ def create_download_request(request_key: str, kind: str, title: str = "",
                     )
             selected = {target: source[_DOWNLOAD_BACKEND_STATUS_FIELDS[target]]
                         for target in download_target_backends(initial_targets)}
+            if not retry_allow_completed and (
+                source["attention_cleared_at"] or download_acknowledged_targets(source).intersection(selected)
+            ):
+                raise DownloadRequestRetryFenceError("该下载告警已移出待处理，未重新提交")
             if "guangya" in selected and (reason := guangya_batch_retry_block_reason(source)):
                 raise DownloadRequestRetryFenceError(reason)
             guarded_statuses = (source["qb_status"], source["gy_status"]) if source["status"] in terminal_statuses else selected.values()
@@ -1317,9 +1387,9 @@ def list_download_requests_requiring_attention(
 
 
 def clear_download_request_attentions(
-    request_ids: list[int], *, batch: bool = True,
+    request_ids: list[int], *, batch: bool = True, expected_revisions: Mapping[int, list[str]] | None = None,
 ) -> dict[str, list[int]]:
-    """统一确认告警；batch 只区分审计文案，不改变事务、状态与文件边界。"""
+    """在同一写事务确认所见告警；直接调用可省略快照并确认事务内看到的告警。"""
     normalized = list(dict.fromkeys(
         value for value in request_ids if value > 0
     ))
@@ -1331,28 +1401,49 @@ def clear_download_request_attentions(
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         rows = {
-            int(row["id"]): row for row in conn.execute(
-                "SELECT id,attention_cleared_at,"
-                f"({_DOWNLOAD_ATTENTION_BASE_WHERE}) AS needs_attention "
+            int(row["id"]): dict(row) for row in conn.execute(
+                "SELECT id,targets,status,qb_status,gy_status,qb_submitting_at,gy_submitting_at,"
+                "qb_task_id,gy_task_id,gy_task_ids,error,attention_cleared_at,attention_clear_note "
                 "FROM download_requests WHERE id IN (SELECT value FROM json_each(?))",
                 (json.dumps(normalized),),
             )
         }
+        updates = []
         for request_id in normalized:
             row = rows.get(request_id)
             if row is None:
                 state = "not_found"
-            elif str(row["attention_cleared_at"] or ""):
+            elif row["attention_cleared_at"]:
                 state = "already_cleared"
             else:
-                state = "cleared" if row["needs_attention"] else "not_attention"
+                stages = _raw_attention_stages(row)
+                cleared = _acknowledged_attention_keys(row, stages)
+                receipt = _attention_note(row)
+                notes = receipt["stages"]
+                expected = expected_revisions.get(request_id, []) if expected_revisions is not None else None
+                selected = [stage for stage in stages if expected is None
+                            or _attention_revision(row, stage, notes) in expected]
+                unseen = [stage for stage in selected if stage["key"] not in cleared]
+                if unseen:
+                    state = "cleared"
+                    if _uses_target_attention(row):
+                        for stage in unseen:
+                            entry = notes.setdefault(stage["key"], {})
+                            entry.update(status=stage["status"], acknowledged=True, cleared_at=timestamp)
+                        receipt["note"] = note
+                        updates.append([request_id, None, json.dumps(receipt, ensure_ascii=False)])
+                    else:
+                        updates.append([request_id, timestamp, note])
+                else:
+                    state = "already_cleared" if selected else "not_attention"
             result[state].append(request_id)
-        if result["cleared"]:
+        if updates:
             # 同一写事务内按当前快照分类，整批一次写入；不逐条重复试写/查询。
             conn.execute(
-                "UPDATE download_requests SET attention_cleared_at=?,attention_clear_note=?,updated_at=? "
-                "WHERE id IN (SELECT value FROM json_each(?))",
-                (timestamp, note, timestamp, json.dumps(result["cleared"])),
+                "UPDATE download_requests SET attention_cleared_at=json_extract(item.value,'$[1]'),"
+                "attention_clear_note=json_extract(item.value,'$[2]'),updated_at=? "
+                "FROM json_each(?) AS item WHERE download_requests.id=json_extract(item.value,'$[0]')",
+                (timestamp, json.dumps(updates)),
             )
     return result
 
@@ -1545,7 +1636,8 @@ def unsubmitted_download_targets(row, target: str, *, retry_failed: bool = True)
             return ()
         return tuple(name for name in desired if name != original and not statuses[name])
     allowed = {"", "failed"} if retry_failed else {""}
-    return tuple(name for name in desired if statuses[name] in allowed)
+    cleared = download_acknowledged_targets(values)
+    return tuple(name for name in desired if statuses[name] in allowed and name not in cleared)
 
 
 def claim_download_request_targets(request_id: int, targets: str, *, qb_save_path: str = "") -> tuple[str, ...]:
@@ -1556,7 +1648,8 @@ def claim_download_request_targets(request_id: int, targets: str, *, qb_save_pat
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT id,origin,status,targets,qb_status,gy_status,qb_save_path,gy_offline_selection "
+            "SELECT id,origin,status,targets,qb_status,gy_status,qb_save_path,gy_offline_selection,"
+            "attention_cleared_at,attention_clear_note "
             "FROM download_requests WHERE id=?",
             (request_id,),
         ).fetchone()
@@ -1586,12 +1679,15 @@ def claim_download_request_targets(request_id: int, targets: str, *, qb_save_pat
         merged_targets = "both" if existing_targets == {"qb", "guangya"} else next(iter(existing_targets))
         sets = [
             "targets=?", "status='submitting'", "completed_at=NULL",
-            "attention_cleared_at=NULL", "attention_clear_note=''", "updated_at=?",
+            "attention_cleared_at=NULL", "attention_clear_note=?", "updated_at=?",
         ]
         if not any(stage["key"] in {"qb", "guangya"} and stage["key"] not in missing
                    for stage in download_request_review_stages(row)):
             sets.append("error=''")
-        values: list[object] = [merged_targets, timestamp]
+        note = _attention_note(dict(row))
+        for target in ("request", *missing):
+            note["stages"].pop(target, None)
+        values: list[object] = [merged_targets, json.dumps(note, ensure_ascii=False) if note["stages"] else "", timestamp]
         if "qb" in missing:
             sets.extend([
                 "qb_status='submitting'", "qb_submitting_at=?", "qb_task_id=''", "qb_task_missing_since=NULL",
@@ -1890,15 +1986,21 @@ def _update_download_request_conn(
         return False
     accepting = [target for target, field in _DOWNLOAD_BACKEND_STATUS_FIELDS.items()
                  if fields.get(field) in _ACCEPTED_DOWNLOAD_BACKEND_STATES]
-    if accepting and not conn.in_transaction:
+    track_attention = any(fields.get(field) in _DOWNLOAD_ATTENTION_STATUSES
+                          for field, _key, _label in _DOWNLOAD_ATTENTION_FIELDS)
+    if (accepting or track_attention) and not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     previous = conn.execute(
-        "SELECT qb_status,gy_status,message_id,retry_targets FROM download_requests WHERE id=?", (request_id,),
-    ).fetchone() if accepting else None
+        "SELECT targets,status,qb_status,gy_status,attention_cleared_at,attention_clear_note,message_id,retry_targets "
+        "FROM download_requests WHERE id=?", (request_id,),
+    ).fetchone() if accepting or track_attention else None
+    if track_attention and previous is not None and (note := _attention_update_note(previous, fields)):
+        sets.append("attention_clear_note=?")
+        values.append(note)
     sets.append("updated_at=?")
     values.extend([timestamp, request_id])
     conn.execute(f"UPDATE download_requests SET {', '.join(sets)} WHERE id=?", values)
-    if previous is not None:
+    if accepting and previous is not None:
         accepted = [target for target in accepting
                     if previous[_DOWNLOAD_BACKEND_STATUS_FIELDS[target]] not in _ACCEPTED_DOWNLOAD_BACKEND_STATES]
         if accepted:
@@ -2328,6 +2430,9 @@ def finalize_download_request_submission(
     claimed_targets: Iterable[str],
     submission_log: DownloadSubmissionLog | None = None,
     /,
+    *,
+    telegram_thread_id: int | None = None,
+    telegram_only_if_unbound: bool = False,
     **fields,
 ) -> str | None:
     """跟踪器看到已受理状态时，同一轮提交的日志也已可见。"""
@@ -2339,6 +2444,12 @@ def finalize_download_request_submission(
         if status is not None and submission_log is not None:
             with _submission_log_savepoint(conn, request_id, submission_log["source"]):
                 _insert_download_log(conn, request_id=request_id, **submission_log)
+            if telegram_thread_id is not None and submission_log["status"] == "submitted":
+                from app.modules.telegram_topic_routing import bind_download_request_thread
+
+                bind_download_request_thread(
+                    request_id, telegram_thread_id, only_if_unbound=telegram_only_if_unbound, conn=conn,
+                )
         return status
 
 
@@ -2391,7 +2502,7 @@ def retry_download_local_import(request_id: int) -> bool:
         conn.execute(
             "UPDATE download_requests SET local_import_status='pending',"
             "local_import_attempts=0,local_import_error='',local_import_started_at=NULL,"
-            "local_import_completed_at=NULL,attention_cleared_at=NULL,attention_clear_note='',updated_at=? "
+            "local_import_completed_at=NULL,updated_at=? "
             "WHERE id=?",
             (db.now(), request_id),
         )

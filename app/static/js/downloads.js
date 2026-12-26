@@ -18,6 +18,8 @@ let currentQbTasks = [];
 let currentQbDisplaySignature = '';
 let hasRenderedQbSummary = false;
 let currentIssueIds = [];
+let issueAttentionRevisions = new Map();
+let issueTargetRevisions = {};
 let currentLogIds = [];
 let downloadLogScope = null;
 const selectedQbHashes = new Set();
@@ -120,6 +122,19 @@ function currentQbHashes() {
     return currentQbTasks.map(task=>String(task.hash||'').trim().toLowerCase()).filter(Boolean);
 }
 
+function qbTaskRevisions(tasks=currentQbTasks){
+    return new Map(tasks.map(task=>[String(task.hash||'').trim().toLowerCase(),task.control_revision]));
+}
+
+function replaceQbTasks(tasks){
+    const previous=qbTaskRevisions();
+    const incoming=qbTaskRevisions(tasks);
+    selectedQbHashes.forEach(hash=>{
+        if(previous.get(hash)!==incoming.get(hash))selectedQbHashes.delete(hash);
+    });
+    currentQbTasks=tasks;
+}
+
 function syncQbSelectionControls() {
     const hashes=currentQbHashes();
     const available=new Set(hashes);
@@ -217,7 +232,7 @@ function updateQbSummary(qb, taskCount=currentQbTasks.length) {
 function updateQbLiveRows(qb){
     const incomingTasks=Array.isArray(qb.tasks)?qb.tasks:[];
     const keepPreviousTasks=qb.error_code==='connection_failed'&&currentQbTasks.length>0&&!incomingTasks.length;
-    if(!keepPreviousTasks)currentQbTasks=incomingTasks;
+    if(!keepPreviousTasks)replaceQbTasks(incomingTasks);
     updateQbSummary(qb,currentQbTasks.length);
     currentQbTasks.forEach(task=>{
         const hash=String(task.hash||'').trim().toLowerCase();
@@ -240,13 +255,14 @@ function updateQbLiveRows(qb){
 function renderQb(qb) {
     const incomingTasks=Array.isArray(qb.tasks)?qb.tasks:[];
     const keepPreviousTasks=qb.error_code==='connection_failed'&&currentQbTasks.length>0&&!incomingTasks.length;
-    if(!keepPreviousTasks)currentQbTasks=incomingTasks;
+    if(!keepPreviousTasks)replaceQbTasks(incomingTasks);
     const taskCount=currentQbTasks.length;
     updateQbSummary(qb,taskCount);
     const body=document.getElementById('qbList');
     const focused=document.activeElement?.closest?.('[data-qb-hash]');
     const focusState=focused&&body.contains(focused)?{
         hash:focused.dataset.qbHash||'',
+        revision:focused.dataset.qbRevision||'',
         key:document.activeElement?.dataset?.qbFocus||''
     }:null;
     if(!taskCount) {
@@ -266,7 +282,7 @@ function renderQb(qb) {
         const controlAttrs=control.disabled?'disabled aria-disabled="true"':`onclick="qbAction('${control.action}','${attr(hash)}')"`;
         const parsed = parseEntryTitle(t.name);
 
-        return `<tr class="qb-task-row${selected?' is-selected':''}" data-qb-hash="${attr(hash)}">
+        return `<tr class="qb-task-row${selected?' is-selected':''}" data-qb-hash="${attr(hash)}" data-qb-revision="${attr(t.control_revision||'')}">
             <td class="dl-task-title-cell">
                 <div class="qb-task-title-layout">
                     <label class="qb-task-check" title="选择任务">
@@ -323,7 +339,10 @@ function renderQb(qb) {
     syncQbSelectionControls();
     window.renderLucideIcons?.(body);
     if(focusState?.hash&&focusState.key){
-        body.querySelector(`[data-qb-hash="${CSS.escape(focusState.hash)}"] [data-qb-focus="${focusState.key}"]`)?.focus({preventScroll:true});
+        const row=body.querySelector(`[data-qb-hash="${CSS.escape(focusState.hash)}"]`);
+        if(row?.dataset.qbRevision===focusState.revision){
+            row.querySelector(`[data-qb-focus="${focusState.key}"]`)?.focus({preventScroll:true});
+        }
     }
 }
 
@@ -337,6 +356,7 @@ function qbDisplaySignature(qb){
         errorCode:String(qb.error_code||''),
         tasks:tasks.map(task=>({
             hash:String(task.hash||'').trim().toLowerCase(),
+            revision:String(task.control_revision||''),
             name:String(task.name||''),
             savePath:String(task.save_path||''),
             category:String(task.category||''),
@@ -479,6 +499,8 @@ function renderIssues(data) {
     const rows=data.items||[]; const page=Number(data.page)||1; const pages=Number(data.pages)||0; const total=Number(data.total)||0;
     downloadIssuePage=downloadIssueRequestedPage=page;
     currentIssueIds=rows.map(row=>Number(row.id)||0).filter(Boolean);
+    issueAttentionRevisions=new Map(rows.map(row=>[Number(row.id),row.attention_revisions]));
+    issueTargetRevisions=data.target_revisions||{};
     const issueBadgeEl=document.getElementById('tabIssuesBadge');
     if(window.MFAnim && issueBadgeEl) window.MFAnim.countUp(issueBadgeEl, total);
     else if(issueBadgeEl) issueBadgeEl.textContent=total;
@@ -645,6 +667,7 @@ async function readIssueResubmitReceipt(path,payload,matches){
 
 async function resubmitIssue(requestId,target){
     const id=Number(requestId)||0;
+    const payload={target,expected_target_revision:issueTargetRevisions[target]};
     if(!id||issueBatchBusy||issueActionBusy.has(id))return false;
     const targetNames={guangya:'光鸭',qb:'qBittorrent',both:'qBittorrent 与光鸭'};
     const targetName=targetNames[target]||'下载服务';
@@ -659,7 +682,7 @@ async function resubmitIssue(requestId,target){
     syncIssueActionButtons(id);
     syncIssueSelectionControls();
     try{
-        const data=await readIssueResubmitReceipt(`/api/downloads/issues/${id}/resubmit`,{target},receipt=>
+        const data=await readIssueResubmitReceipt(`/api/downloads/issues/${id}/resubmit`,payload,receipt=>
             receipt?.source_request_id===id&&receipt.target===target&&typeof receipt.ok==='boolean');
         if(!data||data.review_required){
             appAlert({
@@ -725,31 +748,30 @@ async function retryLocalImport(requestId){
 async function clearIssue(requestId){
     const id=Number(requestId)||0;
     if(!id||issueBatchBusy||issueActionBusy.has(id))return false;
+    const expected_revisions=issueAttentionRevisions.get(id)||[];
     const confirmed=await appConfirm({
         title:'移出待处理',
-        message:'仅将本记录移出待处理；不会删除下载任务、文件或日志，原状态和错误会保留审计。',
+        message:'仅将当前显示的告警移出待处理。下载任务、文件、原状态及错误日志均会保留。',
         confirmText:'移出待处理',
     });
     if(!confirmed)return false;
-
-    const row=document.querySelector(`.download-issue-row[data-issue-id="${id}"]`);
-    if(row && window.MFAnim){
-        window.MFAnim.slideOutAndCollapse(row);
-    }
 
     issueActionBusy.add(id);
     syncIssueActionButtons(id);
     syncIssueSelectionControls();
     let receivedResponse=false;
     try{
-        const response=await api(`/api/downloads/issues/${id}/clear`,{method:'POST'});
+        const response=await api(`/api/downloads/issues/${id}/clear`,{
+            method:'POST',body:JSON.stringify({expected_revisions}),
+        });
         receivedResponse=true;
         const data=await response.json().catch(()=>({}));
+        if(response.status===409)await loadIssues(downloadIssuePage);
         if(!response.ok||!data.ok)throw new Error(data.error||'清除失败');
         appAlert({
             type:'success',
             title:'已移出待处理',
-            message:'原请求和异常记录已保留，未删除下载文件、下载任务或下载日志。',
+            message:'已移出本次确认的告警，原请求、下载任务、文件和日志均已保留。',
         });
         await loadIssues(downloadIssuePage);
         return true;
@@ -771,6 +793,7 @@ function syncVisibleIssueActions(){currentIssueIds.forEach(syncIssueActionButton
 
 async function resubmitIssuesBatch(target){
     const requestIds=[...selectedIssueIds];
+    const payload={request_ids:requestIds,target,expected_target_revision:issueTargetRevisions[target]};
     if(issueBatchBusy||issueActionBusy.size||!requestIds.length)return false;
     const targetNames={qb:'qBittorrent',guangya:'光鸭',both:'qBittorrent 与光鸭'};
     const shortNames={qb:'qB',guangya:'光鸭',both:'两者'};
@@ -785,7 +808,7 @@ async function resubmitIssuesBatch(target){
     syncIssueSelectionControls();
     syncVisibleIssueActions();
     try{
-        const data=await readIssueResubmitReceipt('/api/downloads/issues/batch/resubmit',{request_ids:requestIds,target},receipt=>{
+        const data=await readIssueResubmitReceipt('/api/downloads/issues/batch/resubmit',payload,receipt=>{
             if(!Array.isArray(receipt?.items)||receipt.items.length!==requestIds.length)return false;
             const returnedIds=new Set(receipt.items.filter(item=>
                 ['succeeded','partial','manual_review','failed','skipped'].includes(item?.outcome)
@@ -842,9 +865,10 @@ async function resubmitIssuesBatch(target){
 async function clearIssuesBatch(){
     const requestIds=[...selectedIssueIds];
     if(issueBatchBusy||issueActionBusy.size||!requestIds.length)return false;
+    const expected_revisions=Object.fromEntries(requestIds.map(id=>[id,issueAttentionRevisions.get(id)||[]]));
     const confirmed=await appConfirm({
         title:`清理 ${requestIds.length} 条待处理`,
-        message:'仅将选中的记录移出待处理；不会删除下载任务、实际文件、原请求或下载日志。',
+        message:'仅将所选记录当前显示的告警移出待处理。下载任务、实际文件、原请求和下载日志均会保留。',
         confirmText:`清理 ${requestIds.length} 条`,
         danger:true,
     });
@@ -855,11 +879,12 @@ async function clearIssuesBatch(){
     syncVisibleIssueActions();
     let receivedResponse=false;
     try{
-        const response=await api('/api/downloads/issues/batch/clear',{method:'POST',body:JSON.stringify({request_ids:requestIds})});
+        const response=await api('/api/downloads/issues/batch/clear',{
+            method:'POST',body:JSON.stringify({request_ids:requestIds,expected_revisions}),
+        });
         receivedResponse=true;
         const data=await response.json().catch(()=>({}));
         if(!response.ok||!data.ok)throw new Error(data.error||'批量清理失败');
-        selectedIssueIds.clear();
         appAlert({
             type:Number(data.skipped||0)?'warning':'success',
             title:'待处理批量清理完成',
@@ -927,17 +952,24 @@ async function clearLogsBatch(allMatching=false){
     }
 }
 
-async function runQbAction(action, hashes, clearSelection=false) {
-    const unique=[...new Set((hashes||[]).map(hash=>String(hash||'').trim().toLowerCase()).filter(Boolean))];
-    if(qbActionBusy||!unique.length)return false;
+function qbControlSnapshot(hashes){
+    const revisions=qbTaskRevisions();
+    if(!hashes.length||hashes.some(hash=>!revisions.get(hash)))return null;
+    return {hashes,expected_task_revisions:Object.fromEntries(hashes.map(hash=>[hash,revisions.get(hash)]))};
+}
+
+async function runQbAction(action, snapshot, clearSelection=false) {
+    if(qbActionBusy||!snapshot)return false;
     qbActionBusy=true;
     syncQbSelectionControls();
     let succeeded=false;
+    let stale=false;
     try {
-        const response=await api('/api/downloads/qb/'+action,{method:'POST',body:JSON.stringify({hashes:unique})});
+        const response=await api('/api/downloads/qb/'+action,{method:'POST',body:JSON.stringify(snapshot)});
+        stale=response.status===409;
         const data=await response.json().catch(()=>({}));
         if(!response.ok||data.error)throw new Error(data.error||'任务操作失败');
-        if(clearSelection)selectedQbHashes.clear();
+        if(clearSelection)snapshot.hashes.forEach(hash=>selectedQbHashes.delete(hash));
         succeeded=true;
     } catch(error) {
         appAlert({type:'error',title:'qB 操作失败',message:error.message||'无法连接下载服务，请检查 qBittorrent 配置和网络状态。'});
@@ -945,25 +977,28 @@ async function runQbAction(action, hashes, clearSelection=false) {
         qbActionBusy=false;
         syncQbSelectionControls();
     }
-    if(succeeded)await loadOverview(true);
+    if(succeeded||stale)await loadOverview(succeeded);
     return succeeded;
 }
 
-function qbAction(action, hash){return runQbAction(action,[hash],false);}
+function qbAction(action, hash){return runQbAction(action,qbControlSnapshot([hash]));}
 const qbRemovalMessage='从 qBittorrent 移除任务，并停止对应的本地下载跟踪或尚未执行的自动入库。已下载文件会保留。';
 async function qbDelete(hash){
+    const snapshot=qbControlSnapshot([hash]);
+    if(!snapshot||qbActionBusy)return false;
     const confirmed=await appConfirm({title:'移除 qB 任务',message:qbRemovalMessage,confirmText:'移除任务',danger:true});
     if(!confirmed)return false;
-    return runQbAction('delete',[hash],false);
+    return runQbAction('delete',snapshot);
 }
 async function qbBulkAction(action){
     const hashes=[...selectedQbHashes];
-    if(!hashes.length)return false;
+    const snapshot=qbControlSnapshot(hashes);
+    if(!snapshot||qbActionBusy)return false;
     if(action==='delete'){
         const confirmed=await appConfirm({title:`移除 ${hashes.length} 个 qB 任务`,message:qbRemovalMessage,confirmText:`移除 ${hashes.length} 个任务`,danger:true});
         if(!confirmed)return false;
     }
-    return runQbAction(action,hashes,true);
+    return runQbAction(action,snapshot,true);
 }
 
 document.getElementById('qbList').addEventListener('change',event=>{

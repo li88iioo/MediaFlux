@@ -7,6 +7,7 @@ import unittest
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 from tests.support import assert_present, isolated_test_database
@@ -146,11 +147,13 @@ class DownloadSubmissionClockTests(unittest.TestCase):
                 self.assertEqual(self.row(request_id)[f"{prefix}_status"], "manual_review")
                 self.assertEqual(self.row(request_id)[f"{peer_prefix}_status"], "submitting")
                 self.assertEqual(download_requests_repo.recover_stale_submitting_download_requests(), 0)
+                peer_fields: dict[str, Any] = {f"{peer_prefix}_status": "submitted"}
+                first_fields: dict[str, Any] = {f"{prefix}_status": "submitted"}
                 self.assertEqual(download_requests_repo.finalize_download_request_submission(
-                    request_id, (peer,), **{f"{peer_prefix}_status": "submitted"},
+                    request_id, (peer,), **peer_fields,
                 ), "manual_review")
                 self.assertIsNone(download_requests_repo.finalize_download_request_submission(
-                    request_id, (first,), **{f"{prefix}_status": "submitted"},
+                    request_id, (first,), **first_fields,
                 ))
                 self.assertEqual(self.row(request_id)[f"{peer_prefix}_submitting_at"], peer_at)
 

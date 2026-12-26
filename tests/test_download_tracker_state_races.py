@@ -884,6 +884,12 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
         self.assertEqual(persisted["status"], "resubmitted")
 
     def test_other_backend_manual_review_does_not_strand_cloud_settle_retry(self):
+        self._check_dual_target_cloud_settle_retry(clear_attention=False)
+
+    def test_acknowledging_qb_attention_preserves_cloud_settle_retry(self):
+        self._check_dual_target_cloud_settle_retry(clear_attention=True)
+
+    def _check_dual_target_cloud_settle_retry(self, *, clear_attention: bool):
         request_id = self._request(
             status="manual_review", qb_status="manual_review", gy_status="submitted",
             gy_isolated=1, gy_target_dir="stage", gy_staging_parent_dir="parent",
@@ -914,6 +920,10 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
             self.assertEqual(row["notification_delivery_status"], "sent")
             self.organize.assert_not_called()
             self.assertNotIn(request_id, {r["id"] for r in download_requests_repo.list_active_download_requests()})
+            if clear_attention:
+                result = download_requests_repo.clear_download_request_attentions([request_id])
+                self.assertEqual(result["cleared"], [request_id])
+                self.assertEqual(download_requests_repo.count_download_requests_requiring_attention(request_id), 0)
             download_requests_repo.update_download_request(request_id, organize_next_retry_at="2000-01-01 00:00:00")
             self.assertEqual(self.tracker.run_once(), 1)
             self.organize.assert_called_once()

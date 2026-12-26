@@ -87,6 +87,28 @@ class DownloadRetryTests(IsolatedDatabaseTestCase):
                     )
                 backend.assert_not_called()
 
+    def test_retry_keeps_confirmed_qb_server_and_category_across_successor_creation(self):
+        request_id = self.request(status="failed", targets="qb", gy_status="")
+        create = dispatcher.create_request
+
+        def create_and_switch(*args, **kwargs):
+            result = create(*args, **kwargs)
+            os.environ.update(QB_URL="http://other.invalid", QB_CATEGORY="Movies")
+            return result
+
+        with (
+            patch.dict(os.environ, {"QB_CATEGORY": "Animation"}),
+            patch.object(dispatcher, "create_request", side_effect=create_and_switch),
+            patch.object(dispatcher, "_submit_qb", return_value={"ok": True}) as submit,
+        ):
+            before = dispatcher.prepare_download_retry(request_id, "qb")
+            dispatcher.resubmit_download_request(
+                request_id, "qb", origin="agent", expected_fingerprint=before["fingerprint"],
+            )
+        submit.assert_called_once()
+        runtime = submit.call_args.kwargs["runtime_config"]
+        self.assertEqual((runtime["url"], runtime["category"]), ("http://qb.invalid", "Animation"))
+
     def test_unknown_selected_target_cannot_be_retried(self):
         request_id = self.request(qb_status="outcome_unknown")
         with patch.object(dispatcher, "_submit_qb") as backend:

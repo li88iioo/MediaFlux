@@ -753,7 +753,7 @@ def test_web_qb_removal_cancels_requeued_local_import_even_if_qb_times_out(
 
     writer.delete_torrents.side_effect = timeout_or_retire
     monkeypatch.setattr(local_media_api, "get_local_media_scheduler", lambda: scheduler)
-    monkeypatch.setattr(downloads_api, "_qb", lambda: writer)
+    monkeypatch.setattr(downloads_api, "_qb", lambda settings: writer)
     app = FastAPI()
     app.add_middleware(SessionMiddleware, secret_key="offline-retry-then-remove")
     app.include_router(local_media_api.router)

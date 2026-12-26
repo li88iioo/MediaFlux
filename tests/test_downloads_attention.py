@@ -5,7 +5,7 @@ import re
 from types import SimpleNamespace
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -884,7 +884,8 @@ class DownloadAttentionApiTests(IsolatedDatabaseTestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["target"], "both")
         self.assertEqual(payload["succeeded"], ["qb", "guangya"])
-        resubmit.assert_called_once_with(request_id, "both")
+        resubmit.assert_called_once_with(request_id, "both", qb_runtime_config=ANY,
+                                        guangya_credential_generation=0, guangya_rules=ANY)
 
     def test_resubmit_chain_retires_failed_ancestors_before_any_stale_click(self):
         headers = self._headers()
@@ -1078,7 +1079,8 @@ class DownloadAttentionUiContractTests(unittest.TestCase):
             "async function clearIssue(requestId)",
             "data-issue-clear",
             "/clear",
-            "不会删除下载任务、文件或日志",
+            "仅将当前显示的告警移出待处理。下载任务、文件、原状态及错误日志均会保留。",
+            "仅将所选记录当前显示的告警移出待处理。下载任务、实际文件、原请求和下载日志均会保留。",
             "download-attention-operation",
             '<th style="width:42%;">问题</th>',
             'colspan="4"',

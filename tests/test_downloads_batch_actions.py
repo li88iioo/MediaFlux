@@ -147,6 +147,65 @@ class DownloadBatchActionApiTests(LoggedInDownloadsApiCase):
         self.assertEqual(response.json(), {"success": True, "action": "resume", "accepted": 2})
         client.resume_torrents.assert_called_once_with(f"{first.lower()}|{second}")
 
+    def test_web_control_revalidates_every_seen_instance_on_the_original_downloader(self):
+        import json
+        from urllib.parse import urlsplit
+
+        import requests
+
+        headers = self._headers()
+        first, second = "a" * 40, "b" * 40
+        tasks = [{"hash": torrent_hash, "name": f"示例 {index}", "added_on": 100, "size": 25_000_000,
+                  "state": "downloading", "save_path": "/incoming", "content_path": f"/incoming/{index}.mkv",
+                  "progress": 0.25} for index, torrent_hash in enumerate((first, second))]
+        visible = {32155: tasks, 32156: tasks}
+        writes = []
+        reads = []
+
+        def fake_qb(_session, method, url, **kwargs):
+            address = urlsplit(url)
+            response = requests.Response()
+            response.status_code = 200
+            if address.path.endswith("/torrents/info"):
+                reads.append(address.port)
+                body = json.dumps(visible[address.port])
+            elif address.path.endswith("/transfer/info"):
+                body = '{"connection_status":"connected"}'
+            elif address.path.endswith("/auth/login"):
+                body = "Ok."
+            elif address.path.endswith(("/app/version", "/app/webapiVersion")):
+                body = "v5.2.3"
+            else:
+                self.assertEqual((method.upper(), address.path), ("POST", "/api/v2/torrents/delete"))
+                writes.append((address.port, kwargs["data"]))
+                body = ""
+            response._content = body.encode()
+            return response
+
+        url = "http://127.0.0.1:32155"
+        config.set_and_save({"QB_URL": url, "QB_USERNAME": "local-fixture", "QB_PASSWORD": "only-for-test"})
+        with patch.object(requests.Session, "request", fake_qb):
+            overview = self.client.get("/api/downloads/overview").json()["qb"]
+            picked = {task["hash"]: task["control_revision"] for task in overview["tasks"]}
+            payload = {"hashes": [first, second], "expected_task_revisions": picked}
+            path = "/api/downloads/qb/delete"
+
+            visible[32155] = [tasks[0], {**tasks[1], "added_on": 101}]
+            self.assertEqual(self.client.post(path, headers=headers, json=payload).status_code, 409)
+            visible[32155] = [tasks[0]]
+            self.assertEqual(self.client.post(path, headers=headers, json=payload).status_code, 409)
+            config.set_and_save({"QB_URL": "http://127.0.0.1:32156"})
+            self.assertEqual(self.client.post(path, headers=headers, json=payload).status_code, 409)
+            self.assertNotIn(32156, reads)
+            self.assertEqual(writes, [])
+
+            config.set_and_save({"QB_URL": url + "/"})
+            visible[32155] = [{**task, "progress": 0.9} for task in tasks]
+            response = self.client.post(path, headers=headers, json=payload)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["accepted"], 2)
+            self.assertEqual(writes, [(32155, {"hashes": f"{first}|{second}", "deleteFiles": "false"})])
+
     def test_batch_resume_keeps_safety_check_and_qb_call_in_one_lease(self):
         headers = self._headers()
         torrent_hash = "c" * 40
@@ -474,6 +533,49 @@ class DirectDownloadApiTests(LoggedInDownloadsApiCase):
             targets = self.client.post("/api/downloads/direct/preview", headers=headers, data={"url": magnet}).json()["targets"]
         self.assertIn({"target": "guangya", "nsfw_source_id": "", "label": "光鸭·NSFW", "ready": False}, targets)
         self.assertEqual(self._request_count(), 0)
+
+    def test_direct_submit_rejects_changed_target_and_uses_original_qb_after_admission(self):
+        from app.indexers import downloads
+
+        headers = self._headers()
+        url = "magnet:?xt=urn:btih:" + "8" * 40
+        create = downloads.create_request
+        with (
+            patch.dict("os.environ", QB_URL="http://qb-one.invalid", QB_CATEGORY="first") as settings,
+            patch.object(downloads, "download_target_readiness", return_value={"qb": True, "guangya": True}),
+            patch.object(downloads, "guangya_download_credential_generation", return_value=10) as generation,
+            patch("app.modules.download_dispatcher._submit_qb", return_value={"ok": True}) as qb,
+            patch("app.modules.download_dispatcher._submit_guangya", return_value={"ok": True}) as cloud,
+        ):
+            preview = self.client.post("/api/downloads/direct/preview", headers=headers, data={"url": url})
+            options = {t["target"]: t for t in preview.json()["targets"] if "nsfw_source_id" not in t}
+
+            def submit(target):
+                return self.client.post("/api/downloads/direct/submit", headers=headers, data={
+                    "url": url, "target": target, "expected_target_revision": options[target]["target_revision"],
+                })
+
+            generation.return_value = 11
+            self.assertEqual(submit("guangya").status_code, 400)
+            self.assertEqual(submit("both").status_code, 400)
+            settings["QB_CATEGORY"] = "second"
+            self.assertEqual(submit("qb").status_code, 400)
+            self.assertEqual(self._request_count(), 0)
+            cloud.assert_not_called()
+            qb.assert_not_called()
+            settings["QB_CATEGORY"] = "first"
+
+            def switch_after_save(*args, **kwargs):
+                saved = create(*args, **kwargs)
+                settings.update(QB_URL="http://qb-two.invalid", QB_CATEGORY="second")
+                return saved
+
+            with patch.object(downloads, "create_request", side_effect=switch_after_save):
+                response = submit("qb")
+            self.assertEqual(response.status_code, 200, response.text)
+            qb.assert_called_once()
+            runtime = qb.call_args.kwargs["runtime_config"]
+            self.assertEqual((runtime["url"], runtime["category"]), ("http://qb-one.invalid", "first"))
 
     def test_cloud_submit_requires_fresh_confirmation_when_the_route_changes(self):
         headers = self._headers()

@@ -7,10 +7,11 @@ from typing import cast
 from starlette.requests import Request
 
 import json
+import os
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app import database as db
+from app import config, database as db
 from app.clients.qbittorrent import TorrentAddResult
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import rss as rss_repo
@@ -277,29 +278,39 @@ class FailedDownloadResubmitTests(InitializedWebTestCase):
         with (
             patch.object(dispatcher, "QBittorrentClient", return_value=client),
             patch.object(client, "add_torrent_detailed", side_effect=add_torrent) as backend,
-            patch.object(dispatcher, "get", side_effect=lambda key, default="": {
-                "QB_URL": "http://qb.invalid", "QB_CATEGORY": "unified-category",
-            }.get(key, default)),
-            patch("app.modules.rss.rss_download_defaults", return_value={
-                "category": "unified-category", "default_method": "qb",
-            }),
+            # RSS 首投、待处理列表及重试派发各自从同一组配置取值。
+            patch.dict(os.environ, QB_URL="http://qb.invalid", QB_CATEGORY="unified-category"),
+            patch.object(dispatcher, "get", config.get),
         ):
             engine = RSSEngine()
             self.addCleanup(engine.close)
             first = engine.download(entry_id)
             self.assertFalse(first["ok"], first)
             original_id = first["request_id"]
+            self.assertGreater(original_id, 0, first)
             for accepted in (False, True):
                 rss_repo.update_rss_subscription(sub_id, {"qb_save_path": f"/downloads/changed-{accepted}"})
+                listing = downloads_api.issues(cast(Request, None), page=1, page_size=20)
+                page = json.loads(bytes(listing.body))
+                retryable = [item["id"] for item in page["items"] if item["retry_targets"]["qb"]["enabled"]]
+                self.assertIn(original_id, retryable)
+                revision = page["target_revisions"]["qb"]
+                self.assertTrue(revision)
                 response = downloads_api.resubmit_issue(
-                    original_id, cast(Request, None), {"target": "qb"},
+                    original_id, cast(Request, None), {"target": "qb", "expected_target_revision": revision},
                 )
                 result = json.loads(bytes(response.body))
+                self.assertEqual(response.status_code, 200 if accepted else 502, result)
                 self.assertEqual(result["ok"], accepted, result)
+                self.assertEqual(result["source_request_id"], original_id)
+                self.assertGreater(result["request_id"], 0, result)
                 self.assertNotEqual(result["request_id"], original_id)
                 original_id = result["request_id"]
                 entry = assert_present(rss_repo.get_rss_entry(entry_id))
                 self.assertEqual(entry["download_request_id"], original_id)
+                successor = assert_present(download_requests_repo.get_download_request(original_id))
+                self.assertEqual(successor["qb_status"], "submitted" if accepted else "failed")
+                self.assertEqual(successor["qb_save_path"], "/downloads/rss-specific")
         self.assertEqual(backend.call_count, 3)
         for call in backend.call_args_list:
             self.assertEqual(call.kwargs["save_path"], "/downloads/rss-specific")

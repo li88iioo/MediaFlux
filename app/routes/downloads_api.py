@@ -9,6 +9,7 @@ import time
 from fastapi import APIRouter, Body, Depends, File, Form, Query, Request, UploadFile
 
 from app import config
+from app.indexers.downloads import DirectDownloadTargetChanged, capture_download_route
 from app.agent.owner_routes import web_kernel_owner
 from app.modules import magnet_batch
 from app.repositories import download_requests as download_requests_repo
@@ -26,12 +27,17 @@ from app.modules.download_dispatcher import (
     resubmit_download_request,
 )
 from app.modules.qb_control import (
+    QB_DOWNLOAD_KEYS,
     QBControlConflict,
     QBControlSafetyUnavailable,
+    QBControlStale,
     QBTaskRemovalUnconfirmed,
     assert_qb_control_allowed,
     qb_control_write_lease,
+    qb_profile_revision,
+    qb_task_control_revision,
     remove_qb_tasks,
+    verify_qb_control_tasks,
 )
 from app.repositories.download_requests import (
     can_retry_download_local_import,
@@ -103,21 +109,29 @@ def _normalize_record_ids(value, *, field: str) -> list[int]:
     return record_ids
 
 
-def _qb() -> QBittorrentClient | None:
-    url = config.get("QB_URL", "").strip()
+def _normalize_attention_revisions(value) -> list[str]:
+    if (not isinstance(value, list) or len(value) > 3
+            or any(not isinstance(item, str) or not re.fullmatch(r"[a-f0-9]{64}", item) for item in value)):
+        raise ValueError("待处理告警快照无效")
+    return value
+
+
+def _qb(settings: dict[str, str]) -> QBittorrentClient | None:
+    url = settings["QB_URL"].strip()
     if not url:
         return None
     return QBittorrentClient(
         url=url,
-        username=config.get("QB_USERNAME"),
-        password=config.get("QB_PASSWORD"),
-        api_key=config.get("QB_API_KEY"),
+        username=settings["QB_USERNAME"],
+        password=settings["QB_PASSWORD"],
+        api_key=settings["QB_API_KEY"],
     )
 
 
-def _task_json(task) -> dict:
+def _task_json(task, profile_revision: str) -> dict:
     return {
         "hash": task.hash,
+        "control_revision": qb_task_control_revision(task, profile_revision=profile_revision),
         "name": task.name,
         "progress": task.progress,
         "state": task.state,
@@ -155,6 +169,7 @@ def _attention_json(row) -> dict:
         "targets": str(row["targets"] or ""),
         "status": str(row["status"] or ""),
         "stages": download_request_attention_stages(row),
+        "attention_revisions": download_requests_repo.download_attention_revisions(row),
         "retry_targets": download_resubmit_capabilities(row),
         "retry_local_import": can_retry_download_local_import(row),
         "created_at": str(row["created_at"] or ""),
@@ -251,12 +266,14 @@ def overview(request: Request):
     }
     client = None
     try:
-        client = _qb()
+        settings = config.get_many(QB_DOWNLOAD_KEYS)
+        client = _qb(settings)
         if client is not None:
+            profile_revision = qb_profile_revision(settings)
             result["qb"] = {
                 "configured": True,
                 "online": True,
-                "tasks": [_task_json(t) for t in client.list_torrents()],
+                "tasks": [_task_json(t, profile_revision) for t in client.list_torrents()],
                 "transfer": _transfer_json(client.get_transfer_info()),
                 "version": client.get_version(),
                 "error_code": "",
@@ -345,8 +362,10 @@ def issues(
         limit=page_size,
         offset=(effective_page - 1) * page_size,
     )
+    route = capture_download_route("both")
     return api_response({
         "items": [_attention_json(row) for row in rows],
+        "target_revisions": {target: route.revision(target) for target in DOWNLOAD_TARGETS},
         "page": effective_page,
         "page_size": page_size,
         "total": total,
@@ -365,6 +384,9 @@ def resubmit_issues_batch(request: Request, data: dict | None = Body(default=Non
         return api_error("下载目标无效", 400)
     try:
         request_ids = _normalize_record_ids(data.get("request_ids"), field="request_ids")
+        revision = capture_download_route(target, expected_revision=data.get("expected_target_revision")).revision(target)
+    except DirectDownloadTargetChanged as exc:
+        return api_error(str(exc), 409)
     except ValueError as exc:
         return api_error(str(exc), 400)
 
@@ -400,7 +422,15 @@ def resubmit_issues_batch(request: Request, data: dict | None = Body(default=Non
             })
             continue
         try:
-            result = resubmit_download_request(request_id, target)
+            route = capture_download_route(target, expected_revision=revision)
+            result = resubmit_download_request(
+                request_id, target, qb_runtime_config=route.qb_runtime,
+                guangya_credential_generation=route.generation, guangya_rules=route.cloud_rules,
+            )
+        except DirectDownloadTargetChanged as exc:
+            counts["skipped"] += 1
+            items.append({"source_request_id": request_id, "outcome": "skipped", "error": str(exc)})
+            continue
         except Exception as exc:
             log_throttled(
                 logger,
@@ -450,9 +480,16 @@ def clear_issues_batch(request: Request, data: dict | None = Body(default=None))
         return api_error("请求数据必须是 JSON 对象", 400)
     try:
         request_ids = _normalize_record_ids(data.get("request_ids"), field="request_ids")
+        expected = None
+        if "expected_revisions" in data:
+            revisions = data["expected_revisions"]
+            if not isinstance(revisions, dict) or revisions.keys() != {str(request_id) for request_id in request_ids}:
+                raise ValueError("待处理告警快照须对应全部所选请求")
+            expected = {request_id: _normalize_attention_revisions(revisions[str(request_id)])
+                        for request_id in request_ids}
     except ValueError as exc:
         return api_error(str(exc), 400)
-    result = download_requests_repo.clear_download_request_attentions(request_ids)
+    result = download_requests_repo.clear_download_request_attentions(request_ids, expected_revisions=expected)
     skipped = len(result["not_attention"]) + len(result["not_found"])
     return api_response({
         "ok": True,
@@ -506,7 +543,13 @@ def resubmit_issue(
         return api_error(str(capability.get("reason") or "当前目标不可重新提交"), 400)
 
     try:
-        result = resubmit_download_request(request_id, target)
+        route = capture_download_route(target, expected_revision=data.get("expected_target_revision"))
+        result = resubmit_download_request(
+            request_id, target, qb_runtime_config=route.qb_runtime,
+            guangya_credential_generation=route.generation, guangya_rules=route.cloud_rules,
+        )
+    except DirectDownloadTargetChanged as exc:
+        return api_error(str(exc), 409)
     except Exception as exc:
         logger.exception(
             "重新提交下载请求失败 request=%s target=%s type=%s",
@@ -529,14 +572,22 @@ def resubmit_issue(
 
 
 @router.post("/issues/{request_id}/clear")
-def clear_issue(request_id: int, request: Request):
+def clear_issue(request_id: int, request: Request, data: dict | None = Body(default=None)):
     """仅确认并隐藏待处理告警，不删除任务、文件、请求或日志。"""
     require_api_login(request)
-    result = download_requests_repo.clear_download_request_attentions([request_id], batch=False)
+    expected = None
+    if data is not None and "expected_revisions" in data:
+        try:
+            expected = {request_id: _normalize_attention_revisions(data.get("expected_revisions"))}
+        except ValueError as exc:
+            return api_error(str(exc), 400)
+    result = download_requests_repo.clear_download_request_attentions(
+        [request_id], batch=False, expected_revisions=expected,
+    )
     if result["not_found"] or not any(result.values()):
         return api_error("待处理请求不存在", 404)
     if result["not_attention"]:
-        return api_error("该请求当前无需处理", 409)
+        return api_error("告警已变化，请刷新后重新确认" if expected is not None else "该请求当前无需处理", 409)
     return api_response({
         "ok": True,
         "request_id": request_id,
@@ -578,6 +629,13 @@ def qb_action(action: str, request: Request, data: dict | None = Body(default=No
         return api_error("请求数据必须是 JSON 对象", 400)
     try:
         hashes = _normalize_qb_hashes(data.get("hashes"))
+        expected = data.get("expected_task_revisions")
+        if "expected_task_revisions" in data and (
+            not isinstance(expected, dict) or expected.keys() != set(hashes)
+            or any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}\.[a-f0-9]{64}", value)
+                   for value in expected.values())
+        ):
+            raise ValueError("qB 任务快照须对应全部所选任务")
     except ValueError as exc:
         return api_error(str(exc), 400)
     joined_hashes = "|".join(hashes)
@@ -588,22 +646,31 @@ def qb_action(action: str, request: Request, data: dict | None = Body(default=No
         # 请求前本地整理刚好进入文件提交阶段。
         with qb_control_write_lease():
             assert_qb_control_allowed(hashes, operation=action)
-            client = _qb()
+            settings = config.get_many(QB_DOWNLOAD_KEYS)
+            client = _qb(settings)
             if client is None:
+                if expected is not None:
+                    raise QBControlStale("qBittorrent 已断开，请刷新后重新确认")
                 return api_error("未连接到 qBittorrent", 400)
+            observed = None
+            if expected is not None:
+                profile_revision = qb_profile_revision(settings)
+                observed = verify_qb_control_tasks(client, expected, profile_revision=profile_revision)
+                if qb_profile_revision(config.get_many(QB_DOWNLOAD_KEYS)) != profile_revision:
+                    raise QBControlStale("qBittorrent 配置已变化，请刷新后重新确认")
             if action == "pause":
                 client.pause_torrents(joined_hashes)
             elif action == "resume":
                 client.resume_torrents(joined_hashes)
             else:
                 # 下载页删除始终只移除 qB 任务，不允许客户端请求删除媒体文件。
-                receipt["tracking_stopped"] = remove_qb_tasks(client, hashes)
+                receipt["tracking_stopped"] = remove_qb_tasks(client, hashes, observed_tasks=observed)
         return api_response(receipt)
     except QBTaskRemovalUnconfirmed as exc:
         return api_response({"error": str(exc), "tracking_stopped": exc.tracking_stopped}, 502)
     except QBControlSafetyUnavailable as exc:
         return api_error(str(exc), 503)
-    except QBControlConflict as exc:
+    except (QBControlConflict, QBControlStale) as exc:
         return api_error(str(exc), 409)
     except Exception as exc:
         logger.error("qB 任务操作失败 action=%s type=%s", action, type(exc).__name__)
@@ -698,7 +765,8 @@ async def _direct_nsfw_source_id(request: Request, nsfw_source_id: str | None = 
 @router.post("/direct/submit")
 def submit_direct_download(request: Request, target: str = Form(""), url: str = Form(""),
                            file: UploadFile | None = File(None), nsfw_source_id: str | None = Depends(_direct_nsfw_source_id),
-                           expected_gy_target_dir: str | None = Form(None)):
+                           expected_gy_target_dir: str | None = Form(None),
+                           expected_target_revision: str | None = Form(None)):
     """创建幂等下载请求并提交到所选后端；与 Agent 的 downloads.submit 共用同一服务。"""
     require_api_login(request)
     from app.indexers import downloads
@@ -711,6 +779,7 @@ def submit_direct_download(request: Request, target: str = Form(""), url: str = 
         result = downloads.submit_direct_download(
             item, target, origin="web", nsfw_source_id=nsfw_source_id,
             expected_gy_target_dir=expected_gy_target_dir,
+            expected_target_revision=expected_target_revision,
         )
     except downloads.DirectDownloadTargetChanged as exc:
         return api_response({

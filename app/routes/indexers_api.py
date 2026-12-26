@@ -24,6 +24,7 @@ from app.indexers.downloads import (
     count_indexer_downloads_requiring_review,
     download_indexer_result,
     download_indexer_result_public,
+    download_target_revision,
     resubmit_indexer_download_request,
 )
 from app.indexers.errors import (
@@ -354,9 +355,10 @@ async def batch_download(request: Request, data: Any = Body(default=None)):
 
     service = get_indexer_service()
 
+    revision = download_target_revision(target)
     async def run(result_id: str) -> dict[str, Any]:
         return await download_indexer_result_public(
-            service, result_id, target, scope="manual"
+            service, result_id, target, scope="manual", expected_target_revision=revision,
         )
 
     items = await asyncio.gather(*(run(result_id) for result_id in result_ids))

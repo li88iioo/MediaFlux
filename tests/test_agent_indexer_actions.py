@@ -8,7 +8,7 @@ import json
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from app.modules.resource_candidates import _serialize_private_item, select_candidates
 from app.indexers.service import IndexerService
@@ -259,7 +259,8 @@ class AgentIndexerActionUnitTests(unittest.TestCase):
                 return_value={"qb": True},
             ),
         ):
-            first = preview_indexer_download_batch(service, [arguments["result_id"]], arguments["target"], scope="agent")[1]
+            preview, first = preview_indexer_download_batch(service, [arguments["result_id"]], arguments["target"], scope="agent")
+            self.assertEqual(preview["data"]["resources"][0]["size_text"], service.item.to_public_dict()["size_text"])
             service.result_store.item = _resource_item(title="Changed Resource")
             second = preview_indexer_download_batch(service, [arguments["result_id"]], arguments["target"], scope="agent")[1]
         self.assertNotEqual(first, second)
@@ -396,7 +397,7 @@ class AgentIndexerActionUnitTests(unittest.TestCase):
         create.assert_called_once_with(
             replace(normalized, display_title=item.title), "", "", origin="indexer:nyaa", user_id=""
         )
-        dispatch.assert_called_once_with(7, "qb", qb_save_path="", qb_category="")
+        dispatch.assert_called_once_with(7, "qb", qb_save_path="", qb_category="", qb_runtime_config=ANY)
         self.assertTrue(result["ok"])
         self.assertEqual(result["status"], "submitted")
 
@@ -501,11 +502,13 @@ class IndexerReceivingSourceTests(unittest.TestCase):
         from app.modules.offline import OfflineRules
 
         for target, field, changed in (("qb", "title", "changed candidate"), ("qb", "QB_CATEGORY", "changed"),
+                                       ("qb", "QB_URL", "http://new-qb.invalid"),
+                                       ("qb", "QB_PASSWORD", "fixture-other-password"),
                                        ("qb", "QB_CATEGORY", ""), ("guangya", "target_dir_id", "changed"),
                                        ("guangya", "secondary_dir_id", "changed")):
             with self.subTest(target=target, field=field, changed=changed):
                 service = FakeDownloadService(_resource_item())
-                values = {"QB_CATEGORY": "original",
+                values = {"QB_URL": "http://old-qb.invalid", "QB_CATEGORY": "original",
                           "QB_PASSWORD": "fixture-private-password"}
                 rules = replace(OfflineRules.from_config(), target_dir_id="original", secondary_enabled=True,
                                 secondary_dir_id="secondary-original", secondary_keywords=("Demo",))
@@ -568,6 +571,8 @@ class IndexerReceivingSourceTests(unittest.TestCase):
 
         with (
             isolated_test_database(),
+            patch.object(dispatcher, "GuangYaClient", return_value=SimpleNamespace(
+                logged_in=True, credential_generation=1, close=lambda: None)),
             patch("app.modules.organize_sources.list_nsfw_download_sources", return_value=[{"id": "special-source", "name": "FixtureSpecial"}]),
             patch.object(dispatcher, "_recover_guangya_magnet_torrent", return_value=None),
             patch.object(dispatcher, "analyze_offline_url", return_value=SimpleNamespace(allowed=True, reason="")),

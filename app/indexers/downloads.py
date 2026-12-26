@@ -11,7 +11,7 @@ import threading
 import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Any, TypedDict
 from urllib.parse import urlsplit
@@ -19,17 +19,19 @@ from urllib.parse import urlsplit
 from app import config
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import agent_download_verification as agent_download_verification_repo
-from app.clients.guangya import GuangYaClient, close_guangya_client
+from app.clients.guangya import GuangYaClient, close_guangya_client, read_guangya_credential_generation
 from app.clients.http import HttpError, HttpInvalidResponse, HttpResponseTooLarge
 from app.clients.qbittorrent import QBFileSelection
 from app.indexers.config import AIPAN_URL, DYGANG_URL, YS5266_URL, SENSITIVE_INDEXER_SITE_IDS
 from app.indexers.errors import IndexerResultExpired, IndexerResultNotFound, IndexerUnavailable, IndexerValidationError
-from app.indexers.models import ResolvedDownload
+from app.indexers.models import IndexerItem, ResolvedDownload
 from app.indexers.providers.base import magnet_infohash
 from app.logger import get_logger
 from app.modules import episode_audit
 from app.modules.media_identity import normalize_episode_verification
-from app.modules.offline import OfflineFileSelection, inspect_offline_resource
+from app.modules.offline import OfflineFileSelection, OfflineRules, inspect_offline_resource
+from app.modules.qb_control import QB_DOWNLOAD_KEYS, qb_download_runtime, qb_profile_revision
+from app.modules.web_secret import signed_context_fingerprint
 from app.modules.download_dispatcher import (
     DownloadInput,
     create_request,
@@ -90,8 +92,8 @@ class DirectDownloadPreconditionError(ValueError):
 
 
 class DirectDownloadTargetChanged(DirectDownloadPreconditionError):
-    def __init__(self):
-        super().__init__("光鸭接收目录已变化，请核对最新目标后重新确认")
+    def __init__(self, message: str = "光鸭接收目录已变化，请核对最新目标后重新确认"):
+        super().__init__(message)
 
 
 class DownloadSnapshotChanged(IndexerValidationError):
@@ -217,6 +219,9 @@ class _DownloadDestination(TypedDict, total=False):
 
 class _DirectDispatchOptions(TypedDict, total=False):
     guangya_credential_generation: int
+    qb_runtime_config: dict[str, Any]
+    telegram_thread_id: int
+    telegram_owner: tuple[str, str]
     offline_selection: OfflineFileSelection
     qb_selection: QBFileSelection
 
@@ -228,13 +233,81 @@ class _RequestOptions(TypedDict, total=False):
     user_id: str
 
 
-def indexer_download_destination(item: Any, target: str) -> _DownloadDestination:
+@dataclass(frozen=True)
+class DownloadRoute:
+    """目标选择与最终派发共享同一份参数。只有 revision 可交给客户端。"""
+
+    qb_runtime: dict[str, Any] | None = field(default=None, repr=False)
+    qb_revision: str = ""
+    generation: int | None = None
+    cloud_revision: str = ""
+    cloud_rules: OfflineRules | None = field(default=None, repr=False)
+    nsfw_sources: tuple[dict[str, str], ...] = field(default=(), repr=False)
+
+    def revision(self, target: str) -> str:
+        if target == "qb":
+            return self.qb_revision
+        if target == "guangya":
+            return self.cloud_revision
+        return hashlib.sha256(f"{self.qb_revision}:{self.cloud_revision}".encode()).hexdigest()
+
+    def require_revision(self, target: str, expected_revision: str) -> None:
+        if self.revision(target) != expected_revision:
+            raise DirectDownloadTargetChanged("下载目标或登录账号已变化，请核对最新目标后重新确认")
+
+    def dispatch_options(self) -> _DirectDispatchOptions:
+        options: _DirectDispatchOptions = {}
+        if self.qb_runtime is not None:
+            options["qb_runtime_config"] = self.qb_runtime
+        if self.generation is not None:
+            options["guangya_credential_generation"] = self.generation
+        return options
+
+
+def capture_download_route(target: str, *, expected_revision: str | None = None) -> DownloadRoute:
+    from app.modules.organize_sources import list_nsfw_download_sources
+
+    if target not in DOWNLOAD_TARGETS:
+        raise DirectDownloadPreconditionError("下载目标无效")
+    qb_runtime = generation = cloud_rules = None
+    sources: tuple[dict[str, str], ...] = ()
+    qb_revision = cloud_revision = ""
+    if target in {"qb", "both"}:
+        values = config.get_many(QB_DOWNLOAD_KEYS)
+        qb_runtime = qb_download_runtime(values)
+        qb_revision = signed_context_fingerprint(
+            [qb_profile_revision(values), values["QB_CATEGORY"]], domain="qb-download",
+        )
+    if target in {"guangya", "both"}:
+        try:
+            generation = guangya_download_credential_generation()
+        except ValueError:
+            # 未登录仍可列出选择和待处理项，写入前由同一客户端检查登录状态与世代。
+            generation = read_guangya_credential_generation()
+        cloud_rules = OfflineRules.from_config()
+        sources = tuple(list_nsfw_download_sources())
+        cloud_revision = signed_context_fingerprint(
+            [generation, asdict(cloud_rules), sources],
+            domain="guangya-download",
+        )
+    route = DownloadRoute(qb_runtime, qb_revision, generation, cloud_revision, cloud_rules, sources)
+    if expected_revision is not None:
+        route.require_revision(target, expected_revision)
+    return route
+
+
+def download_target_revision(target: str) -> str:
+    return capture_download_route(target).revision(target)
+
+
+def indexer_download_destination(item: Any, target: str, *, route: DownloadRoute | None = None) -> _DownloadDestination:
     """按服务端保存的来源分类路由；预检与提交共享，不从资源标题猜测。"""
-    if target not in {"guangya", "both"} or item.site_id not in SENSITIVE_INDEXER_SITE_IDS:
+    site_id = item.get("site_id") if isinstance(item, dict) else item.site_id
+    if target not in {"guangya", "both"} or site_id not in SENSITIVE_INDEXER_SITE_IDS:
         return {}
     from app.modules.organize_sources import list_nsfw_download_sources
 
-    sources = list_nsfw_download_sources()
+    sources = route.nsfw_sources if route is not None else list_nsfw_download_sources()
     if len(sources) != 1:
         raise IndexerValidationError(
             "sensitive cloud download requires an unambiguous organizing source",
@@ -265,13 +338,12 @@ def download_target_options(item: DownloadInput, backends: dict[str, bool]) -> l
 
     带 nsfw_source_id 键的选项提交到对应来源目录；值为空表示尚未配置，仅作提示不可提交。
     """
-    from app.modules.organize_sources import list_nsfw_download_sources
-
-    destination = download_target_destination(item, "guangya")
+    route = capture_download_route("both")
+    destination = download_target_destination(item, "guangya", rules=route.cloud_rules)
     labels = download_target_labels(destination["gy_target_name"])
     cloud = {"gy_target_dir": destination["gy_target_dir"]}
-    options = [{"target": "guangya", "label": labels["guangya"], **cloud}, {"target": "qb", "label": labels["qb"]}]
-    sources = list_nsfw_download_sources()
+    options: list[dict[str, Any]] = [{"target": "guangya", "label": labels["guangya"], **cloud}, {"target": "qb", "label": labels["qb"]}]
+    sources = route.nsfw_sources
     names = [" ".join((source.get("name") or "未命名来源").split()) for source in sources]
     counts = Counter(names)
     seen: Counter[str] = Counter()
@@ -285,10 +357,12 @@ def download_target_options(item: DownloadInput, backends: dict[str, bool]) -> l
     if not sources:
         options.append({"target": "guangya", "nsfw_source_id": "", "label": "光鸭·NSFW"})
     options.append({"target": "both", "label": labels["both"], **cloud})
-    return [
-        {**option, "ready": option.get("nsfw_source_id") != "" and not download_target_readiness_error(option["target"], backends)}
-        for option in options
-    ]
+    for option in options:
+        target = option["target"]
+        option["ready"] = option.get("nsfw_source_id") != "" and not download_target_readiness_error(target, backends)
+        if option["ready"]:
+            option["target_revision"] = route.revision(target)
+    return options
 
 
 def nsfw_download_destination(source_id: str) -> _DownloadDestination:
@@ -308,6 +382,7 @@ def download_target_destination(
     *,
     nsfw_source_id: str | None = None,
     expected_gy_target_dir: str | None = None,
+    rules: OfflineRules | None = None,
 ) -> _DownloadDestination:
     """同一离线决策用于 Web/TG 展示、复验和确认后的目录提交。"""
     from app.modules.offline import DEFAULT_TARGET_DIR_NAME, analyze_offline_url
@@ -321,7 +396,7 @@ def download_target_destination(
     if target == "qb":
         return {}
     decision = analyze_offline_url(
-        item.source_value, item.title,
+        item.source_value, item.title, rules,
         content_type="application/x-bittorrent" if item.torrent_data is not None else item.content_type,
     )
     if item.offline_selection is not None and not decision.allowed:
@@ -366,7 +441,8 @@ def require_download_target_ready(target: str) -> dict[str, bool]:
     return readiness
 
 
-def preflight_indexer_download(service, result_id: str, target: str, *, scope: str = "manual") -> dict:
+def preflight_indexer_download(service, result_id: str, target: str, *, scope: str = "manual",
+                               route: DownloadRoute | None = None) -> dict:
     """采集唯一下载事实；不解析远端资源、不提交，也不包含凭据。"""
     if target not in DOWNLOAD_TARGETS:
         raise IndexerValidationError(public_message="下载目标无效")
@@ -380,26 +456,24 @@ def preflight_indexer_download(service, result_id: str, target: str, *, scope: s
             raise IndexerResultExpired(public_message="资源站点已拆分，旧资源确认已过期，请重新搜索后确认。")
     if item.download_state not in {"ready", "resolvable"} or not item.download_kinds:
         raise IndexerValidationError(public_message="该资源当前不可下载")
-    destination = indexer_download_destination(item, target)
-    if target in {"qb", "both"}:
-        destination.update(
-            qb_save_path="",
-            qb_category=config.get("QB_CATEGORY", ""),
-        )
+    route = route or capture_download_route(target)
+    destination = indexer_download_destination(item, target, route=route)
+    if route.qb_runtime is not None:
+        destination.update(qb_save_path="", qb_category=route.qb_runtime["category"])
     routing = {}
-    if target in {"guangya", "both"} and not destination.get("gy_target_dir"):
-        from app.modules.offline import OfflineRules
-
-        rules = OfflineRules.from_config()
+    if route.cloud_rules is not None and not destination.get("gy_target_dir"):
+        rules = route.cloud_rules
         routing = {name: getattr(rules, name) for name in (
             "target_dir_id", "target_dir_name", "secondary_enabled", "secondary_dir_id", "secondary_dir_name",
         )}
         routing["secondary_keywords"] = list(rules.secondary_keywords)
     backends = download_target_readiness(target)
-    credentials = ({"guangya_credential_generation": guangya_download_credential_generation()}
-                   if target in {"guangya", "both"} and backends.get("guangya") else {})
+    credentials = ({"guangya_credential_generation": route.generation} if backends.get("guangya") else {})
+    size = item.to_public_dict()["size_text"] if isinstance(item, IndexerItem) else getattr(item, "size_text", None)
     return {
         "result_id": result_id, "target": target,
+        "target_revision": route.revision(target),
+        **({"size_text": _download_text(size, 40)} if isinstance(size, str) and size else {}),
         "site_id": str(item.site_id), "site_name": str(item.site_name), "title": str(item.title),
         "download_state": str(item.download_state), "download_kinds": sorted(item.download_kinds),
         "backends": backends, "destination": destination, "routing": routing, **credentials,
@@ -452,6 +526,7 @@ def preview_indexer_download_batch(service, result_ids: list[str], target: str, 
         "result_id": item["result_id"], "site_id": _download_text(item["site_id"], 32),
         "site_name": _download_text(item["site_name"], 80), "title": _download_text(item["title"], 300),
         "download_state": item["download_state"],
+        **({"size_text": item["size_text"]} if item.get("size_text") else {}),
         "download_kinds": [kind for kind in item["download_kinds"] if kind in {"magnet", "torrent"}],
         "receiving_folder": _download_text(item["destination"].get("gy_target_name", ""), 100),
     } for item in snapshots]
@@ -630,8 +705,12 @@ def _persist_and_dispatch(
     verification_owner: str = "",
     check_cancelled: Callable[[], None] | None = None,
     guangya_credential_generation: int | None = None,
+    telegram_thread_id: int | None = None,
 ) -> tuple[dict[str, Any], int, dict[str, Any]]:
     dispatch_kwargs: dict[str, Any] = {}
+    if telegram_thread_id is not None:
+        dispatch_kwargs["telegram_thread_id"] = telegram_thread_id
+        dispatch_kwargs["telegram_owner"] = (chat_id, user_id)
     if guangya_credential_generation is not None:
         dispatch_kwargs["guangya_credential_generation"] = guangya_credential_generation
     if check_cancelled is not None:
@@ -775,10 +854,10 @@ def _persist_and_dispatch(
             if dispatch_target not in {source, "both"}:
                 continue
             try:
-                download_requests_repo.finalize_download_request_submission(
-                    request_id, (source,),
-                    **{f"{prefix}_status": "manual_review", "error": f"{source}: {unknown_error}"},
-                )
+                unknown_fields: dict[str, Any] = {
+                    f"{prefix}_status": "manual_review", "error": f"{source}: {unknown_error}",
+                }
+                download_requests_repo.finalize_download_request_submission(request_id, (source,), **unknown_fields)
             except Exception as persist_exc:
                 logger.error(
                     "下载异常状态持久化失败 request_id=%s type=%s",
@@ -843,6 +922,7 @@ def submit_download_input(
     verification_owner: str = "",
     check_cancelled: Callable[[], None] | None = None,
     guangya_credential_generation: int | None = None,
+    telegram_thread_id: int | None = None,
 ) -> dict[str, Any]:
     """持久化并分发一个已规范化下载输入。
 
@@ -875,6 +955,7 @@ def submit_download_input(
         verification_owner=verification_owner,
         check_cancelled=check_cancelled,
         guangya_credential_generation=guangya_credential_generation,
+        telegram_thread_id=telegram_thread_id,
     )
     return {
         "request_id": request_id,
@@ -909,6 +990,7 @@ def direct_download_details(item: DownloadInput) -> dict:
 
 def preview_direct_download(
     item: DownloadInput, target: str, *, nsfw_source_id: str | None = None,
+    route: DownloadRoute | None = None,
 ) -> tuple[dict, dict]:
     """直接链接或种子的只读预检；共享协议身份与后端就绪事实，不创建请求。"""
     if item.qb_selection is not None:
@@ -920,11 +1002,13 @@ def preview_direct_download(
     elif item.offline_selection is not None and target != "guangya":
         raise DirectDownloadPreconditionError("指定离线文件索引时请选择光鸭目标")
     readiness = require_download_target_ready(target)
+    route = route or capture_download_route(target)
     preview = {
         "source_type": "direct_url", **direct_download_details(item), "target": target, "backends": readiness,
         "effects": ["创建幂等下载请求", "提交到所选下载后端", "保留后续整理与 STRM 跟踪"],
     }
-    snapshot: dict[str, Any] = {"identity": request_key(item), "target": target, "backends": readiness}
+    snapshot: dict[str, Any] = {"identity": request_key(item), "target": target, "backends": readiness,
+                                "target_revision": route.revision(target)}
     if item.artifact_id:
         assert item.torrent_data is not None
         snapshot["artifact"] = {
@@ -932,7 +1016,7 @@ def preview_direct_download(
             "sha256": hashlib.sha256(item.torrent_data).hexdigest(),
         }
     if target in {"guangya", "both"}:
-        snapshot["guangya_credential_generation"] = guangya_download_credential_generation()
+        snapshot["guangya_credential_generation"] = route.generation
     if item.offline_selection is not None:
         indexes = item.offline_selection.file_indexes
         snapshot["offline_selection"] = {
@@ -952,6 +1036,8 @@ def submit_direct_download(item: DownloadInput, target: str, *, origin: str,
                            check_cancelled: Callable[[], None] | None = None,
                            nsfw_source_id: str | None = None,
                            expected_gy_target_dir: str | None = None,
+                           expected_target_revision: str | None = None,
+                           telegram_thread_id: int | None = None,
                            chat_id: str = "", user_id: str = "") -> dict:
     """直接链接或种子只准入首次提交；已有活跃请求不会隐式补投失败后端。
 
@@ -960,8 +1046,9 @@ def submit_direct_download(item: DownloadInput, target: str, *, origin: str,
     destination = download_target_destination(
         item, target, nsfw_source_id=nsfw_source_id, expected_gy_target_dir=expected_gy_target_dir,
     )
+    route = capture_download_route(target, expected_revision=expected_target_revision)
     try:
-        preview, snapshot = preview_direct_download(item, target, nsfw_source_id=nsfw_source_id)
+        preview, snapshot = preview_direct_download(item, target, nsfw_source_id=nsfw_source_id, route=route)
     except ValueError as exc:
         raise DirectDownloadPreconditionError(str(exc)) from exc
     if expected_snapshot is not None and snapshot != expected_snapshot:
@@ -986,9 +1073,10 @@ def submit_direct_download(item: DownloadInput, target: str, *, origin: str,
         ):
             dispatch = {"duplicate": True, "existing_status": created["status"]}
         else:
-            options: _DirectDispatchOptions = {}
-            if target in {"guangya", "both"}:
-                options["guangya_credential_generation"] = snapshot["guangya_credential_generation"]
+            options = route.dispatch_options()
+            if telegram_thread_id is not None:
+                options["telegram_thread_id"] = telegram_thread_id
+                options["telegram_owner"] = (chat_id, user_id)
             if item.offline_selection is not None:
                 options["offline_selection"] = item.offline_selection
             if item.qb_selection is not None:
@@ -1048,6 +1136,7 @@ class _ResolvedIndexerDownload:
 
 async def _resolve_indexer_download(service, result_id: str, target: str, *, scope: str,
                                     expected_snapshot: dict | None,
+                                    expected_target_revision: str | None = None,
                                     check_cancelled: Callable[[], None] | None = None) -> _ResolvedIndexerDownload:
     """只读解析成规范下载输入并复验冻结事实；不创建请求或提交后端。"""
     if check_cancelled is not None:
@@ -1060,6 +1149,8 @@ async def _resolve_indexer_download(service, result_id: str, target: str, *, sco
         check_cancelled()
     # 解析可能等待网络；在远端写入之前复验一次，随后只使用这份目录事实。
     snapshot = preflight_indexer_download(service, result_id, target, scope=scope)
+    if expected_target_revision is not None and snapshot["target_revision"] != expected_target_revision:
+        raise DownloadSnapshotChanged()
     if expected_snapshot is not None and snapshot != expected_snapshot:
         raise DownloadSnapshotChanged()
     destination = dict(snapshot["destination"])
@@ -1084,15 +1175,15 @@ async def _submit_indexer_download(
         options["check_cancelled"] = check_cancelled
     snapshot = resolved.snapshot
     target = snapshot["target"]
-    if preflight_indexer_download(service, snapshot["result_id"], target, scope=scope) != snapshot:
+    route = capture_download_route(target)
+    if preflight_indexer_download(service, snapshot["result_id"], target, scope=scope, route=route) != snapshot:
         raise DownloadSnapshotChanged()
     if before_submit is not None:
         # 解析和预检均已结束，订阅在此原子认领才进入不可撤销的提交阶段。
         rejection = before_submit()
         if rejection:
             return {**_failed_download_result(snapshot["result_id"], target, rejection), "status": "cancelled"}
-    if "guangya_credential_generation" in snapshot:
-        options["guangya_credential_generation"] = snapshot["guangya_credential_generation"]
+    options.update(route.dispatch_options())
     submitted = await asyncio.to_thread(
         submit_download_input, resolved.item, target,
         origin=f"{origin_namespace}:{snapshot['site_id']}", **resolved.destination, **options,
@@ -1179,6 +1270,8 @@ async def download_indexer_result(
     origin_namespace: str = "indexer",
     scope: str = "manual",
     expected_snapshot: dict | None = None,
+    expected_target_revision: str | None = None,
+    telegram_thread_id: int | None = None,
     verification_targets: list[dict] | None = None,
     verification_owner: str = "",
     before_submit: Callable[[], str] | None = None,
@@ -1191,10 +1284,12 @@ async def download_indexer_result(
     namespace = (origin_namespace or "").strip().lower()
     if namespace not in {"indexer", "agent"}:
         raise IndexerValidationError("invalid download origin namespace")
+    if expected_target_revision is None and expected_snapshot is None:
+        expected_target_revision = download_target_revision(normalized_target)
     async with _download_limiter():
         try:
             resolved = await _resolve_indexer_download(service, result_id, normalized_target,
-                scope=scope, expected_snapshot=expected_snapshot)
+                scope=scope, expected_snapshot=expected_snapshot, expected_target_revision=expected_target_revision)
         except (HttpError, InvalidDownloadData) as exc:
             if not _public_errors:
                 raise
@@ -1202,7 +1297,7 @@ async def download_indexer_result(
         admission_options: _RequestOptions = {"admission_id": admission_id} if admission_id is not None else {}
         response = await _submit_indexer_download(service, resolved, scope=scope, origin_namespace=namespace,
             chat_id=chat_id, user_id=user_id, message_id=message_id,
-            before_submit=before_submit, **admission_options,
+            before_submit=before_submit, telegram_thread_id=telegram_thread_id, **admission_options,
             verification_targets=verification_targets, verification_owner=verification_owner)
     if verification_targets:
         _attach_download_verification([response], verification_owner)
@@ -1221,6 +1316,8 @@ async def download_indexer_result_public(
     origin_namespace: str = "indexer",
     scope: str = "manual",
     expected_snapshot: dict | None = None,
+    expected_target_revision: str | None = None,
+    telegram_thread_id: int | None = None,
     verification_targets: list[dict] | None = None,
     verification_owner: str = "",
     before_submit: Callable[[], str] | None = None,
@@ -1237,6 +1334,8 @@ async def download_indexer_result_public(
             origin_namespace=origin_namespace,
             scope=scope,
             expected_snapshot=expected_snapshot,
+            expected_target_revision=expected_target_revision,
+            telegram_thread_id=telegram_thread_id,
             verification_targets=verification_targets,
             verification_owner=verification_owner,
             admission_id=admission_id,

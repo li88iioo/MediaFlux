@@ -32,6 +32,14 @@ class BatchConvergenceTests(unittest.TestCase):
     def setUp(self):
         self.db_path = self.enterContext(isolated_test_database())
         self.enterContext(patch.object(downloads, "guangya_download_credential_generation", return_value=1))
+        self.enterContext(patch.object(
+            downloads.episode_audit, "audit_series_episodes",
+            return_value=downloads.episode_audit.EpisodeAuditResult(True, "updates_available", "缺集", {
+                "title": "目标剧集", "tmdb_id": "123", "as_of": "2026-08-03",
+                "missing_sample_truncated": False,
+                "missing_sample": [{"season": 1, "episode": ep} for ep in (2, 3)],
+            }),
+        ))
         self.enterContext(patch("socket.socket.connect", side_effect=AssertionError("禁止外联")))
         self.enterContext(patch.object(downloads, "download_target_readiness",
                                       side_effect=lambda target: {name: True for name in ("qb", "guangya") if target in {name, "both"}}))

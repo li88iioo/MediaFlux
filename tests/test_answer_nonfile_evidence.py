@@ -4,10 +4,11 @@ from unittest.mock import patch
 
 import pytest
 
-from app import database as db, sdk
+from app import config, database as db, sdk
 from app.agent.kernel.persistence import SQLiteKernelStore
 from app.agent.kernel.ports.sdk_effects import download_submit_tool
 from app.agent.public_view import public_conversation_messages
+from app.modules.qb_control import QB_DOWNLOAD_KEYS, qb_download_runtime
 from tests.support import isolated_test_database
 from tests.test_agent_kernel_core import AgentInput, AgentSession, KernelToolSpec, ModelEvent, ModelEventType, ModelToolCall, ScriptedModel, ToolCatalog, ToolEffect, ToolPipeline, ToolPipelineError, consume_events
 
@@ -70,12 +71,13 @@ def test_native_url_followup_explanation(unresolved, foreign):
         with patch("app.indexers.downloads.download_target_readiness", return_value={"qb": True}), \
              patch("app.indexers.downloads.create_request", return_value={"id": 42, "created": True, "status": "pending"}) as create, \
              patch("app.indexers.downloads.dispatch_request", return_value={"ok": True, "status": "submitted", "succeeded": ["qb"], "failed": []}) as dispatch:
+            expected_qb = qb_download_runtime(config.get_many(QB_DOWNLOAD_KEYS))
             preview = await consume_events(session.run(AgentInput(message="提交下载并核验进度", owner="o", session_id="s")))
             assert preview.approval is not None
             final = await consume_events(session.confirm(owner="o", session_id="s", plan_id=preview.approval.plan_id))
             create.assert_called_once()
             dispatch.assert_called_once_with(
-                42, "qb", check_cancelled=cancellations[-1].raise_if_cancelled
+                42, "qb", check_cancelled=cancellations[-1].raise_if_cancelled, qb_runtime_config=expected_qb,
             )
         assert len(reads) == 1 and len(model.requests) == 3
         cold = await SQLiteKernelStore(secret_provider=lambda: "a32-offline-fixture").load(owner="o", session_id="s")

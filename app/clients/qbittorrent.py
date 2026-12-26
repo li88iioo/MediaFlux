@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, TypeGuard
 from urllib.parse import quote
 from uuid import uuid4
@@ -27,6 +27,7 @@ _QB_VISIBILITY_WAIT_SECONDS = 5.0
 _QB_SELECTION_POLL_SECONDS = 0.5
 _QB_STOPPED_STATES = {"stoppeddl", "stoppedup"}
 _QB_SELECTION_UNKNOWN = "qb_selection_outcome_unknown"
+_QB_DOWNLOAD_TAG_PREFIX = "mediaflux-download-"
 
 
 def _valid_file_identity(file: tuple[object, object]) -> TypeGuard[tuple[str, int]]:
@@ -143,6 +144,7 @@ class TorrentAddResult:
     retryable: bool = False
     task_ids: tuple[str, ...] = ()
     observed: TorrentTask | None = None
+    submission_tag: str = ""
 
 
 @dataclass
@@ -162,9 +164,23 @@ class TorrentTask:
     category: str
     added_on: int
 
+    def __post_init__(self) -> None:
+        # qB 提交证据只供跟踪使用，现有 TorrentTask 投影不包含服务端标签。
+        self._tracking_tags: str | None = None
+
+    @property
+    def tags_reported(self) -> bool:
+        return self._tracking_tags is not None
+
+    @property
+    def submission_tag(self) -> str:
+        tags = [tag for value in (self._tracking_tags or "").split(",")
+                if (tag := value.strip()).startswith(_QB_DOWNLOAD_TAG_PREFIX)]
+        return tags[0] if len(tags) == 1 else ""
+
     @classmethod
     def from_info(cls, info: dict) -> TorrentTask:
-        return cls(
+        task = cls(
             hash=info["hash"], name=info["name"], progress=info.get("progress", 0),
             state=info.get("state", ""), save_path=info.get("save_path", ""),
             content_path=info.get("content_path", ""), size=info.get("size", 0),
@@ -172,6 +188,9 @@ class TorrentTask:
             upspeed=info.get("upspeed", 0), eta=info.get("eta", 0), ratio=info.get("ratio", 0),
             category=info.get("category", ""), added_on=info.get("added_on", 0),
         )
+        if isinstance(info.get("tags"), str):
+            task._tracking_tags = info["tags"]
+        return task
 
 
 @dataclass
@@ -270,6 +289,7 @@ class QBittorrentClient:
     def add_torrent_detailed(self, urls: str = "", save_path: str = "",
                              category: str = "",
                              torrents: Optional[bytes] = None, *,
+                             track_submission: bool = False,
                              can_proceed: Callable[[], bool] | None = None) -> TorrentAddResult:
         """添加下载任务并返回稳定、无敏感信息的失败分类。"""
         if not self.api_key:
@@ -286,7 +306,13 @@ class QBittorrentClient:
         } if torrents else None
         if can_proceed is not None and not can_proceed():
             return TorrentAddResult(False)
-        return self._send_torrent_add(data, files)
+        tag = _QB_DOWNLOAD_TAG_PREFIX + uuid4().hex if track_submission else ""
+        if tag:
+            data["tags"] = tag
+        result = self._send_torrent_add(data, files)
+        if tag and (result.ok or result.failure_code == "qb_outcome_unknown"):
+            return replace(result, submission_tag=tag)
+        return result
 
     def _send_torrent_add(self, data: dict, files: dict | None = None) -> TorrentAddResult:
         try:
@@ -456,7 +482,13 @@ class QBittorrentClient:
         return task_id, identities, len(files)
 
     def _selection_torrent(self, task_id: str) -> dict | None:
-        rows = self._get_list("/torrents/info", params={"hashes": task_id, "includeFiles": "true"})
+        return self._torrent_info(task_id, include_files=True)
+
+    def _torrent_info(self, task_id: str, *, include_files: bool = False) -> dict | None:
+        params = {"hashes": task_id}
+        if include_files:
+            params["includeFiles"] = "true"
+        rows = self._get_list("/torrents/info", params=params)
         if len(rows) > 1 or (rows and rows[0].get("hash") != task_id):
             raise ValueError("qB 任务身份响应无效")
         return rows[0] if rows else None
@@ -585,6 +617,12 @@ class QBittorrentClient:
             params["category"] = category
         resp = self._get_list("/torrents/info", params=params)
         return [TorrentTask.from_info(t) for t in resp]
+
+    def get_torrent(self, task_id: str) -> TorrentTask | None:
+        if not self.api_key and not self.login():
+            raise ValueError("qBittorrent 鉴权失败")
+        info = self._torrent_info(task_id)
+        return TorrentTask.from_info(info) if info is not None else None
 
     def get_torrent_files(self, torrent_hash: str) -> list[TorrentFile]:
         """读取 torrent 文件清单，供完成后的本地入库精确定位。"""

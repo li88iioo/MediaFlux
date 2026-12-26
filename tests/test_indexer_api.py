@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -935,7 +935,7 @@ class IndexerAPITests(unittest.TestCase):
         normalize.assert_called_once_with("magnet:?xt=urn:btih:" + "a" * 40)
         create.assert_called_once()
         self.assertEqual(create.call_args.kwargs["origin"], "indexer:nyaa")
-        dispatch.assert_called_once_with(31, "qb", qb_save_path="", qb_category="")
+        dispatch.assert_called_once_with(31, "qb", qb_save_path="", qb_category="", qb_runtime_config=ANY)
         self.assertNotIn("magnet", response.text)
 
     def test_download_accepts_both_target(self):
@@ -966,7 +966,8 @@ class IndexerAPITests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        dispatch.assert_called_once_with(31, "both", qb_save_path="", qb_category="", gy_target_dir="0", gy_target_name="默认目录")
+        dispatch.assert_called_once_with(31, "both", qb_save_path="", qb_category="", gy_target_dir="0",
+                                         gy_target_name="默认目录", qb_runtime_config=ANY, guangya_credential_generation=0)
 
     def test_download_duplicate_returns_history_resubmit_contract(self):
         headers = self.authenticate()
@@ -1389,7 +1390,7 @@ class IndexerAPITests(unittest.TestCase):
             "duplicate": 0,
         })
         self.assertTrue(payload["ok"])
-        dispatch.assert_called_once_with(31, "qb", qb_save_path="", qb_category="")
+        dispatch.assert_called_once_with(31, "qb", qb_save_path="", qb_category="", qb_runtime_config=ANY)
 
     def test_batch_download_counts_real_both_partial_separately(self):
         headers = self.authenticate()

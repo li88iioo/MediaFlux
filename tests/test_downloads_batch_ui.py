@@ -106,21 +106,23 @@ class DownloadBatchUiContractTests(unittest.TestCase):
 
     def test_batch_actions_send_arrays_and_delete_keeps_files(self):
         for contract in (
-            "async function runQbAction(action, hashes, clearSelection=false)",
-            "JSON.stringify({hashes:unique})",
+            "async function runQbAction(action, snapshot, clearSelection=false)",
+            "expected_task_revisions:Object.fromEntries",
+            "JSON.stringify(snapshot)",
             "qbBulkAction('resume')",
             "qbBulkAction('pause')",
             "qbBulkAction('delete')",
             "停止对应的本地下载跟踪或尚未执行的自动入库",
             "已下载文件会保留",
-            "selectedQbHashes.clear()",
+            "snapshot.hashes.forEach(hash=>selectedQbHashes.delete(hash))",
         ):
             self.assertIn(contract, self.template)
 
     def test_delete_keeps_row_visible_until_server_confirms(self):
         single_delete = self.template.split("async function qbDelete(hash){", 1)[1].split("async function qbBulkAction", 1)[0]
         self.assertNotIn("slideOutAndCollapse", single_delete)
-        self.assertIn("return runQbAction('delete',[hash],false)", single_delete)
+        self.assertLess(single_delete.index("const snapshot=qbControlSnapshot([hash])"), single_delete.index("await appConfirm"))
+        self.assertIn("return runQbAction('delete',snapshot)", single_delete)
         self.assertIn("cancelled:['已停止跟踪','paused']", self.template)
 
     def test_toolbar_has_stable_geometry_and_mobile_layout(self):
@@ -241,7 +243,7 @@ class DownloadBatchUiContractTests(unittest.TestCase):
             "'/api/downloads/issues/batch/resubmit'",
             "async function clearIssuesBatch()",
             "'/api/downloads/issues/batch/clear'",
-            "不会删除下载任务、实际文件、原请求或下载日志",
+            "下载任务、实际文件、原请求和下载日志均会保留",
             "不支持的记录会跳过",
         ):
             self.assertIn(contract, self.template)
@@ -298,6 +300,7 @@ class DownloadLogCleanupBrowserTests(unittest.TestCase):
                     page = browser.new_page(viewport={"width": width, "height": 960})
                     errors, calls, held = [], [], []
                     qb_tasks = []
+                    qb_posts = []
                     state: dict[str, DownloadListPageFixture] = {kind: result(kind) for kind in ("issues", "logs")}
                     batch_receipt = {}
                     batch_posts = []
@@ -310,6 +313,9 @@ class DownloadLogCleanupBrowserTests(unittest.TestCase):
                         kind = path.rsplit("/", 1)[-1]
                         if path == "/downloads":
                             route.fulfill(body=html, content_type="text/html; charset=utf-8")
+                        elif path == "/api/downloads/qb/delete":
+                            qb_posts.append(route.request.post_data_json)
+                            route.fulfill(status=409, json={"error": "所选任务已变化"})
                         elif path == "/api/downloads/issues/batch/resubmit":
                             batch_posts.append(route.request.post_data_json)
                             route.fulfill(json=batch_receipt)
@@ -341,10 +347,38 @@ class DownloadLogCleanupBrowserTests(unittest.TestCase):
                     page.wait_for_function("!loading")
                     self.assertEqual(calls, [], "未打开的日志与待处理面板不应提前读取")
                     expect(qb_all).to_be_disabled()
-                    qb_tasks.append({"hash": "a" * 40, "name": "新任务", "state": "downloading"})
+                    first, second = "a" * 40, "b" * 40
+                    qb_tasks.append({"hash": first, "name": "新任务", "state": "downloading", "control_revision": "first"})
                     page.locator("#refreshBtn").click()
                     qb_all.check()
                     expect(page.locator("[data-qb-select]")).to_be_checked()
+                    qb_tasks.append({"hash": second, "name": "其次", "state": "downloading", "control_revision": "old-second"})
+                    page.locator("#refreshBtn").click()
+                    keep = page.locator(f'[data-qb-select][value="{first}"]')
+                    changed = page.locator(f'[data-qb-select][value="{second}"]')
+                    expect(keep).to_be_checked()
+                    changed.check()
+                    page.evaluate("""() => {
+                        window.qbAlert=appAlert;
+                        window.appAlert=()=>{};
+                        window.appConfirm=()=>new Promise(resolve=>{window.confirmQb=resolve;});
+                    }""")
+                    page.locator("#qbBulkDelete").click()
+                    page.wait_for_function("typeof window.confirmQb === 'function'")
+                    qb_tasks[1] = {**qb_tasks[1], "name": "替代任务", "control_revision": "new-second"}
+                    page.locator("#refreshBtn").click()
+                    expect(page.locator("#qbList")).to_contain_text("替代任务")
+                    expect(changed).not_to_be_checked()
+                    expect(keep).to_be_checked()
+                    with page.expect_response(lambda response: urlsplit(response.url).path == "/api/downloads/qb/delete"):
+                        page.evaluate("window.confirmQb(true)")
+                    page.wait_for_function("!loading && !qbActionBusy")
+                    self.assertEqual(qb_posts, [{"hashes": [first, second],
+                        "expected_task_revisions": {first: "first", second: "old-second"}}])
+                    expect(keep).to_be_checked()
+                    expect(changed).not_to_be_checked()
+                    expect(page.locator("#qbList [data-qb-hash]")).to_have_count(2)
+                    page.evaluate("() => {window.appAlert=window.qbAlert;}")
                     for kind, tab, body, badge, pager in (
                         ("issues", "#tabIssuesBtn", "#issueList", "#tabIssuesBadge", "#downloadIssue"),
                         ("logs", "#tabLogsBtn", "#logList", "#tabLogsBadge", "#downloadLog"),

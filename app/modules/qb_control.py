@@ -18,6 +18,16 @@ from app.modules.web_secret import signed_context_fingerprint
 logger = get_logger(__name__)
 QB_PAUSED_STATES = frozenset({"paused", "pauseddl", "pausedup", "stopped", "stoppeddl", "stoppedup"})
 _QB_SETTINGS = ("QB_URL", "QB_USERNAME", "QB_PASSWORD", "QB_API_KEY")
+QB_DOWNLOAD_KEYS = (*_QB_SETTINGS, "QB_CATEGORY")
+
+
+def qb_download_runtime(values: Mapping[str, str]) -> dict[str, Any]:
+    """一次读取的提交参数，仅交给当前调用的下载客户端，不进票据。"""
+    return {
+        "url": values["QB_URL"].strip(), "username": values["QB_USERNAME"],
+        "password": values["QB_PASSWORD"], "api_key": values["QB_API_KEY"],
+        "category": values["QB_CATEGORY"], "timeout": 10,
+    }
 
 
 class QBControlStale(RuntimeError):
@@ -61,6 +71,29 @@ def _selected_tasks(client: QBittorrentClient, hashes: list[str]) -> list[Any]:
 def _task_identity(task) -> dict[str, Any]:
     # 下载进度/运行状态可以自然变化；同 hash 重新添加或改名不沿用旧确认。
     return {"hash": task.hash.lower(), "name": task.name, "size": task.size, "added_on": task.added_on}
+
+
+def qb_task_control_revision(task, *, profile_revision: str) -> str:
+    """公开列表中的任务版本，绑定实际下载器和任务实例。"""
+    revision = signed_context_fingerprint({
+        "profile": profile_revision, "task": _task_identity(task),
+        "save_path": task.save_path, "content_path": task.content_path,
+        "submission_tag": task.submission_tag,
+    }, domain="qb-task-control")
+    return f"{profile_revision}.{revision}"
+
+
+def verify_qb_control_tasks(
+    client: QBittorrentClient, expected: Mapping[str, str], *, profile_revision: str,
+) -> list[Any]:
+    """调用方持有控制写锁；后续删除沿用此次实际观测的任务。"""
+    if any(revision.partition(".")[0] != profile_revision for revision in expected.values()):
+        raise QBControlStale("qBittorrent 配置已变化，请刷新后重新确认")
+    tasks = _selected_tasks(client, list(expected))
+    observed = {task.hash.lower(): qb_task_control_revision(task, profile_revision=profile_revision) for task in tasks}
+    if len(tasks) != len(expected) or observed != expected or any(not task.added_on for task in tasks):
+        raise QBControlStale("所选 qBittorrent 任务已变化或无法核实，请刷新后重新确认")
+    return tasks
 
 
 def prepare_qb_control(operation: str, hashes: list[str]) -> dict[str, Any]:

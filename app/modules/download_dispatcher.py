@@ -12,8 +12,10 @@ import unicodedata
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
-from typing import Any, TypedDict
+from typing import Any, TypedDict, Unpack
 from urllib.parse import parse_qs, quote, unquote, urlparse
+
+from requests import RequestException
 
 from app.repositories import download_requests as download_requests_repo
 from app.clients.guangya import GuangYaClient, close_guangya_client
@@ -24,12 +26,12 @@ from app.clients.qbittorrent import (
     TorrentTask,
     close_qbittorrent_client,
 )
-from app.config import get
+from app.config import get, get_many
 from app.indexers.providers.base import augment_public_magnet, magnet_infohash
 from app.logger import get_logger
-from app.modules.local_media_models import qb_tracking_identities
-from app.modules.offline import OfflineFileSelection, analyze_offline_url, detect_protocol, submit_offline
-from app.modules.qb_control import qb_control_write_lease, qb_submission_write_lease
+from app.modules.local_media_models import qb_submission_identity, qb_tracking_identities
+from app.modules.offline import OfflineFileSelection, OfflineRules, analyze_offline_url, detect_protocol, submit_offline
+from app.modules.qb_control import QB_DOWNLOAD_KEYS, qb_control_write_lease, qb_download_runtime, qb_submission_write_lease
 from app.repositories.download_requests import (
     download_display_title,
     usable_download_title,
@@ -478,22 +480,30 @@ def _submission_unknown_targets(results: Any) -> list[str]:
             and _backend_submission_status(source, receipt) in {"outcome_unknown", "manual_review"}]
 
 
+class _SubmissionTopicOptions(TypedDict, total=False):
+    telegram_thread_id: int
+    telegram_only_if_unbound: bool
+
+
 def _commit_accepted_guangya_receipt(
     request_id: int,
     updates: dict[str, Any],
     submission_log: download_requests_repo.DownloadSubmissionLog,
+    **topic_options: Unpack[_SubmissionTopicOptions],
 ) -> str | None:
     targets = ("guangya",)
     try:
         try:
             return download_requests_repo.finalize_download_request_submission(
                 request_id, targets, submission_log, **updates,
+                **topic_options,
             )
         except sqlite3.OperationalError:
             # 云盘已返回任务编号，此处只重试同一份 SQLite 回执。
             logger.warning("光鸭已受理，重试写入下载回执 request=%s", request_id)
         status = download_requests_repo.finalize_download_request_submission(
             request_id, targets, submission_log, **updates,
+            **topic_options,
         )
     except Exception:
         try:
@@ -521,13 +531,16 @@ def _finalize_submission_state(
     claimed_targets: tuple[str, ...] | list[str],
     updates: dict[str, Any],
     submission_log: download_requests_repo.DownloadSubmissionLog,
+    **topic_options: Unpack[_SubmissionTopicOptions],
 ) -> tuple[str, str]:
     if (submission_log["source"] == "guangya" and updates.get("gy_status") == "submitted"
             and updates.get("gy_task_id")):
-        committed_status = _commit_accepted_guangya_receipt(request_id, updates, submission_log)
+        committed_status = _commit_accepted_guangya_receipt(
+            request_id, updates, submission_log, **topic_options,
+        )
     else:
         committed_status = download_requests_repo.finalize_download_request_submission(
-            request_id, claimed_targets, submission_log, **updates
+            request_id, claimed_targets, submission_log, **updates, **topic_options,
         )
     if committed_status is not None:
         return committed_status, ""
@@ -689,6 +702,8 @@ def public_dispatch_summary(result: dict[str, Any]) -> dict[str, Any]:
 
 class _DispatchOptions(TypedDict, total=False):
     guangya_credential_generation: int
+    gy_target_dir: str
+    gy_target_name: str
     qb_category: str
     qb_runtime_config: dict[str, Any]
     qb_task_id_hint: str
@@ -703,6 +718,7 @@ class _QBSubmissionOptions(TypedDict, total=False):
     runtime_config: dict[str, Any]
     task_id_hint: str
     can_proceed: Callable[[], bool]
+    retry_source: sqlite3.Row
 
 
 class _GuangYaSubmissionOptions(TypedDict, total=False):
@@ -737,6 +753,59 @@ def _qb_client_options(runtime_config: dict[str, Any] | None) -> dict[str, Any]:
 
 def _qb_save_path(save_path: str | None, runtime_config: dict[str, Any] | None) -> str:
     return str(save_path if save_path is not None else (runtime_config or {}).get("default_save_path") or "")
+
+
+def _failed_qb_instance(row) -> tuple[str, str] | None:
+    if row is None or row["qb_status"] != "failed" or row["status"] == "cancelled":
+        return None
+    task_id = str(row["qb_task_id"] or "").strip().lower()
+    frozen = str(row["qb_completion_identity"] or "")
+    if _QB_TORRENT_ID_RE.fullmatch(task_id) and re.fullmatch(r"(?:instance:)?[0-9a-f]{64}", frozen):
+        return task_id, frozen
+    return None
+
+
+def _check_failed_qb_instance(client: QBittorrentClient, original: tuple[str, str], qb_url: str) -> str:
+    task_id, frozen = original
+    try:
+        task = client.get_torrent(task_id)
+    except (RequestException, KeyError, TypeError, ValueError):
+        return "暂时无法核对原 qB 任务是否已恢复，未重新添加"
+    if task is not None:
+        bindings = qb_tracking_identities(task, qb_url)
+        if not bindings.instance or (not frozen.startswith("instance:") and not bindings.full):
+            return "暂时无法核对原 qB 任务是否已恢复，未重新添加"
+        if frozen in bindings and (task.state or "").strip().casefold() not in {"error", "missingfiles"}:
+            return "原 qB 任务仍在运行或已恢复，未重新添加"
+    return ""
+
+
+def qb_retry_block_reason(row, *, qb_runtime_config: dict[str, Any] | None = None) -> str:
+    """新建重投单前的只读预检，实际添加仍会在写锁内复验。"""
+    original = _failed_qb_instance(row)
+    if original is None:
+        return ""
+    options = _qb_client_options(qb_runtime_config)
+    if not options["url"].strip():
+        return "尚未配置 qBittorrent，未重新添加"
+    with qb_submission_write_lease([original[0]]):
+        client = QBittorrentClient(**options)
+        try:
+            return _check_failed_qb_instance(client, original, options["url"])
+        finally:
+            close_qbittorrent_client(client)
+
+
+def _qb_retry_source(row):
+    if _failed_qb_instance(row) is not None:
+        return row
+    if row["retry_targets"] in {"qb", "both"}:
+        prefix, _, source_id = str(row["message_id"] or "").partition(":")
+        if prefix == "resubmit" and source_id.isascii() and source_id.isdigit() and len(source_id) <= 19:
+            parent_id = int(source_id)
+            if 0 < parent_id < int(row["id"]) and source_id == str(parent_id):
+                return download_requests_repo.get_download_request(parent_id)
+    return None
 
 
 def _export_qb_torrent_for_resubmit(
@@ -931,6 +1000,11 @@ def download_resubmit_capabilities(
     if "guangya" not in selection_targets:
         gy_enabled = False
         gy_reason = "该请求选择了 qBittorrent 文件，仅可重试 qBittorrent" if selection_targets else "下载选集无法读取"
+    acknowledged = download_requests_repo.download_acknowledged_targets(row) if not allow_completed else set()
+    if "qb" in acknowledged:
+        qb_enabled, qb_reason = False, "qBittorrent 告警已移出待处理"
+    if "guangya" in acknowledged:
+        gy_enabled, gy_reason = False, "光鸭告警已移出待处理"
     chain_targets = [
         target for target, enabled, status in (("qb", qb_enabled, qb_status), ("guangya", gy_enabled, gy_status))
         # 双端提交时，先返回的一端可能已结算，仍需确认两端是否归属同一请求。
@@ -951,6 +1025,8 @@ def download_resubmit_capabilities(
         both_reason = qb_reason if "qb" not in selection_targets else gy_reason
     elif both_enabled:
         both_reason = ""
+    elif acknowledged:
+        both_reason = "已有目标告警移出待处理，请选择仍待处理的目标"
     elif chain_blocked:
         both_reason = chain_reason
     elif qb_status in _ACTIVE_BACKEND_STATUSES or gy_status in _ACTIVE_BACKEND_STATUSES:
@@ -982,14 +1058,6 @@ class DownloadRetryChanged(ValueError):
     """确认后的请求或配置不再匹配预检；尚未调用下载后端。"""
 
 
-_RETRY_CONFIG_KEYS = (
-    "QB_URL", "QB_USERNAME", "QB_PASSWORD", "QB_API_KEY", "QB_CATEGORY",
-    "OFFLINE_MAGNET_ENABLED", "OFFLINE_ED2K_ENABLED",
-    "OFFLINE_HTTP_ENABLED", "OFFLINE_TARGET_DIR", "OFFLINE_SECONDARY_ENABLED", "OFFLINE_SECONDARY_DIR",
-    "OFFLINE_SECONDARY_KEYWORDS", "OFFLINE_EXCLUDE_KEYWORDS", "OFFLINE_MIN_FILE_MB", "OFFLINE_ALLOWED_EXTS",
-)
-
-
 def guangya_download_credential_generation() -> int:
     """只冻结登录世代；同账号的 access token 刷新不会使确认失效。"""
     client = GuangYaClient()
@@ -1002,7 +1070,17 @@ def guangya_download_credential_generation() -> int:
         close_guangya_client(client)
 
 
-def _download_retry_snapshot(row, target: str) -> tuple[dict[str, Any], int | None]:
+def _retry_cloud_destination(row, rules: OfflineRules) -> _DispatchOptions:
+    # 已有请求的隔离父目录由原记录继承，只有旧记录没有路由时才按预检规则分流。
+    if row["gy_requested_target_dir"] or row["gy_staging_parent_dir"]:
+        return {}
+    decision = analyze_offline_url(
+        str(row["source_value"] or ""), str(row["title"] or ""), rules, content_type=_request_content_type(row),
+    )
+    return {"gy_target_dir": decision.target_dir_id, "gy_target_name": decision.target_dir_name}
+
+
+def _download_retry_snapshot(row, target: str) -> tuple[dict[str, Any], _DispatchOptions]:
     if row is None:
         raise ValueError("下载待处理记录不存在")
     if row["attention_cleared_at"]:
@@ -1024,18 +1102,26 @@ def _download_retry_snapshot(row, target: str) -> tuple[dict[str, Any], int | No
         "effects": ["会重试所选目标，保留未重试目标的任务；根据当前状态补投原请求或创建新的提交记录。",
                     "若提交失败或受理结果未知，保留原待处理事实；不会自动重复提交。"],
     }
-    generation = guangya_download_credential_generation() if target in {"guangya", "both"} else None
+    options: _DispatchOptions = {}
+    if target in {"qb", "both"}:
+        options["qb_runtime_config"] = qb_download_runtime(get_many(QB_DOWNLOAD_KEYS))
+    rules = None
+    if target in {"guangya", "both"}:
+        rules = OfflineRules.from_config()
+        options["guangya_credential_generation"] = guangya_download_credential_generation()
+        options.update(_retry_cloud_destination(row, rules))
     private = {
         **state,
         **{key: hashlib.sha256(bytes(row[key]) if isinstance(row[key], (bytes, bytearray, memoryview))
                               else str(row[key] or "").encode()).hexdigest()
-           for key in ("request_key", "title", "source_value", "torrent_data")},
+           for key in ("request_key", "title", "source_value", "torrent_data",
+                       "gy_requested_target_dir", "gy_staging_parent_dir", "gy_requested_nsfw")},
         "offline_selection": str(dict(row).get("gy_offline_selection") or ""),
-        "runtime_config": {key: get(key, "") for key in _RETRY_CONFIG_KEYS},
-        **({"guangya_credential_generation": generation} if generation is not None else {}),
+        "runtime_config": options,
+        "offline_rules": asdict(rules) if rules is not None else None,
     }
     state["fingerprint"] = hashlib.sha256(json.dumps(private, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    return state, generation
+    return state, options
 
 
 def prepare_download_retry(request_id: int, target: str) -> dict[str, Any]:
@@ -1082,21 +1168,23 @@ def resubmit_download_request(
     expected_fingerprint: str | None = None,
     check_cancelled: Callable[[], None] | None = None,
     guangya_credential_generation: int | None = None,
+    guangya_rules: OfflineRules | None = None,
 ) -> dict[str, Any]:
     """安全重试指定目标；活动请求仅补投失败目标，其余创建历史 successor。"""
     if targets not in DOWNLOAD_TARGETS:
         return {"ok": False, "error": "下载目标无效"}
     source_row = download_requests_repo.get_download_request(source_request_id)
     generation = guangya_credential_generation
+    dispatch_kwargs: _DispatchOptions = {}
     if expected_fingerprint is not None:
         try:
-            snapshot, current_generation = _download_retry_snapshot(source_row, targets)
+            snapshot, dispatch_kwargs = _download_retry_snapshot(source_row, targets)
         except ValueError as exc:
             raise DownloadRetryChanged("下载待处理记录已变化，请重新预检") from exc
         if (snapshot["fingerprint"] != expected_fingerprint
-                or generation is not None and generation != current_generation):
+                or generation is not None and generation != dispatch_kwargs.get("guangya_credential_generation")):
             raise DownloadRetryChanged("下载来源、状态或服务配置已变化，请重新预检")
-        generation = current_generation
+        qb_runtime_config = dispatch_kwargs.get("qb_runtime_config")
     if not source_row:
         return {"ok": False, "error": "原下载请求不存在"}
 
@@ -1114,7 +1202,8 @@ def resubmit_download_request(
             "error": str(target_capability.get("reason") or "当前目标不可重新提交"),
         }
 
-    dispatch_kwargs: _DispatchOptions = {}
+    if expected_fingerprint is None and guangya_rules is not None and targets in {"guangya", "both"}:
+        dispatch_kwargs.update(_retry_cloud_destination(source_row, guangya_rules))
     if generation is not None:
         dispatch_kwargs["guangya_credential_generation"] = generation
     if check_cancelled is not None:
@@ -1320,6 +1409,11 @@ def resubmit_download_request(
 
 
 
+def _telegram_dispatch_owner_matches(row, owner: tuple[str, str]) -> bool:
+    chat_id, user_id = (value.strip() for value in owner)
+    return bool(chat_id and user_id and row["chat_id"] == chat_id and row["user_id"] == user_id)
+
+
 def dispatch_missing_targets(
     request_id: int,
     targets: str,
@@ -1335,6 +1429,8 @@ def dispatch_missing_targets(
     prepared_input: DownloadInput | None = None,
     check_cancelled: Callable[[], None] | None = None,
     guangya_credential_generation: int | None = None,
+    telegram_thread_id: int | None = None,
+    telegram_owner: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """向已有资源请求补充尚未提交的后端，不重置已成功目标。"""
     if targets not in DOWNLOAD_TARGETS:
@@ -1342,6 +1438,9 @@ def dispatch_missing_targets(
     row = download_requests_repo.get_download_request(request_id)
     if not row:
         return {"handled": False, "ok": False, "error": "下载请求不存在"}
+    if (telegram_owner is not None and not _telegram_dispatch_owner_matches(row, telegram_owner)
+            or telegram_thread_id is not None and telegram_owner is None):
+        return {"handled": True, "ok": False, "error": "此请求属于另一个 Telegram 用户或聊天，未补充提交"}
     prepared_row = None
     if prepared_input is not None:
         # 仅携带当前 HTTP 来源的已校验内容；不在认领前写回，不覆盖已知 qB 身份。
@@ -1361,6 +1460,9 @@ def dispatch_missing_targets(
                         "content_type": "application/x-bittorrent"}
     if check_cancelled is not None:
         check_cancelled()
+    if targets == "qb" and download_requests_repo.unsubmitted_download_targets(row, targets):
+        if reason := qb_retry_block_reason(row, qb_runtime_config=qb_runtime_config):
+            return {"handled": True, "ok": False, "retry_blocked": True, "error": reason}
     claimed = download_requests_repo.claim_download_request_targets(
         request_id, targets, qb_save_path=_qb_save_path(qb_save_path, qb_runtime_config),
     )
@@ -1378,6 +1480,8 @@ def dispatch_missing_targets(
         rss_item_id=rss_item_id, log_path=log_path,
         check_cancelled=check_cancelled,
         guangya_credential_generation=guangya_credential_generation,
+        telegram_thread_id=telegram_thread_id,
+        telegram_only_if_unbound=True,
     )
     return {"handled": True, "duplicate": False, **result}
 
@@ -1398,12 +1502,18 @@ def dispatch_request(
     guangya_credential_generation: int | None = None,
     offline_selection: OfflineFileSelection | None = None,
     qb_selection: QBFileSelection | None = None,
+    telegram_thread_id: int | None = None,
+    telegram_owner: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     if targets not in DOWNLOAD_TARGETS:
         return {"ok": False, "error": "下载目标无效"}
     row = download_requests_repo.get_download_request(request_id)
     if not row:
         return {"ok": False, "error": "下载请求不存在"}
+    if telegram_owner is not None and not _telegram_dispatch_owner_matches(row, telegram_owner):
+        return {"ok": False, "error": "此请求属于另一个 Telegram 用户或聊天，未提交"}
+    if telegram_thread_id is not None and not (row["chat_id"] and row["user_id"]):
+        return {"ok": False, "error": "下载请求缺少 Telegram 聊天或用户归属，未提交"}
     selection = _download_selection_json(offline_selection, qb_selection)
     desired = frozenset(download_requests_repo.download_target_backends(targets))
     if (dict(row).get("gy_offline_selection") or "") != selection or (
@@ -1426,6 +1536,7 @@ def dispatch_request(
         rss_item_id=rss_item_id, log_path=log_path,
         check_cancelled=check_cancelled,
         guangya_credential_generation=guangya_credential_generation,
+        telegram_thread_id=telegram_thread_id,
     )
 
 
@@ -1442,6 +1553,8 @@ def _dispatch_claimed_targets(
     log_path: str | None = None,
     check_cancelled: Callable[[], None] | None = None,
     guangya_credential_generation: int | None = None,
+    telegram_thread_id: int | None = None,
+    telegram_only_if_unbound: bool = False,
 ) -> dict[str, Any]:
     """第一提交、补投与 successor 共用目标级受理链，根状态由仓储原子归并。"""
     request_id = int(row["id"])
@@ -1451,6 +1564,9 @@ def _dispatch_claimed_targets(
         "qb" in download_requests_repo.download_selection_targets(row)
     )
     results: dict[str, dict[str, Any]] = {}
+    topic_options: _SubmissionTopicOptions = {}
+    if telegram_thread_id is not None:
+        topic_options.update(telegram_thread_id=telegram_thread_id, telegram_only_if_unbound=telegram_only_if_unbound)
     qb_options: _QBSubmissionOptions = {}
     if qb_category is not None:
         qb_options["category"] = qb_category
@@ -1458,6 +1574,10 @@ def _dispatch_claimed_targets(
         qb_options["runtime_config"] = qb_runtime_config
     if qb_task_id_hint:
         qb_options["task_id_hint"] = qb_task_id_hint
+    qb_retry_source = _qb_retry_source(row) if "qb" in claimed_targets else None
+    qb_retry_instance = _failed_qb_instance(qb_retry_source)
+    if qb_retry_source is not None and qb_retry_instance is not None:
+        qb_options["retry_source"] = qb_retry_source
     guangya_options: _GuangYaSubmissionOptions = {
         "target_dir_id": gy_target_dir,
         "target_dir_name": gy_target_name,
@@ -1476,7 +1596,8 @@ def _dispatch_claimed_targets(
     if not _QB_TORRENT_ID_RE.fullmatch(qb_identity):
         qb_identity = ""
     # 已知 hash 共享控制锁后再取任务锁。未知身份沿用排他控制锁。
-    qb_lease = qb_submission_write_lease([qb_identity]) if qb_identity else qb_control_write_lease()
+    qb_hashes = [qb_identity] + ([qb_retry_instance[0]] if qb_retry_instance is not None else [])
+    qb_lease = qb_submission_write_lease(qb_hashes) if qb_identity else qb_control_write_lease()
 
     cancelled: asyncio.CancelledError | None = None
 
@@ -1542,6 +1663,11 @@ def _dispatch_claimed_targets(
                 binding = result.pop("_qb_binding", "")
                 if binding and backend_status in {"submitted", "outcome_unknown"}:
                     updates["qb_completion_identity"] = binding
+                if (result.get("failure_code") == "qb_original_retry_blocked"
+                        and qb_retry_source is not None and qb_retry_instance is not None):
+                    # 仅保留已失败的原身份供后续复核，未接受新任务，也不恢复跟踪。
+                    updates["qb_completion_identity"] = qb_retry_instance[1]
+                    updates["qb_content_path"] = qb_retry_source["qb_content_path"]
                 updates["qb_task_id"] = result.get("task_id") or (
                     torrent_identity(row) if updates["qb_status"] == "outcome_unknown" else ""
                 )
@@ -1583,7 +1709,9 @@ def _dispatch_claimed_targets(
                 "status": backend_status, "error": _submission_log_error(result, ""),
             }
             try:
-                status, late_notice = _finalize_submission_state(request_id, (source,), updates, submission_log)
+                status, late_notice = _finalize_submission_state(
+                    request_id, (source,), updates, submission_log, **topic_options,
+                )
             except Exception:
                 # 回执事务失败也要在原 lease 内保留已知身份，供用户精确取消。
                 # 沿原目标 CAS 保存核验状态；已取消/已收尾的目标不得被覆盖。
@@ -1905,6 +2033,7 @@ def _submit_qb(
     runtime_config: dict[str, Any] | None = None,
     task_id_hint: str = "",
     can_proceed: Callable[[], bool] | None = None,
+    retry_source: sqlite3.Row | None = None,
 ) -> dict[str, Any]:
     try:
         selection_payload = download_requests_repo.download_selection_payload(dict(row).get("gy_offline_selection") or "")
@@ -1928,6 +2057,13 @@ def _submit_qb(
     if not torrents and public_title is not None:
         urls = augment_public_magnet(urls, public_title)
     try:
+        if original := _failed_qb_instance(retry_source):
+            reason = _check_failed_qb_instance(client, original, options["url"])
+            if reason:
+                return {
+                    "ok": False, "task_id": original[0],
+                    "failure_code": "qb_original_retry_blocked", "error": reason,
+                }
         if selection is not None:
             if row["kind"] != "magnet":
                 return {"ok": False, "error": _QB_SELECTION_ERRORS["qb_selection_source_invalid"]}
@@ -1939,7 +2075,7 @@ def _submit_qb(
         else:
             result = client.add_torrent_detailed(
                 urls=urls, save_path=save_path, category=resolved_category,
-                torrents=torrents, can_proceed=can_proceed,
+                torrents=torrents, track_submission=True, can_proceed=can_proceed,
             )
         failure_code = (result.failure_code or "")
         error = ""
@@ -1959,9 +2095,11 @@ def _submit_qb(
             task_id = torrent_identity(row) or normalized_hint
         observed = getattr(result, "observed", None)
         bindings = qb_tracking_identities(observed if isinstance(observed, TorrentTask) else None, options["url"])
+        submission_tag = getattr(result, "submission_tag", "")
+        binding = qb_submission_identity(submission_tag, options["url"]) or bindings.strongest
         return {
             "ok": result.ok,
-            "_qb_binding": bindings.strongest,
+            "_qb_binding": binding,
             "task_id": task_id,
             "task_ids": list(result.task_ids),
             "failure_code": failure_code,
