@@ -588,6 +588,50 @@ class MetaTubeClientTests(unittest.TestCase):
                 self.assertNotIn(private, str(caught.exception))
                 self.assertEqual(len(session.calls), 1)
 
+    def test_detail_requires_the_selected_record_and_an_explicit_catalog_number(self):
+        for changes, reason in (
+            ({"provider": "JavBus"}, "来源"),
+            ({"id": "different-edition"}, "条目"),
+            ({"number": None}, "番号"),
+            ({"number": " "}, "番号"),
+        ):
+            with self.subTest(changes=changes):
+                item = {**self._item(provider="DUGA", item_id="book-first"), **changes}
+                session = FakeSession(FakeResponse({"data": item}))
+                recognizer = NsfwRecognizer("http://meta.invalid", session=cast(Session, session))
+                with self.assertRaisesRegex(MetaTubeDetailError, reason):
+                    recognizer.resolve("DUGA:book-first")
+                self.assertEqual([url for url, _ in session.calls], [
+                    "http://meta.invalid/v1/movies/DUGA/book-first",
+                ])
+
+        item = self._item(number="NOTE-628", provider="DUGA", item_id="book-first")
+        session = FakeSession(FakeResponse({"data": item}))
+        recognizer = NsfwRecognizer("http://meta.invalid", session=cast(Session, session))
+        match, detail = recognizer.resolve("DUGA:book-first")
+        self.assertEqual((match.external_id, detail["number"]), ("DUGA:book-first", "NOTE-628"))
+
+    def test_filename_catalog_number_is_queried_and_conflicting_directory_requires_review(self):
+        for filename, parent, number, review in (
+            ("publisher.example.net@NOTE-628.1080p.WEB-DL.LTX.mkv", "BOOK-314 夜读札记/Disc 1", "NOTE-628", True),
+            ("publisher.example.net@NOTE-628.1080p.WEB-DL.LTX.mkv", "NOTE-628 夜读札记/Disc 1", "NOTE-628", False),
+            ("publisher.example.net@NOTE-628.1080p.WEB-DL.LTX.mkv", "中性目录", "NOTE-628", False),
+            ("scan.1080p.mkv", "BOOK-314 夜读札记/Disc 1", "BOOK-314", False),
+        ):
+            with self.subTest(filename=filename, parent=parent):
+                clear_nsfw_cache()
+                item = self._item(number=number, item_id=number)
+                session = FakeSession(FakeResponse({"data": [item]}))
+                recognizer = NsfwRecognizer("http://meta.invalid", session=cast(Session, session))
+                match = recognizer.match(filename, parent)
+                assert match is not None
+                self.assertEqual(match.need_confirm, review)
+                self.assertEqual([params["params"]["q"] for _, params in session.calls], [number])
+                self.assertEqual([candidate.external_id for candidate in match.candidates], [f"javbus:{number}"])
+                if review:
+                    self.assertIn("NOTE-628", match.error)
+                    self.assertIn("BOOK-314", match.error)
+
     def test_recognizer_cache_avoids_duplicate_requests(self):
         session = FakeSession(FakeResponse({"data": [self._item()], "error": None}))
         recognizer = NsfwRecognizer("http://127.0.0.1:8080", session=cast(Session, session))
@@ -1299,18 +1343,26 @@ class NsfwCorrectionIntegrationTests(IsolatedDatabaseTestCase):
         self.addCleanup(recognizer.close)
         self.addCleanup(service.close)
 
+        selected = {"provider": "javbus", "id": "abp123", "number": "ABP-123", "title": "核验标题"}
         with patch(
             "app.modules.organize_correction.OrganizeRules.from_config",
             return_value=self._rules(),
         ), patch.object(
             service.organizer, "_nsfw_recognizer_lease",
             return_value=nullcontext(recognizer),
-        ), patch.object(recognizer.client, "_get", return_value={"number": "ABP-123"}), \
-                self.assertRaisesRegex(MetaTubeError, "详情格式无效"):
-            service.preview_reorganize(
-                log_id, "", "movie", provider="metatube",
-                external_id="javbus:abp123",
-            )
+        ):
+            for reply, message in (
+                ({"number": "ABP-123"}, "详情格式无效"),
+                ({**selected, "provider": "DUGA"}, "详情来源"),
+                ({**selected, "id": "other-id"}, "详情条目"),
+                ({**selected, "number": None}, "有效番号"),
+            ):
+                with self.subTest(message=message), patch.object(recognizer.client, "_get", return_value=reply), \
+                        self.assertRaisesRegex(MetaTubeDetailError, message):
+                    service.preview_reorganize(
+                        log_id, "", "movie", provider="metatube",
+                        external_id="javbus:abp123",
+                    )
         client.move.assert_not_called()
         client.rename.assert_not_called()
 

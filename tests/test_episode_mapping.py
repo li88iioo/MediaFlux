@@ -793,6 +793,31 @@ class EpisodeMappingTests(unittest.TestCase):
         self.assertEqual((mapping.target_season, mapping.target_episode), (1, 77))
         self.assertEqual((mapping.range_start, mapping.range_end), (67, 85))
 
+    def test_long_second_release_does_not_flip_from_reset_to_absolute_at_overlap(self):
+        episodes = [
+            {"episode_number": n, "air_date": (
+                date(2023, 6, 30) + timedelta(weeks=n - 1) if n <= 52
+                else date(2026, 1, 1) + timedelta(weeks=n - 53)
+            ).isoformat()}
+            for n in range(1, 109)
+        ]
+        options = dict(
+            source_season=2, source_episode=53, source_year="2026",
+            detail={"seasons": [{"season_number": 1, "episode_count": 108}]},
+            season_detail={"season_number": 1, "episodes": episodes},
+        )
+        for start, end, expected in ((1, 53, 105), (53, 108, 53), (53, 55, None), (53, 53, None)):
+            with self.subTest(start=start, end=end):
+                directory = build_directory_episode_evidence([
+                    ("show", "示例 第二季", 2, episode) for episode in range(start, end + 1)
+                ])
+                mapping = infer_release_episode_mapping(**options, directory_evidence=directory.get("show"))
+                if expected is not None:
+                    self.assertEqual((mapping.target_season, mapping.target_episode), (1, expected))
+                else:
+                    self.assertFalse(mapping.changed)
+                    self.assertEqual(mapping.confidence, 0)
+
     def test_formal_fourth_season_accepts_year_proven_absolute_episode(self):
         mapping = infer_merged_season_cour_mapping(
             source_season=4,

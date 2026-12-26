@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 
 from app import database as db
-from app.clients.guangya import GuangYaFile
+from app.clients.guangya import GuangYaFile, GuangYaWriteRejected
 from app.config import web_credentials
 from app.main import create_app
 from app.modules.media_variant import MediaVariant, classify_variant, variants_can_coexist
@@ -1936,7 +1936,7 @@ class OrganizeMultiVersionExecutionTests(IsolatedDatabaseTestCase):
         self.assertEqual([item["file_id"] for item in items if item["status"] == "deleted"], client.deleted)
 
     def test_duplicate_cleanup_reports_provider_failures_and_partial_deletion(self):
-        for failure_mode in ("exception", "false", "partial"):
+        for failure_mode in ("exception", "false", "partial", "rejected"):
             with self.subTest(failure_mode=failure_mode), isolated_test_database():
                 organizer, client = self._duplicate_fixture()
                 if failure_mode == "partial":
@@ -1950,7 +1950,9 @@ class OrganizeMultiVersionExecutionTests(IsolatedDatabaseTestCase):
                     if "incoming" in file_ids:
                         if failure_mode == "false":
                             return False
-                        raise RuntimeError("provider recycle failed")
+                        if failure_mode == "rejected":
+                            raise GuangYaWriteRejected("delete", code="denied")
+                        raise RuntimeError("provider recycle response lost")
                     return original_delete(file_ids)
 
                 before = db.latest_organize_log_id()
@@ -1972,11 +1974,11 @@ class OrganizeMultiVersionExecutionTests(IsolatedDatabaseTestCase):
                 self.assertEqual(client.deleted, ["exclusive-en"] if failure_mode == "partial" else [])
                 rows = db.list_organize_logs_after(before)
                 self.assertEqual(len(rows), 1)
-                self.assertEqual(rows[0]["status"], "partial_failed" if failure_mode == "partial" else "failed")
+                self.assertEqual(rows[0]["status"], "failed" if failure_mode == "rejected" else "partial_failed")
                 self.assertEqual(rows[0]["operation_token"], operation_token)
                 audits = db.list_organize_delete_audits(rows[0]["id"])
                 self.assertEqual({row["file_id"]: row["status"] for row in audits}, {
-                    "incoming": "failed", **({"exclusive-en": "success"} if failure_mode == "partial" else {}),
+                    "incoming": "failed" if failure_mode == "rejected" else "interrupted", **({"exclusive-en": "success"} if failure_mode == "partial" else {}),
                 })
                 items = {item["file_id"]: item["status"] for item in db.list_organize_log_items(rows[0]["id"])}
                 self.assertNotEqual(items["incoming"], "deleted")

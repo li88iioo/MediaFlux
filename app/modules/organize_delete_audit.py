@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Callable, Literal
 
 from app import database as db
-from app.clients.guangya import GuangYaClient, file_info_or_none
+from app.clients.guangya import GuangYaClient, GuangYaLoginRequired, GuangYaWriteRejected, file_info_or_none
 from app.logger import redact_sensitive_text
 from app.modules.directory_scrape_errors import OrganizeWriteOutcomeUnknown
 
@@ -117,7 +117,7 @@ def execute_recycle_bin_delete(client, *, trigger: str, reason: str,
     provider_error: Exception | None = None
     audit_status = "success"
     audit_error = ""
-    timed_out = False
+    outcome_unknown = False
     provider_not_called = False
     try:
         if delete_operation is None:
@@ -125,20 +125,33 @@ def execute_recycle_bin_delete(client, *, trigger: str, reason: str,
         else:
             delete_operation()
     except Exception as exc:
-        provider_not_called = bool(getattr(exc, "provider_write_not_started", False))
-        timed_out = not provider_not_called and GuangYaClient._is_timeout_error(exc)
-        if timed_out and read_recycle_outcome(client, candidate, generation) == "recycled":
-            provider_result = "回收响应超时，已按原文件 ID 核实移入光鸭回收站"
+        provider_not_called = (
+            isinstance(exc, GuangYaLoginRequired)
+            or bool(getattr(exc, "provider_write_not_started", False))
+        )
+        # 空目录客户端用 RuntimeError 补充操作说明，仅认其直接、同操作的明确拒绝。
+        cause = exc.__cause__
+        rejected = isinstance(exc, GuangYaWriteRejected) or (
+            type(exc) is RuntimeError and isinstance(cause, GuangYaWriteRejected)
+            and cause.operation == "delete_empty_directory"
+        )
+        outcome_unknown = not provider_not_called and not rejected
+        if outcome_unknown and read_recycle_outcome(client, candidate, generation) == "recycled":
+            outcome_unknown = False
+            provider_result = "回收响应未确认，已按原文件 ID 核实移入光鸭回收站"
         else:
             provider_error = exc
-            audit_status = "blocked" if provider_not_called else "failed"
-            audit_error = (
-                "光鸭回收请求超时，结果待人工核对；请查看原文件及回收站，勿重复提交"
-                if timed_out else (safe_failure_message or "").strip() or redact_sensitive_text(exc)
-            )[:500]
+            audit_status = "blocked" if provider_not_called else "interrupted" if outcome_unknown else "failed"
+            if outcome_unknown:
+                reason_text = "光鸭回收请求超时" if GuangYaClient._is_timeout_error(exc) else "光鸭回收响应未确认"
+                audit_error = f"{reason_text}，结果待人工核对，请查看原文件及回收站，勿重复提交"
+            else:
+                audit_error = (safe_failure_message or "").strip()[:500] or redact_sensitive_text(
+                    (exc.public_message or exc) if isinstance(exc, GuangYaWriteRejected) else exc
+                )[:500]
             provider_result = (
                 "未调用光鸭 provider；对象保留" if provider_not_called
-                else audit_error if timed_out else f"光鸭回收站调用失败：{audit_error}"[:500]
+                else audit_error if outcome_unknown else f"光鸭回收站调用失败：{audit_error}"[:500]
             )
     try:
         if not db.update_organize_delete_audit(
@@ -146,15 +159,15 @@ def execute_recycle_bin_delete(client, *, trigger: str, reason: str,
         ):
             raise RuntimeError("删除审计记录更新失败")
     except Exception as exc:
-        if on_intent is not None and (audit_status == "success" or timed_out):
+        if audit_status == "success" or outcome_unknown:
             raise OrganizeWriteOutcomeUnknown(
-                audit_error or "光鸭已确认回收，本地删除审计待核验，请勿重复提交"
+                audit_error or "光鸭已确认回收，本地删除审计记录更新失败，请核对，勿重复提交"
             ) from exc
         raise
     if provider_error is not None:
         if provider_not_called:
             raise provider_error
-        if timed_out:
+        if outcome_unknown:
             raise OrganizeWriteOutcomeUnknown(audit_error) from provider_error
         raise RuntimeError(audit_error) from provider_error
     return {"audit_id": audit_id, "status": "success"}

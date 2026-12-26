@@ -174,6 +174,15 @@ class NsfwDirectoryNamingTests(unittest.TestCase):
 
     def test_history_uses_matched_title_then_current_name_and_falls_back_to_exact_source(self):
         old_id = "JAV321:sodah00003"
+        root = "NSFW/SODAH-003"
+        # 数据库路径是进程级的。先锁定路径，退出时先还原并清理，避免后台读者在清理中重建文件。
+        self.enterContext(db._lock)
+        self.enterContext(isolated_test_database())
+        log_id = db.add_organize_log(
+            "guangya", "source", root, "archived", "success",
+            provider="metatube", external_id=old_id, media_type="movie",
+            original_parent_id="source", original_name="SODAH-003.mp4",
+        )
         for title, current_name, new_id, expected_key, blocked in (
             ("SODAH-004 人工纠正", "SODAH-003.mp4", old_id, "nsfw:SODAH-004", True),
             ("无番号标题", "SODAH-003.CD1.mp4", "JavBus:SODAH-003", "nsfw:SODAH-003", False),
@@ -190,17 +199,14 @@ class NsfwDirectoryNamingTests(unittest.TestCase):
             ("", "", old_id, f"metatube:{old_id}", False),
             ("", "", "JavBus:SODAH-003", f"metatube:{old_id}", True),
         ):
-            with self.subTest(title=title, current_name=current_name, new_id=new_id), isolated_test_database():
-                root = "NSFW/SODAH-003"
-                db.add_organize_log(
-                    "guangya", "source", root, "archived", "success",
-                    provider="metatube", external_id=old_id, media_type="movie",
-                    title=title, current_name=current_name,
-                    original_parent_id="source", original_name="SODAH-003.mp4",
-                )
+            with self.subTest(title=title, current_name=current_name, new_id=new_id):
+                self.assertTrue(db.update_organize_log(log_id, title=title, current_name=current_name))
                 plan = self.plan(self.match("metatube", new_id, number="SODAH-003"))
+                self.assertEqual(plan.media_root_path, root)
                 self.organizer._apply_identity_guards([plan])
                 self.assertEqual(plan.action, "conflict" if blocked else "move")
+                if blocked:
+                    self.assertEqual(plan.conflict_decision, "identity_blocked")
                 self.assertEqual(self.organizer._historical_root_identities(root), {("movie", expected_key)})
 
     def test_history_keeps_conflicting_titles_for_the_same_source_identity(self):

@@ -125,7 +125,11 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
             return FakeJsonResponse({
                 "id": int(path), "name": "同名旧作" if path == "101" else "测试动画",
                 "first_air_date": "2010-01-03" if path == "102" else "2026-01-03",
-                "seasons": [{"season_number": n, "episode_count": 3} for n in range(1, seasons + 1)],
+                "seasons": [
+                    {"season_number": n, "episode_count": 3,
+                     "air_date": "2010-01-03" if path == "102" else "2026-01-03"}
+                    for n in range(1, seasons + 1)
+                ],
             })
 
         http = Mock()
@@ -140,7 +144,7 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
             payload["candidates"] = [{**payload["candidates"][0], "tmdb_id": key} for key in ("101", "102", "100")]
         payload["files"] = [
             {**payload["files"][0], "file_id": f"{season}-{episode}", "season": season, "episode": episode,
-             "name": f"测试动画.S{season:02d}E{episode:02d}.mkv"}
+             "name": f"测试动画.2026.S{season:02d}E{episode:02d}.mkv"}
             for season in range(1, seasons + 1) for episode in (1, 2)
         ]
         return self._run(payload, scraper, model), paths
@@ -498,7 +502,10 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
         second["directory"] = "/动漫/测试动画"
         second["files"][0]["file_id"] = "different-file"
         recent = client.detail.return_value
-        former = {**recent, "id": 101, "first_air_date": "2010-01-03"}
+        former = {
+            **recent, "id": 101, "first_air_date": "2010-01-03",
+            "seasons": [{**season, "air_date": "2010-01-03"} for season in recent["seasons"]],
+        }
         client.detail.side_effect = client.detail_with_alternative_titles.side_effect = (
             lambda tmdb_id, _media_type: recent if tmdb_id == "100" else former
         )
@@ -511,6 +518,31 @@ class ReviewEvidenceTests(IsolatedDatabaseTestCase):
         result = self._run(second, scraper, second_model)
         self.assertFalse(result.approved)
         self.assertGreater(len(second_model.requests), 0)
+
+    def test_approval_cannot_select_one_of_two_matching_works(self):
+        for competitor in ("verified", "not_read", "unavailable", "truncated"):
+            with self.subTest(competitor=competitor):
+                scraper, client = self._scraper()
+                payload = _review_payload()
+                if competitor == "truncated":
+                    payload["candidate_coverage_incomplete"] = True
+                else:
+                    payload["candidates"].append({**payload["candidates"][0], "tmdb_id": "101"})
+                catalog = client.detail.return_value
+
+                def detail(tmdb_id, _media_type):
+                    if competitor == "unavailable" and tmdb_id == "101":
+                        return {}
+                    return {**catalog, "id": int(tmdb_id)}
+
+                client.detail.side_effect = client.detail_with_alternative_titles.side_effect = detail
+                model = _model()
+                if competitor in ("verified", "unavailable"):
+                    model.rounds.insert(2, _tool_round("competitor", "recognition.inspect_candidate", {"candidate_index": 1}))
+                decision = self._run(payload, scraper, model)
+                self.assertEqual((decision.status, decision.reason_code), ("abstained", "competing_candidates_unresolved"))
+                self.assertIsNone(decision.candidate_index)
+                self.assertFalse(decision.identity_validation)
 
     def test_same_cache_key_rechecks_competitor_before_reusing_identity(self):
         for changed in ("matching_title", "aliases_unavailable"):

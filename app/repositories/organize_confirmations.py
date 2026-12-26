@@ -4,8 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Iterable
-from contextlib import nullcontext
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timedelta
 
 from app import database as db
@@ -915,6 +915,7 @@ def claim_organize_confirmation(
     event_json: str = "", message_id: int | None = None, explicit_approval: bool = False,
     expected_snapshot: tuple[str, str] | None = None, expected_review_started_at: str | None = None,
     review_audit: dict | None = None,
+    admission: Callable[[], AbstractContextManager] | None = None,
 ) -> sqlite3.Row:
     """原子保存确认选择、自动复核证据和接纳回执。"""
     normalized_actor = (actor or "human").strip().lower()
@@ -922,7 +923,7 @@ def claim_organize_confirmation(
         raise ValueError("确认执行者无效")
     if review_audit is not None and (normalized_actor != "agent" or explicit_approval or expected_review_started_at is None):
         raise ValueError("自动复核证据缺少对应的领取")
-    with db.get_conn() as conn:
+    with (admission() if admission is not None else nullcontext()), db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         timestamp = db.now()
         # 入队顺序必须反映按钮实际点击顺序。全局 db.now() 只精确到秒，

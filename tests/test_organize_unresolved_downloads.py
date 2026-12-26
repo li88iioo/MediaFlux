@@ -9,14 +9,17 @@ import json
 import socket
 import unittest
 from contextlib import ExitStack
+from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
 from app import database as db
+from app.clients.guangya import GuangYaClient
 from app.repositories import download_requests as download_requests_repo
 from app.repositories import media_subscriptions as media_subscriptions_repo
 from app.repositories import organize_confirmations as confirmation_repo
 from app.repositories import strm as strm_repo
-from app.modules import organize_confirmations
+from app.modules import organize_confirmation_batches, organize_confirmations
+from app.modules.download_staging_snapshot import read_staging_snapshot
 from app.modules.download_staging_reconcile import reconcile_with_client
 from app.modules.media_subscriptions import MediaSubscriptionService, _ExpectedMedia
 from app.modules.organize import OrganizePlan, OrganizeRules, Organizer
@@ -300,6 +303,56 @@ class UnresolvedDownloadCompletionTests(unittest.TestCase):
         self,
     ):
         self.unresolved_scenario(True)
+
+    def test_silent_confirmation_skip_settles_its_original_download(self):
+        for notify, library in ((False, True), (True, False)):
+            with self.subTest(notify=notify, library=library), isolated_test_database():
+                self.subscription = media_subscriptions_repo.add_media_subscription(
+                    provider="tmdb", external_id="991", tmdb_id="991", media_type="tv",
+                    title="Test series", monitor_mode="missing", action="confirm",
+                    download_target="guangya", check_interval_minutes=10080,
+                )
+                request, _, _ = self.seed(root="stage", isolated=True)
+                cloud = _CloudTree()
+                name = "Test.S01E01.mkv"
+                cloud.add_file(name, "stage")
+                _, digest, _ = read_staging_snapshot(cast(GuangYaClient, cloud), "stage")
+                run_id = db.add_task_run(
+                    "guangya_organize", "download", "success",
+                    result=json.dumps({"task_id": "test-task", "source_results": [
+                        {"id": "stage", "stats": {"need_confirm": 1, "moved": 0}},
+                    ]}),
+                )
+                download_requests_repo.update_download_request(
+                    request, organize_status="requires_manual", organize_run_id=run_id, gy_settle_snapshot=digest,
+                    gy_settle_stable_count=2, gy_staging_cleanup_status="retained",
+                    gy_task_id="fixture-task", gy_task_ids='["fixture-task"]',
+                )
+                log_id = db.add_organize_log(
+                    "guangya", "/", "", name, "manual", source_dir_id="stage", original_parent_id="stage",
+                    original_name=name, current_parent_id="stage", current_name=name,
+                )
+                group = {
+                    "source_dir_id": "stage", "source_parent_id": "stage",
+                    "identity": "Test series", "files": [{"file_id": name, "name": name, "parent_id": "stage",
+                                                          "size": 100, "etag": "f1", "season": 1, "episode": 1}],
+                    "candidates": [{"tmdb_id": "991", "title": "Test series", "media_type": "tv"}],
+                }
+                rules = OrganizeRules(target_dir_id="archive", notify_enabled=notify, library_notify=library)
+                stats = self.stats(task_id="test-task", confirmation_groups=[group], download_request_ids=[request])
+                self.assertEqual(organize_confirmations.schedule_guangya_recognition_reviews(stats, rules), 1)
+                card, = organize_confirmation_batches.list_confirmations(status="pending", task_id="test-task")["items"]
+                token = card["confirmation_id"]
+                stored = assert_present(confirmation_repo.get_organize_confirmation(token))
+                self.assertEqual(organize_confirmations.decode_row(stored)["download_request_ids"], [request])
+                self.assertEqual(organize_confirmation_batches.skip_confirmations([token])["skipped"], 1)
+                skipped = assert_present(download_requests_repo.get_download_request(request))
+                self.assertEqual(skipped["organize_status"], "skipped")
+                self.assertEqual(assert_present(db.get_organize_log(log_id))["status"], "skipped")
+                db.init_db()
+                self.assertEqual(assert_present(download_requests_repo.get_download_request(request))["organize_status"], "skipped")
+                self.assertEqual([item.file_id for item in cloud.list_dir("stage")], [name])
+                self.assertEqual(cloud.deleted, [])
 
     def test_confirming_one_group_does_not_finish_download_with_unmatched_sibling(self):
         request, _, _ = self.seed(root="stage", isolated=True)

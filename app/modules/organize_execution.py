@@ -1,6 +1,7 @@
 """统一整理的串行云端写入阶段。"""
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
@@ -9,10 +10,12 @@ from inspect import getattr_static
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from app import database as db
+from app.repositories import organize_confirmations as confirmations_repo
 from app.repositories import organize_probe as organize_probe_repo
 from app.clients.guangya import GuangYaFile
 from app.logger import get_logger
 from app.modules.directory_scrape_errors import DirectoryScrapeConflictError, safe_organize_failure
+from app.modules.download_staging_cleanup import source_inside_protected_staging
 from app.modules.guangya_compensation import restore_guangya_file
 from app.modules.organize_groups import group_key
 from app.modules.organize_delete_audit import (
@@ -29,13 +32,66 @@ from app.modules.organize_postprocess import (
     resolved_plan_position,
 )
 from app.modules.organize_runtime import OrganizeTaskRuntime
+from app.modules.organize_scan import source_files_by_parent
 from app.modules.scraper import MatchResult
+from app.repositories.download_staging import list_staging_cleanup_requests, requests_for_download_confirmation
 
 if TYPE_CHECKING:
     from app.modules.organize import OrganizePlan, Organizer, OrganizeRules
 
 
 logger = get_logger(__name__)
+
+
+def confirmed_download_staging(operation_token: str) -> tuple[int, str] | None:
+    """现有下载整理确认只在原卡运行时放行它自己的已完成下载来源。"""
+    prefix = "recognition-confirm:"
+    if not operation_token.startswith(prefix):
+        return None
+    row = confirmations_repo.get_organize_confirmation(operation_token.removeprefix(prefix))
+    if row is None or row["status"] != "running":
+        return None
+    try:
+        owners = requests_for_download_confirmation(json.loads(row["payload_json"]), strict=True)
+    except (TypeError, ValueError) as exc:
+        raise DirectoryScrapeConflictError("原下载请求关联已变化，请重新核对整理任务") from exc
+    if not owners or owners[0]["gy_status"] != "completed" or owners[0]["attention_cleared_at"]:
+        return None
+    return int(owners[0]["id"]), str(owners[0]["gy_target_dir"])
+
+
+def assert_staging_write_allowed(
+    client, *, source_parent_id: str = "", target_id: str = "",
+    settled_staging: tuple[int, str] | None = None,
+) -> None:
+    """按真实目录身份核对下载占用，仅放行本次落稳请求的来源。"""
+    def occupied() -> tuple[set[str], set[str]]:
+        rows = list_staging_cleanup_requests(active_only=True)
+        targets = {str(row["gy_target_dir"]) for row in rows}
+        sources = {
+            str(row["gy_target_dir"]) for row in rows
+            if ((row["id"], str(row["gy_target_dir"])) != settled_staging
+                or row["gy_status"] != "completed")
+        }
+        return sources, targets
+
+    try:
+        sources, targets = occupied()
+        parents: dict = {}
+        if source_parent_id and source_inside_protected_staging(
+            client, source_parent_id, sources, info_cache=parents,
+        ):
+            raise DirectoryScrapeConflictError("来源目录正被下载任务使用，未执行整理写入")
+        if target_id and source_inside_protected_staging(
+            client, target_id, targets, info_cache=parents,
+        ):
+            raise DirectoryScrapeConflictError("目标目录正被下载任务使用，未执行光鸭写入")
+        if (sources or targets) and (sources, targets) != occupied():
+            raise DirectoryScrapeConflictError("下载目录占用已变化，未执行光鸭写入，请重新检查")
+    except DirectoryScrapeConflictError:
+        raise
+    except Exception as exc:
+        raise DirectoryScrapeConflictError("暂时无法核验下载目录占用，未执行光鸭写入") from exc
 
 
 def _optional_guard_method(guard, name: str):
@@ -71,11 +127,24 @@ def execute_organize_plans(
     task_runtime: OrganizeTaskRuntime | None = None,
     source_snapshots: Mapping[str, GuangYaFile] | None = None,
     confirmed_plan: bool = False,
+    settled_staging: tuple[int, str] | None = None,
 ) -> None:
     operation_token = (operation_token or "").strip()
+    settled_staging = settled_staging or confirmed_download_staging(operation_token)
     from app.modules.organize_probe_notifications import apply_notification_context
 
     apply_notification_context(stats, notification_context)
+    confirmation_token = operation_token.removeprefix("recognition-confirm:") if operation_token.startswith(
+        "recognition-confirm:"
+    ) else ""
+    frozen_recognition_paths = {}
+    if confirmation_token:
+        row = confirmations_repo.get_organize_confirmation(confirmation_token)
+        if row is not None:
+            payload = json.loads(row["payload_json"])
+            frozen_recognition_paths = {
+                item["file_id"]: item.get("recognition_parent_path") for item in payload.get("files") or []
+            }
 
     def move_and_rename(source: GuangYaFile, role: str, destination: str, name: str, journal: list) -> None:
         # 只登记已经发起的变更。移动未返回时，不能把计划中的新名称当成自己的写入。
@@ -88,6 +157,11 @@ def execute_organize_plans(
             organizer.client.rename(source.file_id, name)
 
     def write_plan_audit(plan, match, destination, status, outcome, items):
+        diagnostic = _release_parse_diagnostic(match) or {}
+        recognition_path = (frozen_recognition_paths.get(plan.file_id) if confirmation_token
+                            else plan.recognition_parent_path)
+        if recognition_path:
+            diagnostic["recognition_parent_path"] = recognition_path
         payload = {
             "source_dir_id": source_dir_id,
             "original_parent_id": plan.original_parent_id,
@@ -97,7 +171,7 @@ def execute_organize_plans(
             "external_id": organizer._match_external_id(match),
             "title": match.title,
             "year": match.year,
-            "release_parse": _release_parse_diagnostic(match),
+            "release_parse": diagnostic,
             **outcome,
         }
         if operation_token:
@@ -134,8 +208,10 @@ def execute_organize_plans(
             and bool(plan.target_path)
         )
 
+    companions_by_parent = source_files_by_parent(companion_files)
+
     def skipped_companions(plan: OrganizePlan) -> list[GuangYaFile]:
-        candidates = companion_files.get(plan.original_path, [])
+        candidates = companions_by_parent.get(plan.original_parent_id, [])
         if not duplicate_candidate(plan):
             return organizer._companions_for_plan(plan, candidates)
         # 自动回收只带走独占伴随文件。字幕归属沿用整理规划，不凭相同
@@ -153,7 +229,7 @@ def execute_organize_plans(
         shared = shared_companion_ids(plan, companions, entries)
         present = {item.file_id for item in entries}
         return [item for item in companions if item.file_id in present and item.file_id not in shared]
-    moved_companions: set[str] = set()
+    moved_companions: set[tuple[str, str]] = set()
     directory_stats: dict[tuple[str, str], dict[str, Any]] = {}
     checked_confirmed_targets: set[str] = set()
     runtime = task_runtime or OrganizeTaskRuntime()
@@ -388,8 +464,8 @@ def execute_organize_plans(
         companion_rollback_errors: dict[str, str] = {}
         moved_metadata: list[tuple[GuangYaFile, str]] = []
         replacement_deleted = False
-        companion_key = f"{p.original_path}:{normalized_stem(p.original_name)}"
-        candidates = companion_files.get(p.original_path, [])
+        companion_key = (p.original_parent_id, normalized_stem(p.original_name))
+        candidates = companions_by_parent.get(p.original_parent_id, [])
         non_subtitles = [
             item for item in candidates if media_role(item.name) != "subtitle"
         ]
@@ -401,8 +477,22 @@ def execute_organize_plans(
             *organizer._companions_for_plan(p, non_subtitles),
             *(item.file for item in planned_subtitles),
         ]
+        write_guard = getattr(organizer, "_before_plan_write", None)
+        check_new_write = _optional_guard_method(write_guard, "check_new_write")
+        stop_new_writes = _optional_guard_method(write_guard, "should_stop_new_writes")
+
+        def check_staging(target: str, parent: str = p.original_parent_id or source_dir_id) -> None:
+            assert_staging_write_allowed(
+                organizer.client, source_parent_id=parent, target_id=target,
+                settled_staging=settled_staging,
+            )
+
+        def before_create(parent: str) -> None:
+            if check_new_write is not None:
+                check_new_write()
+            check_staging(parent)
+
         try:
-            write_guard = getattr(organizer, "_before_plan_write", None)
             if write_guard is not None:
                 write_guard(p, "prepare")
             video_original = (
@@ -426,6 +516,7 @@ def execute_organize_plans(
                 p.target_path,
                 directory_chain_cache,
                 created=created_dirs,
+                before_create=before_create,
             )
             if (
                 p.original_parent_id
@@ -503,6 +594,14 @@ def execute_organize_plans(
             try:
                 if existing:
                     organizer._verify_remote_snapshot(existing, role="待替换旧文件")
+                else:
+                    organizer._verify_remote_snapshot(video_original, role="待整理视频")
+                if write_guard is not None:
+                    # 备份也是该文件事务的第一笔写。鲜读结束后才可开始，
+                    # 一旦开始，保留原有的移动、改名和失败补偿链。
+                    write_guard(p, "commit")
+                check_staging(target_id)
+                if existing:
                     # 先登记备份意图；rename 响应丢失也必须回读云端并补偿。
                     replacement_backup_name = (
                         f"{existing.name}.mediaflux-backup-{existing.file_id[-8:]}"
@@ -515,11 +614,8 @@ def execute_organize_plans(
                     existing.name = replacement_backup_name
                     evidence_names[existing.file_id] = replacement_backup_name
                     stats["conflict"] += 1
-                # 目标目录创建和冲突判断也可能耗时；在真正移动前再次缩小
-                # 外部改名/移动造成的 TOCTOU 窗口。
-                organizer._verify_remote_snapshot(video_original, role="待整理视频")
-                if write_guard is not None:
-                    write_guard(p, "commit")
+                    organizer._verify_remote_snapshot(video_original, role="待整理视频")
+                    check_staging(target_id)
                 move_and_rename(video_original, "video", target_id, video_target_name, write_journal)
                 if video_target_name != p.original_name:
                     actual_name = video_target_name
@@ -530,6 +626,7 @@ def execute_organize_plans(
                     companion_guard = _optional_guard_method(write_guard, "before_companion_write")
                     if callable(companion_guard):
                         companion_guard(p, item, target_id, target_name)
+                    check_staging(target_id, source.parent_id)
                     move_and_rename(source, "companion", target_id, target_name, write_journal)
                     moved_metadata.append((item, target_name))
             except Exception:
@@ -604,18 +701,31 @@ def execute_organize_plans(
                         )
                         target_files = target_snapshot.files
                         evidence_names = target_snapshot.evidence_names
+                    if not block_reason and stop_new_writes is not None and stop_new_writes():
+                        block_reason = "自动整理授权已撤回，保留旧文件备份"
                     if block_reason:
                         delete_audit_id = record_blocked_delete(
                             trigger="replacement", reason=block_reason,
                             candidate=candidate, replacement=replacement,
                         )
                     else:
+                        def recycle_old_version():
+                            try:
+                                if check_new_write is not None:
+                                    check_new_write()
+                                assert_staging_write_allowed(organizer.client, target_id=target_id)
+                            except DirectoryScrapeConflictError as exc:
+                                setattr(exc, "provider_write_not_started", True)
+                                raise
+                            return organizer.client.delete([candidate.file_id])
+
                         try:
                             result = execute_recycle_bin_delete(
                                 organizer.client, trigger="replacement",
                                 reason=conflict_note or "同版本新文件胜出",
                                 candidate=candidate, replacement=replacement,
                                 safe_failure_message="光鸭回收站操作失败",
+                                delete_operation=recycle_old_version,
                             )
                             delete_audit_id = result["audit_id"]
                             replacement_deleted = True
@@ -817,6 +927,7 @@ def execute_organize_plans(
                 if not rollback_incomplete:
                     organizer._cleanup_created_dirs(
                         created_dirs, target_root_id=rules.target_dir_id, source_root_id=source_dir_id,
+                        cancel_check=stop_new_writes,
                     )
                 for directory in created_dirs:
                     directory_chain_cache.pop((directory.parent_id, directory.name), None)
@@ -930,6 +1041,7 @@ def execute_organize_plans(
                         raise DirectoryScrapeConflictError("未核实有效的同版本归档文件，来源文件已保留")
                     retained = replace(retained)
                     target_parts = [part for part in plan.target_path.split("/") if part]
+                    guard = getattr(organizer, "_before_plan_write", None)
 
                     def verify_retained() -> None:
                         if cancel_event is not None and cancel_event.is_set():
@@ -949,7 +1061,6 @@ def execute_organize_plans(
                         )
                         if kept is None or kept.file_id != retained.file_id or live_decision != "skip":
                             raise DirectoryScrapeConflictError("归档版本或冲突判定已变化，停止自动回收")
-                        guard = getattr(organizer, "_before_plan_write", None)
                         if guard is not None:
                             guard(plan, "conflict", target_files=live_files)
                         # 移动上级目录不改变文件的直属父 ID，须沿详情向上核实归档路径。
@@ -962,6 +1073,18 @@ def execute_organize_plans(
                             directory_id = directory.parent_id or "0"
                         if directory_id != rules.target_dir_id:
                             raise DirectoryScrapeConflictError("保留版本已不在归档目标路径内，停止自动回收")
+                        assert_staging_write_allowed(
+                            organizer.client, source_parent_id=plan.original_parent_id, target_id=target_id,
+                            settled_staging=settled_staging,
+                        )
+
+                    def admit_delete() -> None:
+                        if callable(guard) and _optional_guard_method(guard, "check_new_write") is not None:
+                            guard(plan, "commit")
+                        assert_staging_write_allowed(
+                            organizer.client, source_parent_id=plan.original_parent_id, target_id=target_id,
+                            settled_staging=settled_staging,
+                        )
 
                     verify_retained()
                     detail = correction.detail(log_id)
@@ -969,6 +1092,7 @@ def execute_organize_plans(
                         log_id, str(detail.get("operation_token") or f"duplicate:{uuid.uuid4().hex}"),
                         int(detail["version"]), "",
                         retained=retained, before_delete=verify_retained,
+                        admit_delete=admit_delete,
                     )
                     for warning in result.get("warnings", []):
                         organizer._append_reason(stats, "warnings", warning)

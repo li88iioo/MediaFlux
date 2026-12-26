@@ -1821,7 +1821,10 @@ class OrganizeTaskManager:
                 if client is None:
                     raise _DownloadSourceNotSettled("整理前无法建立光鸭下载来源核验")
                 source_guard = _SettledDownloadWriteGuard(settled_download_source, client, task_id, run_id)
-                organizer = Organizer(client=client, verify_scanned_source=source_guard.verify)
+                organizer = Organizer(
+                    client=client, verify_scanned_source=source_guard.verify,
+                    settled_staging=(settled_download_source.request_id, settled_download_source.directory_id),
+                )
             else:
                 organizer = Organizer(client=client) if client is not None else Organizer()
             protected_staging_ids = download_requests_repo.list_protected_guangya_staging_ids()

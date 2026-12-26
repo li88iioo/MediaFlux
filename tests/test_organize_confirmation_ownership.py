@@ -675,6 +675,7 @@ def test_low_confidence_same_season_remakes_archive_separately(tmp_path):
                 result.append(OrganizePlan(
                     ident, name, "/incoming/Same-Name", "source", 800_000_000,
                     f"etag-{ident}", action="skip", match=item,
+                    recognition_parent_path=context.parent_path,
                 ))
             return result
 
@@ -708,7 +709,12 @@ def test_low_confidence_same_season_remakes_archive_separately(tmp_path):
             assert _execute(entry["confirmation_id"], index=0)["stats"]["moved"] == 1
         assert "2001" in cloud.files[mixed_plans[0].file_id]["name"]
         assert "2020" in cloud.files[mixed_plans[1].file_id]["name"]
-        locks = {row["raw_name"]: row["tmdb_id"] for row in recognition.list_tmdb_locks()}
+        rows = recognition.list_tmdb_locks()
+        assert len(rows) == 2
+        assert {(row["parent_path"], row["media_type"], row["season"], row["lock_source"]) for row in rows} == {
+            ("incoming/Same-Name", "tv", 1, "manual"),
+        }
+        locks = {row["raw_name"]: row["tmdb_id"] for row in rows}
         assert locks == {mixed_plans[0].original_name: "11", mixed_plans[1].original_name: "22"}
 
         # 按升级前的混组形状持久化，验证旧 Web 卡和已排队旧票都无法写入。
@@ -727,6 +733,7 @@ def test_low_confidence_same_season_remakes_archive_separately(tmp_path):
             _execute(old_token, index=0)
         assert cloud.write_calls == previous_writes
         assert {row["raw_name"]: row["tmdb_id"] for row in recognition.list_tmdb_locks()} == locks
+        assert recognition.list_tmdb_locks() == rows
 
 
 def test_changed_candidate_skip_settles_both_scans_immediately():

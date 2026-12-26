@@ -815,6 +815,55 @@ class OrganizeNotificationDeliveryTests(IsolatedDatabaseTestCase):
         lifecycle.assert_called_once()
         confirmation.assert_called_once()
 
+    def test_confirmation_groups_are_queryable_by_task_before_summary_delivery(self) -> None:
+        from app.modules.organize_confirmation_batches import list_confirmations
+
+        for transport in ("ok", "no_destination", "outbox_error"):
+            with self.subTest(transport=transport):
+                stats = _stats_with_confirmation()
+                task_id = stats["task_id"] = f"task-{transport}"
+                stats["confirmation_groups"][0]["files"][0]["file_id"] = transport
+                seen_at_publication = []
+
+                def publish(*_args, **_kwargs):
+                    seen_at_publication.extend(list_confirmations(task_id=task_id)["items"])
+                    if transport == "outbox_error":
+                        raise RuntimeError("outbox unavailable")
+                    return transport == "ok"
+
+                with patch(
+                    "app.modules.telegram_organize_lifecycle.publish_organize_lifecycle", side_effect=publish,
+                ), patch(
+                    "app.modules.organize_confirmations.publish_confirmation_event", return_value=transport == "ok",
+                ):
+                    delivered = Organizer.notify_task_results(stats, OrganizeRules(), chat_id="100")
+
+                rows = confirmations_repo.list_organize_confirmations_for_task(task_id)
+                self.assertEqual(len(seen_at_publication), 1)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["status"], "pending")
+                self.assertEqual(organize_confirmations.decode_row(rows[0])["organize_task_id"], task_id)
+                self.assertEqual(delivered, transport == "ok")
+
+    def test_task_without_a_chat_keeps_only_the_web_confirmation(self) -> None:
+        stats = _stats_with_confirmation()
+        stats["task_id"] = "task-without-a-chat"
+        stats["confirmation_groups"][0]["files"][0]["file_id"] = "file-without-a-chat"
+        with patch(
+            "app.notifier.notification_target_chat_id", return_value="",
+        ), patch(
+            "app.modules.telegram_organize_lifecycle.publish_organize_lifecycle",
+        ) as summary, patch(
+            "app.modules.organize_confirmations.publish_confirmation_event",
+        ) as confirmation:
+            self.assertFalse(Organizer.notify_task_results(stats, OrganizeRules()))
+
+        summary.assert_not_called()
+        confirmation.assert_not_called()
+        row, = confirmations_repo.list_organize_confirmations_for_task(stats["task_id"])
+        self.assertEqual(row["status"], "pending")
+        self.assertTrue(organize_confirmations.decode_row(row)["_notification_suppressed"])
+
 
 class OrganizeConfirmationMediaRollupTests(IsolatedDatabaseTestCase):
     chat = "100"

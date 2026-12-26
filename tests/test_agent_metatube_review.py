@@ -268,6 +268,8 @@ class MetaTubeReviewTests(unittest.TestCase):
                 result, model, *_ = self.run_review(payload, records,
                     _model(inspect_indices=indices), failure_path=failure)
                 self.assertEqual(result.status, "abstained")
+                self.assertEqual(result.reason_code, "metatube_details_unavailable")
+                self.assertEqual([item["candidate_index"] for item in result.evidence], [0])
                 self.assertNotIn("upstream-secret", str(model.requests))
 
     def test_number_and_title_without_corroboration_are_insufficient(self):
@@ -387,6 +389,29 @@ class MetaTubeReviewTests(unittest.TestCase):
         self.assertEqual(result.status, "abstained")
         self.assertEqual(result.evidence[0]["candidate_index"], 0)
         self.assertFalse(result.evidence[0]["frozen_identity_matches"])
+        self.assertEqual(result.reason_code, "metatube_identity_mismatch")
+        self.assertIsNone(result.candidate_index)
+        self.assertEqual(result.audit_payload()["evidence"], result.evidence)
+
+    def test_changed_rival_provider_keeps_only_the_mismatch_and_does_not_approve(self):
+        records = [_metadata(), _metadata("javdb", "other", "2024")]
+        foreign = _metadata("untrusted-source", "other", title="不属于冻结候选的作品",
+                            actors=["不属于冻结候选的演员"], homepage="https://private.invalid/?token=secret")
+        result, model, session, _ = self.run_review(
+            _payload(*records, name="ABC-123 (2023).mp4"), records,
+            _model(inspect_indices=(1, 0, 1)),
+            responses={"/v1/movies/javdb/other": foreign},
+        )
+        self.assertEqual(session.get.call_count, 2)
+        self.assertEqual(result.status, "abstained")
+        self.assertEqual(result.reason_code, "metatube_identity_mismatch")
+        evidence = result.audit_payload()["evidence"]
+        self.assertEqual([item["candidate_index"] for item in evidence], [0, 1])
+        self.assertTrue(evidence[0]["frozen_identity_matches"])
+        self.assertEqual(evidence[1], {"candidate_index": 1, "frozen_identity_matches": False})
+        for private in ("untrusted-source", "不属于冻结候选", "private.invalid", "token=secret"):
+            self.assertNotIn(private, str(model.requests))
+            self.assertNotIn(private, str(result.audit_payload()))
 
     def test_empty_evidence_preserves_legacy_audit_shape_and_independent_defaults(self):
         first = RecognitionReviewDecision(status="abstained")

@@ -12,6 +12,7 @@ from app import config
 from app import database as db
 from app.repositories import organize_confirmations as organize_confirmations_repo
 from app.clients.tmdb import TMDBClient
+from app.discovery.models import ProviderRateLimited
 from app.modules import episode_research_service as service
 from app.modules import organize_confirmations as confirmations
 from app.modules.agent_recognition_review import (
@@ -191,6 +192,37 @@ class EpisodeResearchConfirmationTests(IsolatedDatabaseTestCase):
         self.assertEqual(get_organize_confirmation_result_2["status"], "pending")
         self.assertEqual(self.cloud.deleted, [])
         self.assertTrue(all(self.cloud.infos[item["file_id"]].parent_id == "source" for item in self.payload["files"]))
+
+    def test_rate_limit_during_prequeue_revalidation_defers_the_existing_claim(self):
+        decision = self.decision()
+        paths = []
+
+        class LimitedCatalog(EvidenceClient):
+            def get(self, path, **kwargs):
+                paths.append(path)
+                raise ProviderRateLimited("temporary metadata rate limit", retry_after=120)
+
+        with patch.object(service, "EpisodeEvidenceReader",
+                          side_effect=lambda case: EpisodeEvidenceReader(case, client=LimitedCatalog())):
+            self.assertEqual(self.create(decision), "retry_wait")
+        self.assertTrue(paths)
+        row = organize_confirmations_repo.get_organize_confirmation("episode-case")
+        assert row is not None
+        self.assertEqual((row["status"], row["review_status"], row["review_attempts"]), ("pending", "pending", 1))
+        audit = json.loads(row["review_result_json"])
+        self.assertEqual(audit["reason_code"], "tmdb_unavailable")
+        self.assertIsNone(organize_confirmations_repo.get_next_queued_organize_confirmation())
+        self.assertIsNone(organize_confirmations_repo.claim_next_organize_confirmation_review())
+        self.assertTrue(all(self.cloud.infos[item["file_id"]].parent_id == "source" for item in self.payload["files"]))
+
+        with patch.object(db, "now", return_value=audit["retry"]["next_attempt_at"]):
+            claim = organize_confirmations_repo.claim_next_organize_confirmation_review()
+            assert claim is not None
+            self.assertEqual((claim["token"], claim["review_attempts"]), ("episode-case", 2))
+            with patch("app.modules.agent_recognition_review.review_confirmation_payload", return_value=decision):
+                self.assertEqual(confirmations._process_recognition_review_row(claim), "approved")
+        self.assertEqual(self.execute()["stats"]["moved"], len(self.payload["files"]))
+        self.assertIsNone(organize_confirmations_repo.claim_next_organize_confirmation_review())
 
     def test_switch_off_after_queue_and_source_snapshot_changes_fail_before_any_media_write(self):
         for fault in ("disabled", "changed"):

@@ -27,7 +27,7 @@ from app.modules.media_probe import (
     probe_media_profiles_batch,
 )
 from app.modules.organize import MatchResult, OrganizeRules, Organizer
-from tests.support import IsolatedDatabaseTestCase, release_parse_result
+from tests.support import IsolatedDatabaseTestCase, isolated_test_database, release_parse_result
 
 
 class _ProbeScraper:
@@ -1076,7 +1076,7 @@ class OrganizeTaskRuntimeRecognitionTests(unittest.TestCase):
             "recognition_work_cache": None,
             "recognition_work_cache_key": None,
             "task_runtime": runtime,
-            "task_recognition_key": ("tmdb-tv", "renegadeimmortal", "2023", "tv", False, ""),
+            "task_recognition_key": ("renegadeimmortal", "2023", 1, True, True, "balanced"),
             "stats": stats,
         }
         with patch.object(
@@ -1094,6 +1094,7 @@ class OrganizeTaskRuntimeRecognitionTests(unittest.TestCase):
     def test_task_identity_key_ignores_episode_but_keeps_title_and_year(self):
         from app.modules.scraper import TMDBScraper
 
+        self.enterContext(isolated_test_database())
         scraper = TMDBScraper(client=cast(TMDBClient, SimpleNamespace(api_key="", base_url="")))
         organizer = Organizer(client=cast(GuangYaClient, SimpleNamespace()), scraper=scraper)
         rules = OrganizeRules()
@@ -1123,5 +1124,6 @@ class OrganizeTaskRuntimeRecognitionTests(unittest.TestCase):
             **common,
         )
 
+        self.assertIsNotNone(first)
         self.assertEqual(first, second)
         self.assertNotEqual(first, different_year)

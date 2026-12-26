@@ -2395,7 +2395,7 @@ class ReleaseChapterSeasonHistoryTests(InitializedWebTestCase):
             ))
             self.addCleanup(offline.assert_not_called)
         self.rules = DirectoryIdentityCacheTests._rules()
-        self.detail = {
+        self.detail: dict = {
             "id": int(self.tmdb_id), "name": self.title, "original_name": self.title,
             "media_type": "tv", "first_air_date": "2025-07-12",
             "genres": [{"id": 16}], "origin_country": ["JP"],
@@ -2482,6 +2482,53 @@ class ReleaseChapterSeasonHistoryTests(InitializedWebTestCase):
                 self.assertNotEqual(plan.season, 1)
                 self.assertEqual(plan.new_name, "")
                 self.assertEqual(stats["need_confirm"], 1)
+
+    def test_merged_second_season_preserves_proven_release_numbering_across_folders(self):
+        self.tmdb_id, self.title = "226045", "大主宰"
+        self.detail = {
+            "id": 226045, "name": self.title, "original_name": self.title,
+            "media_type": "tv", "first_air_date": "2023-06-30",
+            "genres": [{"id": 16}], "genre_ids": [16], "origin_country": ["CN"],
+            "alternative_titles": {"results": [{"title": "The Great Ruler"}]},
+            "seasons": [{"season_number": 1, "episode_count": 109}],
+        }
+
+        def filename(episode):
+            return f"[GM-Team][国漫][大主宰 第2季][The Great Ruler Ⅱ][2026][{episode}][HEVC][GB][4K].mp4"
+
+        def previous(episode, archived):
+            name = filename(episode)
+            target = f"大主宰.S01E{archived}.mp4"
+            db.add_organize_log(
+                "guangya", f"上次下载/{name}", f"动漫/大主宰/Season 1/{target}",
+                f"prior-{episode}", "success", self.tmdb_id, provider="tmdb", external_id=self.tmdb_id,
+                source_dir_id="previous", original_parent_id="previous", original_name=name,
+                current_name=target, current_parent_id="library", target_parent_id="library",
+                media_type="tv", title=self.title, year="2023", season=1, episode=archived,
+                release_parse={"filename": name, "year": "2026", "title": self.title,
+                               "source_position": {"season": 2, "episode": episode},
+                               "effective_position": {"season": 1, "episode": archived}},
+            )
+
+        timeline = {"season_number": 1, "episodes": [
+            {"episode_number": n, "air_date": (date(2023, 6, 30) + timedelta(weeks=n - 1) if n <= 52
+                                               else date(2026, 1, 1) + timedelta(weeks=n - 53)).isoformat()}
+            for n in range(1, 110)
+        ]}
+        with patch.object(TMDBScraper, "get_tv_season_detail", return_value=timeline):
+            for automatic in (False, True):
+                with self.subTest(automatic=automatic, evidence="missing"):
+                    plan, stats = self._plan(filename(53), automatic=automatic)
+                    self.assertEqual((plan.action, stats["need_confirm"]), ("skip", 1), plan.note)
+            previous(51, 103)
+            previous(53, 53)  # 旧版本在重叠区误入库，不能拿它作为绝对编号锚点。
+            for automatic in (False, True):
+                with self.subTest(automatic=automatic, evidence="same-release"):
+                    plan, _ = self._plan(filename(53), automatic=automatic)
+                    self.assertEqual((plan.action, plan.season, plan.episode), ("move", 1, 105), plan.note)
+            for name in (filename(53).replace("GM-Team", "Another-Team"), filename(58)):
+                plan, stats = self._plan(name, automatic=False)
+                self.assertEqual((plan.action, stats["need_confirm"]), ("skip", 1), plan.note)
 
     def _assert_archive_season_two(self, episode: int, *, automatic: bool) -> None:
         plan, stats = self._plan(self._filename(episode), automatic=automatic)

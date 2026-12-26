@@ -20,7 +20,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from app import database as db
 from app.repositories import strm as strm_repo
 from app.modules import strm
-from app.clients.guangya import GuangYaFile
+from app.clients.guangya import GuangYaFile, GuangYaWriteRejected
 from app.modules.subtitle_identity import SubtitleIdentity, plan_subtitle_companions
 from app.modules.organize import OrganizePlan, OrganizeRules, Organizer
 from app.modules.organize_execution import execute_organize_plans
@@ -442,6 +442,30 @@ class ManualRecycleBinDeleteTests(IsolatedDatabaseTestCase):
                 client.delete.assert_not_called()
                 self.assertEqual(db.list_organize_delete_audits(log_id)[0]["status"], "blocked")
 
+    def test_automatic_delete_rechecks_authorization_after_final_source_read(self):
+        log_id, service, client, remote, retained = self._duplicate_delete_fixture()
+        original_preflight = service._preflight_delete_items
+        revoked = False
+
+        def read_source(items):
+            nonlocal revoked
+            original_preflight(items)
+            if len(items) == 1:
+                revoked = True
+
+        def admit():
+            if revoked:
+                raise DirectoryScrapeConflictError("主动复核授权已关闭")
+
+        with patch.object(service, "_preflight_delete_items", side_effect=read_source):
+            with self.assertRaisesRegex(DirectoryScrapeConflictError, "主动复核授权已关闭") as caught:
+                service.delete_group(log_id, "auto-token", 1, "", retained=retained,
+                                     before_delete=lambda: None, admit_delete=admit)
+        self.assertTrue(getattr(caught.exception, "provider_write_not_started", False))
+        client.delete.assert_not_called()
+        self.assertEqual(set(remote), {"video", "sub", "retained"})
+        self.assertEqual(db.list_organize_delete_audits(log_id)[0]["status"], "blocked")
+
     def test_automatic_delete_retained_loss_between_members_preserves_partial_result(self):
         log_id, service, client, remote, retained = self._duplicate_delete_fixture()
         original_delete = client.delete.side_effect
@@ -479,7 +503,7 @@ class ManualRecycleBinDeleteTests(IsolatedDatabaseTestCase):
             service.delete_group(log_id, "auto-token", 1, "", retained=retained, before_delete=lambda: None)
         detail = service.detail(log_id)
         self.assertEqual(detail["status"], "partial_failed")
-        self.assertEqual({audit["file_id"]: audit["status"] for audit in detail["delete_audits"]}, {"video": "failed", "sub": "success"})
+        self.assertEqual({audit["file_id"]: audit["status"] for audit in detail["delete_audits"]}, {"video": "interrupted", "sub": "success"})
         retry_log = self._log(status="skipped", parent="source")
         with self.assertRaisesRegex(DirectoryScrapeConflictError, "结果未知的回收审计"):
             service.delete_group(retry_log, "retry-token", 1, "", retained=retained, before_delete=lambda: None)
@@ -833,7 +857,7 @@ class SkippedLogBatchRecycleTests(IsolatedDatabaseTestCase):
                         failed_detail = self.service.detail(logs[1])
                         self.assertEqual(failed_detail["status"], "partial_failed")
                         self.assertTrue(failed_detail["delete_verification_pending"])
-                        self.assertEqual(db.list_organize_delete_audits(logs[1])[0]["status"], "failed")
+                        self.assertEqual(db.list_organize_delete_audits(logs[1])[0]["status"], "interrupted")
                         continue
                     for directory_id in chain:
                         self.assertNotIn(directory_id, self.remote)
@@ -909,7 +933,7 @@ class SkippedLogBatchRecycleTests(IsolatedDatabaseTestCase):
                         self.assertEqual(result["success"], condition != "unknown-media")
                     if condition == "unknown-media":
                         self.assertIn(chain[-1], self.remote)
-                        self.assertEqual(db.list_organize_delete_audits(log_id)[0]["status"], "failed")
+                        self.assertEqual(db.list_organize_delete_audits(log_id)[0]["status"], "interrupted")
 
                     self.assertIn(chain[0], self.remote)
                     self.assertNotIn(chain[0], self.deleted)
@@ -1008,12 +1032,12 @@ class SkippedLogBatchRecycleTests(IsolatedDatabaseTestCase):
                             ).fetchall()
                         trigger = ("download_staging_cleanup" if failed_node == "root"
                                    else "manual_delete_empty_dir_cleanup")
-                        self.assertEqual([(row["trigger"], row["status"]) for row in audits], [(trigger, "failed")])
+                        self.assertEqual([(row["trigger"], row["status"]) for row in audits], [(trigger, "interrupted")])
                         if failed_node == "root":
                             self.assertEqual(request["gy_staging_cleanup_status"], "failed")
                             self.assertTrue(request["gy_staging_cleanup_error"])
                         elif lose_response:
-                            # 叶已不在 live 父成员中，允许核验剩余空树；保留原失败审计和警告。
+                            # 叶已不在 live 父成员中，允许核验剩余空树；保留原待核验审计和警告。
                             self.assertNotIn(chain[0], self.remote)
                             self.assertEqual(request["gy_staging_cleanup_status"], "completed")
                         else:
@@ -1099,7 +1123,7 @@ class SkippedLogBatchRecycleTests(IsolatedDatabaseTestCase):
 
         def fail_video(ids):
             if ids == ["video"]:
-                raise RuntimeError("provider rejected video")
+                raise GuangYaWriteRejected("delete", message="provider rejected video")
             return original_delete(ids)
 
         self.client.delete.side_effect = fail_video
@@ -1691,7 +1715,7 @@ class LogDeleteSTRMClosureTests(IsolatedDatabaseTestCase):
 
         def delete(ids):
             if ids == ["video"]:
-                raise RuntimeError("provider rejected video")
+                raise GuangYaWriteRejected("delete", message="provider rejected video")
             self.remote.pop(ids[0])
 
         self.client.delete.side_effect = delete
@@ -2072,10 +2096,11 @@ class DeleteAuditPersistenceTests(IsolatedDatabaseTestCase):
                     def delete(self, file_ids):
                         calls.append(file_ids)
                         if provider_fails:
-                            raise RuntimeError("provider unavailable")
+                            raise GuangYaWriteRejected("delete", message="provider unavailable")
                         return True
+                expected_error = RuntimeError if provider_fails else OrganizeWriteOutcomeUnknown
                 with patch.object(db, "update_organize_delete_audit", return_value=False), \
-                     self.assertRaisesRegex(RuntimeError, "删除审计记录更新失败"):
+                     self.assertRaisesRegex(expected_error, "删除审计记录更新失败"):
                     execute_recycle_bin_delete(Client(), trigger="manual", reason="测试已确认",
                         candidate=DeleteCandidate("old", "empty", "parent"))
                 self.assertEqual(calls, [["old"]], "审计失败不能重发 Provider 删除")
@@ -2096,7 +2121,7 @@ class DeleteAuditPersistenceTests(IsolatedDatabaseTestCase):
                     f"signature={secret_signature} url={signed_url} " + "x" * 1200
                 )
 
-        with self.assertRaises(RuntimeError) as caught:
+        with self.assertRaises(OrganizeWriteOutcomeUnknown) as caught:
             execute_recycle_bin_delete(
                 Client(), trigger="manual", reason="用户显式确认",
                 candidate=DeleteCandidate("old", "Movie.mkv", "target", 10, "gcid-old"),
@@ -2109,6 +2134,7 @@ class DeleteAuditPersistenceTests(IsolatedDatabaseTestCase):
         self.assertNotIn(signed_url, surfaced)
         self.assertLessEqual(len(surfaced), 500)
         row = db.list_organize_delete_audits(limit=10)[0]
+        self.assertEqual(row["status"], "interrupted")
         persisted = f"{row['error']} {row['provider_result']}"
         self.assertNotIn(secret_token, persisted)
         self.assertNotIn(secret_signature, persisted)
@@ -2119,7 +2145,7 @@ class DeleteAuditPersistenceTests(IsolatedDatabaseTestCase):
     def test_provider_failure_is_preserved_in_audit(self):
         class Client:
             def delete(self, _file_ids):
-                raise RuntimeError("provider unavailable")
+                raise GuangYaWriteRejected("delete", message="provider unavailable")
 
         with self.assertRaisesRegex(RuntimeError, "provider unavailable"):
             execute_recycle_bin_delete(
@@ -2291,7 +2317,7 @@ class DirectoryScrapeOrganizerSecretPersistenceTests(IsolatedDatabaseTestCase):
         client = unittest.mock.Mock()
         client.list_dir.side_effect = [[existing], [old_backup, new_remote]]
         client.file_info.side_effect = current_file
-        client.delete.side_effect = RuntimeError(self.SECRET)
+        client.delete.side_effect = GuangYaWriteRejected("delete", message=self.SECRET)
         organizer = Organizer(client=client, scraper=cast(TMDBScraper, object()))
         stats = self._stats()
 

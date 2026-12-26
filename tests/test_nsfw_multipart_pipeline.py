@@ -130,6 +130,53 @@ def test_same_part_duplicates_still_use_priority(pipeline):
     assert better.action == 'move'
 
 
+@pytest.mark.parametrize('name,parent,expected', [
+    ('BOOK-314.1080p.mkv', 'BOOK-314 虚构读书录/CD2', 2),
+    ('BOOK-314.虚构读书录.CD2.1080p.mkv', 'BOOK-314', 2),
+    ('BOOK-314.CD2.1080p.mkv', 'BOOK-314/CD2', 2),
+    ('BOOK-314.CD1.1080p.mkv', 'BOOK-314/CD2', None),
+    ('BOOK-314.CD1.CD2.1080p.mkv', 'BOOK-314', None),
+])
+def test_release_plan_uses_explicit_disc_evidence_or_requests_manual_review(pipeline, name, parent, expected):
+    organizer, rules = pipeline
+    match = MatchResult(
+        title='虚构读书录 BOOK-314', media_type='movie', provider='metatube',
+        external_id='JavBus:BOOK-314', confidence=1.0, status='matched', locked=True,
+    )
+    video = GuangYaFile('video', name, False, 2048, 'etag', 'source')
+    plan = organizer._plan_one(video, parent, rules, match_override=match, media_probe_cache_only=True)
+    assert plan.multipart_index == expected
+    if expected is not None:
+        assert plan.action == 'move' and movie_part_position(plan.new_name) == (expected, False)
+    else:
+        assert plan.action == 'skip' and plan.match.need_confirm
+        assert '分段编号冲突' in plan.note
+        group, = organizer._build_confirmation_groups([plan], {}, source_dir_id='source', source_name='来源', rules=rules)
+        assert not group['multipart_strategy'] and group['files'][0]['file_id'] == video.file_id
+
+
+def test_known_catalog_title_does_not_supply_a_release_disc_label():
+    name = 'BOOK-314.CD1.藏书录.1080p.mkv'
+    assert extract_nsfw_multipart(name, title='BOOK-314 CD1 藏书录') is None
+    part = extract_nsfw_multipart(name, title='BOOK-314 CD1 藏书录', parent_path='BOOK-314/CD2')
+    assert part is not None and part.part_index == 2 and not part.ambiguous
+
+
+def test_confirmation_sequence_cannot_overwrite_a_known_disc(pipeline):
+    from app.modules.directory_scrape import FixedMatchScraper
+
+    organizer, rules = pipeline
+    match = MatchResult(title='BOOK-314', media_type='movie', provider='metatube',
+                        external_id='JavBus:BOOK-314', confidence=1.0, status='matched', locked=True)
+    video = GuangYaFile('video', 'BOOK-314.CD2.1080p.mkv', False, 2048, 'etag', 'source')
+    organizer.scraper = FixedMatchScraper(
+        organizer.scraper, match, {}, multipart_overrides={video.name: 1},
+    )
+    plan = organizer._plan_one(video, 'BOOK-314', rules, media_probe_cache_only=True)
+    assert plan.action == 'skip' and plan.multipart_index == 2
+    assert '顺序编号 CD1' in plan.note and '明确分段 CD2' in plan.note
+
+
 def test_long_title_keeps_part_marker(pipeline):
     organizer, rules = pipeline
     _, plans = make_plans(organizer, rules, 'metatube', title='FC2-PPV-4979207 ' + '长标题' * 100)
@@ -158,16 +205,19 @@ def test_movie_title_part_number_is_not_a_release_part(pipeline):
     assert plans[1].new_name == 'Movie Part 1.2026.CD2.mkv'
 
 
-@pytest.mark.parametrize('provider', ['clean_title', 'tmdb'])
-def test_log_reorganize_recovers_part_from_original_name(pipeline, provider):
+@pytest.mark.parametrize(('provider', 'original', 'parent'), [
+    ('clean_title', '4k688.com@FC2-PPV-4970405_2.mp4', 'FC2-PPV-4970405'),
+    ('tmdb', 'FC2-PPV-4970405.CD2.mp4', 'FC2-PPV-4970405'),
+    ('clean_title', 'FC2-PPV-4970405.1080p.mp4', 'FC2-PPV-4970405/CD2'),
+    ('clean_title', 'FC2-PPV-4970405.CD1.mp4', 'FC2-PPV-4970405/CD2'),
+])
+def test_log_reorganize_recovers_part_from_original_name(pipeline, provider, original, parent):
     organizer, rules = pipeline
-    original = ('4k688.com@FC2-PPV-4970405_2.mp4' if provider == 'clean_title'
-                else 'FC2-PPV-4970405.CD2.mp4')
     current = 'FC2-PPV-4970405.2026.1080p.mp4'
     if provider == 'tmdb':
         rules = replace(rules, nsfw_enabled=False, nsfw_exclusive=False)
     log_id = db.add_organize_log(
-        'guangya', 'FC2-PPV-4970405', 'NSFW/FC2-PPV-4970405/' + current,
+        'guangya', parent, 'NSFW/FC2-PPV-4970405/' + current,
         'video', 'success', '123' if provider == 'tmdb' else '', provider=provider, external_id='FC2-PPV-4970405',
         media_type='movie', title='FC2-PPV-4970405', legacy_incomplete=False,
         source_dir_id='source', original_name=original, original_parent_id='source',
@@ -184,10 +234,16 @@ def test_log_reorganize_recovers_part_from_original_name(pipeline, provider):
           patch.object(organizer.scraper, 'match_from_tmdb', return_value=MatchResult(
               tmdb_id='123', title='FC2-PPV-4970405', year='2026', media_type='movie',
               provider='tmdb', confidence=1.0, status='matched', locked=True))):
-        preview = service.preview_reorganize(
-            log_id, '123' if provider == 'tmdb' else '', 'movie', provider=provider, external_id='FC2-PPV-4970405',
-        )
-    assert movie_part_position(preview['file_name'])[0] == 2
+        def preview():
+            return service.preview_reorganize(
+                log_id, '123' if provider == 'tmdb' else '', 'movie', provider=provider, external_id='FC2-PPV-4970405',
+            )
+
+        if 'CD1' in original:
+            with pytest.raises(ValueError, match='分段编号冲突'):
+                preview()
+        else:
+            assert movie_part_position(preview()['file_name'])[0] == 2
     organizer.client.move.assert_not_called()
     organizer.client.rename.assert_not_called()
     get_organize_log_result = db.get_organize_log(log_id)

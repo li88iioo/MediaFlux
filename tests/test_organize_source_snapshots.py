@@ -393,7 +393,19 @@ class ConfirmedSourceSnapshotTests(IsolatedDatabaseTestCase):
 
     def test_tg_unchanged_snapshot_keeps_real_execution_and_human_learning(self):
         client, scraper, rules, _service, record, _preview_id = self._fixture()
-        token, payload = self._claim_confirmation(record, rules)
+        # 人工学习只能使用本次扫描落在确认单中的原始目录，不能拿卡片标题推算。
+        scraper.auto_result = replace(scraper.auto_result, confidence=0.6, need_confirm=True, status="low_confidence")
+        organizer = Organizer(client=cast(GuangYaClient, client), scraper=cast(TMDBScraper, scraper))
+        self.addCleanup(organizer.close)
+        _, scan = organizer.organize("source", rules, dry_run=True, post_actions=False, automatic=True)
+        group, = scan["confirmation_groups"]
+        actions = confirmations.create_confirmation_actions(group, rules, notification_suppressed=True)
+        token = actions[0].callback_data.split(":")[1]
+        self.assertIsNotNone(organize_confirmations_repo.claim_organize_confirmation(token, chat_id="", selected_index=0))
+        row = organize_confirmations_repo.claim_queued_organize_confirmation(token)
+        assert row is not None
+        payload = json.loads(row["payload_json"])
+        self.assertEqual(payload["files"][0]["recognition_parent_path"], "钢铁侠")
         with patch.object(confirmations, "GuangYaClient", return_value=client), patch.object(
             OrganizeRules, "from_config", return_value=rules,
         ), patch.object(confirmations, "_resolve_guangya_confirmation_candidate", return_value=(scraper, record.match, record.detail, "tmdb")):
@@ -407,4 +419,6 @@ class ConfirmedSourceSnapshotTests(IsolatedDatabaseTestCase):
         saved = organize_confirmations_repo.get_organize_confirmation(token)
         assert saved is not None
         self.assertEqual(saved["status"], "completed")
-        scraper.confirm.assert_called_once()
+        scraper.confirm.assert_called_once_with(
+            "Iron.Man.2008.1080p.mkv", "1726", "钢铁侠", "2008", "movie", parent_path="钢铁侠",
+        )

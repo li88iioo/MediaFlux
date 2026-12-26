@@ -12,6 +12,11 @@ if TYPE_CHECKING:
     pass
 
 
+_LOCK_KEY = ("raw_name", "parent_path", "media_type", "season")
+_LOCK_VALUES = (*_LOCK_KEY, "tmdb_id", "title", "year", "key_version", "lock_source", "locked_at")
+_LOCK_WHERE = " AND ".join(f"{column}=?" for column in _LOCK_KEY)
+
+
 def get_tmdb_lock(
     *,
     raw_name: str,
@@ -51,19 +56,48 @@ def upsert_tmdb_lock(
     lock_source: str,
 ) -> None:
     with db.get_conn() as conn:
-        conn.execute(
-            "INSERT INTO tmdb_lock("
-            "raw_name,parent_path,tmdb_id,title,year,media_type,season,key_version,"
-            "lock_source,locked_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(raw_name,parent_path,media_type,season) DO UPDATE SET "
-            "tmdb_id=excluded.tmdb_id,title=excluded.title,year=excluded.year,"
-            "key_version=excluded.key_version,lock_source=excluded.lock_source,"
-            "locked_at=excluded.locked_at",
-            (
-                raw_name, parent_path, tmdb_id, title, year,
-                media_type, season, 1, lock_source, db.now(),
-            ),
+        _write_tmdb_lock(
+            conn, raw_name=raw_name, parent_path=parent_path, tmdb_id=tmdb_id, title=title,
+            year=year, media_type=media_type, season=season, key_version=1,
+            lock_source=lock_source, locked_at=db.now(),
         )
+
+
+def _write_tmdb_lock(conn: sqlite3.Connection, **record) -> int:
+    # UNIQUE 保持原锁范围，自增 ID 标识这次具体写入，包括同值重新锁定。
+    row = conn.execute(
+        f"INSERT OR REPLACE INTO tmdb_lock({','.join(_LOCK_VALUES)}) "
+        f"VALUES({','.join('?' for _ in _LOCK_VALUES)}) RETURNING id",
+        [record[column] for column in _LOCK_VALUES],
+    ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def record_reorganized_tmdb_lock(conn: sqlite3.Connection, record: dict) -> dict:
+    key = {column: record[column] for column in _LOCK_KEY}
+    reader = conn.cursor()
+    reader.row_factory = sqlite3.Row
+    before = reader.execute(f"SELECT * FROM tmdb_lock WHERE {_LOCK_WHERE}", tuple(key.values())).fetchone()
+    written_id = _write_tmdb_lock(conn, **record, key_version=1, lock_source="manual", locked_at=db.now())
+    return {"key": key, "written_id": written_id, "before": dict(before) if before is not None else None}
+
+
+def restore_reorganized_tmdb_lock(conn: sqlite3.Connection, change: dict) -> None:
+    """只撤销该次纠正仍持有的锁；其它写入或管理员删除优先。"""
+    key, written_id, before = change["key"], change["written_id"], change["before"]
+    if (not isinstance(key, dict) or set(key) != set(_LOCK_KEY)
+            or type(written_id) is not int or written_id <= 0
+            or (before is not None and (not isinstance(before, dict)
+                or any(column not in before for column in _LOCK_VALUES)
+                or any(before[column] != key[column] for column in _LOCK_KEY)))):
+        raise ValueError("映射学习前像格式无效")
+    deleted = conn.execute(
+        f"DELETE FROM tmdb_lock WHERE id=? AND {_LOCK_WHERE}",
+        (written_id, *(key[column] for column in _LOCK_KEY)),
+    )
+    if deleted.rowcount and before is not None:
+        _write_tmdb_lock(conn, **before)
 
 
 def list_tmdb_locks(keyword: str = "", limit: int = 200) -> list[sqlite3.Row]:
@@ -80,6 +114,21 @@ def list_tmdb_locks(keyword: str = "", limit: int = 200) -> list[sqlite3.Row]:
     params.append(limit)
     with db.get_conn() as conn:
         return conn.execute(sql, params).fetchall()
+
+
+def list_archived_release_positions(tmdb_id: str) -> list[sqlite3.Row]:
+    """只读最近已成功归档且未被同一文件的后续操作取代的正片。"""
+    with db.get_conn() as conn:
+        return conn.execute(
+            """SELECT original_name,season,episode,release_parse_json FROM organize_log AS l
+               WHERE l.source='guangya' AND l.provider='tmdb' AND l.media_type='tv' AND l.tmdb_id=?
+                 AND l.status='success' AND l.operation_type IN ('organize','reorganize')
+                 AND l.file_id<>'' AND l.target_parent_id<>'' AND l.current_parent_id=l.target_parent_id
+                 AND l.new_path<>'' AND l.episode>0 AND l.season>0
+                 AND NOT EXISTS (SELECT 1 FROM organize_log n
+                                 WHERE n.source=l.source AND n.file_id=l.file_id AND n.id>l.id)
+               ORDER BY l.id DESC LIMIT 128""", (tmdb_id,),
+        ).fetchall()
 
 
 def list_manual_episode_confirmations(tmdb_id: str) -> list[sqlite3.Row]:

@@ -362,10 +362,31 @@ class CleanConfirmationTests(IsolatedDatabaseTestCase):
         self.assertEqual(len(self.pending_manual()), 1)
 
     def test_after_write_attempt_does_not_issue_blind_retry(self):
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "injected move failure"):
             self.run_worker(fail_after_commit=True)
         self.assertEqual(self.cloud.deleted, [])
         self.assertEqual(self.pending_manual(), [])
+        row = organize_confirmations_repo.get_organize_confirmation("frozen-clean-test")
+        assert row is not None
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["error"], "injected move failure")
+        self.assertIsNone(organize_confirmations_repo.claim_queued_organize_confirmation(row["token"]))
+
+    def test_uncertain_clean_write_receipt_requires_verification_without_retry_actions(self):
+        self.payload["_notification_suppressed"] = False
+        with (
+            patch.object(confirmations, "_dispatch_due_confirmation_delivery"),
+            self.assertRaisesRegex(RuntimeError, "injected move failure"),
+        ):
+            self.run_worker(fail_after_commit=True)
+        delivery = organize_confirmations_repo.get_organize_confirmation_delivery("frozen-clean-test")
+        assert delivery is not None
+        event = confirmations.deserialize_notification_event(delivery["event_json"])
+        self.assertEqual(event.actions, ())
+        assert isinstance(event.footer, str)
+        self.assertIn("先核对", event.footer)
+        self.assertEqual(self.pending_manual(), [])
+        self.assertEqual(self.cloud.deleted, [])
 
     def real_execution(self, *, snapshot_hook=None, conflict="new", target_files=()):
         guard = confirmations._AgentCleanWriteBoundary(self.payload, self.candidate)

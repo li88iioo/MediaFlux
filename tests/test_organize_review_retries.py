@@ -301,12 +301,19 @@ class RecognitionReviewRetryTests(IsolatedDatabaseTestCase):
         self.assertEqual(self.row()["status"], "pending")
 
     def test_skip_and_manual_choice_win_before_automatic_enqueue(self):
-        from app.modules.agent_recognition_review import RecognitionReviewDecision
+        from app.modules.agent_recognition_review import RecognitionReviewDecision, tmdb_competition_scope
 
         self.create("skip", allow_skip_terminal=True, review_only=False, _notification_suppressed=True)
         candidates = [{"title": f"作品 {i}", "tmdb_id": str(i), "provider": "tmdb", "media_type": "tv"} for i in (42, 43)]
         self.create("manual", candidates=candidates, review_only=False, _notification_suppressed=True)
-        automatic = RecognitionReviewDecision(status="approved", candidate_index=0, reason_code="verified")
+
+        def approved(payload):
+            # 先通过真实候选范围校验，再让人工操作抢先于自动入队提交。
+            return RecognitionReviewDecision(
+                status="approved", candidate_index=0, reason_code="verified",
+                identity_validation={"competition_scope": tmdb_competition_scope(payload, 0)},
+            )
+
         original_claim = repo.claim_organize_confirmation
 
         def user_acts_first(token, **kwargs):
@@ -317,7 +324,7 @@ class RecognitionReviewRetryTests(IsolatedDatabaseTestCase):
             return original_claim(token, **kwargs)
 
         with (
-            patch("app.modules.agent_recognition_review.review_confirmation_payload", return_value=automatic),
+            patch("app.modules.agent_recognition_review.review_confirmation_payload", side_effect=approved),
             patch.object(repo, "claim_organize_confirmation", side_effect=user_acts_first),
             patch.object(confirmations, "_dispatch_next_queued_confirmation") as dispatch,
         ):

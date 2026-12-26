@@ -5,7 +5,10 @@ from typing import Any
 
 import json
 import sqlite3
+from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from app import database as db
 from app.repositories import organize_confirmations as organize_confirmations_repo
@@ -16,6 +19,89 @@ from app.modules.organize import OrganizeRules
 from app.repositories.download_staging import requests_for_download_confirmation
 from tests.support import IsolatedDatabaseTestCase, assert_present
 from tests.test_download_staging_cleanup_lifecycle import _CloudTree
+
+
+@pytest.mark.parametrize("count, moved, unrelated_receipt", [(2, 0, False), (52, 50, False), (4, 2, True)])
+def test_download_confirmation_preserves_verified_archives_when_remaining_videos_are_skipped(
+    tmp_path: Path, count: int, moved: int, unrelated_receipt: bool,
+):
+    from app.modules import organize_confirmation_batches
+    from app.repositories.download_staging_reconcile import reconcile_download_confirmations
+    from tests.support import isolated_test_database
+    from tests.test_logs_batch_correction import _entries, _pending_group, _Harness, CANDIDATE
+
+    rules = OrganizeRules(target_dir_id="archive", small_file_mb=0, clean_empty=False, region_split=False,
+                          year_split=False, notify_enabled=False, link_strm=False, emby_refresh=False, conflict_strategy=1)
+    with isolated_test_database(), patch.object(OrganizeRules, "from_config", return_value=rules):
+        harness = _Harness(tmp_path)
+        try:
+            request_id, _ = download_requests_repo.create_download_request("mixed-confirmation", "magnet")
+            task_id = "mixed-download"
+            result = json.dumps({"task_id": task_id, "sources": [
+                {"id": "source-config", "stats": {"moved": 0, "need_confirm": count}},
+            ]})
+            run_id = db.add_task_run("guangya_organize", "download", result=result)
+            db.finish_task_run(run_id, "success", result=result)
+            download_requests_repo.update_download_request(
+                request_id, targets="guangya", status="completed", gy_status="completed",
+                gy_isolated=1, gy_target_dir="source-config", gy_staging_parent_dir="source-parent",
+                gy_staging_name="MF-case", gy_staging_cleanup_status="retained", organize_started=1,
+                organize_status="requires_manual", organize_task_id=task_id, organize_run_id=run_id,
+                gy_task_id="cloud-task", gy_task_ids='["cloud-task"]',
+            )
+            create = organize_confirmations_repo.create_organize_confirmation
+
+            def bind_download(**kwargs):
+                kwargs["payload"].update(download_request_ids=[request_id], organize_task_id=task_id,
+                                         allow_skip_terminal=True)
+                return create(organize_task_id=task_id, **kwargs)
+
+            with patch.object(organize_confirmations_repo, "create_organize_confirmation", side_effect=bind_download):
+                logs, payload = _pending_group(harness, count)
+            original = {item["file_id"]: Path(harness.cloud.files[item["file_id"]]["path"]).read_bytes()
+                        for item in payload["files"]}
+            if moved:
+                service = harness.service()
+                entries = _entries(logs[:moved])
+                plan = service.preview_batch(entries, CANDIDATE)
+                assert plan["can_execute"], plan["errors"]
+                receipt = service.run_batch("reorganize", entries, candidate=CANDIDATE, preview_digest=plan["preview_digest"])
+                assert len(receipt["completed"]) == moved and not receipt["failed"], receipt
+                with db.get_conn() as conn:
+                    reconcile_download_confirmations(conn, run_id=run_id)
+                current = assert_present(download_requests_repo.get_download_request(request_id))
+                assert current["organize_status"] == "requires_manual"
+                assert "仍有 2 项媒体" in current["organize_error"]
+                assert db.clear_organize_logs(status="success")["skipped_busy"] == moved
+            if unrelated_receipt:
+                # 保留真实归档，但让一笔完成步骤只证明另一个确认组。
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE organize_operation_steps SET state_before_json=json_set(state_before_json,"
+                                 "'$.correction_confirmation_id','another-group') WHERE log_id=? AND step_index=1",
+                                 (logs[0],))
+
+            before = list(harness.cloud.write_calls)
+            assert organize_confirmation_batches.skip_confirmations(["pending-group"])["skipped"] == 1
+            assert harness.cloud.write_calls == before
+            row = assert_present(download_requests_repo.get_download_request(request_id))
+            assert row["organize_status"] == ("partial" if moved else "skipped")
+            assert row["gy_staging_cleanup_status"] == "retained"
+            if moved:
+                assert f"{moved - int(unrelated_receipt)} 项已归档、2 项已跳过" in row["organize_error"]
+                assert "文件保留在原处" not in row["organize_error"]
+            else:
+                assert row["organize_error"] == "本次已跳过 2 项媒体，文件保留在原处"
+            assert ("归档位置待核实" in row["organize_error"]) is unrelated_receipt
+            for index, item in enumerate(payload["files"]):
+                actual = harness.cloud.files[item["file_id"]]
+                assert (actual["parent_id"] != item["parent_id"]) is (index < moved)
+                assert Path(actual["path"]).read_bytes() == original[item["file_id"]]
+            db.clear_organize_logs(origin="guangya")
+            with db.get_conn() as conn:
+                reconcile_download_confirmations(conn, run_id=run_id)
+            assert dict(assert_present(download_requests_repo.get_download_request(request_id))) == dict(row)
+        finally:
+            harness.close()
 
 
 class DownloadConfirmationCleanupTests(IsolatedDatabaseTestCase):

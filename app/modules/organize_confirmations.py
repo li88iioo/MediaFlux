@@ -13,12 +13,13 @@ import secrets
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from sqlite3 import Row
 from typing import Any, Callable, Iterable
 
-from app import database as db
+from app import config, database as db
 from app.agent import feature_gate
 from app.repositories import organize_confirmations as organize_confirmations_repo
 from app.repositories import download_requests as download_requests_repo
@@ -30,6 +31,7 @@ from app.logger import get_logger
 from app.sensitive_data import redact_sensitive_text
 from app.modules.directory_scrape import FixedMatchScraper
 from app.modules.directory_scrape_errors import DirectoryScrapeConflictError, OrganizeWriteOutcomeUnknown
+from app.modules.episode_research import EpisodeResearchError
 from app.modules.nsfw import (
     MetaTubeDetailError,
     NsfwRecognizer,
@@ -335,6 +337,42 @@ def _validate_agent_clean_authorization(payload: dict, candidate: dict) -> None:
         raise DirectoryScrapeConflictError(evidence["summary"])
 
 
+class _ProactiveAuthorizationError(DirectoryScrapeConflictError):
+    """自动归档已撤权，人工仍可选择候选。"""
+
+
+class _CompetingCandidatesError(DirectoryScrapeConflictError):
+    """待确认的作品归属未由宿主证据确定。"""
+
+
+@contextmanager
+def _proactive_confirmation_admission(payload: dict, candidate: dict | None = None, *, writing: bool = False):
+    # 同配置发布使用同一跨进程边界，并读取现值，不继承调用方的旧快照。
+    with config.runtime_config_read_guard(), (_dispatch_guard if writing else nullcontext()):
+        try:
+            snapshot = config.capture_runtime_config_snapshot()
+        except feature_gate.RuntimeFenceError as exc:
+            raise _ProactiveAuthorizationError("当前授权无法核验，保留人工确认") from exc
+        with config.use_runtime_config_snapshot(snapshot):
+            if (writing and _dispatch_stop.is_set()) or not feature_gate.recognition_review_enabled():
+                raise _ProactiveAuthorizationError("Agent 主动复核已关闭或停止，保留人工确认")
+            if payload.get("_batch_auto_confirm"):
+                _validate_agent_batch_authorization(payload)
+            if candidate is not None and _clean_review_candidate(candidate):
+                _validate_agent_clean_authorization(payload, candidate)
+            yield
+
+
+def _require_tmdb_competition_proof(payload: dict, selected_index: int, audit: dict) -> None:
+    from app.modules.agent_recognition_review import tmdb_competition_scope
+
+    scope = tmdb_competition_scope(payload, selected_index)
+    validation = audit.get("identity_validation")
+    if scope and (payload.get("candidate_coverage_incomplete") or not isinstance(validation, dict)
+                  or validation.get("competition_scope") != scope):
+        raise _CompetingCandidatesError("仍有未排除的作品候选，保留人工确认")
+
+
 def _clean_confirmation_retry_is_current(payload: dict, client) -> bool:
     """只给仍有效的冻结材料签发人工按钮，避免过期快照形成确认死循环。"""
     try:
@@ -349,14 +387,47 @@ def _clean_confirmation_retry_is_current(payload: dict, client) -> bool:
         return False
 
 
-class _AgentCleanWriteBoundary:
-    """只缩小既有执行器的授权；当前文件已开写后交由原事务补偿完成。"""
-    def __init__(self, payload: dict, candidate: dict):
+class _AgentProactiveWriteBoundary:
+    def __init__(self, payload: dict, candidate: dict | None = None):
         self.payload, self.candidate = payload, candidate
         self.media_write_attempted = False
+        self.authorization_error = ""
+
+    @contextmanager
+    def _admit_write(self):
+        if self.payload.get("_explicit_approval") is True:
+            yield
+            return
+        try:
+            with _proactive_confirmation_admission(self.payload, self.candidate, writing=True):
+                yield
+        except DirectoryScrapeConflictError as exc:
+            self.authorization_error = str(exc)
+            raise
+
+    def check_new_write(self) -> None:
+        with self._admit_write():
+            pass
+
+    def should_stop_new_writes(self) -> bool:
+        try:
+            self.check_new_write()
+        except DirectoryScrapeConflictError:
+            return True
+        return False
 
     def __call__(self, plan, stage: str, *, target_files=()) -> None:
-        _validate_agent_clean_authorization(self.payload, self.candidate)
+        with self._admit_write():
+            if stage == "commit":
+                self.media_write_attempted = True
+
+    def before_companion_write(self, plan, item, target_id: str, target_name: str) -> None:
+        self.check_new_write()
+
+
+class _AgentCleanWriteBoundary(_AgentProactiveWriteBoundary):
+    """只缩小既有执行器的授权；当前文件已开写后交由原事务补偿完成。"""
+    def __call__(self, plan, stage: str, *, target_files=()) -> None:
         source = str(self.payload.get("source_dir_id") or "")
         rules = OrganizeRules.from_config().for_source(source)
         if organize_rules_snapshot_changes(self.payload.get("rules"), rules, files=self.payload.get("files")):
@@ -371,8 +442,7 @@ class _AgentCleanWriteBoundary:
         }
         if any(str(item.file_id) not in allowed_ids for item in target_files):
             raise DirectoryScrapeConflictError("目标目录已有其他文件，自动清洗转人工核对")
-        if stage == "commit":
-            self.media_write_attempted = True
+        super().__call__(plan, stage, target_files=target_files)
 
 
 def episode_research_receipt_from_row(row) -> dict | None:
@@ -414,12 +484,11 @@ def _episode_research_for_execution(token: str, payload: dict, selected_index: i
     )
 
 
-class _AgentArchiveWriteBoundary:
+class _AgentArchiveWriteBoundary(_AgentProactiveWriteBoundary):
     """受限自动归档共用的源快照、目标与伴随文件写前边界。"""
     def __init__(self, payload: dict, *, client):
-        self.payload = copy.deepcopy(payload)
+        super().__init__(copy.deepcopy(payload))
         self.client = client
-        self.media_write_attempted = False
         self.contexts: dict[str, dict] = {}
         files = list(self.payload.get("files") or [])
         self.frozen = {str(item["file_id"]): item for item in (*files, *self.payload.get("companions", []))}
@@ -475,8 +544,7 @@ class _AgentArchiveWriteBoundary:
             str(item.name).casefold() in names or (stem and str(item.name).casefold().startswith(stem+"."))
         ) for item in target_files):
             raise DirectoryScrapeConflictError("目标存在同名媒体或伴随文件，自动归档保留人工确认")
-        if stage == "commit":
-            self.media_write_attempted = True
+        super().__call__(plan, stage, target_files=target_files)
 
     def before_companion_write(self, plan, item, target_id: str, target_name: str) -> None:
         self._assert_authorized(plan)
@@ -488,12 +556,14 @@ class _AgentArchiveWriteBoundary:
         if any(str(other.file_id) != str(item.file_id) and str(other.name).casefold() in names
                for other in self.client.list_dir(target_id)):
             raise DirectoryScrapeConflictError("伴随文件写前发现同名目标，未授权覆盖")
+        super().before_companion_write(plan, item, target_id, target_name)
 
 
 class _AgentBatchWriteBoundary(_AgentArchiveWriteBoundary):
     """仅新建并获授权的普通 TMDB 批次可以自动新归档。"""
     def _assert_authorized(self, plan) -> None:
-        _validate_agent_batch_authorization(self.payload)
+        if self.payload.get("review_only") is True or not _ordinary_tmdb_batch(self.payload):
+            raise DirectoryScrapeConflictError("批量自动整理范围已变化，保留人工确认")
         super()._assert_authorized(plan)
 
 
@@ -510,8 +580,6 @@ class _AgentEpisodeWriteBoundary(_AgentArchiveWriteBoundary):
         from app.modules.episode_research_service import episode_research_enabled
         if not episode_research_enabled(explicit_approval=self.payload.get("_explicit_approval") is True):
             raise DirectoryScrapeConflictError("复杂季集研究已关闭，未授权后续文件变更")
-        if self.payload.get("_batch_auto_confirm") and not self.payload.get("_explicit_approval"):
-            _validate_agent_batch_authorization(self.payload)
         super()._assert_authorized(plan)
         row = self.expected.get(str(plan.file_id))
         if row is None or (plan.season, plan.episode) != (row["target_season"], row["target_episode"]):
@@ -864,6 +932,8 @@ def create_confirmation_actions(
     }
     if required := evidence_requirements(group.get("evidence_requirements")):
         payload["evidence_requirements"] = required
+    if group.get("candidate_coverage_incomplete") or len(group.get("candidates") or []) > _MAX_CANDIDATES:
+        payload["candidate_coverage_incomplete"] = True
     organize_task_id = str(group.get("organize_task_id") or "").strip()
     organize_rollup = group.get("organize_rollup")
     if organize_task_id:
@@ -1017,9 +1087,12 @@ def schedule_guangya_recognition_reviews(
     groups, _actionable_count = Organizer._validated_task_confirmation_groups(stats)
     batch_id = secrets.token_hex(8) if len(groups) > 1 else ""
     review_enabled = feature_gate.recognition_review_enabled()
+    download_request_ids = list(stats.get("download_request_ids") or [])
     scheduled = 0
     for group in groups:
         group = {**group, "organize_task_id": str(stats.get("task_id") or "")}
+        if download_request_ids:
+            group["download_request_ids"] = download_request_ids
         if batch_id:
             group["_confirmation_batch"] = batch_id
         try:
@@ -1810,26 +1883,31 @@ def _process_recognition_review_row(row, *, discovery_scraper: TMDBScraper | Non
     decision = review_confirmation_payload(payload, **review_options)
     audit = decision.audit_payload()
     readonly_result = {**audit, "summary": redact_sensitive_text(decision.summary)[:500]}
-    if not decision.approved and getattr(decision, "retryable", False) is True:
+
+    def defer_review(result: dict, *, wait_kind: str = "provider", delay_seconds: int = 0, retry_at: str = "") -> str:
         if not feature_gate.recognition_review_enabled():
             return _finish_recognition_review(row, "cancelled", {
-                **audit, "reason_code": "disabled_before_retry",
+                **result, "reason_code": "disabled_before_retry",
                 "summary": "Agent 主动复核已关闭，未安排后续自动重试",
             })
         attempt = max(1, int(row["review_attempts"]))
-        wait_kind = getattr(decision, "wait_kind", "") or "provider"
         delay = _REVIEW_RETRY_SECONDS[min(attempt - 1, len(_REVIEW_RETRY_SECONDS) - 1)]
-        provider_delay = getattr(decision, "retry_after_seconds", None)
-        if type(provider_delay) is int and provider_delay > 0:
-            delay = min(provider_delay, 86400) if wait_kind != "provider" else max(delay, min(provider_delay, 86400))
+        if type(delay_seconds) is int and delay_seconds > 0:
+            delay = min(delay_seconds, 86400) if wait_kind != "provider" else max(delay, min(delay_seconds, 86400))
         deferred = organize_confirmations_repo.defer_organize_confirmation_review(
-            row, result=audit, delay_seconds=delay, wait_kind=wait_kind,
-            retry_at=getattr(decision, "retry_at", ""),
+            row, result=result, delay_seconds=delay, wait_kind=wait_kind, retry_at=retry_at,
         )
         if deferred is None:
             return "ownership_lost"
         _notify_recognition_review(deferred)
         return (f"{wait_kind}_wait" if wait_kind != "provider" else "retry_wait") if deferred["review_status"] == "pending" else "failed"
+
+    if not decision.approved and getattr(decision, "retryable", False) is True:
+        return defer_review(
+            audit, wait_kind=getattr(decision, "wait_kind", "") or "provider",
+            delay_seconds=getattr(decision, "retry_after_seconds", 0),
+            retry_at=getattr(decision, "retry_at", ""),
+        )
     current = organize_confirmations_repo.get_organize_confirmation(token)
     if decision.discovered_candidates or (current is not None and decode_row(current).get("review_only")):
         return _finish_recognition_review(row, decision.status, readonly_result, candidates=decision.discovered_candidates)
@@ -1863,6 +1941,21 @@ def _process_recognition_review_row(row, *, discovery_scraper: TMDBScraper | Non
             expected_review_started_at=row["review_started_at"],
             review_audit=audit,
         )
+    except EpisodeResearchError as exc:
+        from app.modules.episode_research_service import _TRANSIENT_REASONS
+
+        result = {**audit, "reason_code": exc.code, "summary": str(exc)}
+        if exc.code in _TRANSIENT_REASONS:
+            return defer_review(result, delay_seconds=exc.retry_after_seconds)
+        return _finish_recognition_review(
+            row, "cancelled" if exc.code == "episode_research_disabled" else "abstained",
+            {**result, "candidate_index": None, "episode_research_receipt": None},
+        )
+    except _CompetingCandidatesError as exc:
+        return _finish_recognition_review(row, "abstained", {
+            **audit, "reason_code": "competing_candidates_unresolved",
+            "candidate_index": None, "episode_research_receipt": None, "summary": str(exc),
+        })
     except (ValueError, DirectoryScrapeConflictError) as exc:
         current = organize_confirmations_repo.get_organize_confirmation(token)
         if (current is not None and current["status"] == "pending"
@@ -1873,6 +1966,10 @@ def _process_recognition_review_row(row, *, discovery_scraper: TMDBScraper | Non
                 **readonly_result, "summary": "复核已完成；自动整理授权或预检发生变化，等待人工确认。",
                 "automatic_block_reason": "batch_auto_confirmation_changed",
             }, manual_only=True)
+        if isinstance(exc, _ProactiveAuthorizationError):
+            return _finish_recognition_review(row, "cancelled", {
+                **audit, "reason_code": "disabled_before_confirmation", "summary": str(exc),
+            })
         _finish_recognition_review(row, "cancelled", {
             **audit, "reason_code": "ownership_lost", "summary": "人工操作或快照变化已先完成，Agent 未执行",
         })
@@ -2174,11 +2271,7 @@ def start_confirmation(
                 status = str(preview["status"] or "pending")
             finally:
                 writer.release()
-    if (normalized_actor == "agent" and not explicit_approval and status == "pending"
-            and payload.get("_batch_auto_confirm")):
-        _validate_agent_batch_authorization(payload)
-    if normalized_actor == "agent" and not explicit_approval and _clean_review_candidate(candidate) and status == "pending":
-        _validate_agent_clean_authorization(payload, candidate)
+    proactive = normalized_actor == "agent" and not explicit_approval and status == "pending"
     if normalized_actor == "agent" and status == "pending":
         receipt = (_episode_research_receipt(review_audit, review_status="approved")
                    if review_audit is not None else episode_research_receipt_from_row(preview))
@@ -2190,6 +2283,10 @@ def start_confirmation(
                 payload, receipt, expected_candidate_index=selected_index,
                 explicit_approval=explicit_approval,
             )
+    if proactive:
+        with _proactive_confirmation_admission(payload, candidate):
+            _require_tmdb_competition_proof(payload, selected_index, review_audit or {})
+        expected_snapshot = (preview["payload_json"], preview["review_result_json"])
 
     if status in {"queued", "running", "completed"}:
         if (
@@ -2216,6 +2313,7 @@ def start_confirmation(
             expected_snapshot=expected_snapshot,
             expected_review_started_at=expected_review_started_at,
             review_audit=review_audit,
+            admission=(lambda: _proactive_confirmation_admission(payload, candidate, writing=True)) if proactive else None,
             event_json=(
                 serialize_notification_event(_confirmation_selected_event(preview, payload, candidate))
                 if _confirmation_delivery_enabled(payload) else ""
@@ -2400,13 +2498,16 @@ def _record_confirmation_learning(
     """Best-effort persist an explicit Telegram choice without affecting cloud writes."""
     warnings: list[str] = []
     selected_tmdb_id = str(candidate.get("tmdb_id") or match.tmdb_id or "").strip()
-    parent_path = str(payload.get("directory") or "").strip()
-    seen_names: set[str] = set()
+    seen_contexts: set[tuple[str, str]] = set()
     for item in payload.get("files") or []:
-        raw_name = str((item or {}).get("name") or "").strip()
-        if not raw_name or raw_name in seen_names:
+        raw_name = (item or {}).get("name")
+        parent_path = (item or {}).get("recognition_parent_path")
+        if not isinstance(raw_name, str) or not raw_name.strip() or not isinstance(parent_path, str) or not parent_path.strip():
             continue
-        seen_names.add(raw_name)
+        key = (raw_name, parent_path)
+        if key in seen_contexts:
+            continue
+        seen_contexts.add(key)
         try:
             scraper.confirm(
                 raw_name,
@@ -3022,6 +3123,7 @@ def _finalize_confirmed_downloads(payload: dict, client, stats: dict, rules: Org
 def _cleanup_confirmed_source(
     payload: dict, organizer: Organizer, rules: OrganizeRules, stats: dict, *,
     departed_targets: dict[str, str | None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> None:
     """候选确认和日志纠偏只收尾成功移动或回收的原父链，不接管下载隔离目录。"""
     recycled = stats.get("duplicate_recycled", 0)
@@ -3061,6 +3163,7 @@ def _cleanup_confirmed_source(
             cleaned = int(stats.get("empty_dirs_cleaned", 0) or 0)
             _cleanup_manual_source_root(
                 organizer, directory_id, "", cleanup_rules, stats, trigger_type="manual",
+                cancel_check=cancel_check,
                 source_scope_id=source_id,
                 release_source_id=source_id if rules.clean_empty else "",
                 cleaned_child_id=cleaned_child_id,
@@ -3210,14 +3313,21 @@ def _execute_guangya_confirmation(
     download_settlement = None
     operation_token = f"recognition-confirm:{token}"
     delivery_enabled = _confirmation_delivery_enabled(payload)
+    proactive = actor == "agent" and not payload.get("_explicit_approval")
     clean_boundary = (
         _AgentCleanWriteBoundary(payload, candidate)
-        if actor == "agent" and not payload.get("_explicit_approval") and _clean_review_candidate(candidate) else None
+        if proactive and _clean_review_candidate(candidate) else None
     )
-    batch_automatic = actor == "agent" and not payload.get("_explicit_approval") and payload.get("_batch_auto_confirm") is True
+    batch_automatic = proactive and payload.get("_batch_auto_confirm") is True
     batch_boundary = None
     episode_boundary = None
-    write_boundary = clean_boundary
+    write_boundary = clean_boundary or (_AgentProactiveWriteBoundary(payload, candidate) if proactive else None)
+
+    def needs_safe_handoff() -> bool:
+        return not archive_settling and write_boundary is not None and not write_boundary.media_write_attempted and (
+            clean_boundary is not None or batch_automatic
+            or bool(write_boundary.authorization_error)
+        )
 
     def before_execute() -> None:
         nonlocal write_started
@@ -3227,10 +3337,17 @@ def _execute_guangya_confirmation(
     try:
         organize_confirmations_repo.require_cloud_confirmation_write(token)
         validate_confirmation_group(payload, candidate)
-        if clean_boundary is not None:
-            _validate_agent_clean_authorization(payload, candidate)
-        if batch_automatic:
-            _validate_agent_batch_authorization(payload)
+        if proactive:
+            assert write_boundary is not None
+            write_boundary.check_new_write()
+            row = organize_confirmations_repo.get_organize_confirmation(token)
+            try:
+                _require_tmdb_competition_proof(
+                    payload, selected_index, decode_json_object(row["review_result_json"]) if row else {},
+                )
+            except DirectoryScrapeConflictError as exc:
+                write_boundary.authorization_error = str(exc)
+                raise
         source_dir_id = str(payload.get("source_dir_id") or "").strip()
         current_rules = OrganizeRules.from_config().for_source(source_dir_id)
         changes = organize_rules_snapshot_changes(
@@ -3400,8 +3517,9 @@ def _execute_guangya_confirmation(
         )
         archive_settling = bool(stats.get("moved") or stats.get("duplicate_recycled"))
         db.mark_organize_logs_confirmation_actor(operation_token, actor)
-        if write_boundary is not None and not write_boundary.media_write_attempted:
-            raise DirectoryScrapeConflictError("执行前检查未通过，未移动媒体，保留人工确认")
+        if needs_safe_handoff() or (episode_boundary is not None and not episode_boundary.media_write_attempted):
+            detail = write_boundary.authorization_error if write_boundary is not None else ""
+            raise DirectoryScrapeConflictError(detail or "执行前检查未通过，未移动媒体，保留人工确认")
         if provider == "tmdb" and actor == "human":
             learning_warnings = _record_confirmation_learning(
                 scraper, payload, candidate, match
@@ -3414,8 +3532,10 @@ def _execute_guangya_confirmation(
             stats["download_staging_policy"] = (
                 "cleanup_empty" if execution_rules.clean_empty or stats.get("duplicate_recycled") else "retained"
             )
-        if not download_owners:
-            _cleanup_confirmed_source(payload, organizer, execution_rules, stats)
+        # 归档已完成。主动执行器无法复核后续写入权限时保留源目录，仍结算本次回执。
+        stop_cleanup = getattr(write_boundary, "should_stop_new_writes", None) if proactive else None
+        if not download_owners and (not proactive or callable(stop_cleanup)):
+            _cleanup_confirmed_source(payload, organizer, execution_rules, stats, cancel_check=stop_cleanup)
         archive_settling = True
         organize_confirmations_repo.stage_cloud_archive_settlement(token, stats)
         _complete_cloud_archive_receipt(token, payload, candidate, stats, chat_id=chat_id, actor=actor)
@@ -3471,6 +3591,9 @@ def _execute_guangya_confirmation(
             )
             raise
         message = str(exc or "Telegram 确认整理失败").strip() or "Telegram 确认整理失败"
+        # 清洗的单文件写前守卫一旦放行，即使批次回调缺失也不能再签发重试票。
+        clean_write_attempted = clean_boundary is not None and clean_boundary.media_write_attempted
+        write_started = write_started or clean_write_attempted
         retryable = (
             not write_started
             and not isinstance(exc, (DirectoryScrapeConflictError, ValueError))
@@ -3493,17 +3616,18 @@ def _execute_guangya_confirmation(
                 NOTIFICATION_SECTION_BREAK,
                 ("错误原因", message),
             ),
-            footer="请重新执行整理生成新候选。",
+            footer=("写入结果待核验，请先核对来源和归档目录，勿重复执行。"
+                    if clean_write_attempted else "请重新执行整理生成新候选。"),
             layout="relaxed",
         )
-        clean_handoff = clean_boundary is not None and not clean_boundary.media_write_attempted
+        clean_handoff = clean_boundary is not None and not clean_write_attempted
         batch_handoff = batch_automatic and not (write_boundary is not None and write_boundary.media_write_attempted)
-        automatic_handoff = clean_handoff or batch_handoff
+        automatic_handoff = needs_safe_handoff()
         manual_retry = automatic_handoff and _clean_confirmation_retry_is_current(payload, client)
         retry_saved = False
         message_id = _confirmation_message_id(payload)
         # Web 也从 SQLite 读取新票；是否投递通知由 enqueue_delivery 控制。
-        if manual_retry or (clean_boundary is None and not batch_automatic and retryable):
+        if manual_retry or (not automatic_handoff and retryable):
             try:
                 detail_failure = isinstance(exc, MetaTubeDetailError) and not automatic_handoff
                 retry, actions = _prepare_confirmation_retry(
@@ -3511,7 +3635,7 @@ def _execute_guangya_confirmation(
                     detail_failure=detail_failure,
                 )
                 title = ("⚠️ Agent 批量复核转人工" if batch_handoff else "⚠️ Agent 清洗复核转人工"
-                         if clean_handoff else terminal_failure_event.title)
+                         if clean_handoff else "⚠️ Agent 复核转人工" if automatic_handoff else terminal_failure_event.title)
                 event = replace(terminal_failure_event, title=title, actions=actions,
                                 action_columns=2 if detail_failure and len(payload["candidates"]) == 2 else 1,
                                 footer=("文件未移动。请选择下方来源重新确认。"

@@ -84,7 +84,11 @@ from app.modules.organize_delete_audit import (
     DeleteCandidate,
     execute_recycle_bin_delete,
 )
-from app.modules.organize_execution import execute_organize_plans
+from app.modules.organize_execution import (
+    assert_staging_write_allowed,
+    confirmed_download_staging,
+    execute_organize_plans,
+)
 from app.modules.organize_groups import (
     GROUP_ROOT_PATH,
     GROUP_STAGE_CLEANUP,
@@ -160,6 +164,7 @@ from app.modules.organize_scan import (
     OrganizeScanResult,
     ScannedVideo,
     ScanRestriction,
+    source_files_by_parent,
     TraversalBudget,
     TraversalLimitExceeded,
     is_release_promo_file,
@@ -177,12 +182,14 @@ from app.modules.recognition_policy import (
     normalize_automatic_match_preset,
 )
 from app.modules.scraper import (
+    archived_release_positions,
     Candidate,
     MatchResult,
     RecognitionContext,
     ReleaseParseResult,
     TMDBScraper,
     _STRUCTURED_EPISODE_POSITION,
+    _explicit_animation_source_marker,
     _low_information_query,
     extract_recognition_context,
     implicit_season_conflicts_with_candidate_title,
@@ -398,6 +405,7 @@ class Organizer:
         before_execute: Callable[[], None] | None = None,
         verify_scanned_source: Callable[[OrganizeScanResult], None] | None = None,
         release_promos: tuple[GuangYaFile, ...] | None = None,
+        settled_staging: tuple[int, str] | None = None,
     ):
         # 普通整理按实时目录判定，手动刮削最多回收预览时已核实的版本。
         self._preview_promos = (
@@ -406,6 +414,7 @@ class Organizer:
         self._before_plan_write = before_plan_write
         self._before_execute = before_execute
         self._verify_scanned_source = verify_scanned_source
+        self._settled_staging = settled_staging
         self._owns_client = client is None and not local_only
         self._client = client if client is not None else (None if local_only else GuangYaClient())
         self._owned_scraper = TMDBScraper() if scraper is None and recognition_enabled else None
@@ -1028,7 +1037,10 @@ class Organizer:
                     season_detail=season_detail,
                     directory_evidence=directory_episode_evidence,
                     source_year=merged_source_year,
+                    prior_positions=archived_release_positions(source_context, detail),
                 )
+                if cour_mapping.reason == "ambiguous_merged_numbering":
+                    return cour_mapping
                 cour_validation = self.scraper.validate_position(
                     detail,
                     match.media_type,
@@ -1037,8 +1049,10 @@ class Organizer:
                 )
                 position_semantics_proven = (
                     merged_cour_directory_evidence
-                    or cour_mapping.reason
-                    == "publisher_absolute_season_mapped_to_merged_tmdb_season"
+                    or cour_mapping.reason in {
+                        "publisher_absolute_season_mapped_to_merged_tmdb_season",
+                        "publisher_reset_verified_by_archive",
+                    }
                     or (
                         cour_mapping.range_start is not None
                         and source_episode < cour_mapping.range_start
@@ -1478,7 +1492,8 @@ class Organizer:
         title = context.normalized_title or context.folder_title or context.filename_title
         identity = _normalize_media_identity(title)
         directory = item.relative_dir or "__root__"
-        return f"{directory}\x1f{identity or '__unknown__'}"
+        kind = "\x1fanimation" if _explicit_animation_source_marker(context) else ""
+        return f"{directory}\x1f{identity or '__unknown__'}{kind}"
 
     @staticmethod
     def _initial_stats() -> dict:
@@ -1601,7 +1616,7 @@ class Organizer:
                     type(exc).__name__,
                 )
         recognition_started = time.monotonic()
-        special_positions = self._special_position_overrides(scanned_videos)
+        special_positions = self._special_position_overrides(scanned_videos, source_root_name=source_root_name)
         stats["specials_auto_mapped"] = len(special_positions)
         stats["fractional_specials_mapped"] = sum(
             1
@@ -1674,12 +1689,12 @@ class Organizer:
                 directory_identity_episode_evidence.setdefault(evidence_key, evidence)
         # 单文件/短序列只提供给“正片季尾完整溢出项 ↔ TMDB 特别篇”这一条
         # 更窄、另有季详情与日期约束的规则。
-        directory_identity_cache: dict[tuple[str, str, str, str], MatchResult] = {}
-        directory_identity_hit_groups: set[tuple[str, str, str, str]] = set()
+        directory_identity_cache: dict[tuple[str, str, str, int | None, bool], MatchResult] = {}
+        directory_identity_hit_groups: set[tuple[str, str, str, int | None, bool]] = set()
         recognition_work_cache: dict[tuple[str, str, str, bool, str], MatchResult] = {}
         recognition_work_hit_groups: set[tuple[str, str, str, bool, str]] = set()
         directory_identity_attestations: dict[
-            tuple[str, str, str, str], dict[str, Any]
+            tuple[str, str, str, int | None, bool], dict[str, Any]
         ] = {}
         recognition_names: dict[str, str] = {}
         identity_only_recognition_file_ids: set[str] = set()
@@ -1736,6 +1751,22 @@ class Organizer:
             position = special_positions.get(item.file.file_id)
             recognition_name = ""
             explicit_file_marker = _has_explicit_tmdb_marker(item.file.name)
+            parent_context = recognition_parent_paths.get(
+                item.file.file_id, item.recognition_parent_path
+            )
+            evidence_key = episode_evidence_keys.get(item.file.file_id, "")
+            identity_episode_evidence = directory_identity_episode_evidence.get(evidence_key)
+            can_use_probe_name = (
+                (position is not None or identity_episode_evidence is not None)
+                and not explicit_file_marker
+                and (
+                    not isinstance(self.scraper, TMDBScraper)
+                    or (
+                        not evidence_key.endswith("\x1fanimation")
+                        and not self._has_user_tv_identity_rule(item.file.name, parent_context)
+                    )
+                )
+            )
             configured_media_type_hint = (
                 context.media_type_hint or ""
             ).strip().lower()
@@ -1743,10 +1774,10 @@ class Organizer:
                 configured_media_type_hint = ""
             recognition_media_type_hint = (
                 "tv"
-                if position is not None and explicit_file_marker
+                if position is not None and not can_use_probe_name
                 else configured_media_type_hint
             )
-            if position is not None and not explicit_file_marker:
+            if position is not None and can_use_probe_name:
                 # S00/OVA/NCOP 文件若自身带有完整作品名，优先使用清洗后的
                 # 文件标题，避免父目录中的发布组/打包标签压低匹配分数。
                 # 裸 NCOP/OVA 等会失败关闭并回退所属作品目录。
@@ -1769,16 +1800,10 @@ class Organizer:
                         else 1
                     )
                     recognition_name = f"{title_hint}.S{identity_season:02d}.{ext}"
-            parent_context = recognition_parent_paths.get(
-                item.file.file_id, item.recognition_parent_path
-            )
-            identity_episode_evidence = directory_identity_episode_evidence.get(
-                episode_evidence_keys.get(item.file.file_id, "")
-            )
             if (
                 recognition_name == ""
                 and identity_episode_evidence is not None
-                and not explicit_file_marker
+                and can_use_probe_name
             ):
                 # 连续剧集包已有“同标题 + 连续集号”的目录级证据时，优先
                 # 使用单文件解析出的干净作品名，避免根目录中的发布组、打包
@@ -1898,7 +1923,10 @@ class Organizer:
                 automatic=automatic,
             )
             plans.append(plan)
-            if cache_key and directory_identity_attestation is None:
+            position_resolved_identity = bool(
+                plan.match and (plan.match.metadata or {}).get("alias_position_resolution")
+            )
+            if cache_key and not position_resolved_identity and directory_identity_attestation is None:
                 accepted_attestation = self._accepted_directory_identity_attestation(
                     plan.match
                 )
@@ -1918,6 +1946,7 @@ class Organizer:
                 cache_key
                 and cached_match is None
                 and cache_key not in directory_identity_cache
+                and not position_resolved_identity
             ):
                 directory_package_proof = (
                     self._accepted_directory_package_identity_proof(plan.match)
@@ -2167,9 +2196,10 @@ class Organizer:
             plans, source_files_by_id, rules=rules, stats=stats,
         )
         subtitle_plans_by_video: dict[str, list] = {}
-        for rel, candidates in companion_files.items():
+        videos_by_parent = source_files_by_parent(video_files_by_path)
+        for parent_id, candidates in source_files_by_parent(companion_files).items():
             subtitles = [item for item in candidates if media_role(item.name) == "subtitle"]
-            result = plan_subtitle_companions(video_files_by_path.get(rel, []), subtitles)
+            result = plan_subtitle_companions(videos_by_parent.get(parent_id, []), subtitles)
             for subtitle_plan in result.plans:
                 subtitle_plans_by_video.setdefault(subtitle_plan.video_file_id, []).append(subtitle_plan)
             stats["subtitle_skipped"] += len(result.skipped)
@@ -2465,6 +2495,7 @@ class Organizer:
         for index, plan in enumerate(plans):
             old_match = plan.match
             if (plan.action != "skip" or old_match is None or not old_match.need_confirm
+                    or plan.confirmation_constraint == "unresolved_chapter_season"
                     or self._match_provider(old_match) not in ("", "tmdb")
                     or old_match.locked or old_match.regex_rule_id or old_match.preprocess_rules
                     or old_match.matched_by in {"sensitive_source", "release_format_conflict"}
@@ -2744,6 +2775,7 @@ class Organizer:
                 task_runtime=context.task_runtime,
                 source_snapshots=context.source_snapshots,
                 confirmed_plan=context.validate_plan is not None,
+                settled_staging=self._settled_staging,
             )
         finally:
             for plan in plans:
@@ -2937,6 +2969,11 @@ class Organizer:
     ) -> tuple[list, dict]:
         """按扫描、规划、冲突预演和串行执行阶段完成一次整理。"""
         rules = enforce_fixed_organize_rules(rules)
+        if not context.dry_run:
+            assert_staging_write_allowed(
+                self.client, source_parent_id=context.source_dir_id, target_id=rules.target_dir_id,
+                settled_staging=self._settled_staging or confirmed_download_staging(context.operation_token),
+            )
         if context.task_runtime is None:
             context = replace(context, task_runtime=OrganizeTaskRuntime())
         if self._group_pipeline_enabled(context):
@@ -3913,58 +3950,63 @@ class Organizer:
             }
 
 
+    def _record_nsfw_multipart(self, plan: OrganizePlan, rules: OrganizeRules) -> None:
+        from app.modules.nsfw import extract_nsfw_multipart
+
+        if plan.multipart_index is not None or plan.multipart_ambiguous:
+            return
+        match = plan.match
+        metadata = (match.metadata or {}) if match else {}
+        title = str(metadata.get("original_title") or metadata.get("title") or (match.title if match else ""))
+        multipart = extract_nsfw_multipart(
+            plan.original_name, rules.nsfw_strip_domains,
+            parent_path=plan.recognition_parent_path or plan.original_path, title=title,
+        )
+        if multipart is not None:
+            plan.multipart_index = multipart.part_index
+            plan.multipart_token = multipart.token
+            plan.multipart_ambiguous = multipart.ambiguous
+            if multipart.conflicting:
+                if plan.match is None:
+                    plan.match = self._nsfw_unresolved_match()
+                plan.require_confirmation(multipart.reason, constraint="nsfw_multipart_conflict")
+
     def _apply_nsfw_multipart_policy(
         self, plans: list[OrganizePlan], rules: OrganizeRules,
     ) -> None:
         """只对成人专用来源处理明确分段；无法排序时回退人工确认。"""
         if not rules.nsfw_exclusive:
             return
-        from app.modules.nsfw import extract_nsfw_identifier, extract_nsfw_multipart
+        from app.modules.nsfw import extract_nsfw_identifier
 
-        grouped: dict[tuple[str, str], list[tuple[OrganizePlan, object | None]]] = {}
+        grouped: dict[tuple[str, str], list[OrganizePlan]] = {}
         for plan in plans:
+            self._record_nsfw_multipart(plan, rules)
             identifier = extract_nsfw_identifier(
                 plan.original_name, rules.nsfw_strip_domains,
             )
-            if identifier is None:
+            if identifier is None or plan.confirmation_constraint == "nsfw_multipart_conflict":
                 continue
-            multipart = extract_nsfw_multipart(
-                plan.original_name, rules.nsfw_strip_domains,
-            )
-            if multipart is not None and plan.multipart_index is None:
-                plan.multipart_index = multipart.part_index
-                plan.multipart_token = multipart.token
-                plan.multipart_ambiguous = multipart.ambiguous
-            grouped.setdefault(
-                ((plan.original_path or "/"), identifier.code), []
-            ).append((plan, multipart))
+            parent = plan.original_parent_id or plan.original_path
+            grouped.setdefault((parent, identifier.code), []).append(plan)
 
         for members in grouped.values():
             if len(members) < 2:
                 continue
-            has_explicit_part = any(item is not None for _plan, item in members)
-            if not has_explicit_part:
+            if not any(plan.multipart_index is not None or plan.multipart_ambiguous for plan in members):
                 # 多版本文件并不等于多分段，继续交给既有版本冲突策略。
                 continue
-            ambiguous = any(
-                item is None or bool(getattr(item, "ambiguous", False))
-                for _plan, item in members
-            )
-            if not ambiguous:
+            if all(plan.multipart_index is not None and not plan.multipart_ambiguous for plan in members):
                 continue
             message = "同一番号包含多个视频，但无法安全确定分段顺序，请人工确认"
-            for plan, _multipart in members:
+            for plan in members:
                 if plan.match is None:
                     plan.match = self._nsfw_unresolved_match()
-                plan.match.need_confirm = True
-                plan.match.status = "low_confidence"
-                plan.match.error = message
+                plan.require_confirmation(message)
                 plan.match.metadata = {
                     **dict(getattr(plan.match, "metadata", None) or {}),
                     "nsfw_multipart_confirmation": True,
                 }
-                plan.action = "skip"
-                plan.note = message
                 plan.multipart_ambiguous = True
 
     def _build_confirmation_groups(
@@ -3980,6 +4022,7 @@ class Organizer:
         from app.modules.recognition_review_evidence import evidence_requirements
 
         groups: dict[tuple[str, ...], dict] = {}
+        companions_by_parent = source_files_by_parent(companion_files)
         scoped_plans = []
         series_positions: dict[tuple[str, ...], list[tuple[int | None, str]]] = {}
         for plan in plans:
@@ -3999,13 +4042,18 @@ class Organizer:
                 identity = (match.title or plan.original_path or plan.original_name).strip()
             identity_key = _normalize_media_identity(identity) or plan.file_id
             is_nsfw = bool(rules and rules.nsfw_exclusive) or match.provider in {"metatube", "clean_title"}
-            source = extract_recognition_context(plan.original_name, plan.original_path)
+            recognition_parent = plan.recognition_parent_path
+            if recognition_parent is None:
+                recognition_parent = plan.original_path
+            source = extract_recognition_context(plan.original_name, recognition_parent)
             media_type = str(match.media_type or getattr(context, "media_type", "") or source.media_type)
             year = source.filename_year or source.folder_year or ""
-            explicit_id, id_conflict = _confirmation_tmdb_scope(plan.original_name, plan.original_path)
+            explicit_id, id_conflict = _confirmation_tmdb_scope(plan.original_name, recognition_parent)
             marker_scope = f"conflict:{plan.file_id}" if id_conflict else explicit_id
             key = (plan.original_parent_id or "0", plan.original_path or "/", identity_key, media_type,
                    year if media_type == "movie" and not is_nsfw else "", marker_scope if not is_nsfw else "")
+            if plan.confirmation_constraint == "nsfw_multipart_conflict":
+                key = (*key, plan.confirmation_constraint)
             scoped_plans.append((key, plan, match, context, identity, is_nsfw, source.season, year))
             if media_type == "tv" and not is_nsfw:
                 series_positions.setdefault(key, []).append((source.season, year))
@@ -4042,11 +4090,14 @@ class Organizer:
             ):
                 group["multipart_strategy"] = "sequence"
             season = episode = None
+            recognition_parent = plan.recognition_parent_path
+            if recognition_parent is None:
+                recognition_parent = plan.original_path
             parse_source_position = getattr(self.scraper, "parse_source_position", None)
             if not is_nsfw and callable(parse_source_position):
                 try:
                     season, episode = self.scraper.parse_source_position(
-                        plan.original_name, plan.original_path
+                        plan.original_name, recognition_parent,
                     )
                 except Exception as exc:
                     logger.debug("来源季集解析失败，沿用识别结果 type=%s", type(exc).__name__)
@@ -4057,6 +4108,7 @@ class Organizer:
             group["files"].append({
                 "file_id": plan.file_id,
                 "name": plan.original_name,
+                "recognition_parent_path": plan.recognition_parent_path,
                 "parent_id": (plan.original_parent_id or "0"),
                 "size": (plan.size or 0),
                 "etag": (plan.etag or ""),
@@ -4067,7 +4119,7 @@ class Organizer:
             })
             existing_companions = {str(item["file_id"]) for item in group["companions"]}
             for companion in self._companions_for_plan(
-                plan, companion_files.get(plan.original_path, [])
+                plan, companions_by_parent.get(plan.original_parent_id, [])
             ):
                 if companion.file_id in existing_companions:
                     continue
@@ -4080,7 +4132,7 @@ class Organizer:
                 })
                 existing_companions.add(companion.file_id)
 
-            match_candidates: list[MatchResult | Candidate] = [item for item in (match.candidates or [])]
+            match_candidates: list[MatchResult | Candidate] = list(match.candidates or [])
             match_provider = self._match_provider(match)
             match_external_id = self._match_external_id(match)
             if match_external_id and not any(
@@ -4092,6 +4144,8 @@ class Organizer:
             ):
                 match_candidates.insert(0, match)
             candidate_map = group["_candidate_map"]
+            if len(match_candidates) > 5:
+                group["candidate_coverage_incomplete"] = True
             for candidate in match_candidates[:5]:
                 tmdb_id = str(getattr(candidate, "tmdb_id", "") or "").strip()
                 provider = str(getattr(candidate, "provider", "") or "").strip().lower()
@@ -4170,6 +4224,8 @@ class Organizer:
                     candidates.append(fallback)
             # 无有效番号时仍保留确认组并提供“跳过此组”终态；明确番号但
             # MetaTube 无结果时，优先提供“清洗标题后入库”。
+            if len(candidates) > 3:
+                group["candidate_coverage_incomplete"] = True
             group["candidates"] = candidates[:3]
             result.append(group)
         return result
@@ -4204,7 +4260,7 @@ class Organizer:
         context = normalize_notification_context(stats.get("notification_context"))
         if context:
             chat_id = context["chat_id"]
-            if not chat_id or not context["notify_enabled"] or not context["topic_enabled"]:
+            if not context["notify_enabled"] or not context["topic_enabled"]:
                 return
         if not rules.notify_enabled or not rules.library_notify:
             return
@@ -4221,6 +4277,9 @@ class Organizer:
             # 目录刮削的首次汇总与随后 STRM 状态必须复用同一个线程。
             # 写回 stats 后，trigger_post_actions() 会继续更新同一事务线程。
             stats["task_id"] = task_id
+            if context and not chat_id:
+                Organizer._schedule_agent_recognition_reviews(stats, rules, source_name=source_name)
+                return
             groups, notification_stats = Organizer._notification_projection(stats)
             unsafe_partial = bool(
                 stats.get("failed")
@@ -4237,26 +4296,20 @@ class Organizer:
                 and safe_int(stats.get("moved"), 0, minimum=0)
                 and (not unsafe_partial or stats.get("strm_changes"))
             )
-            summary_sent = bool(publish_organize_lifecycle(
-                task_id, notification_stats, source_name=source_name or "目录刮削",
-                chat_id=chat_id,
-                topic_enabled=rules.notify_enabled and rules.library_notify,
-                strm_status=(
-                    "等待后处理" if waiting_for_strm
-                    else "未启用或无变更" if rules.link_strm
-                    else "未启用"
-                ),
-                media_refresh=(
-                    "等待 STRM 完成" if waiting_for_strm else "未触发"
-                ),
-            ))
             Organizer._deliver_task_confirmation_groups(
                 groups, rules, source_name=source_name, chat_id=chat_id,
-                organize_task_id=task_id if summary_sent else "",
-                organize_rollup=(
-                    build_organize_confirmation_rollup(notification_stats)
-                    if summary_sent else None
-                ),
+                organize_task_id=task_id,
+                organize_rollup=build_organize_confirmation_rollup(notification_stats),
+                publish_parent=lambda: bool(publish_organize_lifecycle(
+                    task_id, notification_stats, source_name=source_name or "目录刮削",
+                    chat_id=chat_id, topic_enabled=True,
+                    strm_status=(
+                        "等待后处理" if waiting_for_strm
+                        else "未启用或无变更" if rules.link_strm
+                        else "未启用"
+                    ),
+                    media_refresh="等待 STRM 完成" if waiting_for_strm else "未触发",
+                )),
             )
         except Exception as exc:
             logger.warning("整理目录通知失败 type=%s", type(exc).__name__)
@@ -4272,34 +4325,32 @@ class Organizer:
                 build_organize_confirmation_rollup,
                 publish_organize_lifecycle,
             )
+            from app.notifier import notification_target_chat_id
 
             task_id = str(stats.get("task_id") or "").strip()
             if not task_id:
                 logger.error("整理任务汇总缺少 task_id，已拒绝创建不可追踪通知线程")
                 return False
+            context = normalize_notification_context(stats.get("notification_context"))
+            chat_id = context["chat_id"] if context else notification_target_chat_id(chat_id)
+            if not chat_id:
+                Organizer._schedule_agent_recognition_reviews(stats, rules, source_name=source_name)
+                return False
             downstream = organize_handoff_downstream(stats, required=False)
             groups, notification_stats = Organizer._notification_projection(stats)
-            summary_sent = bool(publish_organize_lifecycle(
-                task_id,
-                notification_stats,
-                source_name=source_name,
-                chat_id=chat_id,
-                topic_enabled=rules.notify_enabled and rules.library_notify,
-                strm_status=downstream["strm"],
-                media_refresh=downstream["media_refresh"],
-            ))
-            confirmations_sent = Organizer._deliver_task_confirmation_groups(
+            return Organizer._deliver_task_confirmation_groups(
                 groups,
                 rules,
                 source_name=source_name,
                 chat_id=chat_id,
-                organize_task_id=task_id if summary_sent else "",
-                organize_rollup=(
-                    build_organize_confirmation_rollup(notification_stats)
-                    if summary_sent else None
-                ),
+                organize_task_id=task_id,
+                organize_rollup=build_organize_confirmation_rollup(notification_stats),
+                publish_parent=lambda: bool(publish_organize_lifecycle(
+                    task_id, notification_stats, source_name=source_name,
+                    chat_id=chat_id, topic_enabled=True,
+                    strm_status=downstream["strm"], media_refresh=downstream["media_refresh"],
+                )),
             )
-            return (summary_sent and confirmations_sent)
         except Exception as exc:
             logger.warning("整理任务汇总通知失败 type=%s", type(exc).__name__)
             return False
@@ -4411,10 +4462,9 @@ class Organizer:
         organize_task_id: str = "",
         organize_rollup: dict | None = None,
         download_request_ids: list[int] | None = None,
+        publish_parent: Callable[[], bool] | None = None,
     ) -> bool:
-        """单组保留候选卡，多组先冻结全部候选再发送一条批次摘要。"""
-        if not groups:
-            return True
+        """先保存待确认组及任务身份，再发布父汇总和独立确认消息。"""
         from app.modules.organize_confirmations import (
             confirmation_event,
             create_confirmation_actions,
@@ -4423,6 +4473,7 @@ class Organizer:
 
         batch_id = ""
         batch_tokens: list[str] = []
+        confirmation_events = []
         if len(groups) >= 2:
             from uuid import uuid4
 
@@ -4453,7 +4504,7 @@ class Organizer:
                         raise ValueError("确认组没有可用操作")
                     batch_tokens.append(actions[0].callback_data.split(":", 2)[1])
                     continue
-                event = confirmation_event(
+                confirmation_events.append(confirmation_event(
                     f"⚠️ 待确认媒体 {index}/{len(groups)}",
                     {
                         "媒体": str(confirmation_group.get("identity") or "待确认媒体"),
@@ -4464,15 +4515,27 @@ class Organizer:
                     rules,
                     source_name=group_source,
                     chat_id=chat_id,
-                )
-                delivered = publish_confirmation_event(event, chat_id=chat_id)
+                ))
             except Exception as exc:
-                delivered = False
+                confirmation_failures += 1
                 logger.warning(
-                    "整理待确认卡发送失败 index=%s type=%s",
+                    "保存整理待确认组失败 index=%s type=%s",
                     index,
                     type(exc).__name__,
                 )
+
+        parent_sent = publish_parent is None
+        if publish_parent is not None and not confirmation_failures:
+            try:
+                parent_sent = publish_parent()
+            except Exception as exc:
+                logger.warning("整理任务汇总通知失败 type=%s", type(exc).__name__)
+        for event in confirmation_events:
+            try:
+                delivered = publish_confirmation_event(event, chat_id=chat_id)
+            except Exception as exc:
+                delivered = False
+                logger.warning("整理待确认卡发送失败 type=%s", type(exc).__name__)
             if not delivered:
                 confirmation_failures += 1
         if batch_tokens:
@@ -4504,7 +4567,7 @@ class Organizer:
                 "整理待确认卡未被通知中心接纳 count=%s；候选仍保留在 Web 待确认队列",
                 confirmation_failures,
             )
-        return confirmation_failures == 0
+        return parent_sent and confirmation_failures == 0
 
     @staticmethod
     def notify_task_confirmations(
@@ -4661,7 +4724,7 @@ class Organizer:
         # 即使运行时配置已经变化或 proof 已过期，只要存在该类元数据就按
         # 不可缓存处理，防止旧证明从“单文件例外”升级成目录级身份。
         metadata = dict(getattr(match, "metadata", None) or {})
-        if isinstance(metadata.get("verified_automatic_identity_proof"), dict):
+        if metadata.get("alias_position_resolution") or isinstance(metadata.get("verified_automatic_identity_proof"), dict):
             return False
         if verified_automatic_identity_proof(
             match,
@@ -5181,7 +5244,7 @@ class Organizer:
         rules: OrganizeRules,
         *,
         parent_path_override: str | None = None,
-    ) -> tuple[str, str, str, str] | None:
+    ) -> tuple[str, str, str, int | None, bool] | None:
         """为同一物理目录中的连续剧文件生成保守的身份复用键。"""
         if not isinstance(self.scraper, TMDBScraper) or item.special or rules.nsfw_enabled:
             return None
@@ -5207,11 +5270,15 @@ class Organizer:
             return None
         if self._has_user_tv_identity_rule(filename, parent_path):
             return None
+        # 动画标记和源季号可以排除同名作品，不能从先处理的另一集继承。
+        original_context = extract_recognition_context(filename, parent_path)
         return (
             parent_path.casefold(),
             title,
             (context.filename_year or context.folder_year or ""),
-            "tv",
+            context.season,
+            bool(_explicit_animation_source_marker(original_context)
+                 or _explicit_animation_source_marker(context)),
         )
 
     def _has_user_tv_identity_rule(self, filename: str, parent_path: str) -> bool:
@@ -5269,7 +5336,7 @@ class Organizer:
         rules: OrganizeRules,
         automatic: bool,
         trusted_match_override: MatchResult | None,
-    ) -> tuple[str, str, str, str, bool, str] | None:
+    ) -> tuple[str, str, int | None, bool, bool, str] | None:
         """生成跨媒体组可共享的严格 TV 作品身份键。
 
         仅对普通 TMDB、明确年份、明确剧集位置的输入开放。键不包含具体集号，
@@ -5308,11 +5375,15 @@ class Organizer:
             or not re.fullmatch(r"(?:19|20)\d{2}", year)
         ):
             return None
+        if self._has_user_tv_identity_rule(exact_name, exact_parent):
+            return None
+        original_context = extract_recognition_context(exact_name, exact_parent)
         return (
-            "tmdb-tv-identity-v1",
             title,
             year,
-            media_type,
+            recognition_context.season,
+            bool(_explicit_animation_source_marker(recognition_context)
+                 or _explicit_animation_source_marker(original_context)),
             automatic,
             (rules.automatic_match_preset or "balanced").strip().lower(),
         )
@@ -5337,15 +5408,31 @@ class Organizer:
         ))
 
     def _special_position_overrides(
-        self, candidates: list[ScannedVideo]
+        self, candidates: list[ScannedVideo], *, source_root_name: str = "",
     ) -> dict[str, tuple[int, int]]:
         groups: dict[tuple[str, str], list[ScannedVideo]] = {}
+        fixed_match = getattr(self._scraper, "fixed_match", None)
+        selected_id = (
+            fixed_match.tmdb_id if isinstance(fixed_match, MatchResult) and fixed_match.media_type == "tv" else ""
+        )
         for item in candidates:
             if not item.special:
                 continue
             physical_root = self._physical_source_root(item)
+            if selected_id:
+                # 单一已选作品的花絮可以使用独立名称，仍须与显式特典共享槽位。
+                groups.setdefault((physical_root, f"tmdb:{selected_id}"), []).append(item)
+                continue
+            marker_id, marker_conflict = _resolve_explicit_tmdb_marker(item.file.name)
+            if not marker_id and not marker_conflict:
+                marker_id, marker_conflict = _resolve_explicit_tmdb_marker(
+                    f"{source_root_name}/{item.recognition_parent_path}", nearest_first=True,
+                )
+            if marker_id:
+                groups.setdefault((physical_root, f"tmdb:{marker_id}"), []).append(item)
+                continue
             owner_hint = title_hint_from_path(
-                item.recognition_parent_path, item.recognition_parent_path
+                item.recognition_parent_path, source_root_name
             )
             # source 根目录可能混放多个作品。小数集/OVA 文件若自身携带
             # 作品标题，必须优先以文件名标题隔离 S00 编号空间；否则两个
@@ -5415,7 +5502,7 @@ class Organizer:
             # NCOP2/NCED1 仍按旧有顺序分配，避免把裸 NCOP 挤到 E02。
             for item in ordered:
                 desired = fixed_special_media_position(item.file.name)
-                if desired is None or desired <= 0 or desired in used:
+                if desired is None or desired <= 0:
                     continue
                 used.add(desired)
                 reserved_ids.add(item.file.file_id)
@@ -5459,7 +5546,7 @@ class Organizer:
         recognition_work_cache_key: tuple[str, str, str, bool, str] | None,
         parsed_override: tuple[int | None, int | None] | None = None,
         task_runtime: OrganizeTaskRuntime | None = None,
-        task_recognition_key: tuple[str, str, str, str, bool, str] | None = None,
+        task_recognition_key: tuple[str, str, int | None, bool, bool, str] | None = None,
         stats: dict | None = None,
     ) -> MatchResult | None:
         """解析单文件身份，并只缓存与具体季集位置无关的确定性结果。"""
@@ -5571,6 +5658,16 @@ class Organizer:
                         match = None
             else:
                 match = run_scraper_match()
+            uses_original_position = bool(
+                match is not None and match_name != file.name
+                and (match.metadata or {}).get("alias_position_resolution")
+                and isinstance(self.scraper, TMDBScraper)
+            )
+            if uses_original_position and isinstance(self.scraper, TMDBScraper):
+                # 探针自身的季集只能消歧这个季集。恢复原文件再确认同名候选。
+                match = self.scraper.match(
+                    file.name, parent_path, media_type_hint=recognition_media_type_hint,
+                )
             if (
                 match is not None
                 and rules.nsfw_exclusive
@@ -5586,6 +5683,8 @@ class Organizer:
                 and str(getattr(match, "status", "") or "").strip().lower()
                 == "matched"
                 and not bool(getattr(match, "need_confirm", False))
+                and not uses_original_position
+                and not (match.metadata or {}).get("alias_position_resolution")
             ):
                 # 只缓存普通 TMDB 搜索的原始结果。Bangumi/Tavily/AI 等外部
                 # 提示属于慢路径证据，必须逐文件重新验证，不能因为识别输入
@@ -5981,9 +6080,7 @@ class Organizer:
         # 显式 TMDB 标记是用户给出的强身份约束，而不是“提高搜索命中率”的
         # 普通提示。自动整理必须重新绑定返回结果：客户端/缓存即使返回了别的
         # ID，或把 SxxExx/特典错误识别为电影，也只能转人工确认，不能写入网盘。
-        explicit_tmdb_id, explicit_tmdb_conflict = _resolve_explicit_tmdb_marker(
-            match_name
-        )
+        explicit_tmdb_id, explicit_tmdb_conflict = _resolve_explicit_tmdb_marker(plan.original_name)
         if not explicit_tmdb_conflict and not explicit_tmdb_id:
             explicit_tmdb_id, explicit_tmdb_conflict = _resolve_explicit_tmdb_marker(
                 parent_path, nearest_first=True,
@@ -6170,22 +6267,6 @@ class Organizer:
         if release_parse.tmdb_id:
             parsed["tmdb_id"] = release_parse.tmdb_id
         if rules.nsfw_exclusive:
-            from app.modules.nsfw import extract_nsfw_multipart
-            multipart = extract_nsfw_multipart(
-                file.name, rules.nsfw_strip_domains,
-            )
-            override_reader = self._declared_callable(self.scraper, "multipart_override")
-            override = (
-                override_reader(file.name, parent_path)
-                if callable(override_reader) else None
-            )
-            if override is not None:
-                plan.multipart_index = int(override)
-                plan.multipart_token = f"CD{plan.multipart_index}"
-            elif multipart is not None:
-                plan.multipart_index = multipart.part_index
-                plan.multipart_token = multipart.token
-                plan.multipart_ambiguous = multipart.ambiguous
             if plan.multipart_index is not None:
                 parsed["part"] = plan.multipart_index
         elif match.media_type == "movie":
@@ -6318,15 +6399,19 @@ class Organizer:
             parsed_season=parsed_season,
             parsed_episode=parsed_episode,
         )
+        merged_release = False
         if resolved_mapping is not None and self._maps_tmdb_source_positions(match):
             current_mapping = infer_episode_mapping(
                 source_season=source_season_value, source_episode=source_episode_value,
                 detail=detail, mode="auto",
             )
+            merged_release = (
+                source_season_value is not None and source_season_value >= 2
+                and resolved_mapping.mode == "absolute" and resolved_mapping.target_season == 1
+                and len(season_episode_counts(detail)) == 1
+            )
             if current_mapping.reason == "verified_special_mapping_required":
-                # 旧识别缓存的合法目标不代表当前尾项顺序已证实。丢弃旧映射，
-                # 让下游从原发布位置重新核对完整目录与当前稳定特别篇 ID。
-                # Web 已计算的位置与明确人工覆盖不启用 map_source_positions。
+                # 缓存位置不能替代当前尾项顺序，由下游按最新目录和季表重算。
                 resolved_mapping = None
         if resolved_mapping is not None:
             plan.source_season = resolved_mapping.source_season
@@ -6411,7 +6496,7 @@ class Organizer:
             )
             else None
         )
-        if source_position_mapping_input is not None and plan.episode_mapping is None:
+        if source_position_mapping_input is not None and (plan.episode_mapping is None or merged_release):
             mapping_source_season, mapping_source_episode = (
                 source_position_mapping_input
             )
@@ -6431,6 +6516,11 @@ class Organizer:
                 source_year=_recognition_identity_year(file.name, parent_path),
                 automatic_threshold=identity.threshold,
             )
+            # 合并季有新证据或编号冲突时一律重判。未发现分段且没有相反证据时，
+            # 保留与原始季集精确绑定的已验证绝对位置，仍须通过下方的目标校验。
+            if (merged_release and resolved_mapping is not None and not mapping.changed
+                    and mapping.reason not in {"ambiguous_merged_numbering", "verified_special_mapping_required"}):
+                mapping = resolved_mapping
             # 即使是 identity 映射，也必须用当前文件位置覆盖目录身份探针。
             parsed_season, parsed_episode = self._apply_plan_mapping(plan, parsed, mapping)
         validation = None
@@ -6733,8 +6823,26 @@ class Organizer:
         plan = OrganizePlan(
             file_id=file.file_id, original_name=file.name,
             original_path=rel, original_parent_id=file.parent_id,
+            recognition_parent_path=parent_path,
             size=file.size, etag=file.etag, match=match,
         )
+        if rules.nsfw_exclusive:
+            self._record_nsfw_multipart(plan, rules)
+            if plan.confirmation_constraint == "nsfw_multipart_conflict":
+                return plan
+            override_reader = self._declared_callable(self.scraper, "multipart_override")
+            override = override_reader(file.name, parent_path) if callable(override_reader) else None
+            if override is not None:
+                index = int(override)
+                if plan.multipart_index not in (None, index):
+                    plan.require_confirmation(
+                        f"顺序编号 CD{index} 与明确分段 CD{plan.multipart_index} 冲突，请人工核对",
+                        constraint="nsfw_multipart_conflict",
+                    )
+                    return plan
+                plan.multipart_index = index
+                plan.multipart_token = f"CD{index}"
+                plan.multipart_ambiguous = False
         identity = self._assess_plan_identity(
             plan, rules, match_name=match_name, parent_path=parent_path,
             recognition_media_type_hint=recognition_media_type_hint,
@@ -8093,6 +8201,7 @@ class Organizer:
     def _cleanup_created_dirs(
         self, created: list[GuangYaFile], *, target_root_id: str, source_root_id: str,
         trigger: str = "organize_rollback_empty_dir_cleanup",
+        cancel_check: Callable[[], bool] | None = None,
     ) -> None:
         if not created:
             return
@@ -8105,6 +8214,7 @@ class Organizer:
             self._clean_empty_dirs_report(
                 [(item.file_id, depth) for depth, item in enumerate(created)],
                 protected_source_ids=protected | {target_root_id, source_root_id},
+                cancel_check=cancel_check,
                 expected_locations={item.file_id: (item.parent_id, item.name) for item in created},
                 trigger=trigger,
             )
@@ -8118,6 +8228,7 @@ class Organizer:
         cache: dict[tuple[str, str], str] | None = None,
         *,
         created: list[GuangYaFile] | None = None,
+        before_create: Callable[[str], None] | None = None,
     ) -> str:
         cur = root_id
         for part in path.split("/"):
@@ -8132,6 +8243,8 @@ class Organizer:
                     cache[cache_key] = sub
                 cur = sub
             else:
+                if before_create is not None:
+                    before_create(cur)
                 try:
                     new_id = self.client.create_dir(part, cur)
                 except Exception as exc:

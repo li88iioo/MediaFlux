@@ -54,6 +54,7 @@ from app.modules.media_identity import normalize_tmdb_id
 from app.modules.nsfw import (
     MetaTubeClient,
     MetaTubeError,
+    MetaTubeIdentityMismatch,
     clean_nsfw_release_text,
     extract_nsfw_identifier,
     normalize_code,
@@ -120,7 +121,7 @@ _SYSTEM_PROMPT = """
 2. 对可能选择的候选调用 recognition.inspect_candidate；若 inspect_case 已提供 prepared_candidates 中该候选的完整宿主核验结果，可直接使用，缺证时再读取详情。TMDB候选核对真实详情；MetaTube必须读取所有冻结冲突候选的真实详情，比较provider:external_id、精确番号、年份/日期、演员、厂牌等；clean_title仅核对服务器清洗证据，不代表外部元数据匹配。
 3. inspect_candidate 会准备来源身份、宿主重算的有效季集，并为通过身份与位置初核的候选补取逐季证据。详情较大时以 file_episodes 列出本批逐集证据。已有身份或位置冲突的候选无需补查季清单。其余候选缺少某季时再调用 recognition.inspect_season。逐集ID、标题、日期用于核对内容，不得把“集号存在”等同于未知发行顺序已证实。
 4. 只能从冻结候选中选择；仅可采用宿主提供的有效位置证明，不得自行修改季集、猜测缺失集号或绕过规则。source_position 是原编号，effective_position 是现有解析/人工经验/官方篇章证明的目标，manual_position=false 不代表人工已确认。
-5. TMDB必须有标题/别名、年份、类型及季集的一致证据；MetaTube必须核对源文件和详情的同一精确番号、冻结身份及年份，且有源文件年份/日期/演员等证据唯一排除冲突候选。同番号不同年份不能直接视为等价，不能默认选择候选0；证据不足、详情缺失或冲突未消解必须abstain。clean_title必须有已授权的光鸭成人来源、同一明确番号、无歧义分段以及保留身份的清洗变换才approve。不得把score=1当成外部查证，不能补造演员/剧情/年份；否则abstain。
+5. TMDB必须有标题/别名、年份、类型及季集的一致证据。多个候选时必须读取其余候选，凭明确来源标记、年份或完整逐集证据排除竞争项。MetaTube必须核对源文件和详情的同一精确番号、冻结身份及年份，且有源文件年份/日期/演员等证据唯一排除冲突候选。同番号不同年份不能直接视为等价，不能默认选择候选0；证据不足、详情缺失或冲突未消解必须abstain。clean_title必须有已授权的光鸭成人来源、同一明确番号、无歧义分段以及保留身份的清洗变换才approve。不得把score=1当成外部查证，不能补造演员/剧情/年份；否则abstain。
 6. 收到所需取证结果后，必须且只能调用一次 recognition.propose_review_decision。不要将批准与依赖的取证一起提交。该工具只记录建议，不执行写操作。
 7. 不输出思维过程；工具接受决定后只用一句短句结束。
 """.strip()
@@ -316,6 +317,8 @@ def _metatube_approval_failure(
                 or str(candidate.get("media_type") or "").strip().lower() != "movie"):
             return "provider_not_revalidated"
         detail = details.get(position) or {}
+        if detail.get("identity_mismatch"):
+            return "metatube_identity_mismatch"
         if not detail.get("found"):
             return "metatube_details_unavailable"
         if detail["external_id"] != f"{provider}:{item_id}":
@@ -443,6 +446,19 @@ def _model_visible_payload_is_safe(
 
 def _evidence_digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def tmdb_competition_scope(payload: dict, selected_index: int) -> str:
+    """非空时自动执行必须持有对应候选范围的宿主证明。"""
+    candidates = payload.get("candidates") or []
+    if (_candidate_provider(candidates[selected_index]) == "tmdb"
+            and (len(candidates) > 1 or payload.get("candidate_coverage_incomplete"))):
+        return _evidence_digest([
+            selected_index, *[payload.get(field) for field in (
+                "source_dir_id", "directory", "files", "candidates", "candidate_coverage_incomplete",
+            )],
+        ])
+    return ""
 
 
 def _file_validation(payload: dict, evidence: list[dict]) -> list[dict]:
@@ -619,6 +635,7 @@ async def _review_window_async(
     source_evidence: dict[int, dict[str, Any]] = {}
     detail_digests: dict[int, str] = {}
     alias_verified: set[int] = set()
+    declared_seasons: dict[int, dict[int, dict]] = {}
     candidate_retry_delays: dict[int, int] = {}
     season_retry_delays: dict[tuple[int, int], int] = {}
     metatube_client: MetaTubeClient | None = None
@@ -801,6 +818,9 @@ async def _review_window_async(
                     evidence = _metatube_projection(detail.raw)
                     if not contains_sensitive_credential(evidence):
                         projected = {"found": True, **evidence}
+                except MetaTubeIdentityMismatch:
+                    # 失败证据只绑定冻结候选，不投影其他条目的内容。
+                    projected["identity_mismatch"] = True
                 except (MetaTubeError, ValueError):
                     # 不把上游异常文本、服务地址或认证字段送给模型。
                     pass
@@ -868,6 +888,10 @@ async def _review_window_async(
                 return {"ok": False, "status": "unsafe_evidence", "summary": "来源证据包含敏感信息，保留人工确认"}
             source_evidence[index] = evidence
             detail_digests[index] = _evidence_digest(detail)
+            declared_seasons[index] = {
+                item["season_number"]: item for item in detail.get("seasons") or []
+                if isinstance(item, dict) and type(item.get("season_number")) is int
+            }
             # 季清单只能补足逐集边界，无法修复片名、年份、来源身份或冻结位置冲突。
             # 复用最终审核规则，保留显式 inspect_season 和执行前独立重验。
             if media_type == "tv" and validate_tmdb_selection(index)[0] == "episode_boundary_unverified":
@@ -1016,13 +1040,56 @@ async def _review_window_async(
             resolution["position"] = "unresolved"
         return reason, resolution
 
-    def unambiguous_identity(index: int) -> bool:
+    def competitor_excluded(index: int) -> bool:
+        if not inspected_candidates.get(index) or _candidate_provider(candidates[index]) != "tmdb":
+            return False
+        evidence = source_evidence[index]
+        detail = inspected_details[index]
+        reasons = evidence["identity_reasons"]
+        if "source_tmdb_marker_conflict" in reasons:
+            return True  # 所选候选已另行通过相同来源标记检查。
+        if "source_title_mismatch" in reasons and index in alias_verified and not detail["aliases_truncated"]:
+            return True
+        is_tv = candidates[index].get("media_type") == "tv"
+        if "source_year_mismatch" in reasons and re.fullmatch(r"[0-9]{4}", detail["date"][:4]):
+            if not is_tv:
+                return True
+            if not evidence["position_reasons"] and all(
+                re.fullmatch(r"[0-9]{4}", str(declared_seasons[index].get(
+                    row["effective_position"]["season"], {},
+                ).get("air_date") or "")[:4]) for row in evidence["files"]
+            ):
+                return True
+        if not is_tv or reasons or evidence["position_reasons"]:
+            return False
+        for row in evidence["files"]:
+            season, episode = (row["effective_position"][key] for key in ("season", "episode"))
+            season_detail = season_details.get((index, season), {})
+            count = declared_seasons[index].get(season, {}).get("episode_count")
+            if (type(count) is int and season_detail.get("identity_complete")
+                    and count == len(season_detail["episode_numbers"])
+                    and episode not in season_detail["episode_numbers"]):
+                return True
+        return False
+
+    def unambiguous_identity(index: int, inspected: set[int] | None = None) -> bool:
+        if payload.get("candidate_coverage_incomplete"):
+            return False
+        selected = candidates[index]
         return all(
             other == index or (
-                other in alias_verified and source_evidence.get(other, {}).get("identity") == "conflict"
-            )
-            for other in range(len(candidates))
+                _candidate_provider(item), item.get("media_type"), item.get("tmdb_id")
+            ) == (
+                _candidate_provider(selected), selected.get("media_type"), selected.get("tmdb_id")
+            ) or ((inspected is None or other in inspected) and competitor_excluded(other))
+            for other, item in enumerate(candidates)
         )
+
+    def identity_validation(index: int) -> dict:
+        if index not in detail_digests:
+            return {}
+        scope = tmdb_competition_scope(payload, index)
+        return {"metadata_digest": detail_digests[index], **({"competition_scope": scope} if scope else {})}
 
     reuse_key, file_snapshots = _identity_reuse_key(payload, settings) if discovery_scraper is not None else ("", {})
     identity_cache = discovery_scraper.recognition_review_identity_cache if discovery_scraper is not None else {}
@@ -1062,7 +1129,7 @@ async def _review_window_async(
                     summary="已复用同批作品身份，并重新核验当前文件与有效季集",
                     model=str(cached.get("model") or ""), resolution=resolution,
                     file_validation=_file_validation(payload, source_evidence[index]["files"]),
-                    identity_validation={"metadata_digest": detail_digests[index]},
+                    identity_validation=identity_validation(index),
                     duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                 )
         with identity_lock:
@@ -1192,8 +1259,16 @@ async def _review_window_async(
 
     elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
     model_name = (settings.model or "")[:200]
-    review_evidence = [
-        {
+    review_evidence = []
+    for position, detail in sorted(inspected_details.items()):
+        if _candidate_provider(candidates[position]) != "metatube":
+            continue
+        if detail.get("identity_mismatch"):
+            review_evidence.append({"candidate_index": position, "frozen_identity_matches": False})
+            continue
+        if not detail.get("found"):
+            continue
+        review_evidence.append({
             "candidate_index": position,
             "frozen_identity_matches": detail["external_id"] == str(
                 candidates[position].get("external_id") or ""
@@ -1205,10 +1280,7 @@ async def _review_window_async(
                 "source_provider", "external_id", "number", "year", "release_date",
                 "actors", "actors_truncated", "maker", "label", "director", "series",
             )},
-        }
-        for position, detail in sorted(inspected_details.items())
-        if _candidate_provider(candidates[position]) == "metatube" and detail.get("found")
-    ]
+        })
     observed_resolution = {}
     if len(source_evidence) == 1:
         _, observed_resolution = validate_tmdb_selection(next(iter(source_evidence)))
@@ -1291,6 +1363,10 @@ async def _review_window_async(
                 if any(item["effective_position"]["season"] not in visible_seasons
                        for item in source_evidence[index]["files"]):
                     guard_failure = "candidate_not_revalidated"
+        reviewed = set(candidate_reads)
+        reviewed.update(item["candidate_index"] for case in case_reads for item in case["prepared_candidates"])
+        if not guard_failure and not unambiguous_identity(index, reviewed):
+            guard_failure = "competing_candidates_unresolved"
     if guard_failure:
         retry_after = 0
         if guard_failure == "candidate_not_revalidated":
@@ -1298,6 +1374,8 @@ async def _review_window_async(
         elif guard_failure == "episode_boundary_unverified":
             retry_after = max((delay for (candidate_index, _season), delay in season_retry_delays.items()
                                if candidate_index == index), default=0)
+        elif guard_failure == "competing_candidates_unresolved":
+            retry_after = metadata_retry_after
         return RecognitionReviewDecision(
             status="abstained",
             candidate_index=None,
@@ -1334,7 +1412,7 @@ async def _review_window_async(
         evidence=review_evidence,
         resolution=resolution,
         file_validation=_file_validation(payload, source_evidence.get(index, {}).get("files", [])),
-        identity_validation={"metadata_digest": detail_digests[index]} if index in detail_digests else {},
+        identity_validation=identity_validation(index),
     )
 
 
@@ -1627,7 +1705,18 @@ def review_confirmation_payload(
     try:
         if len(payload.get("files") or []) > _MAX_FILES:
             from app.modules.recognition_review_cases import review_long_case
-            return review_long_case(payload, checkpoint=checkpoint, discovery_scraper=discovery_scraper)
+            check_competition = len(payload.get("candidates") or []) > 1
+            if check_competition and checkpoint and checkpoint.get("competition_policy") != 1:
+                checkpoint = None  # 旧分块结果未核验其它候选，从冻结文件重新验证。
+            decision = review_long_case(payload, checkpoint=checkpoint, discovery_scraper=discovery_scraper)
+            if check_competition and decision.continuation:
+                decision = replace(decision, continuation={**decision.continuation, "competition_policy": 1})
+            if decision.candidate_index is not None and decision.identity_validation.get("competition_scope"):
+                decision = replace(decision, identity_validation={
+                    **decision.identity_validation,
+                    "competition_scope": tmdb_competition_scope(payload, decision.candidate_index),
+                })
+            return decision
         if (payload.get("review_only") is True and payload.get("discover_candidates") is True
                 and can_discover_candidates(payload)):
             with bounded_tmdb_reads(deadline_at=time.monotonic() + 90, max_requests=16) as budget:

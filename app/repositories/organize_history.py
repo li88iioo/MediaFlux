@@ -468,8 +468,9 @@ def reconcile_reorganized_confirmations(
                 resolved.append(token)
         # 逐文件纠正也能结束最后一个在等选择的组。等整轮回执齐全再判断混合结果。
         if correction_confirmation_id is not None:
-            for token in resolved:
-                reconcile_download_confirmations(connection, token=token)
+            for token in dict.fromkeys((*resolved, correction_confirmation_id)):
+                if token:
+                    reconcile_download_confirmations(connection, token=token)
     return resolved
 
 
@@ -831,6 +832,11 @@ def _validated_snapshot(value: Any) -> dict[str, Any]:
         if learning is not None and not isinstance(learning, dict):
             raise ValueError("人工学习前像格式无效")
         state["manual_episode_confirmation"] = learning
+    if "tmdb_lock_change" in value:
+        change = value["tmdb_lock_change"]
+        if not isinstance(change, dict) or set(change) != {"key", "written_id", "before"}:
+            raise ValueError("映射学习前像格式无效")
+        state["tmdb_lock_change"] = change
     if isinstance(value.get("correction_confirmation_id"), str) and value["correction_confirmation_id"]:
         state["correction_confirmation_id"] = value["correction_confirmation_id"]
     return state
@@ -855,6 +861,46 @@ def capture_organize_business_snapshot(log_id: int) -> dict[str, Any]:
         ).fetchone()
         return {"version": 1, "log": dict(log), "items": [dict(row) for row in items],
                 "manual_episode_confirmation": dict(learning) if learning is not None else None}
+
+
+def complete_organize_reorganization(
+    log_id: int, operation_token: str, snapshot: dict, *, tmdb_lock: dict | None, **fields,
+) -> str:
+    """结算成功重整。人工锁、锁前像与版本跟随同一个业务提交。"""
+    if set(fields) - {*_BUSINESS_LOG_FIELDS, "confirmation_actor", "current_parent_id", "current_name"}:
+        raise ValueError("重整结果字段无效")
+    values = {**fields, "status": "success", "operation_type": "reorganize", "error": "", "updated_at": db.now()}
+    assignments = ",".join(f"{key}=?" for key in values)
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        updated = conn.execute(
+            f"UPDATE organize_log SET {assignments},version=version+1 "
+            "WHERE id=? AND status='reorganizing' AND operation_token=?",
+            [*values.values(), log_id, operation_token],
+        )
+        if updated.rowcount != 1:
+            raise RuntimeError("重整业务结果未能持久化")
+        recognition.sync_manual_episode_confirmation(conn, log_id)
+        if tmdb_lock is None:
+            return ""
+        conn.execute("SAVEPOINT reorganize_tmdb_lock")
+        try:
+            change = recognition.record_reorganized_tmdb_lock(conn, tmdb_lock)
+            state = _validated_snapshot({**snapshot, "tmdb_lock_change": change})
+            updated = conn.execute(
+                "UPDATE organize_operation_steps SET state_before_json=? "
+                "WHERE log_id=? AND operation_token=? AND step_index=1 AND action='move_rename' AND status='success'",
+                (json.dumps(state, ensure_ascii=False, separators=(",", ":")), log_id, operation_token),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("找不到本次重整的已完成步骤")
+        except (sqlite3.Error, ValueError) as exc:
+            conn.execute("ROLLBACK TO reorganize_tmdb_lock")
+            logger.warning("TMDB 映射锁保存失败 log_id=%s type=%s", log_id, type(exc).__name__)
+            return "TMDB 映射锁保存失败，文件重整已完成"
+        finally:
+            conn.execute("RELEASE reorganize_tmdb_lock")
+    return ""
 
 
 def restore_organize_business_snapshot(log_id: int, snapshot: dict, **log_fields) -> bool:
@@ -891,6 +937,8 @@ def restore_organize_business_snapshot(log_id: int, snapshot: dict, **log_fields
         else:
             # 旧前像没有独立学习记录；沿用可验证的旧状态，不猜测已删除的经验。
             recognition.sync_manual_episode_confirmation(conn, log_id, revoke=log_fields.get("status") == "reverted")
+        if "tmdb_lock_change" in state:
+            recognition.restore_reorganized_tmdb_lock(conn, state["tmdb_lock_change"])
     return True
 
 

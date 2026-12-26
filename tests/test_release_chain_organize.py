@@ -22,7 +22,7 @@ from app.modules.guangya_compensation import restore_guangya_file
 from app.modules.organize_probe_worker import OrganizeProbeWorker
 from app.modules.scraper import MatchResult
 from app.repositories.recognition import list_manual_episode_confirmations
-from tests.support import IsolatedDatabaseTestCase
+from tests.support import IsolatedDatabaseTestCase, isolated_test_database
 
 
 class MemoryCloud:
@@ -702,6 +702,47 @@ class ReleaseChainBusinessSnapshotTests(IsolatedDatabaseTestCase):
         self.assertEqual((preview["season"], preview["episode"]), (2, 3))
         self.assertEqual((row["season"], row["episode"]), (2, 3))
         self.assertNotIn("manual_position", json.loads(row["release_parse_json"]))
+
+    def test_revert_restores_only_the_exact_manual_identity_written_by_correction(self):
+        import json
+        from app.repositories import recognition
+
+        for interleaving in ("none", "new_lock", "deleted"):
+            with self.subTest(interleaving=interleaving), isolated_test_database(f"identity-{interleaving}.db"):
+                log_id, cloud, service = self._fixture()
+                parent_path = "待整理/剧集/First"
+                db.update_organize_log(
+                    log_id, release_parse_json=json.dumps({"recognition_parent_path": parent_path}),
+                )
+                key = dict(raw_name="First.S01E07.mkv", parent_path=parent_path, media_type="tv", season=1)
+                recognition.upsert_tmdb_lock(**key, tmdb_id="1", title="First", year="2025", lock_source="manual")
+                preview = service.preview_reorganize(log_id, "2", "tv", season=2, episode=3)
+                service._execute_reorganize(log_id, "manual-second-work", preview["version"], preview)
+                written, = recognition.list_tmdb_locks()
+                self.assertEqual((written["tmdb_id"], written["parent_path"], written["season"]), ("2", parent_path, 1))
+                self.assertIsNone(recognition.get_tmdb_lock(**{**key, "parent_path": "incoming"}))
+                newer = None
+                if interleaving == "new_lock":
+                    recognition.upsert_tmdb_lock(**key, tmdb_id="3", title="Third", year="2026", lock_source="manual")
+                    newer, = recognition.list_tmdb_locks()
+                elif interleaving == "deleted":
+                    self.assertTrue(recognition.delete_tmdb_lock(written["id"]))
+
+                detail = service.detail(log_id)
+                self.assertTrue(service.revert_latest(log_id, "undo-second-work", detail["version"])["success"])
+                self.assertEqual(cloud.files["video"].name, "First.2025.S01E07.mkv")
+                self.assertEqual((service.detail(log_id)["tmdb_id"], service.detail(log_id)["episode"]), ("1", 7))
+                current = recognition.list_tmdb_locks()
+                if interleaving == "new_lock":
+                    self.assertIsNotNone(newer)
+                    self.assertEqual(current, [newer])
+                elif interleaving == "deleted":
+                    self.assertEqual(current, [])
+                else:
+                    restored, = current
+                    self.assertEqual(restored["tmdb_id"], "1")
+                    self.assertGreater(restored["id"], written["id"])
+                    self.assertFalse(recognition.delete_tmdb_lock(written["id"]))
 
     def test_revert_restores_business_identity_position_and_member_targets(self):
         log_id, cloud, service = self._fixture()

@@ -94,14 +94,15 @@ class NsfwIdentifier:
 class NsfwMultipart:
     """成人媒体分段标记。
 
-    ``part_index`` 仅在文件名明确包含数字分段时赋值；字母分段等无法可靠
-    判断先后顺序的形式会标记 ``ambiguous``，由人工确认决定。
+    ``part_index`` 来自文件或来源目录中的明确数字分段。歧义需要人工核对，
+    相互矛盾的明确标签也不能用顺序编号覆盖。
     """
 
     part_index: int | None = None
     token: str = ""
     ambiguous: bool = False
     reason: str = ""
+    conflicting: bool = False
 
 
 @dataclass(frozen=True)
@@ -347,6 +348,9 @@ def _extract_nsfw_identifier(text: str) -> NsfwIdentifier | None:
 _MULTIPART_LABEL_RE = re.compile(
     r"(?i)^[\s._\-]*(?:CD|DISC|DISK|PART|PT)[\s._\-]*(\d{1,2})(?=$|[\s._\-])"
 )
+_MULTIPART_DISC_RE = re.compile(
+    r"(?i)(?<![A-Z0-9])(?:CD|DISC|DISK)[\s._-]*(\d{1,2})(?![A-Z0-9])"
+)
 _MULTIPART_NUMERIC_RE = re.compile(r"^[\s._\-]+(\d{1,2})(?=$|[\s._\-])")
 _MULTIPART_ALPHA_RE = re.compile(
     r"(?i)^[\s._\-]*(?:CD|DISC|DISK|PART|PT)?[\s._\-]*([AB])(?=$|[\s._\-])"
@@ -364,36 +368,60 @@ def _identifier_span(value: str, identifier: NsfwIdentifier) -> tuple[str, int, 
     return (cleaned, match.start(), match.end()) if match else None
 
 
-def extract_nsfw_multipart(value: str, strip_domains: str = "") -> NsfwMultipart | None:
-    """提取强确定性的成人媒体分段；不把普通标题数字误当成分段。"""
-    identifier = extract_nsfw_identifier(value, strip_domains)
+def extract_nsfw_multipart(
+    value: str, strip_domains: str = "", *, parent_path: str = "", title: str = "",
+) -> NsfwMultipart | None:
+    """合并同一作品的文件分段和直属路径中的独立分碟目录。"""
+    cleaned = clean_nsfw_release_text(value, strip_domains)
+    identifier = _extract_nsfw_identifier(cleaned)
+    directory_labels: list[re.Match[str]] = []
+    for component in reversed(re.split(r"[/\\]+", parent_path or "")):
+        if directory_identity := extract_nsfw_identifier(component, strip_domains):
+            if identifier is None:
+                identifier = directory_identity
+            elif _code_comparison_key(identifier.code) != _code_comparison_key(directory_identity.code):
+                directory_labels.clear()
+            break
+        if label := _MULTIPART_DISC_RE.fullmatch(component.strip()):
+            directory_labels.append(label)
     if identifier is None:
         return None
-    cleaned = clean_nsfw_release_text(value, strip_domains)
-    located = _identifier_span(cleaned, identifier)
-    if located is None:
-        return None
-    cleaned, _start, end = located
-    # 下划线会被清洗为空格，数字分段仍需保留这个前置分隔符。
-    suffix = _MEDIA_EXTENSION_RE.sub("", cleaned[end:].rstrip())
-    label = _MULTIPART_LABEL_RE.match(suffix)
-    if label:
-        index = int(label.group(1))
-        if 1 <= index <= 99:
-            return NsfwMultipart(index, label.group(0).strip(" ._-"), False, "explicit_label")
-    numeric = _MULTIPART_NUMERIC_RE.match(suffix)
-    if numeric:
-        index = int(numeric.group(1))
-        if 1 <= index <= 99:
-            return NsfwMultipart(index, numeric.group(1), False, "numeric_suffix")
+
+    filename = _MEDIA_EXTENSION_RE.sub("", cleaned.rstrip())
+    if title:
+        # 显示标题可能包含番号，去掉它后保留文件名中用作发行边界的原番号。
+        title_identifier = _extract_nsfw_identifier(title)
+        if title_identifier and _code_comparison_key(title_identifier.code) == _code_comparison_key(identifier.code):
+            title = re.sub(re.escape(title_identifier.matched_text), " ", title, count=1, flags=re.IGNORECASE)
+        title_words = re.findall(r"[^\W_]+", title)
+        if title_words:
+            title_pattern = r"[\W_]+".join(re.escape(word) for word in title_words)
+            filename = re.sub(rf"(?i)(?<!\w){title_pattern}(?!\w)", " ", filename, count=1)
+    located = _identifier_span(filename, identifier)
+    suffix = filename[located[2]:] if located else ""
+    tight = _MULTIPART_LABEL_RE.match(suffix) or _MULTIPART_NUMERIC_RE.match(suffix)
     alpha = _MULTIPART_ALPHA_RE.match(suffix)
-    if alpha:
+    file_labels = list(_MULTIPART_DISC_RE.finditer(filename))
+    if tight and 1 <= int(tight.group(1)) <= 99:
+        file_labels.insert(0, tight)
+    parts = {int(label.group(1)) for label in (*file_labels, *directory_labels) if int(label.group(1))}
+    if len(parts) > 1:
+        evidence = "、".join(dict.fromkeys(
+            f"{source} {label.group(0).strip(' ._-')}"
+            for source, labels in (("文件名", file_labels), ("目录", directory_labels))
+            for label in labels if int(label.group(1))
+        ))
         return NsfwMultipart(
-            None,
-            alpha.group(0).strip(" ._-"),
-            True,
-            "字母分段无法安全确定先后顺序",
+            ambiguous=True, reason=f"分段编号冲突（{evidence}），请人工核对", conflicting=True,
         )
+    if parts:
+        index = parts.pop()
+        label = next(label for label in (*file_labels, *directory_labels) if int(label.group(1)) == index)
+        token = label.group(0).strip(" ._-")
+        return NsfwMultipart(index, token, False, "numeric_suffix" if token.isdigit() else "explicit_label")
+    if alpha:
+        token = alpha.group(0).strip(" ._-")
+        return NsfwMultipart(None, token, True, "字母分段无法安全确定先后顺序")
     return None
 
 
@@ -419,6 +447,7 @@ def clean_nsfw_archive_title(value: str, strip_domains: str = "") -> str:
     tail = _MULTIPART_LABEL_RE.sub(" ", tail, count=1)
     tail = _MULTIPART_NUMERIC_RE.sub(" ", tail, count=1)
     tail = _MULTIPART_ALPHA_RE.sub(" ", tail, count=1)
+    tail = _MULTIPART_DISC_RE.sub(" ", tail)
     tail = re.sub(r"^[\s@._\-]+", "", tail)
     tail = _LEADING_RELEASE_YEAR_RE.sub(" ", tail, count=1)
     tail = re.sub(r"^[\s@._\-]+", "", tail)
@@ -479,6 +508,10 @@ class MetaTubeError(RuntimeError):
 
 class MetaTubeDetailError(MetaTubeError):
     """所选来源的详情读取失败，尚未授予其他候选的整理权限。"""
+
+
+class MetaTubeIdentityMismatch(MetaTubeDetailError):
+    """详情指向另一来源或条目。只保留不符这一事实，不附带错配的响应。"""
 
 
 class MetaTubeClient:
@@ -577,9 +610,10 @@ class MetaTubeClient:
 
         provider = scalar(item.get("provider"))
         external_id = scalar(item.get("id"))
-        number = normalize_code(scalar(item.get("number")) or external_id)
+        number_value = item.get("number")
+        number = normalize_code(number_value) if isinstance(number_value, (str, int)) else ""
         title = re.sub(r"\s+", " ", scalar(item.get("title"))).strip()
-        if not provider or not external_id or not number or not title:
+        if not provider or not external_id or not any(char.isdigit() for char in number) or not title:
             return None
         release = scalar(item.get("release_date"))
         if release:
@@ -623,18 +657,24 @@ class MetaTubeClient:
         return sorted(exact, key=lambda item: (item.provider.casefold(), item.external_id))
 
     def get_movie(self, provider: str, external_id: str) -> MetaTubeMetadata:
-        safe_provider = quote((provider or "").strip(), safe="")
-        safe_id = quote((external_id or "").strip(), safe="")
-        if not safe_provider or not safe_id:
-            raise MetaTubeError("MetaTube 媒体身份不完整")
+        provider = (provider or "").strip()
+        external_id = (external_id or "").strip()
         try:
+            if not provider or not external_id:
+                raise MetaTubeError("MetaTube 媒体身份不完整")
+            safe_provider = quote(provider, safe="")
+            safe_id = quote(external_id, safe="")
             data = self._get(f"/v1/movies/{safe_provider}/{safe_id}", params={"lazy": "true"})
             metadata = self._metadata(data) if isinstance(data, dict) else None
             if metadata is None:
-                raise MetaTubeError("MetaTube 详情格式无效")
+                raise MetaTubeError("MetaTube 详情格式无效（缺少有效番号或必需字段）")
         except MetaTubeError as exc:
             raise MetaTubeDetailError(f"{provider} 详情核验失败（{exc}）") from exc
-        return metadata
+        if metadata.provider.casefold() != provider.casefold():
+            raise MetaTubeIdentityMismatch(f"{provider} 详情核验失败（MetaTube 详情来源与所选候选不一致）")
+        if metadata.external_id != external_id:
+            raise MetaTubeIdentityMismatch(f"{provider} 详情核验失败（MetaTube 详情条目与所选候选不一致）")
+        return replace(metadata, provider=provider)
 
 
 _CACHE_LOCK = threading.RLock()
@@ -709,9 +749,10 @@ class NsfwRecognizer:
 
     def candidates(self, value: str) -> list[Candidate]:
         identifier = extract_nsfw_identifier(value, self.strip_domains)
-        if identifier is None:
-            return []
-        key = _cache_key(self.client.endpoint, self.client.token, identifier.code)
+        return self._candidates_for_code(identifier.code) if identifier is not None else []
+
+    def _candidates_for_code(self, code: str) -> list[Candidate]:
+        key = _cache_key(self.client.endpoint, self.client.token, code)
         cached = _cache_get(key)
         if cached is None:
             with _CACHE_LOCK:
@@ -730,12 +771,12 @@ class NsfwRecognizer:
             if cached is None and leader:
                 try:
                     try:
-                        rows = self.client.search_exact(identifier.code)
+                        rows = self.client.search_exact(code)
                     except (MetaTubeError, TypeError, ValueError, OverflowError) as exc:
                         _cache_put(key, None, str(exc), 30)
                         logger.info(
                             "MetaTube 番号查询暂不可用 code=%s reason=%s",
-                            identifier.code, str(exc),
+                            code, str(exc),
                         )
                         return []
                     _cache_put(key, rows, "", 21_600 if rows else 120)
@@ -773,12 +814,33 @@ class NsfwRecognizer:
         return result
 
     def match(self, filename: str, parent_path: str = "") -> MatchResult | None:
-        value = " ".join(part for part in (parent_path, filename) if part)
-        candidates = self.candidates(value)
+        file_identity = extract_nsfw_identifier(filename, self.strip_domains)
+        parent_identity = next((
+            identity for component in reversed(re.split(r"[/\\]+", parent_path or ""))
+            if (identity := extract_nsfw_identifier(component, self.strip_domains)) is not None
+        ), None)
+        identity = file_identity or parent_identity
+        if identity is None:
+            return None
+        conflict = bool(
+            file_identity and parent_identity
+            and _code_comparison_key(file_identity.code) != _code_comparison_key(parent_identity.code)
+        )
+        reason = (
+            f"文件番号 {file_identity.code} 与目录番号 {parent_identity.code} 不一致，请人工确认"
+            if conflict and file_identity and parent_identity else ""
+        )
+        candidates = self._candidates_for_code(identity.code)
         if not candidates:
+            if reason:
+                return MatchResult(
+                    title=identity.code, media_type="movie", need_confirm=True,
+                    status="low_confidence", matched_by="metatube_source_conflict",
+                    error=reason, threshold=1.0, provider="metatube",
+                )
             return None
         candidate = candidates[0]
-        ambiguous = len(candidates) > 1
+        ambiguous = conflict or len(candidates) > 1
         try:
             equivalent_source_count = max(1, int(
                 candidate.metadata.get("mediaflux_equivalent_source_count") or 1
@@ -793,11 +855,11 @@ class NsfwRecognizer:
             confidence=1.0,
             candidates=candidates,
             need_confirm=ambiguous,
-            error="同一番号存在相互冲突的元数据，请人工选择" if ambiguous else "",
+            error=reason or ("同一番号存在相互冲突的元数据，请人工选择" if ambiguous else ""),
             status="ambiguous" if ambiguous else "matched",
             matched_by=(
-                "metatube_equivalent_sources"
-                if equivalent_source_count > 1 else "metatube_exact"
+                "metatube_source_conflict" if conflict else
+                "metatube_equivalent_sources" if equivalent_source_count > 1 else "metatube_exact"
             ),
             threshold=1.0,
             provider="metatube",

@@ -709,9 +709,13 @@ class OrganizeCorrectionService:
                 raise ValueError("文件分片顺序无法确认，请先核对原名并明确 CD 编号")
         if rules.nsfw_exclusive:
             from app.modules.nsfw import extract_nsfw_multipart
+            metadata = match.metadata or {}
             multipart = extract_nsfw_multipart(
-                source_name, rules.nsfw_strip_domains,
+                source_name, rules.nsfw_strip_domains, parent_path=parent_path,
+                title=str(metadata.get("original_title") or metadata.get("title") or match.title or ""),
             )
+            if multipart is not None and multipart.conflicting:
+                raise ValueError(multipart.reason)
             if multipart is not None and multipart.part_index is not None:
                 parsed["part"] = multipart.part_index
         try:
@@ -1605,26 +1609,10 @@ class OrganizeCorrectionService:
         *,
         items: list[CorrectionItem],
         rules: OrganizeRules,
-        match: dict | None = None,
         transitions: list[AppliedTransition],
-        parent_path: str = "",
-        confirmation_actor: str = "human",
         correction: dict | None = None,
     ) -> list[str]:
         warnings: list[str] = []
-        if confirmation_actor != "agent" and match and str(match.get("provider") or "tmdb").strip().lower() == "tmdb":
-            try:
-                self.scraper.confirm(
-                    self._video(items).original_name,
-                    match["tmdb_id"],
-                    match["title"],
-                    match["year"],
-                    match["media_type"],
-                    parent_path=parent_path,
-                )
-            except Exception as exc:
-                warnings.append(f"TMDB 映射锁保存失败: {exc}")
-                logger.warning(warnings[-1])
         stats: dict = {"strm": {
             "ok": True, "skipped": True, "reason": "无变更" if rules.link_strm else "未启用",
         }}
@@ -1875,9 +1863,19 @@ class OrganizeCorrectionService:
 
         staging_request = self._staging_request_snapshot(source_dir_id)
         request_snapshot = staging_request if staging_request and can_verify_reorganized_request(staging_request) else None
-        parent_path = str(previous_log["original_path"] or "") if previous_log else ""
         match = preview["match"]
         release_parse = self._decode_release_parse(before["log"].get("release_parse_json")) or {}
+        raw_name = self._video(items).original_name
+        original_context = release_parse.get("recognition_parent_path")
+        tmdb_lock = None
+        if (confirmation_actor != "agent" and str(match.get("provider") or "tmdb").strip().lower() == "tmdb"
+                and isinstance(original_context, str) and original_context.strip()):
+            parent, media_type, season = TMDBScraper._lock_context(raw_name, original_context, match["media_type"])
+            if parent:
+                tmdb_lock = {
+                    "raw_name": raw_name, "parent_path": parent, "media_type": media_type, "season": season,
+                    "tmdb_id": match["tmdb_id"], "title": match["title"], "year": match["year"],
+                }
         if preview.get("manual_position") is not None:
             release_parse["manual_position"] = dict(preview["manual_position"])
         elif match["media_type"] != "tv":
@@ -1943,17 +1941,16 @@ class OrganizeCorrectionService:
                 except Exception as exc:
                     organize_history_repo.finish_organize_operation_step(step_id, "failed", str(exc))
                     raise
-            if not db.update_organize_log(
-                log_id, status="success", operation_type="reorganize", confirmation_actor=confirmation_actor,
+            learning_warning = organize_history_repo.complete_organize_reorganization(
+                log_id, operation_token, before, tmdb_lock=tmdb_lock, confirmation_actor=confirmation_actor,
                 current_parent_id=target_id, current_name=preview["file_name"], target_parent_id=target_id,
                 new_path=preview["target_path"] + "/" + preview["file_name"], tmdb_id=match["tmdb_id"],
                 provider=str(match.get("provider") or ""), external_id=str(match.get("external_id") or ""),
                 media_type=match["media_type"], title=match["title"], year=match["year"],
                 season=preview.get("season") if match["media_type"] == "tv" else None,
                 episode=preview.get("episode") if match["media_type"] == "tv" else None,
-                release_parse_json=json.dumps(release_parse, ensure_ascii=False), error="",
-            ):
-                raise RuntimeError("重整业务结果未能持久化")
+                release_parse_json=json.dumps(release_parse, ensure_ascii=False),
+            )
         except Exception as exc:
             self._rollback_transitions(completed)
             if completed and self._failure_status(log_id, "failed") != "partial_failed":
@@ -1978,11 +1975,20 @@ class OrganizeCorrectionService:
                 db.update_organize_log(log_id, status=failure_status, error=str(exc))
             raise
         post_warnings = self._run_post_actions(
-            items=items, rules=rules, match=match, transitions=completed,
-            parent_path=parent_path, confirmation_actor=confirmation_actor,
+            items=items, rules=rules, transitions=completed,
             correction={"confirmation_id": correction_confirmation_id,
                         "log_id": log_id, "operation_token": operation_token} if correction_confirmation_id else None,
         )
+        if learning_warning:
+            post_warnings.append(learning_warning)
+        elif tmdb_lock is not None:
+            try:
+                self.scraper.record_confirmation_knowledge(
+                    raw_name, match["tmdb_id"], match["title"], match["year"], match["media_type"], str(tmdb_lock["parent_path"]),
+                )
+            except Exception as exc:
+                logger.warning("人工识别关联知识保存失败 log_id=%s type=%s", log_id, type(exc).__name__)
+                post_warnings.append("人工识别关联知识暂未保存，映射锁和重整结果已保存")
         empty_dirs_cleaned, directory_warnings = self._cleanup_empty_directories(
             log_id=log_id, directories=cleanup_directories,
             protected=cleanup_protected | {target_id}, target_root_id=rules.target_dir_id,
@@ -2338,6 +2344,7 @@ class OrganizeCorrectionService:
         ordered: list[CorrectionItem], *, deleted_in_batch: set[str] | None = None,
         retained: GuangYaFile | None = None,
         before_delete: Callable[[], None] | None = None,
+        admit_delete: Callable[[], None] | None = None,
     ) -> dict:
         deleted: set[str] = set()
         batch_deleted = deleted_in_batch if deleted_in_batch is not None else set()
@@ -2358,6 +2365,8 @@ class OrganizeCorrectionService:
                                 if before_delete is not None:
                                     before_delete()
                                 self._preflight_delete_items([current])
+                                if admit_delete is not None:
+                                    admit_delete()
                             except Exception as exc:
                                 setattr(exc, "provider_write_not_started", True)
                                 raise
@@ -2495,7 +2504,8 @@ class OrganizeCorrectionService:
     def delete_group(self, log_id: int, operation_token: str,
                      expected_version: int, confirm_text: str, *,
                      retained: GuangYaFile | None = None,
-                     before_delete: Callable[[], None] | None = None) -> dict:
+                     before_delete: Callable[[], None] | None = None,
+                     admit_delete: Callable[[], None] | None = None) -> dict:
         """共用回收内核；自动回收由调用方 guard 授权，目录交原整理生命周期收尾。"""
         if retained is not None and before_delete is None:
             raise ValueError("自动回收必须提供删除前归档保留校验")
@@ -2519,6 +2529,7 @@ class OrganizeCorrectionService:
             raise RuntimeError("日志状态或版本已变化，请刷新后重试")
         result = self._execute_claimed_delete(
             log_id, operation_token, ordered, retained=retained, before_delete=before_delete,
+            admit_delete=admit_delete,
         )
         if retained is not None:
             result["empty_dirs_cleaned"] = 0

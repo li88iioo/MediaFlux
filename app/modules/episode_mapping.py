@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import asdict, dataclass
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -226,6 +227,7 @@ def infer_merged_season_cour_mapping(
     source_year: str = "",
     minimum_hiatus_days: int = 42,
     formal_season_hiatus_days: int = 180,
+    prior_positions: Iterable[tuple[int, int, int]] = (),
 ) -> EpisodeMappingPlan:
     """把发布方分季编号映射到 TMDB 合并季中的绝对位置。
 
@@ -304,20 +306,38 @@ def infer_merged_season_cour_mapping(
             or reset_range_proven
             or absolute_range_proven
         ):
-            if (
-                absolute_range_proven
-                or (year_proven and range_start <= episode <= range_end)
-                or (ordinal_proven and range_start <= episode <= range_end)
-            ):
+            # 长篇的分季集号也会增长到合并季的起点。年份和停播只能证明
+            # 属于哪一段，不能证明 E53 表示该段首集还是第 53 集。
+            absolute_fits = range_start <= episode <= range_end
+            reset_episode = range_start + episode - 1
+            use_reset = reset_range_proven or not absolute_fits
+            if not use_reset:
+                # 只接受同一发行系列在非重叠区间的事实。曾误入库的重叠集号
+                # 不能给自己作证，也不能从历史中学习任意偏移。
+                anchors = {
+                    (archived_season, archived_episode) == (target_season, range_start + prior - 1)
+                    for prior, archived_season, archived_episode in prior_positions
+                    if 0 < prior < range_start and prior <= segment_length
+                }
+                use_reset = anchors == {True}
+                last = evidence.range_end if absolute_range_proven and evidence else episode
+                # 无历史且两种读法都成立，或历史偏移已超出当前季表，均交人工确认。
+                reset_fits = last <= segment_length
+                if False in anchors or use_reset != reset_fits:
+                    return replace(identity, reason="ambiguous_merged_numbering",
+                                   range_start=range_start, range_end=range_end)
+            if not use_reset:
                 target_episode = episode
                 reason = "publisher_absolute_season_mapped_to_merged_tmdb_season"
             else:
-                target_episode = range_start + episode - 1
+                target_episode = reset_episode
                 reason = (
                     "publisher_cour_mapped_to_merged_tmdb_season"
                     if ordinal_proven
                     else "publisher_season_mapped_to_merged_tmdb_season"
                 )
+                if absolute_fits and not reset_range_proven:
+                    reason = "publisher_reset_verified_by_archive"
             if range_start <= target_episode <= range_end <= declared_count:
                 return EpisodeMappingPlan(
                     season, episode, target_season, target_episode,
@@ -961,7 +981,7 @@ def infer_release_episode_mapping(
         directory_evidence=directory_evidence,
         source_year=source_year,
     )
-    if merged.confidence >= 0.9 and merged.changed:
+    if merged.reason == "ambiguous_merged_numbering" or (merged.confidence >= 0.9 and merged.changed):
         return merged
     return infer_episode_mapping(
         source_season=source_season,

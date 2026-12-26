@@ -5,7 +5,7 @@ import hashlib
 import re
 import time
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Mapping
 
 from app.clients.guangya import GuangYaFile
 from app.logger import get_logger
@@ -167,6 +167,18 @@ class OrganizeScanResult:
     protected_sources: set[str]
     source_root_name: str
     source_entries: dict[str, tuple[GuangYaFile, ...]] = field(default_factory=dict)
+
+
+def source_files_by_parent(
+    files_by_path: Mapping[str, list[GuangYaFile]],
+) -> dict[str, list[GuangYaFile]]:
+    """同名路径可包含不同云盘目录，文件归属以扫描快照的父 ID 为准。"""
+    by_parent: dict[str, list[GuangYaFile]] = {}
+    for entries in files_by_path.values():
+        for item in entries:
+            if item.parent_id:
+                by_parent.setdefault(item.parent_id, []).append(item)
+    return by_parent
 
 
 class TraversalLimitExceeded(RuntimeError):
@@ -434,7 +446,7 @@ class OrganizerScanner:
                          if not exclude_promos or not is_release_promo_file(item)}
             inventory.update((item.file_id, item) for item in videos)
             videos = list(inventory.values())
-        accumulator.video_files_by_path[rel] = videos
+        accumulator.video_files_by_path.setdefault(rel, []).extend(videos)
         metadata_here = [
             item
             for item in files
@@ -442,7 +454,7 @@ class OrganizerScanner:
             and media_extension(item.name) in accumulator.metadata_exts
         ]
         if metadata_here:
-            accumulator.companion_files[rel] = metadata_here
+            accumulator.companion_files.setdefault(rel, []).extend(metadata_here)
 
         for item in files:
             if context.cancelled():

@@ -676,7 +676,7 @@ def test_only_prewrite_pagination_failure_can_reopen_directory_cleanup(
     assert report["delete_failures"] == int(not fail_during_read)
     provider.fs_delete.assert_called_once_with(["dir"])
     assert {row["status"] for row in db.list_organize_delete_audits()} == (
-        {"blocked", "success"} if fail_during_read else {"failed"}
+        {"blocked", "success"} if fail_during_read else {"interrupted"}
     )
 
 

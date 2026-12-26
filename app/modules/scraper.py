@@ -18,7 +18,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import date
 from difflib import SequenceMatcher
@@ -129,6 +129,7 @@ from app.modules.special_media import (
 )
 from app.repositories.recognition import (
     get_tmdb_lock,
+    list_archived_release_positions,
     list_manual_episode_confirmations,
     upsert_tmdb_lock,
 )
@@ -1270,7 +1271,10 @@ def _contains_unresolved_season_hint(value: str) -> bool:
     return cjk_count >= 2 or len(latin_tokens) >= 2
 
 
-def has_unresolved_season_hint(filename: str, parent_path: str = "") -> bool:
+def has_unresolved_season_hint(
+    filename: str, parent_path: str = "", *,
+    source_episode: int | None = None, series_titles: Iterable[str] = (),
+) -> bool:
     """检测有续作/分部提示但无法安全换算季号的剧集发布名。
 
     父路径只检查最邻近的媒体目录，避免 ``/downloads/Part 2/Normal Show``
@@ -1278,7 +1282,9 @@ def has_unresolved_season_hint(filename: str, parent_path: str = "") -> bool:
     """
     raw = (filename or "")
     stem = raw.rsplit(".", 1)[0] if "." in raw else raw
-    episode = _extract_episode(stem)
+    episode = source_episode if source_episode is not None else _extract_episode(stem)
+    if episode is None and re.fullmatch(r"0*[1-9][0-9]{0,2}", stem.strip()):
+        episode = int(stem)
     if episode is None or _extract_season(stem, episode_context=True) is not None:
         return False
     if _contains_unresolved_season_hint(stem):
@@ -1288,10 +1294,25 @@ def has_unresolved_season_hint(filename: str, parent_path: str = "") -> bool:
         for part in re.split(r"[\\/]+", (parent_path or ""))
         if part.strip()
     ]
-    for part in reversed(parts):
+    for index in range(len(parts) - 1, -1, -1):
+        part = parts[index]
+        if _extract_explicit_season(part, episode_context=True) is not None:
+            return False
         if _GENERIC_FOLDER.fullmatch(part):
             continue
-        return _contains_unresolved_season_hint(part)
+        if _contains_unresolved_season_hint(part):
+            return True
+        if not index or not _UNRESOLVED_SEQUEL_HINT.fullmatch(part):
+            return False
+        # 只有贴在作品目录下的纯 Part/Cour 才是源集号线索。
+        work = strip_staging_directory_prefix(parts[index - 1])
+        if _explicit_tmdb_id_from_path(work):
+            return True
+        title = extract_recognition_context(work).normalized_title
+        if _GENERIC_FOLDER.fullmatch(work) or _low_information_query(title):
+            return False
+        titles = {_comparison_key(value) for value in series_titles if value}
+        return not titles or _comparison_key(title) in titles
     return False
 
 
@@ -2916,17 +2937,48 @@ def _named_tmdb_seasons(context: RecognitionContext, detail: dict) -> set[int]:
     return matched
 
 
+def _release_groups(value: RecognitionContext, *, include_candidates: bool = False) -> set[str]:
+    keys: tuple[str, ...] = ("release_prefixes", "release_groups")
+    if include_candidates:
+        keys += ("candidate_release_groups",)
+    return {
+        _comparison_key(_bracket_content(item))
+        for key in keys
+        for item in value.cleaned_components.get(key, [])
+    } - {""}
+
+
+def archived_release_positions(
+    context: RecognitionContext, detail: dict,
+) -> Iterator[tuple[int, int, int]]:
+    """只对同一作品、同发布组、同发行年和源季查证，以免把别的版本的连续编号混入。"""
+    tmdb_id = str(detail.get("id") or "")
+    groups = _release_groups(context, include_candidates=True)
+    if not (tmdb_id and groups and context.filename_title and context.filename_year and context.season):
+        return
+    for row in list_archived_release_positions(tmdb_id):
+        try:
+            recorded = json.loads(row["release_parse_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(recorded, dict) or recorded.get("filename") != row["original_name"]:
+            continue
+        previous = extract_recognition_context(row["original_name"])
+        if (
+            previous.episode and previous.season == context.season
+            and previous.filename_year == context.filename_year
+            and _comparison_key(previous.filename_title) == _comparison_key(context.filename_title)
+            and _release_groups(previous, include_candidates=True) == groups
+            and recorded.get("source_position") == {"season": previous.season, "episode": previous.episode}
+            and recorded.get("effective_position") == {"season": row["season"], "episode": row["episode"]}
+        ):
+            yield previous.episode, row["season"], row["episode"]
+
+
 def _matching_manual_positions(
     context: RecognitionContext, tmdb_id: str,
 ) -> Iterator[tuple[RecognitionContext, sqlite3.Row]]:
-    def release_groups(value: RecognitionContext) -> set[str]:
-        return {
-            _comparison_key(_bracket_content(item))
-            for key in ("release_prefixes", "release_groups")
-            for item in value.cleaned_components.get(key, [])
-        }
-
-    groups = release_groups(context)
+    groups = _release_groups(context)
     title = _comparison_key(context.normalized_title)
     if not groups or not title:
         return
@@ -2935,7 +2987,7 @@ def _matching_manual_positions(
         if (
             previous.season == context.season
             and _comparison_key(previous.normalized_title) == title
-            and release_groups(previous) == groups
+            and _release_groups(previous) == groups
         ):
             yield previous, row
 
@@ -3034,15 +3086,21 @@ def resolve_chapter_position(
             source_season, source_episode or episode, season, episode,
             mode="season_title", reason="tmdb_season_title_evidence", confidence=0.98,
         ), ""
-    if has_unresolved_season_hint(context.filename, context.parent_path):
-        return None, "检测到续作/分部标记但无法安全确定 TMDB 季号，需人工确认"
-    if has_unresolved_candidate_title_remainder(
+    unresolved_hint = has_unresolved_season_hint(
+        context.filename, context.parent_path, source_episode=source_episode,
+        series_titles=(match.title, str(detail.get("name") or ""),
+                       str(detail.get("original_name") or ""), *_candidate_aliases(detail)),
+    )
+    unresolved_title = has_unresolved_candidate_title_remainder(
         context, match, detail, include_directory_remainders=include_directory_remainders,
-    ):
+    )
+    if unresolved_title or unresolved_hint:
         if tmdb_identity and source_season is None and source_episode == context.episode == episode:
             mapping, reason = _confirmed_chapter_season(context, match.tmdb_id, detail)
             if mapping or reason:
                 return mapping, reason
+        if unresolved_hint:
+            return None, "检测到续作/分部标记但无法安全确定 TMDB 季号，需人工确认"
         # 季已经登记但尚未公布集数时，不能据此把另一季当作唯一选择。
         regular_seasons = {
             season for item in detail.get("seasons") or [] if isinstance(item, dict)
@@ -5607,6 +5665,7 @@ class TMDBScraper:
                 detail=detail,
                 season_detail=season_detail,
                 source_year=expected,
+                prior_positions=archived_release_positions(context, detail),
             )
             if merged_mapping.changed and merged_mapping.confidence >= 0.9:
                 mapping = merged_mapping
@@ -5798,6 +5857,7 @@ class TMDBScraper:
                         detail=verified_detail,
                         season_detail=season_detail,
                         source_year=source_year,
+                        prior_positions=archived_release_positions(context, verified_detail),
                     )
                     cour_validation = _validate_tmdb_position(
                         verified_detail,
@@ -6472,6 +6532,7 @@ class TMDBScraper:
                         detail=detail,
                         season_detail=season_detail,
                         source_year=expected_year,
+                        prior_positions=archived_release_positions(context, detail),
                     )
                     if cour_mapping.changed and cour_mapping.confidence >= 0.9:
                         cour_position = _validate_tmdb_position(
@@ -7913,6 +7974,7 @@ class TMDBScraper:
                         detail=detail,
                         season_detail=season_detail,
                         source_year=source_year,
+                        prior_positions=archived_release_positions(ai_context, detail),
                     )
                     if cour_mapping.changed and cour_mapping.confidence >= 0.9:
                         cour_position = _validate_tmdb_position(
@@ -8394,6 +8456,17 @@ class TMDBScraper:
         self._set_lock(
             raw_name, str(tmdb_id), title, str(year), media_type, parent_path=parent_path
         )
+        self.record_confirmation_knowledge(raw_name, tmdb_id, title, year, media_type, parent_path)
+        logger.info(
+            "已锁定映射: %s [%s] → tmdb-%s (%s)",
+            raw_name, parent_path or "根目录", tmdb_id, title,
+        )
+
+    def record_confirmation_knowledge(
+        self, raw_name: str, tmdb_id: str | int, title: str,
+        year: str | int, media_type: str = "", parent_path: str = "",
+    ) -> None:
+        """从已确认的文件学习作品别名和发布组知识。"""
         try:
             from app.modules.media_aliases import record_manual_confirmation
 
@@ -8456,7 +8529,3 @@ class TMDBScraper:
                 )
         except Exception as exc:
             logger.warning("人工发布组知识记录失败 type=%s", type(exc).__name__)
-        logger.info(
-            "已锁定映射: %s [%s] → tmdb-%s (%s)",
-            raw_name, parent_path or "根目录", tmdb_id, title,
-        )

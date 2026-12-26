@@ -986,14 +986,64 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
         self.assertEqual(get_organize_log_result_3["status"], "success")
 
     def test_delete_failure_is_audited_and_does_not_roll_back_reorganize(self):
-        self.cloud.fail_delete = "leaf"
-        result = self._reorganize()
+        result, delete = self._client_directory_delete("fs_delete_empty", {"code": 409, "message": "目录禁止回收"})
+        leaf = self.cloud.nodes["leaf"]
+        delete.assert_called_once_with("leaf", expected_etag=leaf.etag, expected_updated_at=leaf.updated_at)
         self.assertTrue(result["success"])
-        self.assertTrue(result["warnings"])
+        self.assertIn("目录禁止回收", " ".join(result["warnings"]))
         self.assertEqual(self.cloud.deleted, [])
+        self.assertEqual(self.cloud.nodes["video"].parent_id, result["target_dir_id"])
         with db.get_conn() as conn:
-            audit = conn.execute("SELECT status FROM organize_delete_audit WHERE file_id='leaf'").fetchone()
+            audit, = conn.execute("SELECT status,error FROM organize_delete_audit WHERE file_id='leaf'")
         self.assertEqual(audit["status"], "failed")
+        self.assertIn("目录禁止回收", audit["error"])
+
+    def _client_directory_delete(self, method, response):
+        from unittest.mock import Mock
+
+        provider = GuangYaClient(token_file=self.test_db_path.with_name("offline-delete.json"))
+        self.addCleanup(provider.close)
+        delete = Mock(side_effect=[response])
+        with (
+            patch.object(provider, "_raw", SimpleNamespace(**{method: delete})),
+            patch.object(provider, "file_info", side_effect=self.cloud.file_info),
+            patch.object(provider, "list_dir", side_effect=self.cloud.list_dir),
+            patch.object(self.cloud, "delete_empty_directory", provider.delete_empty_directory),
+        ):
+            return self._reorganize(), delete
+
+    def test_guarded_directory_delete_rejection_is_definitive(self):
+        result, delete = self._client_directory_delete("fs_delete", {"code": 409, "message": "目录禁止回收"})
+        delete.assert_called_once_with(["leaf"])
+        self.assertTrue(result["success"])
+        self.assertIn("目录禁止回收", " ".join(result["warnings"]))
+        with db.get_conn() as conn:
+            audit, = conn.execute("SELECT status FROM organize_delete_audit WHERE file_id='leaf'")
+        self.assertEqual(audit["status"], "failed")
+
+    def test_directory_delete_timeout_is_not_a_rejection(self):
+        result, delete = self._client_directory_delete("fs_delete_empty", TimeoutError("409"))
+        delete.assert_called_once()
+        self.assertTrue(result["success"])
+        self.assertIn("待人工核对", " ".join(result["warnings"]))
+        with db.get_conn() as conn:
+            audit, = conn.execute("SELECT status,error FROM organize_delete_audit WHERE file_id='leaf'")
+        self.assertEqual(audit["status"], "interrupted")
+        self.assertIn("超时", audit["error"])
+
+    def test_unconfirmed_directory_delete_keeps_archive_and_requires_review_without_retry(self):
+        self.cloud.fail_delete = "leaf"
+        with patch.object(self.cloud, "delete_empty_directory", wraps=self.cloud.delete_empty_directory) as delete:
+            result = self._reorganize()
+        delete.assert_called_once()
+        self.assertTrue(result["success"])
+        self.assertIn("待人工核对", " ".join(result["warnings"]))
+        self.assertEqual(self.cloud.deleted, [])
+        self.assertEqual(self.cloud.nodes["video"].parent_id, result["target_dir_id"])
+        with db.get_conn() as conn:
+            audit, = conn.execute("SELECT status,error FROM organize_delete_audit WHERE file_id='leaf'")
+        self.assertEqual(audit["status"], "interrupted")
+        self.assertIn("勿重复提交", audit["error"])
 
     def test_staging_confirmation_is_closed_before_safe_cleanup(self):
         request_id, token = self._staging()
@@ -1103,21 +1153,35 @@ class ReorganizeSourceCleanupTests(IsolatedDatabaseTestCase):
 
     def test_failed_business_commit_does_not_run_cleanup_or_confirmation_hook(self):
         self._staging()
-        original_update = db.update_organize_log
-
-        def reject_commit(log_id, **fields):
-            if fields.get("operation_type") == "reorganize" and fields.get("status") == "success":
-                return False
-            return original_update(log_id, **fields)
-
-        with patch.object(db, "update_organize_log", side_effect=reject_commit), patch(
-            "app.repositories.organize_history.reconcile_reorganized_confirmations",
-        ) as hook, self.assertRaisesRegex(RuntimeError, "重整业务结果未能持久化"):
-            self._reorganize()
+        self.assertTrue(db.update_organize_log(
+            self.log_id, release_parse_json=json.dumps({"recognition_parent_path": "Synthetic source/Season 1"}),
+        ))
+        # 在实际 SQLite 结算时模拟更新未命中，保留领取、文件移动与补偿的正常路径。
+        with db.get_conn() as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_reorganize_success BEFORE UPDATE OF status ON organize_log
+                WHEN OLD.status='reorganizing' AND NEW.status='success' AND NEW.operation_type='reorganize'
+                BEGIN SELECT RAISE(IGNORE); END
+            """)
+        try:
+            with patch(
+                "app.repositories.organize_history.reconcile_reorganized_confirmations",
+            ) as hook, self.assertRaisesRegex(RuntimeError, "重整业务结果未能持久化"):
+                self._reorganize()
+        finally:
+            with db.get_conn() as conn:
+                conn.execute("DROP TRIGGER reject_reorganize_success")
         hook.assert_not_called()
         self.assertNotIn("source", self.cloud.deleted)
         self.assertNotIn("leaf", self.cloud.deleted)
         self.assertEqual(self.cloud.nodes["video"].parent_id, "leaf")
+        self.assertEqual(self.cloud.nodes["video"].name, "Original.S01E01.mkv")
+        self.assertEqual(self.service.detail(self.log_id)["status"], "failed")
+        with db.get_conn() as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM tmdb_lock WHERE raw_name=? AND parent_path=?",
+                ("Original.S01E01.mkv", "Synthetic source/Season 1"),
+            ).fetchone())
         get_organize_confirmation_result_7 = organize_confirmations_repo.get_organize_confirmation("bug1-confirmation")
         assert get_organize_confirmation_result_7 is not None
         self.assertEqual(get_organize_confirmation_result_7["status"], "expired")

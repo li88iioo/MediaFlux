@@ -75,6 +75,53 @@ def _card_outcome(card, count: int) -> str:
     return ''
 
 
+def _corrected_confirmation_members(conn, card, payload: dict) -> Counter[str]:
+    """原卡成员只从仍生效的主视频日志及绑定该卡的成功重整步骤取证。"""
+    step_bound = payload.get('_organize_step_upper_bound', 0)
+    rows = conn.execute(
+        """
+        WITH members AS (
+            SELECT json_extract(value,'$.file_id') AS file_id,
+                   json_extract(value,'$.parent_id') AS parent_id,
+                   json_extract(value,'$.name') AS name,
+                   json_extract(value,'$.size') AS size,
+                   json_extract(value,'$.etag') AS etag
+            FROM json_each(:files) WHERE type='object'
+        )
+        SELECT CASE WHEN l.source_dir_id=:source AND l.status='success'
+               AND l.operation_type='reorganize' AND l.legacy_incomplete=0
+               AND i.role='video' AND i.status='success'
+               AND i.original_parent_id=m.parent_id AND i.original_name=m.name
+               AND (m.size IS NULL OR i.size=m.size)
+               AND (COALESCE(m.etag,'')='' OR i.etag=m.etag COLLATE NOCASE)
+               AND i.target_parent_id<>'' AND i.target_parent_id<>i.original_parent_id
+               AND i.current_parent_id=i.target_parent_id AND i.current_name=i.target_name
+               AND l.current_parent_id=i.current_parent_id AND l.current_name=i.current_name
+               AND EXISTS (
+                   SELECT 1 FROM organize_operation_steps s JOIN organize_operation_steps first
+                     ON first.log_id=s.log_id AND first.operation_token=s.operation_token AND first.step_index=1
+                   WHERE s.log_id=l.id AND s.operation_token=l.operation_token AND s.file_id=m.file_id
+                     AND s.action='move_rename' AND s.status='success' AND s.id>:step_bound
+                     AND s.to_parent_id=i.target_parent_id AND s.to_name=i.target_name
+                     AND s.finished_at>=:created AND (:completed='' OR s.finished_at<=:completed)
+                     AND CASE WHEN json_valid(first.state_before_json)
+                        THEN json_extract(first.state_before_json,'$.correction_confirmation_id') END=:token
+               ) THEN 'archived'
+               WHEN (l.status='deleted' OR l.status IN ('reorganizing','partial_failed','rollback_failed')
+                     OR COALESCE(NULLIF(i.current_parent_id,''),NULLIF(l.current_parent_id,''),m.parent_id)<>m.parent_id
+                     OR COALESCE(NULLIF(i.current_name,''),NULLIF(l.current_name,''),m.name)<>m.name)
+               THEN 'unverified' ELSE 'remaining' END AS outcome
+        FROM members m LEFT JOIN organize_log l ON l.id=(
+            SELECT id FROM organize_log WHERE source='guangya' AND file_id=m.file_id ORDER BY id DESC LIMIT 1
+        ) LEFT JOIN organize_log_items i ON i.log_id=l.id AND i.file_id=m.file_id
+        """,
+        {"files": json.dumps(payload['files']), "source": str(payload['source_dir_id']), "token": card['token'],
+         "step_bound": step_bound if type(step_bound) is int and step_bound >= 0 else None, "created": card['created_at'],
+         "completed": card['completed_at'] or ''},
+    )
+    return Counter(row['outcome'] for row in rows)
+
+
 def _confirmation_progress(conn, row, source: dict) -> tuple[str, str, str | None] | None:
     """按当前票据的主视频计数。缺组、重叠、换绑均不能凭部分回执结束整单。"""
     from app.repositories.organize_confirmations import confirmation_member_ids
@@ -83,7 +130,7 @@ def _confirmation_progress(conn, row, source: dict) -> tuple[str, str, str | Non
     if type(expected) is not int or expected <= 0:
         return None
     cards = conn.execute(
-        "SELECT c.status,c.payload_json,c.result_json,c.completed_at FROM organize_confirmations c "
+        "SELECT c.token,c.status,c.payload_json,c.result_json,c.created_at,c.completed_at FROM organize_confirmations c "
         "WHERE c.organize_task_id=? AND NOT EXISTS (SELECT 1 FROM organize_confirmations newer "
         "WHERE newer.fingerprint=c.fingerprint AND newer.id>c.id)", (row['organize_task_id'],),
     )
@@ -107,6 +154,12 @@ def _confirmation_progress(conn, row, source: dict) -> tuple[str, str, str | Non
         outcome = _card_outcome(card, count)
         if not outcome:
             return None
+        if outcome in ('pending', 'skipped', 'deferred', 'expired', 'failed'):
+            corrected = _corrected_confirmation_members(conn, card, payload)
+            counts['archived'] += corrected['archived']
+            unverified = corrected['unverified'] if outcome == 'skipped' else 0
+            counts['unverified'] += unverified
+            count -= corrected['archived'] + unverified
         counts[outcome] += count
         finished = max(finished, card['completed_at'] or '')
     if len(seen) != expected:
@@ -117,8 +170,11 @@ def _confirmation_progress(conn, row, source: dict) -> tuple[str, str, str | Non
         return 'skipped', f'本次已跳过 {expected} 项媒体，文件保留在原处', finished
     reasons = [f'{counts[key]} 项{label}' for key, label in (
         ('skipped', '已跳过'), ('deferred', '暂不处理'), ('expired', '确认已过期'), ('failed', '确认失败'),
+        ('unverified', '归档位置待核实'),
     ) if counts[key]]
     if reasons:
+        if counts['archived']:
+            reasons.insert(0, f"{counts['archived']} 项已归档")
         return 'partial', '、'.join(reasons) + '，请核对整理日志', finished
     return None  # 全部成功仍由原有归档凭据和清理流程结算。
 

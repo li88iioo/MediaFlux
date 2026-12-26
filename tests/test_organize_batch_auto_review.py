@@ -11,7 +11,7 @@ from unittest.mock import patch
 from app import database as db
 from app.modules import organize_confirmation_batches as batches
 from app.modules import organize_confirmations as confirmations
-from app.modules.agent_recognition_review import RecognitionReviewDecision
+from app.modules.agent_recognition_review import RecognitionReviewDecision, tmdb_competition_scope
 from app.modules.directory_scrape_errors import DirectoryScrapeConflictError
 from app.repositories import organize_confirmations as repo
 from tests import test_episode_research_confirmation as fixtures
@@ -147,7 +147,10 @@ class BatchAutoReviewTests(IsolatedDatabaseTestCase):
             case.payload["candidates"].append({**case.payload["candidates"][0], "tmdb_id": "200", "title": "另一候选"})
             with patch.object(notifications, "allows_notification", return_value=True), \
                     patch.object(notifications, "wake_telegram_notification_dispatcher"):
-                self.assertEqual(case.create(self.approved()), "approved")
+                reviewed = replace(self.approved(), identity_validation={
+                    "competition_scope": tmdb_competition_scope(case.payload, 0),
+                })
+                self.assertEqual(case.create(reviewed), "approved")
                 case.values["AGENT_RECOGNITION_BATCH_AUTO_CONFIRM_ENABLED"] = "0"
                 with self.assertRaisesRegex(DirectoryScrapeConflictError, "未授权或已关闭"):
                     case.execute()
@@ -268,6 +271,79 @@ class BatchAutoReviewTests(IsolatedDatabaseTestCase):
             self.assertEqual(case.cloud.deleted, [])
             with db.get_conn() as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM organize_confirmations WHERE status='pending'").fetchone()[0], 0)
+
+    def test_revoking_proactive_review_in_a_single_group_only_allows_the_started_file(self):
+        with self.build() as case:
+            case.payload.pop("_confirmation_batch")
+            case.payload.pop("_batch_auto_confirm")
+            self.assertEqual(case.create(self.approved()), "approved")
+            file_ids = [item["file_id"] for item in case.payload["files"]]
+            move = case.cloud.move
+
+            def move_then_revoke(ids, target):
+                result = move(ids, target)
+                case.values["AGENT_RECOGNITION_REVIEW_ENABLED"] = "0"
+                return result
+
+            with patch.object(case.cloud, "move", side_effect=move_then_revoke) as applied:
+                stats = case.execute()["stats"]
+            self.assertEqual([call.args[0] for call in applied.call_args_list], [[file_ids[0]]])
+            self.assertEqual((stats["moved"], stats["renamed"]), (1, 1))
+            self.assertGreater(stats["failed"], 0)
+            self.assertIn("S01E01", case.cloud.infos[file_ids[0]].name)
+            self.assertEqual([case.cloud.infos[key].parent_id for key in file_ids[1:]], ["source"] * (len(file_ids) - 1))
+            with db.get_conn() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM organize_confirmations WHERE status='pending'").fetchone()[0], 0)
+
+    def test_preupgrade_queued_choice_without_competition_proof_returns_to_human(self):
+        with self.build() as case:
+            case.payload["candidates"].append({**case.payload["candidates"][0], "tmdb_id": "200"})
+            reviewed = replace(self.approved(), identity_validation={
+                "competition_scope": tmdb_competition_scope(case.payload, 0),
+            })
+            self.assertEqual(case.create(reviewed), "approved")
+            with db.get_conn() as conn:
+                conn.execute("UPDATE organize_confirmations SET review_result_json='{}' WHERE token='episode-case'")
+            with self.assertRaisesRegex(DirectoryScrapeConflictError, "仍有未排除"):
+                case.execute()
+            for item in case.payload["files"]:
+                self.assertEqual(case.cloud.infos[item["file_id"]].parent_id, "source")
+            self.assertEqual(case.cloud.deleted, [])
+            pending, = batches.list_confirmations(batch_id="batch", status="pending")["items"]
+            self.assertNotEqual(pending["confirmation_id"], "episode-case")
+            self.assertEqual([candidate["index"] for candidate in pending["candidates"]], [0, 1])
+
+    def test_revocation_blocks_a_companion_move_and_restores_the_file_transaction(self):
+        with self.build() as case:
+            video = case.payload["files"][0]
+            subtitle_name = video["name"].removesuffix(".mkv") + ".zh.srt"
+            subtitle = _file("subtitle", subtitle_name, "source", size=100, etag="subtitle-etag")
+            case.cloud.infos[subtitle.file_id] = subtitle
+            case.cloud.tree["source"].append(subtitle)
+            case.payload["companions"] = [{
+                "file_id": subtitle.file_id, "name": subtitle.name, "parent_id": "source",
+                "etag": subtitle.etag, "size": subtitle.size, "video_file_id": video["file_id"],
+            }]
+            self.assertEqual(case.create(self.approved()), "approved")
+            rename = case.cloud.rename
+
+            def rename_then_revoke(file_id, name):
+                result = rename(file_id, name)
+                if file_id == video["file_id"] and name != video["name"]:
+                    case.values["AGENT_RECOGNITION_REVIEW_ENABLED"] = "0"
+                return result
+
+            with (
+                patch.object(case.cloud, "rename", side_effect=rename_then_revoke),
+                patch.object(case.cloud, "move", wraps=case.cloud.move) as movement,
+            ):
+                stats = case.execute()["stats"]
+            self.assertEqual((stats["moved"], stats["failed"]), (0, 1))
+            self.assertTrue(movement.called)
+            self.assertTrue(all(call.args[0] == [video["file_id"]] for call in movement.call_args_list))
+            self.assertEqual((case.cloud.infos[video["file_id"]].parent_id,
+                              case.cloud.infos[video["file_id"]].name), ("source", video["name"]))
+            self.assertEqual(case.cloud.infos[subtitle.file_id].parent_id, "source")
 
     def test_shared_write_boundary_blocks_replacement_or_late_companion_collision(self):
         with self.build() as case:

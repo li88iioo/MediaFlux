@@ -17,7 +17,7 @@ from app.modules.organize import (
 from app.modules.scraper import MatchResult, RecognitionResult, TMDBScraper
 from app.modules.directory_scrape import FixedMatchScraper
 from app.modules.organize_scan import ScannedVideo
-from tests.support import IsolatedDatabaseTestCase, release_parse_result
+from tests.support import IsolatedDatabaseTestCase, isolated_test_database, release_parse_result
 
 from app.modules.special_media import (
     fixed_special_media_position,
@@ -1309,6 +1309,7 @@ class OrganizePositionSafetyTests(unittest.TestCase):
         self.assertEqual(stats["need_confirm"], 0)
 
     def test_automatic_two_item_overflow_tail_uses_safe_identity_probe(self):
+        self.enterContext(isolated_test_database("safe-identity-probe.db"))
         client = _TreeClient()
         show = GuangYaFile(
             "slime-tail",

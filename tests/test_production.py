@@ -450,7 +450,7 @@ class ScraperAndOrganizerTests(IsolatedDatabaseTestCase):
             target_path="电影",
         )
         organizer = Organizer(client=cast(GuangYaClient, FakeClient()), scraper=cast(TMDBScraper, object()))
-        organizer._ensure_dir_chain = lambda root_id, path, cache=None, *, created=None: "target-id"
+        organizer._ensure_dir_chain = lambda root_id, path, cache=None, *, created=None, before_create=None: "target-id"
         stats = {
             "moved": 0,
             "renamed": 0,
@@ -2611,6 +2611,8 @@ class OrganizeCorrectionTests(unittest.TestCase):
                 self.assertEqual(statuses, {"video": "rolled_back", "sub": "failed"})
 
     def test_reorganize_persists_contextual_learning_after_success(self):
+        from app.repositories import recognition
+
         with tempfile.TemporaryDirectory() as root:
             test_db = Path(root) / "organize.db"
             log_id = self._make_correction_log(test_db, with_subtitle=False)
@@ -2619,7 +2621,7 @@ class OrganizeCorrectionTests(unittest.TestCase):
                     "video", "电影.mkv", False, 100, "video-etag", "target-id"
                 )
             }
-            confirm_calls = []
+            knowledge_calls = []
 
             class FakeScraper:
                 parse_media = lambda inner, name, parent_path="", match=None: (
@@ -2641,8 +2643,8 @@ class OrganizeCorrectionTests(unittest.TestCase):
                     confidence=1.0,
                 )
 
-                def confirm(self, *args, **kwargs):
-                    confirm_calls.append((args, kwargs))
+                def record_confirmation_knowledge(self, *args, **kwargs):
+                    knowledge_calls.append((args, kwargs))
 
             class FakeClient:
                 def file_info(self, file_id):
@@ -2695,23 +2697,35 @@ class OrganizeCorrectionTests(unittest.TestCase):
                 service = OrganizeCorrectionService(
                     client=cast(GuangYaClient, FakeClient()), scraper=cast(TMDBScraper, FakeScraper())
                 )
+                self.assertTrue(db.update_organize_log(
+                    log_id, release_parse_json='{"recognition_parent_path":"source"}',
+                ))
                 version = service.detail(log_id)["version"]
                 preview = service.preview_reorganize(log_id, "99", "movie")
+                self.assertEqual(recognition.list_tmdb_locks(), [])
                 result = service._execute_reorganize(log_id, "reorganize-success", version, preview)
                 get_organize_log_result_9 = db.get_organize_log(log_id)
                 assert get_organize_log_result_9 is not None
                 updated_log = dict(get_organize_log_result_9)
-
-            self.assertTrue(result["success"])
-            self.assertEqual(
-                (updated_log["provider"], updated_log["external_id"]),
-                ("tmdb", "99"),
-            )
-            self.assertEqual(len(confirm_calls), 1)
-            args, kwargs = confirm_calls[0]
-            self.assertEqual(args[:5], ("Movie.mkv", "99", "新电影", "2027", "movie"))
-            self.assertEqual(kwargs["parent_path"], "source")
-            self.assertNotIn("rejected_tmdb_ids", kwargs)
+                self.assertTrue(result["success"])
+                self.assertEqual((updated_log["provider"], updated_log["external_id"]), ("tmdb", "99"))
+                # 映射锁随重整结果提交，后续关联知识学习不能再写一次锁。
+                lock, = recognition.list_tmdb_locks()
+                self.assertEqual(
+                    (lock["raw_name"], lock["tmdb_id"], lock["title"], lock["year"], lock["media_type"],
+                     lock["parent_path"], lock["season"], lock["lock_source"]),
+                    ("Movie.mkv", "99", "新电影", "2027", "movie", "source", -1, "manual"),
+                )
+                self.assertEqual(len(knowledge_calls), 1)
+                args, kwargs = knowledge_calls[0]
+                self.assertEqual(args, ("Movie.mkv", "99", "新电影", "2027", "movie", "source"))
+                self.assertNotIn("rejected_tmdb_ids", kwargs)
+                reverted = service.revert_latest(log_id, "revert-learning", updated_log["version"])
+                self.assertTrue(reverted["success"])
+                self.assertEqual((remote["video"].parent_id, remote["video"].name), ("target-id", "电影.mkv"))
+                self.assertEqual(service.detail(log_id)["tmdb_id"], "1")
+                self.assertEqual(recognition.list_tmdb_locks(), [])
+                self.assertEqual(len(knowledge_calls), 1)
 
     def test_reorganize_rolls_back_current_file_when_rename_fails(self):
         with tempfile.TemporaryDirectory() as root:

@@ -46,6 +46,20 @@ class RecognitionRepositoryTests(unittest.TestCase):
             self.assertEqual(len(locks), 1)
             self.assertTrue(recognition.delete_tmdb_lock(int(locks[0]["id"])))
 
+    def test_stale_delete_cannot_remove_reconfirmed_lock(self):
+        with isolated_test_database("recognition-stale-delete.db"):
+            identity = dict(raw_name="Demo.S02E03.mkv", parent_path="TV/Demo/Season 02",
+                            media_type="tv", season=2, lock_source="manual")
+            recognition.upsert_tmdb_lock(**identity, tmdb_id="42", title="Demo", year="2025")
+            old, = recognition.list_tmdb_locks()
+            recognition.upsert_tmdb_lock(**identity, tmdb_id="43", title="Demo", year="2026")
+            current, = recognition.list_tmdb_locks()
+            self.assertGreater(current["id"], old["id"])
+            self.assertFalse(recognition.delete_tmdb_lock(old["id"]))
+            self.assertEqual(list(recognition.list_tmdb_locks()), [current])
+            self.assertTrue(recognition.delete_tmdb_lock(current["id"]))
+            self.assertEqual(recognition.list_tmdb_locks(), [])
+
 
 class ManualEpisodeConfirmationTests(unittest.TestCase):
     def setUp(self):
