@@ -538,7 +538,8 @@ class LogsBatchCorrectionBrowserTests(LogsBrowserCase):
         self.page.locator("#organizeTmdbQuery").fill("正确作品 2")
         self.assertTrue(execute.is_disabled())
         self.assertTrue(self.page.locator("#organizeNamingPreview").evaluate("el => el.hidden"))
-
+        self.assertEqual(self.page.locator(".organize-candidate").count(), 0)
+        self.page.locator("#organizeTmdbSearchBtn").click()
         self.page.locator(".organize-candidate").first.click()
         self.page.locator("#organizeNamingPreview:not([hidden])").wait_for()
         self.page.locator("#organizeTmdbSearchBtn").click()
@@ -567,6 +568,39 @@ class LogsBatchCorrectionBrowserTests(LogsBrowserCase):
         self.assertTrue(execute.is_disabled())
         self.assertTrue(self.page.locator("#organizeNamingPreview").evaluate("el => el.hidden"))
 
+    def test_single_search_rejects_old_candidates_during_and_after_a_new_query(self):
+        self.page.evaluate("window.__testConfig.detailOverrides = {media_type:'tv', season:1, episode:9}")
+        self.prepare_single_preview()
+        self.page.evaluate("""() => {
+            const send=window.api;
+            window.api=async (...args) => {
+                if (!args[0].endsWith('/recognition/search')) return send(...args);
+                return new Promise(resolve => {
+                    window.finishOrganizeSearch=() => resolve(new Response(JSON.stringify({candidates:[
+                        {tmdb_id:'333',external_id:'333',provider:'tmdb',media_type:'tv',title:'候选 C',year:2025},
+                    ]}), {status:200}));
+                });
+            };
+        }""")
+        self.page.locator("#organizeTmdbSearchBtn").click()
+        self.page.wait_for_function("typeof window.finishOrganizeSearch === 'function'")
+        self.assertEqual(self.page.locator(".organize-candidate:enabled").count(), 0)
+        self.page.locator("#organizeTmdbQuery").fill("新的搜索词")
+        self.page.locator("#organizeSeasonOverride").fill("2")
+        self.page.evaluate("() => { window.finishOrganizeSearch(); window.finishOrganizeSearch=null; }")
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.page.locator(".organize-candidate").count(), 0)
+        self.assertTrue(self.page.locator("#organizeReorganizeBtn").is_disabled())
+        self.assertEqual([call["body"]["tmdb_id"] for call in self.single_previews()], ["111"])
+
+        self.page.locator("#organizeTmdbSearchBtn").click()
+        self.page.wait_for_function("typeof window.finishOrganizeSearch === 'function'")
+        self.page.evaluate("() => window.finishOrganizeSearch()")
+        self.page.get_by_role("button", name="候选 C", exact=False).click()
+        self.page.locator("#organizeReorganizeBtn:not([disabled])").wait_for()
+        self.assertEqual(self.single_previews()[-1]["body"]["tmdb_id"], "333")
+        self.assertEqual(self.single_previews()[-1]["body"]["season"], 2)
+
     def test_single_late_preview_cannot_enable_or_replace_new_detail(self):
         self.page.evaluate("() => window.__testConfig.holdSinglePreviewIds=['10']")
         self.open_single_candidates()
@@ -585,6 +619,39 @@ class LogsBatchCorrectionBrowserTests(LogsBrowserCase):
         self.assertFalse(self.page.locator("#organizeReorganizeBtn").is_enabled())
         self.assertTrue(self.page.locator("#organizeNamingPreview").evaluate("el => el.hidden"))
         self.assertEqual(self.page.locator("#organizeTmdbQuery").input_value(), "旧识别标题")
+
+    def test_switching_detail_clears_previous_record_through_failed_response(self):
+        for width in (390, 1280):
+            with self.subTest(width=width):
+                self.page.set_viewport_size({"width": width, "height": 844})
+                self.page.evaluate("""() => {
+                    const send=window.api;
+                    window.api=(...args) => args[0]==='/api/logs/organize/11'
+                        ? new Promise(resolve => window.failNewDetail=()=>resolve(
+                            new Response(JSON.stringify({error:'日志不存在'}), {status:404})))
+                        : send(...args);
+                }""")
+                self.page.locator('.detail-btn[data-id="10"]').click()
+                title = self.page.locator("#organizeDetailTitle")
+                title.filter(has_text="#10").wait_for()
+                dialog = self.page.locator(".organize-detail-dialog")
+                dialog.evaluate("async el => Promise.all(el.getAnimations().map(a => a.finished))")
+                size = dialog.bounding_box()
+                files = self.page.locator("#organizeDetailItems")
+                self.assertIn("Series.S01E02.mkv", files.inner_text())
+                self.page.keyboard.press("Escape")
+                self.page.locator('.detail-btn[data-id="11"]').click()
+                self.page.wait_for_function("typeof window.failNewDetail === 'function'")
+                title.filter(has_text="#11").wait_for()
+                self.assertEqual(files.text_content(), "")
+                self.assertTrue(self.page.locator("#organizeReturnBtn").is_hidden())
+                self.page.evaluate("() => { window.failNewDetail(); window.failNewDetail=null; }")
+                self.page.locator("#organizeOperationState").filter(has_text="日志 #11：日志不存在").wait_for()
+                self.assertEqual(files.text_content(), "")
+                self.assertTrue(self.page.locator("#organizeRevertBtn").is_hidden())
+                dialog.evaluate("async el => Promise.all(el.getAnimations().map(a => a.finished))")
+                self.assertEqual(dialog.bounding_box(), size)
+                self.page.keyboard.press("Escape")
 
     def test_stale_log_preview_can_open_other_successful_record_without_resubmission(self):
         self.page.set_viewport_size({"width": 390, "height": 844})

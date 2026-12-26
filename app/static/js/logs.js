@@ -8,6 +8,7 @@ let runtimeHistoryNotice = '';
 let runtimeRequestSerial = 0, runtimeReconnectTimer = null, runtimeClearPending = false;
 let organizeDetail = null, selectedOrganizeCandidate = null;
 let organizePreview = null;
+let organizePositionPreviewTimer = null;
 let organizeRows = [], selectedOrganizeLogs = new Map();
 let batchCorrection = null, batchCorrectionSession = 0, organizeDetailSerial = 0, organizeSearchSerial = 0;
 let onOrganizeDetailClose = null;
@@ -273,7 +274,7 @@ async function runOrganizeBatch(action){
 function invalidateBatchCorrection(){
     organizeDetailSerial++;
     organizeSearchSerial++;
-    selectedOrganizeCandidate=null;
+    resetOrganizeCandidates();
     invalidateOrganizePreview();
     const state=batchCorrection;
     if(!state)return;
@@ -390,12 +391,21 @@ async function openBatchCorrection(rows=[...selectedOrganizeLogs.values()], trig
         if(isBatchCorrectionSession(session))_setOrganizeState(error.message||'批量纠正初始化失败','error');
     }
 }
-function invalidateBatchSearchInputs(){
-    if(!batchCorrection?.active){invalidateOrganizePreview();return;}
-    batchCorrection.searchSerial++;
+function resetOrganizeCandidates(){
+    clearTimeout(organizePositionPreviewTimer);
     selectedOrganizeCandidate=null;
     document.getElementById('organizeTmdbCandidates').replaceChildren();
-    clearBatchCorrectionPreview('搜索条件已更改，请重新搜索并选择候选');
+}
+function invalidateOrganizeSearchInputs(){
+    const message='搜索条件已更改，请重新搜索并选择候选';
+    resetOrganizeCandidates();
+    if(batchCorrection?.active){
+        batchCorrection.searchSerial++;
+        clearBatchCorrectionPreview(message);
+    }else{
+        organizeSearchSerial++;
+        invalidateOrganizePreview(message);
+    }
 }
 function batchCandidatePayload(candidate=selectedOrganizeCandidate){
     if(!candidate)return null;
@@ -733,7 +743,9 @@ function _renderOrganizeDetail(data){
         data.year,
         identityLabel,
     ].filter(Boolean);
-    document.getElementById('organizeDetailSubtitle').innerHTML = `
+    const subtitle=document.getElementById('organizeDetailSubtitle');
+    subtitle.removeAttribute('title');
+    subtitle.innerHTML = `
         <span class="organize-detail-status-badge ${statusClass}">
             <span class="status-dot"></span>
             <span>${_esc(statusLabel)}</span>
@@ -812,6 +824,7 @@ function _renderOrganizeDetail(data){
     `;
     _renderReleaseParse(data.release_parse);
     const items=data.items||[];
+    document.getElementById('organizeDetailFilesSection').hidden=false;
     document.getElementById('organizeDetailItems').innerHTML=items.length?items.map(item=>{
         const fn = item.current_name || item.original_name || item.file_id;
         const tags = _extractMediaTags(fn);
@@ -866,8 +879,28 @@ function _renderOrganizeDetail(data){
     const deleteButton=document.getElementById('organizeDeleteBtn');
     deleteButton.disabled=!data.allowed_actions.delete;
     deleteButton.hidden=!data.allowed_actions.delete;
+    setOrganizeDetailActionsVisible(true);
     document.getElementById('organizeTmdbCandidates').replaceChildren();_setOrganizeState('');
     window.renderLucideIcons?.(document.getElementById('organizeDetailModal'));
+}
+function setOrganizeDetailActionsVisible(visible){
+    const actions=document.querySelector('.organize-single-actions');
+    actions.inert=!visible;
+    actions.style.visibility=visible?'':'hidden';
+}
+function clearOrganizeDetailDisplay(logId,body){
+    document.getElementById('organizeDetailTitle').textContent=`整理日志 #${logId}`;
+    const subtitle=document.getElementById('organizeDetailSubtitle');
+    subtitle.replaceChildren();
+    subtitle.removeAttribute('title');
+    for(const id of ['organizeDetailSummary','organizeSafetyNotice','organizeDetailItems','organizeDetailOperations','organizeDeleteAudits']){
+        document.getElementById(id).replaceChildren();
+    }
+    for(const id of ['organizeSafetyNotice','organizeDetailFilesSection','organizeOperationSection','organizeDeleteAuditSection']){
+        document.getElementById(id).hidden=true;
+    }
+    _renderReleaseParse(null);
+    body.scrollTop=0;
 }
 async function readOrganizeDetail(logId,confirmationId=''){
     const query=confirmationId?`?confirmation_id=${encodeURIComponent(confirmationId)}`:'';
@@ -878,16 +911,23 @@ async function readOrganizeDetail(logId,confirmationId=''){
 }
 
 async function openOrganizeDetail(logId,trigger,detail=null){
+    const modal=document.getElementById('organizeDetailModal');
+    const body=modal.querySelector('.organize-detail-body');
+    const previous=organizeDetail;
+    const confirmationId=detail?.confirmation_id||(!trigger&&previous?.id===logId?previous.confirmation_id:'')||'';
+    const sameDetail=!modal.hidden&&!batchCorrection&&previous?.id===logId&&
+        (previous.confirmation_id||'')===confirmationId;
     invalidateBatchCorrection();
     const serial=organizeDetailSerial;
-    organizeDetail=null;selectedOrganizeCandidate=null;
+    organizeDetail=null;
     document.getElementById('organizeCorrectionPanel').hidden=true;
-    const modal=document.getElementById('organizeDetailModal');
+    setOrganizeDetailActionsVisible(false);
+    if(!sameDetail)clearOrganizeDetailDisplay(logId,body);
     if(modal.hidden)organizeModal.open(trigger);
     else if(trigger&&!trigger.isConnected)modal.querySelector('[data-modal-close]').focus({preventScroll:true});
     _setOrganizeState('正在读取媒体组快照...');
     try{
-        const data=detail||await readOrganizeDetail(logId);
+        const data=detail||await readOrganizeDetail(logId,confirmationId);
         if(serial===organizeDetailSerial)_renderOrganizeDetail(data);
     }catch(error){if(serial===organizeDetailSerial)_setOrganizeState(error.message,'error');}
 }
@@ -916,10 +956,9 @@ async function searchOrganizeTmdb(){
     const current=()=>batch?isBatchCorrectionSession(batch.session)&&sequence===batch.searchSerial:
         serial===organizeDetailSerial&&sequence===organizeSearchSerial;
     const candidates=document.getElementById('organizeTmdbCandidates');
-    selectedOrganizeCandidate=null;
+    resetOrganizeCandidates();
     if(batch){
         clearBatchCorrectionPreview();
-        candidates.replaceChildren();
         if(!query){_setOrganizeState('请输入作品名或 TMDB ID','error');return;}
     }else invalidateOrganizePreview();
     if(acceptsOrganizeTmdbId()&&/^\d+$/.test(query)){
@@ -1001,6 +1040,8 @@ async function previewOrganizeCandidate(candidate){
 }
 
 async function selectOrganizeCandidate(candidate,row){
+    if(!row?.isConnected||!organizeDetail)return;
+    clearTimeout(organizePositionPreviewTimer);
     selectedOrganizeCandidate=candidate;
     document.querySelectorAll('.organize-candidate').forEach(item=>item.classList.toggle('selected',item===row));
     if(batchCorrection?.active){
@@ -1127,11 +1168,19 @@ async function revertOrganize(){const serial=organizeDetailSerial;const confirme
 async function deleteOrganizeGroup(){const serial=organizeDetailSerial;const confirmed=await appConfirm({title:'移入光鸭回收站',message:'会回收该日志明确记录的整个媒体组及移空的直接父目录；属于已完成下载任务的，还会清理已确认归属的空暂存目录，直到该任务的 MF 目录。其他文件、非空目录、公共下载目录、来源根和归档根会保留。可在光鸭回收站恢复。',confirmText:'移入回收站',danger:true,verifyText:'DELETE',verifyLabel:'输入 DELETE 确认移入回收站'});if(confirmed&&serial===organizeDetailSerial)await runOrganizeAction('','DELETE',{confirm:'DELETE'});}
 document.getElementById('organizeTmdbSearchBtn').addEventListener('click',searchOrganizeTmdb);
 document.getElementById('organizeTmdbQuery').addEventListener('keydown',event=>{if(event.key==='Enter')searchOrganizeTmdb();});
-document.getElementById('organizeTmdbQuery').addEventListener('input',invalidateBatchSearchInputs);
-document.getElementById('organizeTmdbYear').addEventListener('input',invalidateBatchSearchInputs);
-document.getElementById('organizeTmdbType').addEventListener('change',()=>{syncOrganizePositionFields();invalidateBatchSearchInputs();});
-let organizePositionPreviewTimer=null;
-for(const id of ['organizeSeasonOverride','organizeEpisodeOverride'])document.getElementById(id).addEventListener('input',()=>{clearTimeout(organizePositionPreviewTimer);if(batchCorrection?.active){clearBatchCorrectionPreview('季号已更改，正在重新生成整批预览…');organizePositionPreviewTimer=setTimeout(()=>{if(selectedOrganizeCandidate)previewOrganizeCandidate(selectedOrganizeCandidate);},300);}else{invalidateOrganizePreview('季号已更改，正在重新生成预览…');const candidate=selectedOrganizeCandidate;organizePositionPreviewTimer=setTimeout(()=>{if(candidate&&candidate===selectedOrganizeCandidate)previewOrganizeCandidate(candidate);},300);}});
+document.getElementById('organizeTmdbQuery').addEventListener('input',invalidateOrganizeSearchInputs);
+document.getElementById('organizeTmdbYear').addEventListener('input',invalidateOrganizeSearchInputs);
+document.getElementById('organizeTmdbType').addEventListener('change',()=>{syncOrganizePositionFields();invalidateOrganizeSearchInputs();});
+for(const id of ['organizeSeasonOverride','organizeEpisodeOverride'])document.getElementById(id).addEventListener('input',()=>{
+    clearTimeout(organizePositionPreviewTimer);
+    const candidate=selectedOrganizeCandidate;
+    if(!candidate)return;
+    if(batchCorrection?.active)clearBatchCorrectionPreview('季号已更改，正在重新生成整批预览…');
+    else invalidateOrganizePreview('季集已更改，正在重新生成预览…');
+    organizePositionPreviewTimer=setTimeout(()=>{
+        if(candidate===selectedOrganizeCandidate)previewOrganizeCandidate(candidate);
+    },300);
+});
 document.getElementById('organizeReorganizeBtn').addEventListener('click',runOrganizeReorganize);
 document.getElementById('organizeReturnBtn').addEventListener('click',returnOrganizeToSource);
 document.getElementById('organizeRevertBtn').addEventListener('click',revertOrganize);

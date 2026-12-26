@@ -1384,6 +1384,25 @@ def count_organize_timeline(
         return int(conn.execute(f"SELECT COUNT(*) FROM ({sql})", params).fetchone()[0])
 
 
+def read_organize_timeline_page(
+    *, owner: str = "admin", origin: str = "all", status: str = "",
+    keyword: str = "", page: int, page_size: int,
+) -> tuple[list[sqlite3.Row], int, int, int]:
+    sql, params = _organize_timeline_query(
+        owner=owner, origin=origin, status=status, keyword=keyword,
+    )
+    with get_conn() as conn:
+        conn.execute("BEGIN")
+        total = int(conn.execute(f"SELECT COUNT(*) FROM ({sql})", params).fetchone()[0])
+        pages = (total + page_size - 1) // page_size
+        page = max(1, min(page, pages))
+        rows = conn.execute(
+            sql + " ORDER BY updated_at DESC, origin DESC, id DESC LIMIT ? OFFSET ?",
+            [*params, page_size, (page - 1) * page_size],
+        ).fetchall() if total else []
+    return rows, total, page, pages
+
+
 def count_organize_timeline_by_status(*, owner: str = "admin") -> dict[str, int]:
     sql, params = _organize_timeline_query(owner=owner)
     with get_conn() as conn:

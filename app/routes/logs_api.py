@@ -344,13 +344,9 @@ def organize_timeline(
     """汇总光鸭与本地整理记录；写操作仍严格保留在各自执行链路。"""
     require_api_login(request)
     try:
-        total = db.count_organize_timeline(
+        rows, total, page, pages = db.read_organize_timeline_page(
             owner="admin", origin=origin, status=status, keyword=q.strip(),
-        )
-        pages = (total + page_size - 1) // page_size if total else 0
-        rows = db.list_organize_timeline(
-            owner="admin", origin=origin, status=status, keyword=q.strip(),
-            limit=page_size, offset=(page - 1) * page_size,
+            page=page, page_size=page_size,
         )
     except ValueError as exc:
         return api_error(str(exc), 400)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -61,6 +62,47 @@ class UnifiedOrganizeWorkbenchTests(InitializedWebTestCase):
             media_type="tv", tmdb_id="200", error="目标目录不可写",
         )
         return guangya_id, local_id
+
+    def test_timeline_clamps_last_page_and_keeps_counts_with_rows_during_completion(self):
+        _, first = self._seed_timeline()
+        source = local_media_repo.create_local_media_source("页边界", "", "", "/local/window")
+        last, _ = local_media_repo.admit_local_media_task(source, "", "/local/window/a.mkv", trigger="scan")
+        assert local_media_repo.claim_local_media_task(last)
+        assert local_media_repo.update_local_media_task(last, status="refreshing", title="页边界")
+        assert local_media_repo.update_local_media_task(first, status="refreshing", title="页边界")
+        path = "/api/logs/organize/timeline"
+        params = {"origin": "local", "status": "processing", "q": "页边界", "page": 2, "page_size": 1}
+        baseline = self.client.get(path, params=params).json()
+        self.assertEqual((baseline["total"], baseline["page"], baseline["pages"]), (2, 2, 2))
+        leaf = baseline["items"][0]["id"]
+        original_connect = db._connect
+        written = []
+
+        def connect():
+            conn = original_connect()
+
+            def interleave(sql):
+                if "WITH timeline AS" in sql and "ORDER BY updated_at DESC" in sql and not written:
+                    written.append(local_media_repo.update_local_media_task(
+                        leaf, status="completed", completed_at=db.now(),
+                    ))
+
+            conn.set_trace_callback(interleave)
+            return conn
+
+        with patch.object(db, "_connect", side_effect=connect):
+            response = self.client.get(path, params=params)
+        self.assertEqual(written, [True])
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), baseline)
+
+        after = self.client.get(path, params=params).json()
+        self.assertEqual((after["total"], after["page"], after["pages"]), (1, 1, 1))
+        survivor = last if leaf == first else first
+        self.assertEqual([item["id"] for item in after["items"]], [survivor])
+        assert local_media_repo.update_local_media_task(survivor, status="completed", completed_at=db.now())
+        empty = self.client.get(path, params=params).json()
+        self.assertEqual(empty, {"total": 0, "items": [], "page": 1, "pages": 0, "page_size": 1})
 
     def test_duplicate_recycling_setting_defaults_on_and_round_trips_to_execution_rules(self):
         from app import config
