@@ -1302,7 +1302,8 @@ class GuangYaDirectoryScrapeBrowserTests(unittest.TestCase):
                 window.fetch = async (path, options = {}) => {
                     if (path === '/api/guangya/delete-item') {
                         const accepted = await fetch(path, options);
-                        return {...accepted, json: async () => ({task_id: task.id})};
+                        const {confirmation_id: id} = JSON.parse(options.body);
+                        return {...accepted, json: async () => ({task_id: id})};
                     }
                     if (path.startsWith('/api/guangya/organize/status?')) {
                         const response = await fetch(path, options);
@@ -1329,6 +1330,9 @@ class GuangYaDirectoryScrapeBrowserTests(unittest.TestCase):
                     "/api/guangya/delete-item",
                 ])
 
+                identifier = self.page.evaluate("window.__requests[0].body.confirmation_id")
+                self.assertRegex(identifier, r"^[0-9a-f]{32}$")
+                task = {**task, "id": identifier}
                 self.page.reload()
                 self._load_harness()
                 self.page.evaluate(task_responses, task)

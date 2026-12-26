@@ -548,6 +548,8 @@ class GuangYaDirectDeleteBrowserTests(unittest.TestCase):
         self.assertIn("广告.txt", state["confirms"][0]["message"])
         self.assertIn("光鸭回收站", state["confirms"][0]["message"])
         self.assertNotIn("verifyText", state["confirms"][0])
+        confirmation_id = state["requests"][0]["body"]["confirmation_id"]
+        self.assertRegex(confirmation_id, r"^[0-9a-f]{32}$")
         self.assertEqual(
             state["requests"],
             [
@@ -561,6 +563,7 @@ class GuangYaDirectDeleteBrowserTests(unittest.TestCase):
                         "expected_is_dir": False,
                         "expected_etag": "etag-junk",
                         "expected_updated_at": 77,
+                        "confirmation_id": confirmation_id,
                     },
                 },
                 {
@@ -667,8 +670,8 @@ class GuangYaDirectDeleteBrowserTests(unittest.TestCase):
             () => {
                 window.__deleteResolvers.forEach(resolve => resolve({
                     ok: false,
-                    status: 500,
-                    json: async () => ({error: '光鸭删除文件失败'}),
+                    status: 409,
+                    json: async () => ({error: '光鸭删除未受理'}),
                 }));
             }
             """

@@ -1098,7 +1098,7 @@
             for (const entry of active.slice(-32)) {
                 const kind = entry.kind || 'scrape';
                 if (typeof entry.taskId === 'string' && entry.taskId && (kind === 'scrape' || isFileOperationTask(kind))) {
-                    taskPollEntries.set(entry.taskId, {...entry, kind, attempts: 0});
+                    taskPollEntries.set(entry.taskId, {...entry, kind, attempts: 0, missing: 0});
                 }
             }
         } catch (_error) {
@@ -1127,8 +1127,29 @@
     }
 
     async function refreshTaskParent(parentId) {
-        if (window.gyNavigator?.state?.().id === parentId) {
-            await window.gyNavigator.reload();
+        const navigator = window.gyNavigator;
+        if (!navigator) return;
+        const searchQuery = id => id?.startsWith('search:') ? new URLSearchParams(id.slice(7)) : null;
+        // 刷新用户当前请求的页面，包括尚未加载完的下一页；不要覆盖切换中的其他查询。
+        const view = (typeof gyRequestedDirectory !== 'undefined' && gyRequestedDirectory) || navigator.state();
+        const query = searchQuery(view.id);
+        const keyword = query?.get('keyword');
+        if (!keyword) {
+            if (view.id === parentId) await navigator.reload();
+            return;
+        }
+        if (keyword !== searchQuery(parentId)?.get('keyword')) return;
+        if (!await navigator.load(view.id, view.path)) return;
+
+        let page = Number(query.get('page') || '1');
+        // 删除最后一项后回到最近一个有内容的页面。
+        while (page > 1 && typeof gyDirectoryItems !== 'undefined' && !gyDirectoryItems.length) {
+            page -= 1;
+            if (page > 1) query.set('page', String(page));
+            else query.delete('page');
+            const id = `search:${query}`;
+            const path = [...view.path.slice(0, -1), {...view.path.at(-1), id}];
+            if (!await navigator.load(id, path)) return;
         }
     }
 
@@ -1152,16 +1173,24 @@
         const {row, action} = entry;
         const fileChange = fileChangeLabels[entry.kind];
         if (!task) {
+            if (isFileOperationTask(entry.kind) && !entry.admitting && ++entry.missing >= 5) {
+                const message = '未查到本次操作的受理记录，请先核对目录中的实际结果。';
+                setRowState(row, action, 'attention', message);
+                window.showToast?.(message, 'warning');
+                return true;
+            }
             setRowState(row, action, 'syncing', '暂未取得任务回执，正在重试');
             return false;
         }
+        entry.missing = 0;
         if (task.status === 'queued') {
             const ahead = Math.max(0, Number(task.queue_position || 1) - 1);
             setRowState(
                 row,
                 action,
                 'queued',
-                ahead > 0 ? `已排队，前方 ${ahead} 项` : '已排队，等待当前任务结束',
+                task.message?.includes('光鸭复制仍在处理中') ? task.message :
+                    ahead > 0 ? `已排队，前方 ${ahead} 项` : '已排队，等待当前任务结束',
             );
             return false;
         }
@@ -1263,7 +1292,8 @@
         const timeout = window.setTimeout(() => controller.abort(), TASK_POLL_TIMEOUT_MS);
         let delay = TASK_POLL_INTERVAL_MS;
         try {
-            const entries = [...taskPollEntries.entries()].slice(0, 32);
+            const entries = [...taskPollEntries.entries()].filter(([, entry]) => !entry.admitting).slice(0, 32);
+            if (!entries.length) return;
             const ids = entries.map(([taskId]) => taskId).join(',');
             const response = await fetch(`/api/guangya/organize/status?task_ids=${encodeURIComponent(ids)}`, {signal: controller.signal});
             const status = await response.json();
@@ -1275,7 +1305,7 @@
                 const task = tasks.get(taskId);
                 if (await applyTaskPollStatus(entry, task)) {
                     taskPollEntries.delete(taskId);
-                    if (entry.kind !== 'delete' && ['completed', 'partial'].includes(task.status)) {
+                    if (entry.kind !== 'delete' && ['completed', 'partial'].includes(task?.status)) {
                         refreshParents.add(entry.parentId);
                         if (entry.targetId) refreshParents.add(entry.targetId);
                         if (entry.sourceParentId) refreshParents.add(entry.sourceParentId);
@@ -1341,6 +1371,7 @@
             itemLabel: options.itemLabel || current?.itemLabel || '项目',
             itemName: options.itemName || current?.itemName || directory?.name || '',
             attempts: current?.attempts || 0,
+            missing: current?.missing || 0,
         });
         saveTrackedScrapes();
         scheduleTaskPoll();
@@ -1484,22 +1515,14 @@
         action.disabled = true;
         setRowState(row, action, 'deleting', `正在删除${itemLabel}`);
         try {
-            const response = await fetch('/api/guangya/delete-item', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    file_id: item.file_id,
-                    expected_name: item.name,
-                    expected_parent_id: item.parent_id || parentId,
-                    expected_is_dir: isDirectory,
-                    expected_etag: item.etag || '',
-                    expected_updated_at: Number(item.updated_at || 0),
-                }),
-            });
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || '光鸭删除项目失败');
-            if (!data.task_id) throw new Error('删除任务未返回有效编号');
-            pollTask(data.task_id, item, row, action, parentId, {
+            await submitBrowserWrite('/api/guangya/delete-item', {
+                file_id: item.file_id,
+                expected_name: item.name,
+                expected_parent_id: item.parent_id || parentId,
+                expected_is_dir: isDirectory,
+                expected_etag: item.etag || '',
+                expected_updated_at: Number(item.updated_at || 0),
+            }, {item, row, action, parentId}, {
                 kind: 'delete',
                 itemLabel,
                 itemName: item.name,
@@ -1515,16 +1538,48 @@
         }
     }
 
-    async function submitFileChange(payload, {item, row, action, parentId}) {
-        const data = await window.gyApi('/file-change', {
-            method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(payload),
-        });
-        if (!data.task_id) throw new Error('操作未返回任务编号，请刷新目录核对');
-        window.showToast?.(`${fileChangeLabels[payload.operation]}${data.queued ? '已排队' : '已提交'}`, 'info');
-        pollTask(data.task_id, item, row, action, parentId, {
+    async function submitBrowserWrite(path, payload, {item, row, action, parentId}, options) {
+        const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte =>
+            byte.toString(16).padStart(2, '0')).join('');
+        // 先保留本次确认号。连接断开或刷新后只查询原号，避免再次写入。
+        pollTask(id, item, row, action, parentId, options);
+        const entry = taskPollEntries.get(id);
+        entry.admitting = true;
+        let response;
+        let data;
+        try {
+            response = await fetch(path, {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({...payload, confirmation_id: id}),
+            });
+            data = await response.json();
+        } catch (_error) {
+            setRowState(row, action, 'syncing', '未收到受理回执，正在查询原任务');
+            return null;
+        } finally {
+            entry.admitting = false;
+        }
+        if (response.status >= 400 && response.status < 500) {
+            taskPollEntries.delete(id);
+            saveTrackedScrapes();
+            throw new Error(data.error || '光鸭操作未受理');
+        }
+        if (!response.ok || !data.task_id) {
+            setRowState(row, action, 'syncing', '未收到受理回执，正在查询原任务');
+            return null;
+        }
+        if (data.task_id !== id) {
+            taskPollEntries.delete(id);
+            pollTask(data.task_id, item, row, action, parentId, options);
+        }
+        return data;
+    }
+
+    async function submitFileChange(payload, context) {
+        const data = await submitBrowserWrite('/api/guangya/file-change', payload, context, {
             kind: payload.operation, targetId: payload.target_dir_id,
         });
+        if (data) window.showToast?.(`${fileChangeLabels[payload.operation]}${data.queued ? '已排队' : '已提交'}`, 'info');
     }
 
     function pickTransferTarget(operation, item, parentId, row, action) {

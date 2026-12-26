@@ -3961,6 +3961,31 @@ class DirectorySeasonOverrideTests(IsolatedDatabaseTestCase):
         assert row is not None
         self.assertEqual((row["gy_status"], row["gy_staging_cleanup_status"]), ("downloading", "pending"))
 
+    def test_execute_refuses_target_claimed_by_download_after_preview(self):
+        from app.modules.directory_scrape_errors import DirectoryScrapeConflictError
+        from app.repositories import download_requests
+
+        service, client, _, _ = self._build_mf_staging()
+        inspected = service.inspect("owner", "source")
+        preview = service.preview("owner", inspected["inspection_id"], "86034", "tv")
+        request_id, _ = download_requests.create_download_request("new-target-claim", "magnet")
+        download_requests.update_download_request(
+            request_id, targets="guangya", status="downloading", gy_status="downloading",
+            gy_isolated=1, gy_target_dir="archive", gy_staging_parent_dir="0",
+            gy_staging_name=client.infos["archive"].name,
+        )
+        original = dict(client.infos)
+        with (patch.object(client, "create_dir", wraps=client.create_dir) as create,
+              patch.object(client, "move", wraps=client.move) as move,
+              patch.object(client, "rename", wraps=client.rename) as rename,
+              patch.object(client, "delete", wraps=client.delete) as delete):
+            with self.assertRaisesRegex(DirectoryScrapeConflictError, "目标目录正被下载任务使用"):
+                service.execute_preview("owner", preview["preview_id"])
+            for operation in (create, move, rename, delete):
+                operation.assert_not_called()
+        self.assertEqual(client.infos, original)
+        self.assertFalse(service.store.get_preview("owner", preview["preview_id"]).claimed)
+
     def test_execute_reconciles_completed_download_card_and_durable_staging_cleanup(self):
         from app.repositories import download_requests, organize_confirmations
 

@@ -45,7 +45,10 @@ from app.modules.organize import (
 from app.modules.organize_groups import OrganizeGroupTask, enumerate_group_tasks
 from app.modules.organize_models import FrozenProbePayloads
 from app.modules.organize_postprocess import companion_target_name, media_role
-from app.modules.scraper import Candidate, MatchResult, ReleaseParseResult, TMDBScraper
+from app.modules.recognition.resolver import _resolve_explicit_tmdb_marker
+from app.modules.scraper import (
+    Candidate, MatchResult, ReleaseParseResult, TMDBScraper, archived_release_positions, extract_recognition_context,
+)
 from app.modules.special_media import is_special_media_name, is_special_path
 from app.modules.subtitle_identity import plan_subtitle_companions
 from app.repositories.organize_operation_jobs import (
@@ -275,6 +278,12 @@ def _restore_directory_scrape_preview(
         tmdb_id = ""
     if cancel_check is not None:
         cancel_check()
+    if payload["version"] >= 3 and snapshot["selection_source"] == "automatic" and kind == "directory" and tmdb_id:
+        current = service.store.get_inspection(owner, inspection_id).inspection
+        if conflict := _automatic_directory_tmdb_conflict(current, tmdb_id):
+            raise DirectoryScrapeConflictError(conflict)
+        if options["season"] is not None and options["season"] != current.season:
+            raise DirectoryScrapeConflictError("自动刮削的季号依据已变化，请重新检查并确认")
     preview = service.preview(owner, inspection_id, tmdb_id, candidate["media_type"], **options)
     # 公开标题不参与执行身份；旧持久快照本来就不保存标题和年份。
     summary = summarize_scrape_preview(preview, {**candidate, "title": "", "year": ""})
@@ -311,6 +320,21 @@ def execute_durable_directory_scrape_job(
         cancel_check()
         return service.execute_preview(owner, preview_id, cancel_check=cancel_check)
     return service.execute_preview(owner, preview_id)
+
+
+def _automatic_directory_tmdb_conflict(inspection: DirectoryInspection, selected_id: str) -> str:
+    for item in inspection.videos:
+        explicit_id, conflict = _resolve_explicit_tmdb_marker(item.name)
+        if not explicit_id and not conflict:
+            parent = DirectoryMediaInspector._recognition_parent_path(
+                inspection.directory_name, item.relative_dir,
+            )
+            explicit_id, conflict = _resolve_explicit_tmdb_marker(parent, nearest_first=True)
+        if conflict:
+            return "原始文件或所属目录包含互相矛盾的 TMDB 标记，请手动核对"
+        if explicit_id and explicit_id != selected_id:
+            return f"原始文件的 TMDB 标记 {explicit_id} 与匹配结果 {selected_id} 不一致，请手动核对"
+    return ""
 
 
 class DirectoryScrapeStore:
@@ -1637,30 +1661,53 @@ class DirectoryScrapeService:
     @_directory_scrape_operation
     def auto_match(self, owner: str, inspection_id: str) -> dict:
         record = self.store.get_inspection(owner, inspection_id)
-        if record.inspection.requires_manual_match:
+        inspection = record.inspection
+
+        def requires_manual(message: str, candidates: list[dict] | None = None) -> dict:
             return {
                 "status": "requires_manual",
                 "inspection_id": inspection_id,
-                "suggested_query": record.inspection.suggested_query,
-                "media_type": record.inspection.media_type,
-                "message": record.inspection.manual_match_reason,
-                "candidates": [],
+                "suggested_query": inspection.suggested_query,
+                "media_type": inspection.media_type,
+                "message": message,
+                "candidates": candidates or [],
             }
-        representative = record.inspection.representative
+
+        if inspection.requires_manual_match:
+            return requires_manual(inspection.manual_match_reason)
+        representative = inspection.representative
+        if record.scope_type == "directory" and not record.rules.nsfw_exclusive:
+            # 有显式 ID 的文件优先；否则正片比无编号花絮更能证明作品身份。
+            representative_id = representative.file_id
+            representative = min(
+                inspection.videos,
+                key=lambda item: (
+                    not bool(_resolve_explicit_tmdb_marker(item.name)[0]),
+                    item.season == 0, item.file_id != representative_id,
+                ),
+            )
         recognition_name = representative.name
-        if record.inspection.media_type == "tv" and record.inspection.suggested_query:
-            ext = representative.name.rsplit(".", 1)[-1] if "." in representative.name else "mkv"
-            recognition_name = f"{record.inspection.suggested_query}.S01E01.{ext}"
-        match = self._recognize(
-            recognition_name, record.inspection.directory_name, record.rules
+        parent_path = DirectoryMediaInspector._recognition_parent_path(
+            inspection.directory_name, representative.relative_dir,
         )
+        file_context = extract_recognition_context(representative.name)
+        file_tmdb_id, file_marker_conflict = _resolve_explicit_tmdb_marker(representative.name)
+        use_directory_title = (
+            inspection.media_type == "tv" and inspection.suggested_query
+            and not file_tmdb_id and not file_marker_conflict
+            and (representative.season == 0 or DirectoryMediaInspector._weak_identity_title(file_context.filename_title))
+        )
+        if use_directory_title:
+            ext = representative.name.rsplit(".", 1)[-1] if "." in representative.name else "mkv"
+            recognition_name = f"{inspection.suggested_query}.S01E01.{ext}"
+        match = self._recognize(recognition_name, parent_path, record.rules)
         has_identity = bool(
             match.tmdb_id or (getattr(match, "provider", "") and getattr(match, "external_id", ""))
         )
         if (
             not has_identity
             or match.need_confirm
-            or match.media_type != record.inspection.media_type
+            or match.media_type != inspection.media_type
         ):
             candidates = [
                 self._candidate_payload(
@@ -1670,24 +1717,27 @@ class DirectoryScrapeService:
                 for candidate in list(match.candidates or [])
                 if candidate.tmdb_id or candidate.external_id
             ]
-            return {
-                "status": "requires_manual",
-                "inspection_id": inspection_id,
-                "suggested_query": record.inspection.suggested_query,
-                "media_type": record.inspection.media_type,
-                "message": (
-                    "自动匹配类型与目录检测类型不一致，需要人工确认"
-                    if has_identity and match.media_type != record.inspection.media_type
-                    else match.error or "自动匹配结果需要人工确认"
-                ),
-                "candidates": candidates,
-            }
+            return requires_manual(
+                "自动匹配类型与目录检测类型不一致，需要人工确认"
+                if has_identity and match.media_type != inspection.media_type
+                else match.error or "自动匹配结果需要人工确认",
+                candidates,
+            )
+        if record.scope_type == "directory" and match.tmdb_id:
+            if conflict := _automatic_directory_tmdb_conflict(inspection, match.tmdb_id):
+                return requires_manual(conflict)
         preview = self.preview(
             owner, inspection_id, match.tmdb_id, match.media_type,
             selection_source="automatic",
             provider=str(getattr(match, "provider", "") or "tmdb"),
             external_id=str(getattr(match, "external_id", "") or ""),
         )
+        if match.media_type == "tv":
+            prepared = self.store.get_preview(owner, preview["preview_id"])
+            for plan in prepared.plans:
+                if plan.confirmation_constraint == "unresolved_chapter_season":
+                    self.store.consume_preview(owner, preview["preview_id"])
+                    return requires_manual(plan.note)
         return {"status": "matched", **preview}
 
     @_directory_scrape_operation
@@ -1788,6 +1838,7 @@ class DirectoryScrapeService:
 
             check_cancel()
             from app.modules.download_staging_cleanup import source_inside_protected_staging
+            from app.modules.organize_execution import assert_staging_write_allowed
             from app.modules.organize_tasks import _cleanup_manual_source_root
             from app.repositories import download_requests as download_requests_repo
             from app.repositories.download_staging import list_staging_cleanup_requests
@@ -1798,6 +1849,7 @@ class DirectoryScrapeService:
                 self.client, current.directory_id, active_ids,
             ):
                 raise DirectoryScrapeConflictError("下载目录仍在写入或整理中，请等待当前任务完成后重新预览")
+            assert_staging_write_allowed(self.client, target_id=current_rules.target_dir_id)
             _plans, stats = organizer.organize(
                 record.inspection.directory_id,
                 current_rules,
@@ -2011,7 +2063,7 @@ class DirectoryScrapeService:
         season_detail_cache: dict[tuple[str, int], dict] = {}
         evidence = build_directory_episode_evidence([
             (
-                item.relative_dir or "__root__",
+                item.parent_id or item.relative_dir or "__root__",
                 "/".join(
                     value for value in (inspection.directory_name, item.relative_dir) if value
                 ),
@@ -2021,12 +2073,12 @@ class DirectoryScrapeService:
             for item in inspection.videos
         ])
         sequence_evidence = build_directory_episode_evidence([
-            (item.relative_dir or "__root__", inspection.directory_name, item.season, item.episode)
+            (item.parent_id or item.relative_dir or "__root__", inspection.directory_name, item.season, item.episode)
             for item in inspection.videos
         ], minimum_episodes=1)
         directory_members: dict[str, int] = {}
         for item in inspection.videos:
-            key = item.relative_dir or "__root__"
+            key = item.parent_id or item.relative_dir or "__root__"
             directory_members[key] = directory_members.get(key, 0) + 1
 
         def load_season_detail(tmdb_id: str, season: int) -> dict:
@@ -2060,7 +2112,7 @@ class DirectoryScrapeService:
             parent_path = "/".join(
                 value for value in (inspection.directory_name, item.relative_dir) if value
             )
-            directory_evidence = evidence.get(item.relative_dir or "__root__")
+            directory_evidence = evidence.get(item.parent_id or item.relative_dir or "__root__")
             mapping = infer_episode_mapping(
                 source_season=effective_season,
                 source_episode=source_episode,
@@ -2083,69 +2135,39 @@ class DirectoryScrapeService:
                     detail=detail,
                     source_season_detail=load_season_detail(tmdb_id, source_season),
                     special_season_detail=load_season_detail(tmdb_id, 0),
-                    directory_evidence=sequence_evidence.get(item.relative_dir or "__root__"),
-                    directory_member_count=directory_members[item.relative_dir or "__root__"],
+                    directory_evidence=sequence_evidence.get(item.parent_id or item.relative_dir or "__root__"),
+                    directory_member_count=directory_members[item.parent_id or item.relative_dir or "__root__"],
                 )
                 if overflow_mapping is not None:
                     mapping = overflow_mapping
-            # 单季 TMDB 条目下，发布方可能按 cour 重置为 E01，也可能继续
-            # 使用 TMDB 绝对集号。两种形式都先要求同目录形成连续证据，再由
-            # ``infer_merged_season_cour_mapping`` 用完整停播分段证明唯一目标；
-            # 单文件、缺集目录和分段数量不唯一时均保持原位置并失败关闭。
+            # 目录手选作品和自动整理共用同一停播分段与历史校验。对编号
+            # 重叠的局部包也必须核实，不能仅凭首集大于 24 自动采用绝对编号。
             counts_by_season = season_episode_counts(detail)
-            merged_target_count = (
-                next(iter(counts_by_season.values()))
-                if len(counts_by_season) == 1
-                else None
-            )
-            merged_cour_directory_evidence = (
-                directory_evidence is not None
-                and directory_evidence.contiguous
-                and directory_evidence.source_season == effective_season
-                and directory_evidence.episode_count >= 3
-                and source_episode is not None
-                and directory_evidence.range_start <= source_episode
-                <= directory_evidence.range_end
-                and (
-                    directory_evidence.range_start == 1
-                    or directory_evidence.range_end == merged_target_count
-                )
-            )
-            split_cour_probe_needed = merged_cour_directory_evidence and (
-                not mapping.changed
-                or (
-                    mapping.mode == "absolute"
-                    and mapping.target_episode == source_episode
-                )
-            )
             if (
-                mode == "auto"
-                and split_cour_probe_needed
-                and effective_season is not None
-                and effective_season >= 2
-                and source_episode is not None
+                mode == "auto" and not special and episode_override is None and season_override is None
+                and effective_season is not None and effective_season >= 2 and source_episode is not None
                 and season_detail_loader is not None
+                and len(counts_by_season) == 1 and effective_season not in counts_by_season
             ):
-                if len(counts_by_season) == 1 and effective_season not in counts_by_season:
-                    merged_target_season = next(iter(counts_by_season))
+                target_number, count = next(iter(counts_by_season.items()))
+                context = extract_recognition_context(item.name, parent_path)
+                whole_range = directory_evidence is not None and (
+                    directory_evidence.range_start == 1 or directory_evidence.range_end == count
+                )
+                if whole_range or mapping.changed or context.filename_year:
                     tmdb_id = str(detail.get("id") or "").strip()
-                    cache_key = (tmdb_id, merged_target_season)
-                    if cache_key not in season_detail_cache:
-                        try:
-                            loaded = season_detail_loader(tmdb_id, merged_target_season)
-                        except Exception:
-                            loaded = {}
-                        season_detail_cache[cache_key] = (
-                            dict(loaded) if isinstance(loaded, dict) else {}
-                        )
                     merged_mapping = infer_merged_season_cour_mapping(
                         source_season=effective_season,
                         source_episode=source_episode,
                         detail=detail,
-                        season_detail=season_detail_cache[cache_key],
+                        season_detail=load_season_detail(tmdb_id, target_number),
                         directory_evidence=directory_evidence,
+                        source_year=context.filename_year,
+                        prior_positions=archived_release_positions(context, detail),
                     )
-                    if merged_mapping.confidence >= 1.0:
+                    if merged_mapping.reason in {"ambiguous_merged_numbering", "publisher_reset_verified_by_archive"} or (
+                        whole_range and merged_mapping.confidence >= 1.0
+                    ):
                         mapping = merged_mapping
             target_season = mapping.target_season
             target_episode = mapping.target_episode
@@ -2248,22 +2270,22 @@ class DirectoryScrapeService:
         snapshot_by_id = {}
         for item in inspection.videos:
             cloud = self._as_cloud_file(item)
-            videos_by_dir.setdefault(item.relative_dir, []).append(cloud)
+            videos_by_dir.setdefault(item.parent_id, []).append(cloud)
             snapshot_by_id[item.file_id] = item
         for item in inspection.companions:
             cloud = self._as_cloud_file(item)
-            companions_by_dir.setdefault(item.relative_dir, []).append(cloud)
+            companions_by_dir.setdefault(item.parent_id, []).append(cloud)
             snapshot_by_id[item.file_id] = item
         plan_by_id = {plan.file_id: plan for plan in plans}
         result: list[dict] = []
         assigned: set[str] = set()
-        for relative_dir, companions in companions_by_dir.items():
+        for parent_id, companions in companions_by_dir.items():
             subtitles = [
                 item for item in companions
                 if media_role(item.name) == "subtitle"
             ]
             subtitle_result = plan_subtitle_companions(
-                videos_by_dir.get(relative_dir, []), subtitles
+                videos_by_dir.get(parent_id, []), subtitles
             )
             for subtitle_plan in subtitle_result.plans:
                 plan = plan_by_id.get(subtitle_plan.video_file_id)
@@ -2292,7 +2314,7 @@ class DirectoryScrapeService:
                 if media_role(item.name) != "subtitle"
             ]
             for plan in plans:
-                if plan.original_path != relative_dir:
+                if plan.original_parent_id != parent_id:
                     continue
                 for companion in organizer._companions_for_plan(plan, non_subtitles):
                     if companion.file_id in assigned:

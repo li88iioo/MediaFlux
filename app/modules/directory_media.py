@@ -10,16 +10,20 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from app.clients.guangya import GuangYaClient, GuangYaFile
+from app.modules.directory_media_han import TRADITIONAL_TO_SIMPLIFIED
 from app.modules.directory_scrape_errors import (
     DirectoryScrapeConflictError,
     DirectoryScrapeRequestError,
     DirectoryScrapeStateError,
 )
 from app.modules.organize import Organizer, OrganizeRules, organize_rules_snapshot
+from app.modules.organize_identity import mixed_confirmation_season_years
 from app.modules.organize_postprocess import media_extension, media_role, normalized_stem
 from app.modules.organize_scan import is_release_promo_file, release_promo_snapshot
-from app.modules.scraper import TMDBScraper, strip_staging_directory_prefix
+from app.modules.recognition.resolver import _resolve_explicit_tmdb_marker, _strip_explicit_tmdb_markers
+from app.modules.scraper import TMDBScraper, has_unresolved_season_hint, strip_staging_directory_prefix
 from app.modules.special_media import (
+    fixed_special_media_position,
     is_sample_media_path,
     is_special_directory_name,
     is_special_media_name,
@@ -271,6 +275,7 @@ class DirectoryMediaInspector:
         ]
         videos, pending_videos = self._select_primary_media_group(
             normalized_identities, allow_attached_sequence=not rules.nsfw_exclusive,
+            respect_tmdb_markers=not rules.nsfw_exclusive,
         )
         special_only = bool(normalized_identities) and all(
             item.special for item in normalized_identities
@@ -283,6 +288,7 @@ class DirectoryMediaInspector:
         )
         requires_manual_match = inferred_sequence or (
             special_only and self._ambiguous_special_source(source_identity)
+            and not all(_resolve_explicit_tmdb_marker(item.name)[0] for item in videos)
         )
         manual_match_reason = ""
         if inferred_sequence:
@@ -333,6 +339,14 @@ class DirectoryMediaInspector:
             item.episode is not None and item.season is None
             for item in videos
         )
+        has_unresolved_part = has_unseasoned_episodes and any(
+            item.episode is not None and item.season is None
+            and has_unresolved_season_hint(
+                item.name, self._recognition_parent_path(source.name, item.relative_dir),
+                source_episode=item.episode,
+            )
+            for item in videos
+        )
         parsed_directory_season = self._optional_season(parsed_dir.get("season"))
         season = None
         season_inferred = False
@@ -349,11 +363,11 @@ class DirectoryMediaInspector:
                 )
             if parsed_directory_season is not None:
                 season = parsed_directory_season
-            elif len(video_seasons) == 1:
+            elif len(video_seasons) == 1 and not has_unresolved_part:
                 # 同一批文件只有一个明确季号时，裸集号文件继承该季，避免误落 S01。
                 season = next(iter(video_seasons))
                 season_inferred = has_unseasoned_episodes
-            elif not video_seasons and any(item.episode is not None for item in videos):
+            elif not video_seasons and has_unseasoned_episodes and not has_unresolved_part:
                 # 裸集号文件为父目录续作别名提供剧集上下文。例如 ``04.mkv``
                 # 位于 ``... 2nd Attack`` 时可安全解释为第二季；普通电影目录
                 # 单独出现该短语时仍不会触发季号推断。
@@ -644,10 +658,17 @@ class DirectoryMediaInspector:
                 videos[index].file_id,
             ),
         )
-        used: set[int] = set()
+        fixed = {
+            index: episode for index in ordered
+            if (episode := fixed_special_media_position(videos[index].name)) is not None
+        }
+        used = set(fixed.values())
         next_episode = 1
         for index in ordered:
             item = videos[index]
+            if index in fixed:
+                videos[index] = replace(item, season=0, episode=fixed[index])
+                continue
             desired = item.episode
             if desired is None or desired <= 0 or desired in used:
                 while next_episode in used:
@@ -712,6 +733,7 @@ class DirectoryMediaInspector:
         identities: list[_VideoIdentity],
         *,
         allow_attached_sequence: bool = False,
+        respect_tmdb_markers: bool = True,
     ) -> tuple[list[MediaSnapshot], list[PendingMedia]]:
         """选择唯一明确的主媒体组，并隔离极少量低信息异常视频。
 
@@ -720,11 +742,40 @@ class DirectoryMediaInspector:
         """
         if allow_attached_sequence:
             identities = cls._infer_attached_episode_sequence(identities)
+        declared_ids = set()
+        file_ids = set()
+        if respect_tmdb_markers:
+            for item in identities:
+                explicit_id, conflict = _resolve_explicit_tmdb_marker(item.file.name)
+                parent_id, parent_conflict = _resolve_explicit_tmdb_marker(item.file.relative_dir, nearest_first=True)
+                if conflict or (parent_conflict and not explicit_id):
+                    raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
+                file_ids.add(explicit_id)
+                declared_id = explicit_id or item.tmdb_id or parent_id
+                if declared_id:
+                    declared_ids.add(declared_id)
+        if len(declared_ids) > 1:
+            raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
+
         special = [item for item in identities if item.special]
         special_files = [item.file for item in special]
         regular = [item for item in identities if not item.special]
         if not regular:
+            if len({item.year for item in special if item.year}) > 1:
+                raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
+            cls._validate_special_ownership(special, [])
             return special_files, []
+
+        season_years = [(item.file.season, item.year) for item in regular]
+        shared_multiseason_id = (
+            len(file_ids) == 1 and "" not in file_ids
+            and len({season for season, _ in season_years}) > 1
+            and all(
+                item.media_type == "tv" and item.file.season not in (None, 0)
+                and item.file.episode is not None for item in regular
+            )
+            and not mixed_confirmation_season_years(season_years)
+        )
 
         strong: list[_VideoIdentity] = []
         weak: list[_VideoIdentity] = []
@@ -743,10 +794,11 @@ class DirectoryMediaInspector:
                 for item in regular
             }
             parent_identities.discard("")
-            if len(parent_identities) > 1:
+            if len(parent_identities) > 1 and not shared_multiseason_id:
                 raise DirectoryScrapeRequestError(
                     "目录包含多个低信息媒体子目录，请进入具体作品目录分别刮削"
                 )
+            cls._validate_special_ownership(special, regular)
             return [item.file for item in regular] + special_files, []
 
         groups: list[list[_VideoIdentity]] = []
@@ -755,7 +807,7 @@ class DirectoryMediaInspector:
                 (
                     group
                     for group in groups
-                    if cls._same_title_identity(
+                    if shared_multiseason_id or cls._same_title_identity(
                         item.title,
                         group[0].title,
                         "tv" if "tv" in {item.media_type, group[0].media_type} else "movie",
@@ -854,25 +906,12 @@ class DirectoryMediaInspector:
         ]
         weak = [item for item in all_weak if item not in positional_weak]
         primary.extend(positional_weak)
-        tmdb_ids = {item.tmdb_id for item in primary if item.tmdb_id}
         years = {item.year for item in primary if item.year}
-        if len(tmdb_ids) > 1 or len(years) > 1:
+        if len(years) > 1 and not shared_multiseason_id:
             raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
-
-        primary_title = primary[0].title
-        for item in special:
-            special_title = cls._special_identity_title(item.title)
-            if item.tmdb_id and tmdb_ids and item.tmdb_id not in tmdb_ids:
-                raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
-            if item.year and years and item.year not in years:
-                raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
-            if (
-                not item.special_container
-                and special_title
-                and not cls._weak_identity_title(special_title)
-                and not cls._same_title_identity(special_title, primary_title, "tv")
-            ):
-                raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
+        if years and any(item.year and item.year not in years for item in special):
+            raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
+        cls._validate_special_ownership(special, primary)
 
         if not weak:
             return [item.file for item in primary] + special_files, []
@@ -900,6 +939,36 @@ class DirectoryMediaInspector:
         return [item.file for item in primary] + special_files, pending
 
     @classmethod
+    def _validate_special_ownership(
+        cls, specials: list[_VideoIdentity], primary: list[_VideoIdentity],
+    ) -> None:
+        if not specials:
+            return
+        roots = {cls._weak_parent_identity(item.file.relative_dir) for item in specials}
+        primary_roots = {cls._weak_parent_identity(item.file.relative_dir) for item in primary}
+        titles = {item.title for item in primary if not cls._weak_identity_title(item.title)}
+        if not primary and len(roots) > 1:
+            raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
+        for root in roots - primary_roots if primary else ():
+            # 季目录和 Extras 可共享作品根。不同命名分支必须先证明归属，
+            # 不能把“在 Specials 里”用作放过别的作品的理由。
+            if not root or not any(
+                cls._same_title_identity(root.rsplit("/", 1)[-1], title, "tv")
+                for title in titles
+            ):
+                raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
+        for item in specials:
+            if item.special_container:
+                continue  # 归属已由作品根保护，花絮可使用独立标题。
+            title = cls._special_identity_title(item.title)
+            if cls._weak_identity_title(title):
+                continue
+            if titles and not any(cls._same_title_identity(title, known, "tv") for known in titles):
+                raise DirectoryScrapeRequestError(_MIXED_MEDIA_MESSAGE)
+            if not primary:
+                titles.add(title)
+
+    @classmethod
     def _ambiguous_special_source(cls, value: str) -> bool:
         """Specials-only 目录只有在作品目录名明确时才允许自动匹配。"""
         text = unicodedata.normalize("NFKC", (value or "")).strip()
@@ -917,13 +986,15 @@ class DirectoryMediaInspector:
     def _weak_parent_identity(cls, relative_dir: str) -> str:
         meaningful: list[str] = []
         for part in re.split(r"[/\\]+", (relative_dir or "")):
-            text = part.strip()
-            if not text or is_special_directory_name(text):
+            text = _strip_explicit_tmdb_markers(part).strip()
+            if is_special_directory_name(text):
+                break
+            if not text:
                 continue
             if re.fullmatch(
                 r"(?i)(?:season[ ._-]*\d{1,2}|s\d{1,2}|"
                 r"第[零〇一二两三四五六七八九十百0-9]{1,4}季|"
-                r"disc[ ._-]*\d+|cd[ ._-]*\d+|"
+                r"(?:part|cour|disc|cd)[ ._-]*\d+|"
                 r"2160p|1080p|720p|480p|extras?)",
                 text,
             ):
@@ -941,8 +1012,8 @@ class DirectoryMediaInspector:
             "video", "movie", "episode", "ep", "clip", "unknown",
         }:
             return True
-        if re.search(r"[\u4e00-\u9fff]", key):
-            return len(key) < 2
+        if not key.isascii():
+            return False
         return len(key) <= 3
 
     @classmethod
@@ -976,12 +1047,12 @@ class DirectoryMediaInspector:
         videos_by_dir: dict[str, list[MediaSnapshot]] = {}
         companions_by_dir: dict[str, list[MediaSnapshot]] = {}
         for video in videos:
-            videos_by_dir.setdefault(video.relative_dir, []).append(video)
+            videos_by_dir.setdefault(video.parent_id, []).append(video)
         for companion in companions:
-            companions_by_dir.setdefault(companion.relative_dir, []).append(companion)
+            companions_by_dir.setdefault(companion.parent_id, []).append(companion)
 
-        for relative_dir, directory_companions in companions_by_dir.items():
-            directory_videos = videos_by_dir.get(relative_dir, [])
+        for parent_id, directory_companions in companions_by_dir.items():
+            directory_videos = videos_by_dir.get(parent_id, [])
             subtitles = [item for item in directory_companions if item.role == "subtitle"]
             subtitle_result = plan_subtitle_companions(directory_videos, subtitles)
             allowed.update(str(plan.file.file_id) for plan in subtitle_result.plans)
@@ -1017,31 +1088,26 @@ class DirectoryMediaInspector:
             " ",
             normalized,
         )
-        return re.sub(
-            r"[^a-z0-9\u3040-\u30ff\u31f0-\u31ff\u3400-\u9fff"
-            r"\uac00-\ud7af]+",
-            "",
-            normalized,
-        )
+        return "".join(character for character in normalized if character.isalnum())
 
     @classmethod
-    def _identity_pinyin_key(cls, value: str) -> str:
-        normalized = unicodedata.normalize("NFKC", (value or ""))
-        try:
-            from pypinyin import Style, lazy_pinyin
-            normalized = "".join(lazy_pinyin(normalized, style=Style.NORMAL))
-        except Exception:
-            pass
-        return re.sub(r"[^a-z0-9]+", "", normalized.casefold())
+    def _same_script_title(cls, left: str, right: str) -> bool:
+        left = cls._identity_key(left)
+        right = cls._identity_key(right)
+        return bool(left and len(left) == len(right)) and all(
+            a == b or TRADITIONAL_TO_SIMPLIFIED.get(ord(a)) == b
+            or TRADITIONAL_TO_SIMPLIFIED.get(ord(b)) == a
+            for a, b in zip(left, right)
+        )
 
     @classmethod
     def _same_title_identity(cls, left: str, right: str, media_type: str) -> bool:
         """剧集目录允许繁简体及单侧副标题差异，电影仍保持严格判定。"""
-        if cls._identity_key(left) == cls._identity_key(right):
+        if (key := cls._identity_key(left)) and key == cls._identity_key(right):
             return True
         if media_type != "tv":
             return False
-        if cls._identity_pinyin_key(left) == cls._identity_pinyin_key(right):
+        if cls._same_script_title(left, right):
             return True
 
         left_normalized = unicodedata.normalize("NFKC", (left or ""))
@@ -1053,7 +1119,7 @@ class DirectoryMediaInspector:
             return False
         left_base = qualifier.sub(" ", left_normalized)
         right_base = qualifier.sub(" ", right_normalized)
-        return cls._identity_pinyin_key(left_base) == cls._identity_pinyin_key(right_base)
+        return cls._same_script_title(left_base, right_base)
 
     @staticmethod
     def _snapshot(
