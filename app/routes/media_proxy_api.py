@@ -28,6 +28,7 @@ from app.modules.media_proxy_forwarding import (
 from app.modules.media_server_profiles import (
     list_configured_profiles,
     media_proxy_binding_identity,
+    media_server_upstream_identity,
     resolve_proxy_instance,
 )
 from app.web import api_error, api_response, require_api_login
@@ -45,7 +46,7 @@ def _manager(request: Request):
     return getattr(request.app.state, "media_proxy_manager", get_media_proxy_manager())
 
 
-def _boolean_value(value, *, default: bool = False) -> bool:
+def _boolean_value(value, *, default: bool = False, label: str = "转发头信任开关") -> bool:
     if value is None:
         return default
     if isinstance(value, bool):
@@ -57,7 +58,7 @@ def _boolean_value(value, *, default: bool = False) -> bool:
         return True
     if normalized in {"0", "false", "no", "off"}:
         return False
-    raise ValueError("转发头信任开关无效")
+    raise ValueError(f"{label}无效")
 
 
 def _instance_json(row, runtime: dict[int, dict[str, Any]] | None) -> dict:
@@ -65,12 +66,15 @@ def _instance_json(row, runtime: dict[int, dict[str, Any]] | None) -> dict:
     config_source = str(row["config_source"] or "custom")
     source_label = "自定义上游"
     upstream_url = str(row["upstream_url"] or "")
+    upstream_identity = ""
     has_api_key = bool(row["api_key"])
     try:
-        resolved = resolve_proxy_instance(row)
+        resolved = resolve_proxy_instance(row, require_available=False)
         upstream_url = str(resolved.get("upstream_url") or upstream_url)
         has_api_key = bool(resolved.get("api_key"))
         source_label = str(resolved.get("source_label") or source_label)
+        if upstream_url:
+            upstream_identity = media_server_upstream_identity(resolved["server_type"], upstream_url)
     except ValueError:
         labels = {profile.source: profile.label for profile in list_configured_profiles()}
         source_label = labels.get(config_source, source_label)
@@ -81,6 +85,7 @@ def _instance_json(row, runtime: dict[int, dict[str, Any]] | None) -> dict:
         "config_source": config_source,
         "source_label": source_label,
         "upstream_url": upstream_url,
+        "upstream_identity": upstream_identity,
         "api_key": _MASK if has_api_key else "",
         "has_api_key": has_api_key,
         "listen_host": row["listen_host"],
@@ -167,7 +172,10 @@ def _validated_instance(data: dict, existing=None) -> tuple[dict | None, str]:
     if trust_forwarded_headers and not trusted_proxy_cidrs:
         return None, "启用转发头信任时至少填写一个可信代理地址"
 
-    enabled = bool(data.get("enabled", True))
+    try:
+        enabled = _boolean_value(data.get("enabled", True), label="实例启用开关")
+    except ValueError as exc:
+        return None, str(exc)
     if config_source == "custom":
         server_type = str(data.get("server_type") or "jellyfin").strip().lower()
         if server_type not in {"jellyfin", "emby"}:
@@ -223,13 +231,17 @@ def _validated_binding(data: dict, instance) -> tuple[dict | None, str]:
         return None, "播放来源只支持 guangya"
     if not guangya_file_id:
         return None, "光鸭绑定必须填写文件 ID"
+    try:
+        enabled = _boolean_value(data.get("enabled", True), label="映射启用开关")
+    except ValueError as exc:
+        return None, str(exc)
     return {
         "media_item_id": media_item_id,
         "media_source_id": media_source_id,
         "source_type": source_type,
         "guangya_file_id": guangya_file_id,
         "local_relative_path": "",
-        "enabled": 1 if data.get("enabled", True) else 0,
+        "enabled": int(enabled),
     }, ""
 
 
@@ -447,10 +459,16 @@ async def create_binding(instance_id: int, request: Request, data: dict = Body(.
     payload, error = _validated_binding(data, instance)
     if payload is None:
         return api_error(error or "绑定参数校验失败", 400)
+    expected_identity = data.get("upstream_identity")
+    if not isinstance(expected_identity, str) or len(expected_identity) != 64:
+        return api_error("缺少有效的上游实例身份，请刷新实例列表后重新打开映射窗口", 400)
     try:
         row = await asyncio.to_thread(
-            media_proxy_repo.create_media_proxy_binding, instance_id=instance_id, **payload
+            media_proxy_repo.create_media_proxy_binding,
+            instance_id=instance_id, expected_upstream_identity=expected_identity, **payload,
         )
+    except media_proxy_repo.MediaProxyBindingUpstreamChanged as exc:
+        return api_error(str(exc), 409)
     except sqlite3.IntegrityError:
         return api_error("该媒体项目和媒体源已经存在绑定", 409)
     except LookupError as exc:

@@ -3251,12 +3251,12 @@ class HybridMediaProxyTests(unittest.TestCase):
         instance = {
             **self._instance(),
             "server_type": "jellyfin",
-            "upstream_url": "http://media.example:8096",
+            "upstream_url": "https://media.example:8443/emby",
         }
         pinned = media_proxy._PinnedUpstreamTarget(
-            logical_url="http://media.example:8096/socket",
-            connect_url="http://203.0.113.10:8096/socket",
-            host_header="media.example:8096",
+            logical_url="https://media.example:8443/emby/socket",
+            connect_url="https://203.0.113.10:8443/emby/socket",
+            host_header="media.example:8443",
             sni_hostname="media.example",
             addresses=("203.0.113.10",),
         )
@@ -3282,7 +3282,8 @@ class HybridMediaProxyTests(unittest.TestCase):
             def __init__(self, *, connector, trace_configs=None, timeout=None) -> None:
                 self.closed = False
 
-            async def ws_connect(self, _target: str, **_kwargs):
+            async def ws_connect(self, target: str, **_kwargs):
+                assert target == "wss://media.example:8443/emby/socket?device=one&device=two"
                 return upstream
 
             async def close(self) -> None:
@@ -3293,7 +3294,7 @@ class HybridMediaProxyTests(unittest.TestCase):
                 self.headers = httpx.Headers({
                     "Authorization": 'MediaBrowser Token="client-token"',
                 })
-                self.query_params = httpx.QueryParams()
+                self.query_params = httpx.QueryParams("device=one&api_key=client-token&device=two")
                 self.url = SimpleNamespace(query="")
                 self.scope = {"subprotocols": []}
                 self.close_calls: list[dict[str, object]] = []
@@ -3329,10 +3330,13 @@ class HybridMediaProxyTests(unittest.TestCase):
             "app.modules.media_proxy.TCPConnector", return_value=object(),
         ), patch(
             "app.modules.media_proxy.ClientSession", Session,
-        ):
+        ), patch(
+            "socket.getaddrinfo", side_effect=socket.gaierror(socket.EAI_NONAME, "offline fixture"),
+        ) as dns:
             assert isinstance(websocket_route, WebSocketRoute)
-            asyncio.run(websocket_route.endpoint(downstream, "socket"))
+            asyncio.run(websocket_route.endpoint(downstream, "emby/socket"))
 
+        dns.assert_not_called()
         self.assertEqual(upstream.close_calls, [{
             "code": 1001,
             "message": b"client leaving",

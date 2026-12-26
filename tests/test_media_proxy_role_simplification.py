@@ -82,6 +82,121 @@ class MediaProxyProfileApiTests(InitializedWebTestCase):
             raise AssertionError("页面未输出 CSRF Token")
         return match.group(1)
 
+    def test_manual_binding_is_written_only_to_the_upstream_seen_by_the_editor(self):
+        from fastapi.testclient import TestClient
+
+        from app.main import create_app
+        from app.repositories import media_proxy as repository
+        from tests.test_config_empty_values_api import login
+
+        form = {
+            "name": "客厅",
+            "server_type": "emby",
+            "listen_host": "127.0.0.1",
+            "listen_port": 31654,
+            "upstream_url": "http://192.168.10.10:8096/emby",
+            "enabled": "false",
+        }
+        binding = {
+            "media_item_id": "42", "media_source_id": "12",
+            "source_type": "guangya", "guangya_file_id": "542", "enabled": "false",
+        }
+        with TestClient(create_app(start_background=False)) as client:
+            headers = login(client)
+            root = "/api/media-proxy"
+            response = client.post(root, json=form, headers=headers)
+            self.assertEqual(response.status_code, 201, response.text)
+            old = response.json()["instance"]
+            instance_id = old["id"]
+            old_identity = old["upstream_identity"]
+            path = f"{root}/{instance_id}"
+            bindings = f"{path}/bindings"
+
+            original = client.post(bindings, headers=headers, json={
+                **binding, "media_item_id": "41", "enabled": True, "upstream_identity": old_identity,
+            })
+            self.assertEqual(original.status_code, 201, original.text)
+            updated = client.put(path, headers=headers, json={
+                **form, "upstream_url": "http://192.168.10.20:8096/emby",
+            })
+            self.assertEqual(updated.status_code, 200, updated.text)
+            stale = client.post(bindings, headers=headers, json={
+                **binding, "upstream_identity": old_identity,
+            })
+            self.assertEqual(stale.status_code, 409, stale.text)
+            rows = client.get(bindings).json()
+            self.assertEqual([(row["media_item_id"], row["needs_review"]) for row in rows], [("41", True)])
+            self.assertEqual(client.post(bindings, headers=headers, json=binding).status_code, 400)
+
+            current = next(row for row in client.get(root).json() if row["id"] == instance_id)
+            self.assertFalse(old["enabled"])
+            self.assertFalse(current["enabled"])
+            self.assertNotEqual(old["upstream_identity"], current["upstream_identity"])
+            fresh = client.post(bindings, headers=headers, json={
+                **binding, "upstream_identity": current["upstream_identity"],
+            })
+            self.assertEqual(fresh.status_code, 201, fresh.text)
+            self.assertFalse(fresh.json()["binding"]["enabled"])
+            self.assertIsNone(repository.get_media_proxy_binding(
+                instance_id, ("42",), ("12",), upstream_identity=current["upstream_identity"],
+            ))
+            live = client.post(bindings, headers=headers, json={
+                **binding, "media_item_id": "43", "enabled": True,
+                "upstream_identity": current["upstream_identity"],
+            })
+            self.assertEqual(live.status_code, 201, live.text)
+            matched = repository.get_media_proxy_binding(
+                instance_id, ("43",), ("12",), upstream_identity=current["upstream_identity"],
+            )
+            self.assertIsNotNone(matched)
+            self.assertEqual(matched["guangya_file_id"], "542")
+
+    def test_configured_profile_switch_between_validation_and_binding_write(self):
+        from fastapi.testclient import TestClient
+
+        from app.main import create_app
+        from app.repositories import media_proxy as repository
+        from tests.test_config_empty_values_api import login
+
+        source = "http://192.168.10.10:8096/jellyfin"
+        destination = "http://192.168.10.20:8096/jellyfin"
+        with (
+            patch.dict("os.environ", JELLYFIN_URL=source, JELLYFIN_ENABLED="1", JELLYFIN_API_KEY="fixture-key") as environment,
+            TestClient(create_app(start_background=False)) as client,
+        ):
+            headers = login(client)
+            root = "/api/media-proxy"
+            reply = client.post(root, headers=headers, json={
+                "name": "配置档案", "config_source": "configured:jellyfin",
+                "listen_host": "127.0.0.1", "listen_port": 31655, "enabled": False,
+            })
+            self.assertEqual(reply.status_code, 201, reply.text)
+            instance = reply.json()["instance"]
+            self.assertEqual(instance["upstream_url"], source)
+            instance_id = instance["id"]
+            path = f"{root}/{instance_id}/bindings"
+            create = repository.create_media_proxy_binding
+
+            def switch_profile_before_write(**kwargs):
+                environment["JELLYFIN_URL"] = destination
+                return create(**kwargs)
+
+            binding = {
+                "media_item_id": "42", "media_source_id": "12", "source_type": "guangya",
+                "guangya_file_id": "542", "upstream_identity": instance["upstream_identity"],
+            }
+            with patch.object(repository, "create_media_proxy_binding", side_effect=switch_profile_before_write):
+                stale = client.post(path, json=binding, headers=headers)
+            self.assertEqual(stale.status_code, 409, stale.text)
+            self.assertEqual(client.get(path).json(), [])
+            fresh = next(row for row in client.get(root).json() if row["id"] == instance_id)
+            self.assertEqual(fresh["upstream_url"], destination)
+            self.assertNotEqual(fresh["upstream_identity"], instance["upstream_identity"])
+            response = client.post(path, json={
+                **binding, "upstream_identity": fresh["upstream_identity"],
+            }, headers=headers)
+            self.assertEqual(response.status_code, 201, response.text)
+
     def test_profiles_and_configured_instance_do_not_expose_secret(self):
         from fastapi.testclient import TestClient
 

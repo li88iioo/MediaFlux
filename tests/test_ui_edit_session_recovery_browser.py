@@ -18,6 +18,7 @@ from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 from jinja2 import Environment, FileSystemLoader
+from app.modules.media_server_profiles import media_server_upstream_identity
 from app.modules.rss_subscription_config import RSS_SUBSCRIPTION_DEFAULTS
 from app.repositories.media_subscriptions import MEDIA_SUBSCRIPTION_DEFAULTS
 
@@ -56,6 +57,7 @@ PROXY = "/api/media-proxy"
 PROXY_INSTANCES = [
     dict(id=i, name=f"反代 {i}", config_source="custom", server_type="jellyfin",
          upstream_url="http://jellyfin.invalid", listen_host="127.0.0.1",
+         upstream_identity=media_server_upstream_identity("jellyfin", "http://jellyfin.invalid"),
          listen_port=18096 + i, enabled=True, status="running")
     for i in (1, 2)
 ]

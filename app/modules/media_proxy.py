@@ -2680,13 +2680,6 @@ def _join_upstream_url(parsed: httpx.URL, request_path: str) -> httpx.URL:
     return parsed.copy_with(path="/" if joined_path == "/" else joined_path)
 
 
-def _upstream_target(upstream: str, request_path: str) -> str:
-    _, parsed = _parse_upstream_url(upstream)
-    _resolve_upstream_addresses(parsed, allow_dns_failure=True)
-    target = str(_join_upstream_url(parsed, request_path))
-    return target.rstrip("/") if httpx.URL(target).path == "/" else target
-
-
 @dataclass(frozen=True)
 class _PinnedUpstreamTarget:
     logical_url: str
@@ -4448,8 +4441,10 @@ async def _client_is_authorized(
         raise _UpstreamAuthorizationError(502, "无法向媒体服务器校验登录状态") from exc
 
 
-def _websocket_upstream_url(upstream: str, websocket: WebSocket, path: str) -> str:
-    target = httpx.URL(_upstream_target(upstream, "/" + path.lstrip("/")))
+def _websocket_upstream_url(logical_url: str, websocket: WebSocket, path: str = "") -> str:
+    target = httpx.URL(logical_url)
+    if path:
+        target = _join_upstream_url(target, path)
     scheme = "wss" if target.scheme == "https" else "ws"
     websocket_target = str(target.copy_with(scheme=scheme))
     query = _sanitized_query_string(websocket) if hasattr(websocket, "query_params") else websocket.url.query
@@ -5420,9 +5415,7 @@ def create_proxy_app(
                     str(instance["upstream_url"]),
                     "/" + path.lstrip("/"),
                 )
-                target = _websocket_upstream_url(
-                    str(instance["upstream_url"]), websocket, path
-                )
+                target = _websocket_upstream_url(pinned.logical_url, websocket)
                 connector = TCPConnector(
                     resolver=_PinnedResolver(pinned.sni_hostname, pinned.addresses),
                     use_dns_cache=True,

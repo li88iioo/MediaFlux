@@ -114,6 +114,10 @@ def delete_media_proxy_instance(instance_id: int) -> bool:
         return cur.rowcount > 0
 
 
+class MediaProxyBindingUpstreamChanged(ValueError):
+    pass
+
+
 def create_media_proxy_binding(
     *,
     instance_id: int,
@@ -123,6 +127,7 @@ def create_media_proxy_binding(
     guangya_file_id: str = "",
     local_relative_path: str = "",
     enabled: int = 1,
+    expected_upstream_identity: str | None = None,
 ) -> sqlite3.Row:
     """在同一事务内创建并回读绑定，避免并发删除造成响应竞态。"""
     from app.modules.media_server_profiles import media_proxy_binding_identity
@@ -134,6 +139,10 @@ def create_media_proxy_binding(
         if instance is None:
             raise LookupError("媒体反代实例不存在")
         upstream_identity = media_proxy_binding_identity(instance)
+        if expected_upstream_identity is not None and (
+            not upstream_identity or upstream_identity != expected_upstream_identity
+        ):
+            raise MediaProxyBindingUpstreamChanged("上游媒体服务器已变更，请刷新实例列表后重新打开映射窗口")
         cur = conn.execute(
             "INSERT INTO media_proxy_bindings("
             "instance_id,upstream_identity,media_item_id,media_source_id,source_type,guangya_file_id,"
