@@ -10,6 +10,8 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+
+from app.modules.offline import OfflineDecision
 from unittest.mock import patch
 
 from fastapi import FastAPI
@@ -34,7 +36,10 @@ class RSSFailureRecoveryClosureTests(InitializedWebTestCase):
     def setUp(self):
         self.enterContext(isolated_test_database())
         self.enterContext(patch.object(dispatcher, "get", return_value="http://qb.invalid"))
-        self.enterContext(patch.object(dispatcher, "analyze_offline_url", return_value=SimpleNamespace(allowed=True, reason="")))
+        self.enterContext(patch.object(
+            dispatcher, "analyze_offline_url",
+            return_value=OfflineDecision(True, "magnet", "shared-directory", "普通离线", ""),
+        ))
         self.enterContext(patch.object(rss_api, "require_api_login"))
         self.sequence = 0
 

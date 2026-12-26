@@ -320,6 +320,19 @@ def _retire_feeds(conn: sqlite3.Connection, sub_id: int, old: set[str], current:
     skip_pending_rss_entries(conn, removed, reason=_RETIRED_FEED)
 
 
+def _retire_released_rss_entries(conn: sqlite3.Connection, rows: Sequence[sqlite3.Row]) -> None:
+    sources: dict[int, set[str]] = {}
+    removed = []
+    for row in rows:
+        sub_id = row["rss_item_id"]
+        if sub_id not in sources:
+            subscription = conn.execute("SELECT parser,urls FROM rss_items WHERE id=?", (sub_id,)).fetchone()
+            sources[sub_id] = feed_keys(subscription["parser"], subscription["urls"]) if subscription else set()
+        if row["feed_key"] and row["feed_key"] not in sources[sub_id]:
+            removed.append(row["id"])
+    skip_pending_rss_entries(conn, removed, reason=_RETIRED_FEED)
+
+
 def _update_rss_subscription_in_connection(
     conn: sqlite3.Connection,
     sub_id: int,
@@ -553,6 +566,31 @@ def _rss_media_blocker(conn, media_key: str, *, exclude_id: int = 0, binding: bo
     ).fetchone()
 
 
+def _complete_rss_download_payload(previous: str, incoming: str) -> str | None:
+    from app.modules.download_dispatcher import normalize_download_url
+
+    try:
+        old = json.loads(previous or "{}")
+        if not isinstance(old, dict) or str(old.get("torrent_url") or "").strip():
+            return None
+        if link := str(old.get("link") or "").strip():
+            try:
+                normalize_download_url(link)
+            except ValueError:
+                pass
+            else:
+                return None
+        new = json.loads(incoming or "{}")
+        if not isinstance(new, dict):
+            return None
+        field = "torrent_url" if str(new.get("torrent_url") or "").strip() else "link"
+        value = str(new.get(field) or "").strip()
+        normalize_download_url(value)
+    except (TypeError, ValueError):
+        return None
+    return json.dumps({**old, field: value, "content_type": str(new.get("content_type") or "")}, ensure_ascii=False)
+
+
 def add_rss_entry_with_media(
     sub_id: int,
     title: str,
@@ -594,18 +632,27 @@ def add_rss_entry_with_media(
         "(COALESCE(e.processed,0)=(e.status='skipped') AND e.download_request_id IS NULL "
         "AND e.download_request_key='' AND e.download_backend='' "
         "AND (COALESCE(e.submitted_at,'')='' OR (e.status='skipped' AND m.skip_reason=?)) "
-        "AND e.failure_code='' AND e.failure_retryable=0 AND e.retry_count=0 AND COALESCE(e.failed_at,'')='') AS unconsumed "
+        "AND e.failure_code='' AND e.failure_retryable=0 AND e.retry_count=0 AND COALESCE(e.failed_at,'')='') AS unconsumed,"
+        "(e.status='failed' AND COALESCE(e.processed,0)=0 AND e.failure_code='missing_torrent_url' "
+        "AND e.download_request_id IS NULL AND e.download_request_key='' AND e.download_backend='' "
+        "AND e.retry_count=0 AND e.failure_retryable=0) AS missing_download "
         "FROM rss_entries e "
         "LEFT JOIN rss_entry_media m ON m.rss_entry_id=e.id "
-        "WHERE e.rss_item_id=? AND e.guid=? AND e.feed_key IN (?,'') LIMIT 1",
-        (_RSS_MEDIA_DUPLICATE_REASON, sub_id, guid, feed_key),
+        "WHERE e.rss_item_id=? AND e.guid=? AND e.feed_key IN (?,'') ORDER BY e.feed_key=? DESC LIMIT 1",
+        (_RSS_MEDIA_DUPLICATE_REASON, sub_id, guid, feed_key, feed_key),
     ).fetchone()
     duplicate_result = {"id": None, "status": "duplicate_guid", "skip_reason": ""}
-    # 同源原条目再次出现才能纠正旧版本丢失的时区，保留处理状态及下载回执。
+    completed_payload = None
     if (duplicate_guid is not None and feed_key and duplicate_guid["feed_key"] == feed_key
-            and duplicate_guid["title"] == title and pub_date and duplicate_guid["pub_date"] != pub_date):
-        connection.execute("UPDATE rss_entries SET pub_date=? WHERE id=?", (pub_date, duplicate_guid["id"]))
-    if duplicate_guid is not None and (not duplicate_guid["unconsumed"] or duplicate_guid["title"] != title):
+            and duplicate_guid["title"] == title):
+        # 同源原条目可纠正时区或补齐未消费的附件，保留人工状态及投递回执。
+        if pub_date and duplicate_guid["pub_date"] != pub_date:
+            connection.execute("UPDATE rss_entries SET pub_date=? WHERE id=?", (pub_date, duplicate_guid["id"]))
+        if duplicate_guid["missing_download"] or (duplicate_guid["status"] == "pending" and duplicate_guid["unconsumed"]):
+            completed_payload = _complete_rss_download_payload(duplicate_guid["payload"], payload)
+    if duplicate_guid is not None and (
+        (not duplicate_guid["unconsumed"] and completed_payload is None) or duplicate_guid["title"] != title
+    ):
         return duplicate_result
     # 原来源重新返回条目后才重评，编辑订阅地址本身不会放回下载队列。
     restored_feed = duplicate_guid is not None and (
@@ -613,7 +660,7 @@ def add_rss_entry_with_media(
         and duplicate_guid["skip_reason"] == _RETIRED_FEED
     )
     clear_pending_binding = False
-    if duplicate_guid is not None and not restored_feed:
+    if duplicate_guid is not None and not restored_feed and completed_payload is None:
         # 只重评未消费、来源未变的自动发现结果；不改写用户选择或下载回执。
         if not tmdb_id:
             # 识别失败同样会得到空 TMDB ID，因此在写事务中确认订阅确实已经解绑。
@@ -671,8 +718,9 @@ def add_rss_entry_with_media(
     processed_at = (duplicate_guid["processed_at"] or timestamp) if duplicate_guid is not None and processed else timestamp if processed else None
     if duplicate_guid is not None:
         connection.execute(
-            "UPDATE rss_entries SET status=?,processed=?,processed_at=?,submitted_at=NULL,payload=? WHERE id=?",
-            (status, processed, processed_at, payload, entry_id),
+            "UPDATE rss_entries SET status=?,processed=?,processed_at=?,submitted_at=NULL,payload=?,"
+            "failure_code='',failure_retryable=0,failed_at=NULL WHERE id=?",
+            (status, processed, processed_at, completed_payload if completed_payload is not None else payload, entry_id),
         )
     else:
         entry_id = connection.execute(
@@ -695,7 +743,7 @@ def add_rss_entry_with_media(
     if manual:
         return duplicate_result
     if duplicate_guid is not None:
-        if restored_feed or duplicate_guid["status"] == "pending":
+        if restored_feed or completed_payload is not None or duplicate_guid["status"] == "pending":
             return {**duplicate_result, "skip_reason": normalized_reason}
         return duplicate_result
     return {
@@ -1038,8 +1086,10 @@ def get_rss_entries_by_ids(entry_ids: Iterable[int]) -> dict[int, sqlite3.Row]:
             placeholders = ",".join("?" for _ in batch)
             rows = conn.execute(
                 "SELECT e.*, i.name AS sub_name, i.download_method, i.qb_save_path, "
-                "i.gy_target_dir, i.gy_target_dir_name," + _rss_delivery_columns() +
+                "i.gy_target_dir, i.gy_target_dir_name, COALESCE(m.skip_reason,'') AS skip_reason,"
+                + _rss_delivery_columns() +
                 " FROM rss_entries e LEFT JOIN rss_items i ON e.rss_item_id=i.id "
+                "LEFT JOIN rss_entry_media m ON m.rss_entry_id=e.id "
                 + _RSS_REQUEST_JOIN + f"WHERE e.id IN ({placeholders})", batch,
             ).fetchall()
             result.update((int(row["id"]), row) for row in rows)
@@ -1295,11 +1345,13 @@ def claim_retryable_failed_rss_entries(
 
 def release_unsubmitted_rss_entries(
     rows: Sequence[sqlite3.Row], *, submitted_at: str, automatic: bool = False,
+    connection: sqlite3.Connection | None = None,
 ) -> int:
     """按领取时间及投递身份释放本批未受理项，保留已落盘的取消回执。"""
-    restored = 0
-    with db.get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    restored: list[sqlite3.Row] = []
+    with nullcontext(connection) if connection is not None else db.get_conn() as conn:
+        if connection is None:
+            conn.execute("BEGIN IMMEDIATE")
         for row in rows:
             # 取消可能发生在写入资源键后、创建请求前，或已有明确的未提交回执。
             # 已受理、结果未知和他批领取均保留原状。
@@ -1315,23 +1367,29 @@ def release_unsubmitted_rss_entries(
                 "OR (r.status='cancelled' AND r.error='操作已取消，未提交下载后端'))",
                 (row["id"], submitted_at),
             ).fetchone()
+            if automatic and current is None:
+                continue
             identity = current if current is not None else row
             # 自动轮次遇到配置变更，下一轮应按新目录投递；原有绑定仍从领取快照恢复。
             restored_identity = (
                 current if not automatic and current is not None and current["request_status"] == "failed" else row
             )
-            restored += conn.execute(
+            released = conn.execute(
                 "UPDATE rss_entries SET status=?,submitted_at=?,failure_code=?,failure_retryable=?,"
                 "failed_at=?,retry_count=?,download_request_id=?,download_request_key=?,download_backend=? "
                 "WHERE id=? AND status='submitting' AND COALESCE(processed,0)=0 "
                 "AND submitted_at=? AND COALESCE(download_request_id,0)=? "
-                "AND download_request_key=? AND download_backend=?",
+                "AND download_request_key=? AND download_backend=? RETURNING id,rss_item_id,feed_key",
                 (row["status"], row["submitted_at"], row["failure_code"], row["failure_retryable"],
                  row["failed_at"], row["retry_count"], restored_identity["download_request_id"],
                  restored_identity["download_request_key"], restored_identity["download_backend"], row["id"], submitted_at,
                  identity["download_request_id"] or 0, identity["download_request_key"], identity["download_backend"]),
-            ).rowcount
-    return restored
+            ).fetchone()
+            if released is not None:
+                restored.append(released)
+        if automatic:
+            _retire_released_rss_entries(conn, restored)
+    return len(restored)
 
 
 def claim_rss_entry(
@@ -1391,34 +1449,42 @@ def claim_rss_entry(
 
 def record_rss_entry_failure(
     entry_id: int, failure_code: str, retryable: bool, *, request_id: int = 0,
-) -> None:
+    expected_submitted_at: str | None = None,
+    connection: sqlite3.Connection | None = None,
+) -> bool:
     """记录稳定失败分类；不保存上游正文、URL 或异常原文。"""
     normalized = (failure_code or "").strip().lower()
     if normalized not in _RSS_FAILURE_CODES:
         normalized = "unknown_failure"
         retryable = False
     failed_at = db.now()
-    with db.get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        scope, params = "id=?", [entry_id]
-        if request_id:
+    with nullcontext(connection) if connection is not None else db.get_conn() as conn:
+        if connection is None:
+            conn.execute("BEGIN IMMEDIATE")
+        scope = "id=?"
+        params: list[int | str] = [entry_id]
+        if expected_submitted_at is not None:
+            scope += f" AND e.status='submitting' AND e.submitted_at=? AND ({_RSS_NO_REQUEST})"
+            params.append(expected_submitted_at)
+        elif request_id:
             # 仅当前资源身份的请求可以结束等待者；迟到旧回执不能覆盖后继提交。
             binding = conn.execute(
                 "SELECT download_backend FROM rss_entries WHERE id=? AND download_request_id=?",
                 (entry_id, request_id),
             ).fetchone()
             if binding is None:
-                return
+                return False
             scope += (
                 " OR (status='submitting' AND download_backend=? AND download_request_id=?)"
             )
             params.extend((binding["download_backend"], request_id))
-        conn.execute(
-            "UPDATE rss_entries SET status='failed', processed=0, processed_at=NULL, "
+        updated = conn.execute(
+            "UPDATE rss_entries AS e SET status='failed', processed=0, processed_at=NULL, "
             "submitted_at=?, failure_code=?, failure_retryable=?, failed_at=? "
             f"WHERE COALESCE(processed,0)=0 AND ({scope})",
             (failed_at, normalized, int(retryable), failed_at, *params),
         )
+        return updated.rowcount > 0
 
 
 def skip_pending_rss_entries(
@@ -1988,15 +2054,17 @@ def _recover_after_restart(conn, timestamp: str) -> None:
     """启动时收束原单回执，重排可证明未提交的条目。"""
     _reconcile_rss_download_entries_conn(conn)
     # 同一次自动认领且所选目标未开始，才按当前订阅恢复，允许复用原请求。
-    conn.execute(
+    released = conn.execute(
         "UPDATE rss_entries AS e SET status='pending',submitted_at=NULL,"
         "download_request_id=NULL,download_request_key='',download_backend='' "
         "WHERE e.status='submitting' AND COALESCE(e.processed,0)=0 "
         "AND EXISTS (SELECT 1 FROM settings_kv k WHERE k.key=? || e.id AND k.value=e.submitted_at) "
         f"AND (({_RSS_NO_REQUEST}) OR EXISTS ("
-        f"SELECT 1 FROM download_requests r WHERE r.id=e.download_request_id AND ({_RSS_TARGET_UNSTARTED})))",
+        f"SELECT 1 FROM download_requests r WHERE r.id=e.download_request_id AND ({_RSS_TARGET_UNSTARTED}))) "
+        "RETURNING id,rss_item_id,feed_key",
         (_RSS_AUTO_CLAIM_PREFIX,),
-    )
+    ).fetchall()
+    _retire_released_rss_entries(conn, released)
     conn.execute("DELETE FROM settings_kv WHERE key GLOB ?", (f"{_RSS_AUTO_CLAIM_PREFIX}*",))
     conn.execute(
         "UPDATE rss_entries SET status='failed', processed=0, processed_at=NULL, "

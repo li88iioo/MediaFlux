@@ -221,8 +221,17 @@ class RssFilterRefreshBrowserTests(unittest.TestCase):
         }""")
         succeeded, failed = page.evaluate("window.alerts")
         self.assertEqual((succeeded["type"], succeeded["title"]), ("success", "批量提交完成"))
-        self.assertEqual((failed["type"], failed["title"]), ("error", "批量提交部分失败"))
-        for alert in (succeeded, failed):
+        self.assertEqual((failed["type"], failed["title"]), ("error", "批量提交失败"))
+        self.assertIn("失败 2 条", failed["message"])
+        page.evaluate("""async()=>{
+            window.feedbackResponse={result:{success_count:1,existing_count:0,unverified_count:0,failure_count:1}};
+            await batchDownload(document.querySelector('#trigger'));
+        }""")
+        partial = page.evaluate("window.alerts.at(-1)")
+        self.assertEqual((partial["type"], partial["title"]), ("warning", "批量提交部分失败"))
+        self.assertIn("新增提交 1 条", partial["message"])
+        self.assertIn("失败 1 条", partial["message"])
+        for alert in (succeeded, partial, failed):
             self.assertNotIn("qB", alert["message"])
             self.assertIn("已存在", alert["message"])
 

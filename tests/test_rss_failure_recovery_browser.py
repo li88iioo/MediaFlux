@@ -160,3 +160,27 @@ class RSSFailureRecoveryBrowserTests(unittest.TestCase):
                 self.assert_stable(self.boxes(page)[:3], before[:3])
                 self.assertEqual(errors, [])
                 page.close()
+
+    def test_single_download_receipt_distinguishes_skip_and_actual_delivery(self):
+        page = self.page(390)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        for result, title, message in (
+            ({"ok": True, "existing": True, "status": "skipped", "skip_reason": "订阅来源已移除"},
+             "条目已跳过", "订阅来源已移除"),
+            ({"ok": True, "existing": True, "status": "downloaded", "request_id": 7},
+             "资源已存在", "下载请求 #7"),
+            ({"ok": False, "pending": True, "request_id": 8}, "正在提交，尚未确认受理", "下载请求 #8"),
+            ({"ok": True, "unverified": True, "method": "qb", "request_id": 9}, "下载待核验", "qBittorrent"),
+            ({"ok": True, "method": "guangya", "request_id": 10}, "下载已提交", "下载请求 #10"),
+        ):
+            with self.subTest(title=title):
+                page.evaluate("window.submit=dlEntry(1,document.querySelector('.rss-entry-actions button'));void 0;")
+                page.evaluate("result=>finish({result})", result)
+                page.wait_for_function("pending.length===1")
+                page.evaluate("async()=>{finishPage(rows);await submit;}")
+                alert = page.evaluate("alerts.at(-1)")
+                self.assertEqual(alert["title"], title)
+                self.assertIn(message, alert["message"])
+        self.assertEqual(errors, [])
+        page.close()

@@ -404,7 +404,7 @@ async function rssApiJSON(path,opts={}){
     let payload={};
     try{payload=await response.json();}catch(_){payload={};}
     if(!response.ok||payload?.error)throw Object.assign(new Error(payload?.error||`请求失败（HTTP ${response.status}）`),{
-        code:payload?.code,
+        code:payload?.code,reviewRequired:Boolean(payload?.review_required),pending:Boolean(payload?.pending),
         retry_reason:payload?.retry_reason,retry_after:payload?.retry_after,retry_at:payload?.retry_at,
     });
     return payload;
@@ -683,6 +683,7 @@ async function autoDl(id,trigger){
         const r=d.result;
         const added=Number(r.downloaded)||0;
         const existing=Number(r.existing)||0;
+        const skipped=Number(r.skipped)||0;
         const unverified=Number(r.unverified)||0;
         const pending=Number(r.pending)||0;
         const failed=Number(r.failed)||0;
@@ -699,7 +700,7 @@ async function autoDl(id,trigger){
         await appAlert({
             type:failed&&(added+existing+unverified+pending===0)?'error':warning?'warning':'success',
             title:outcomeUnknown?'自动下载结果待核对':failed?'自动下载部分失败':pending?'正在提交，尚未确认受理':sourceNotice?'自动下载已处理，部分订阅源刷新失败':deferred?'本轮自动下载完成':bindingBypassed?'自动下载完成，已有剧集过滤已跳过':libraryUnavailable?'自动下载完成，库存核对未完成':unverified?'自动下载待核验':'自动下载完成',
-            message:`刷新：拉取 ${r.refresh.total} 条，新增 ${r.refresh.new} 条${filtered?`，精确过滤 ${filtered} 条`:''}${sourceNotice?`\n${sourceNotice}`:''}\n下载：新增提交 ${added} 条 · qB 已存在 ${existing} 条 · 待核验 ${unverified} 条 · 失败 ${failed} 条${pending?`\n正在提交，尚未确认受理 ${pending} 条`:''}${deferred?`\n剩余 ${deferred} 条保留待处理，将在下一轮继续`:''}${outcomeUnknown?`\n其中 ${outcomeUnknown} 条提交结果未知，请先检查下载器状态，勿直接重复提交`:''}${bindingBypassed?`\n${bypassDetail}`:libraryUnavailable?'\n媒体服务器暂不可核对，本次未按库存过滤':''}`
+            message:`刷新：拉取 ${r.refresh.total} 条，新增 ${r.refresh.new} 条${filtered?`，精确过滤 ${filtered} 条`:''}${sourceNotice?`\n${sourceNotice}`:''}\n下载：新增提交 ${added} 条 · 已存在 ${existing} 条 · 待核验 ${unverified} 条 · 失败 ${failed} 条${skipped?`\n已跳过 ${skipped} 条`:''}${pending?`\n正在提交，尚未确认受理 ${pending} 条`:''}${deferred?`\n剩余 ${deferred} 条保留待处理，将在下一轮继续`:''}${outcomeUnknown?`\n其中 ${outcomeUnknown} 条提交结果未知，请先检查下载器状态，勿直接重复提交`:''}${bindingBypassed?`\n${bypassDetail}`:libraryUnavailable?'\n媒体服务器暂不可核对，本次未按库存过滤':''}`
         });
         await loadEntries();
     }catch(error){await appAlert({type:'error',title:'自动下载失败',message:error.message||'请求失败，请检查网络和服务状态。'});}
@@ -847,14 +848,16 @@ async function batchDownload(trigger){
         const result=data.result||{};
         const success=Number(result.success_count)||0;
         const existing=Number(result.existing_count)||0;
+        const skipped=Number(result.skipped_count)||0;
         const unverified=Number(result.unverified_count)||0;
         const pending=Number(result.pending_count)||0;
         const failed=Number(result.failure_count)||0;
+        const unknown=Number(result.outcome_unknown_count)||0;
         const handled=success+existing+unverified;
         await appAlert({
-            type:pending?'warning':failed&&!handled?'error':failed||unverified?'warning':'success',
-            title:pending?'正在提交，尚未确认受理':failed?'批量提交部分失败':unverified?'批量提交待核验':'批量提交完成',
-            message:`新增提交 ${success} 条\n已存在 ${existing} 条\n待核验 ${unverified} 条${pending?`\n正在提交，尚未确认受理 ${pending} 条`:''}\n失败 ${failed} 条`
+            type:pending||unknown?'warning':failed&&!handled?'error':failed||unverified||skipped?'warning':'success',
+            title:pending?'正在提交，尚未确认受理':unknown||unverified?'批量提交待核验':failed?(handled?'批量提交部分失败':'批量提交失败'):skipped&&!handled?'所选条目已跳过':'批量提交完成',
+            message:`新增提交 ${success} 条\n已存在 ${existing} 条\n已跳过 ${skipped} 条\n待核验 ${unverified+unknown} 条${pending?`\n正在提交，尚未确认受理 ${pending} 条`:''}\n失败 ${failed-unknown} 条`
         });
         loadEntries();
     }catch(error){await appAlert({type:'error',title:'批量提交失败',message:error.message||'请求失败'});}
@@ -882,15 +885,22 @@ async function dlEntry(id,trigger){
         const pending=Boolean(result.pending);
         const existing=Boolean(result.existing);
         const unverified=Boolean(result.unverified);
+        const skipped=result.status==='skipped';
+        const target={qb:'qBittorrent',guangya:'光鸭'}[result.method]||'下载后端';
+        const receipt=result.request_id?`\n下载请求 #${result.request_id}`:'';
         await appAlert({
-            type:pending?'warning':ok?(unverified?'warning':'success'):'error',
-            title:pending?'正在提交，尚未确认受理':existing?'资源已存在':unverified?'提交成功，等待核验':ok?'下载已提交':'下载提交失败',
-            message:pending?'请求已发出，但尚未确认下载目标受理。':existing?'相同资源已经存在，本次未重复提交。':unverified?'下载请求已发送，请进一步核对目标状态。':ok?'条目已推送到下载后端。':'请检查下载目标配置和连接状态。'
+            type:skipped||pending||unverified?'warning':ok?'success':'error',
+            title:skipped?'条目已跳过':pending?'正在提交，尚未确认受理':unverified?'下载待核验':existing?'资源已存在':ok?'下载已提交':'下载提交失败',
+            message:skipped?(result.skip_reason||'条目已标记为已处理，本次未提交下载。')
+                :pending?`条目正在处理，尚无受理回执。${receipt}`
+                :unverified?`请在${target}核对下载状态。${receipt}`
+                :existing?`相同资源已经存在，本次未重复提交。${receipt}`
+                :ok?`条目已推送到${target}。${receipt}`:'请检查下载目标配置和连接状态。'
         });
         await loadEntries();
     }catch(error){await appAlert({
-        type:error.retry_reason==='cooldown'?'warning':'error',
-        title:error.retry_reason==='cooldown'?'稍后重试':'下载提交失败',
+        type:error.retry_reason==='cooldown'||error.reviewRequired||error.pending?'warning':'error',
+        title:error.pending?'正在提交，尚未确认受理':error.reviewRequired?'下载结果待核对':error.retry_reason==='cooldown'?'稍后重试':'下载提交失败',
         message:error.message||'请求失败，请检查网络和服务状态。',
     });}
     finally{setRssButtonBusy(trigger,false);}

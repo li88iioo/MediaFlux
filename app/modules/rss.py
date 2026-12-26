@@ -327,16 +327,10 @@ def rss_download_defaults() -> dict[str, str]:
 
 def capture_rss_qb_runtime_config() -> tuple[dict, str]:
     """冻结一次 RSS → qB 提交所需的运行时配置。"""
-    keys = ("QB_URL", "QB_USERNAME", "QB_PASSWORD", "QB_API_KEY", *_RSS_DEFAULT_KEYS)
-    values = get_many(keys, {"RSS_DOWNLOAD_METHOD": "qb"})
-    runtime = {
-        "url": (values["QB_URL"] or "").strip(),
-        "username": (values["QB_USERNAME"] or ""),
-        "password": (values["QB_PASSWORD"] or ""),
-        "api_key": (values["QB_API_KEY"] or ""),
-        **_rss_defaults_from(values),
-        "timeout": 10,
-    }
+    from app.modules.qb_control import QB_DOWNLOAD_KEYS, qb_download_runtime
+
+    values = get_many((*QB_DOWNLOAD_KEYS, "RSS_DOWNLOAD_METHOD"), {"RSS_DOWNLOAD_METHOD": "qb"})
+    runtime = {**qb_download_runtime(values), **_rss_defaults_from(values)}
     if not runtime["url"]:
         return runtime, "未配置 qBittorrent 地址"
     return runtime, ""
@@ -1028,13 +1022,17 @@ class RSSEngine:
                     "error": delivery["error"] or "关联下载失败或结果待核验，请在下载中心处理",
                 }
             else:
+                skipped = entry["status"] != "downloaded"
+                unverified = method == "qb" and retry_source is not None and not retry_source["qb_task_id"]
                 return {
                     "ok": True,
                     "method": method,
-                    "status": "downloaded",
+                    "status": "skipped" if skipped else "downloaded",
                     "existing": True,
                     "infohash": infohash,
                     "already_processed": True,
+                    **({"skip_reason": str(self._entry_value(entry, "skip_reason", "") or "")}
+                       if skipped else {"request_id": delivery["request_id"], "unverified": unverified}),
                 }
         # 领取核对条目身份。下载中心在准备资源和提交后端时继续核对订阅。
         admission: dict[str, Any] = {}
@@ -1043,10 +1041,26 @@ class RSSEngine:
             if check_cancelled is not None:
                 check_cancelled()
             return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
+
+        def record_preparation_failure(code: str, retryable: bool, claim_at: str) -> bool:
+            if auto_guard is None:
+                return rss_repo.record_rss_entry_failure(entry_id, code, retryable)
+            # 规则变更与旧领取的结算共用一次 SQLite 写事务；只处理确定未提交的领取。
+            with db.get_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not auto_guard(conn, None):
+                    release_unsubmitted_rss_entries(
+                        [entry], submitted_at=claim_at, automatic=True, connection=conn,
+                    )
+                    return False
+                return rss_repo.record_rss_entry_failure(
+                    entry_id, code, retryable, expected_submitted_at=claim_at, connection=conn,
+                )
+
         if not torrent_url and not linked_key:
             code, message = ("missing_torrent_url", "条目无种子链接") if isinstance(payload, dict) else ("invalid_payload", "条目数据无效")
-            if claimed:
-                rss_repo.record_rss_entry_failure(entry_id, code, False)
+            if claimed and not record_preparation_failure(code, False, submitted_at or admission["submitted_at"]):
+                return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
             return {"error": message, "ok": False, "method": method}
         if not claimed:
             if admission.get("retry_reason") == "submitting":
@@ -1131,9 +1145,9 @@ class RSSEngine:
             if not isinstance(exc, _RSSAutoDeliveryCancelled):
                 raise
             return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
-        except RSSMediaAlreadyClaimedError:
+        except RSSMediaAlreadyClaimedError as exc:
             return {"ok": True, "existing": True, "method": method, "status": "skipped",
-                    "already_processed": True}
+                    "already_processed": True, "skip_reason": str(exc)}
         except RSSMediaDownloadInFlight as exc:
             return {"ok": False, "pending": True, "status": "pending", "method": method,
                     "request_id": exc.request_id, "error": str(exc)}
@@ -1154,13 +1168,16 @@ class RSSEngine:
                 failure_code = "guangya_outcome_unknown" if method == "guangya" else "qb_outcome_unknown"
                 error = "提交结果待核对，请先检查下载器状态，勿直接重复提交"
                 review_required = True
+            if review_required:
+                rss_repo.record_rss_entry_failure(entry_id, failure_code, False)
+            elif not record_preparation_failure(failure_code, retryable, submitted_at):
+                return {"ok": False, "cancelled": True, "error": RSS_REFRESH_CONFLICT_ERROR}
             logger.warning(
                 "RSS 下载失败 entry_id=%s method=%s stage=%s code=%s type=%s cause=%s http_status=%s",
                 entry_id, method, stage, failure_code, type(exc).__name__,
                 type(exc.__cause__).__name__ if exc.__cause__ is not None else "-",
                 (exc.http_status or "-") if isinstance(exc, TorrentPreparationError) else "-",
             )
-            rss_repo.record_rss_entry_failure(entry_id, failure_code, retryable)
             download_requests_repo.add_download_log(
                 source=method,
                 title=entry["title"],
@@ -1277,6 +1294,7 @@ class RSSEngine:
         entries = [entries_by_id.get(entry_id) for entry_id in ids]
         succeeded: list[dict] = []
         existing: list[dict] = []
+        skipped: list[dict] = []
         unverified: list[dict] = []
         failed: list[dict] = []
         cancelled: list[dict] = []
@@ -1335,10 +1353,12 @@ class RSSEngine:
                 cancelled.append(item)
             elif result.get("pending"):
                 pending.append(item)
-            elif result.get("existing") and result.get("ok"):
-                existing.append(item)
+            elif result.get("status") == "skipped" and result.get("ok"):
+                skipped.append({**item, "skip_reason": result.get("skip_reason") or ""})
             elif result.get("unverified") and result.get("ok"):
                 unverified.append(item)
+            elif result.get("existing") and result.get("ok"):
+                existing.append(item)
             elif result.get("ok"):
                 succeeded.append(item)
             else:
@@ -1356,6 +1376,7 @@ class RSSEngine:
             "total": len(ids),
             **({"cancelled_count": len(cancelled)} if cancelled else {}),
             **({"pending": pending, "pending_count": len(pending)} if pending else {}),
+            **({"skipped": skipped, "skipped_count": len(skipped)} if skipped else {}),
             "succeeded": succeeded,
             "existing": existing,
             "unverified": unverified,
@@ -1507,6 +1528,7 @@ class RSSEngine:
         }
         processed = filtered = charged = 0
         pending: int = 0
+        skipped: int = 0
         while True:
             excluded_ids = {row["id"] for row in page.items if exclude and self._excluded(row["title"], exclude)}
             with db.get_conn() as conn:
@@ -1544,6 +1566,7 @@ class RSSEngine:
                 processed += visited
                 charged += visited - blocked
                 pending += blocked
+                skipped += int(batch.get("skipped_count") or 0)
                 for key in ("succeeded", "existing", "unverified", "failed"):
                     result[key].extend(batch.get(key) or [])
                 for key in ("total", "success_count", "existing_count", "unverified_count",
@@ -1565,6 +1588,7 @@ class RSSEngine:
             **({"cancelled": True, "conflict": processed == 0} if not auto_guard() else {}),
             "downloaded": result["success_count"],
             **({"pending": pending} if pending else {}),
+            **({"skipped": skipped} if skipped else {}),
             "existing": result["existing_count"],
             "unverified": result["unverified_count"],
             "failed": result["failure_count"],
