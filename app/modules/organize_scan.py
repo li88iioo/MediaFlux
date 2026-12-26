@@ -38,33 +38,40 @@ _RELEASE_PROMO_FILENAME = re.compile(
     r"(?P=marker)?\.(?i:doc|mkv|mp4)"
 )
 
-# 光鸭发行包中已识别的推广短片，只保存内容标识和字节数的单向摘要。
-_RELEASE_PROMO_MP4_SIGNATURES = {
-    "337f023e9e5fddd8a3a195630311f10dcbf3eb2809af98658aa7b1490c465332",
-    "49dfdcbf86617c306e1f5a07e79ae0ba0fce0d12ecd6c39bf34058c556d47546",
-    "5dd16f27222c3a10e46db783fb5b0f1b65b0073eee8f45aa82a836b7a9d6a734",
-    "7188c10cb59bb36ef30a6e5ba8e09ad01aeba8ff169fbbc8ef7077f664c72f65",
-    "818af2f4685c4cb0c88b6d28aee0767a09178e002363e5a14b82ef213505d6b5",
-    "826d9470fa345f03b2b512f25f1d75493d78df473771466a3cff592e53c43c52",
-    "8e1134121a4febac76ff1460d9e23c10c65710d5c97d407c6fe84edf4812933e",
-    "995994680f66f821a06b63d98c28666316651f6884fe03f2442dc84925b55f7c",
-    "a641a188d77caa56dfc0312e07cc1ba3cb5081ce125f8ebebaf43584b30ef9ed",
-    "e215e64362b4a47473df0e42eb0426919727a93e808d282aa208eae292c5c8ec",
-    "e29a9bcf7eb2a045ecd153da3c11ed94717a4f572226e2ce9d3c45ca4c122855",
+# 发行包推广附件，按实际类型核对内容标识和字节数的摘要。网址、说明文件不按名称泛匹配。
+_RELEASE_PROMO_SIGNATURES = {
+    "mp4": {
+        "29ca91803d7fd3c63d65d34a7b587ddc26c10c0887ea4c8f10d741d265e4e8f8",
+        "337f023e9e5fddd8a3a195630311f10dcbf3eb2809af98658aa7b1490c465332",
+        "49dfdcbf86617c306e1f5a07e79ae0ba0fce0d12ecd6c39bf34058c556d47546",
+        "5dd16f27222c3a10e46db783fb5b0f1b65b0073eee8f45aa82a836b7a9d6a734",
+        "7188c10cb59bb36ef30a6e5ba8e09ad01aeba8ff169fbbc8ef7077f664c72f65",
+        "818af2f4685c4cb0c88b6d28aee0767a09178e002363e5a14b82ef213505d6b5",
+        "826d9470fa345f03b2b512f25f1d75493d78df473771466a3cff592e53c43c52",
+        "8e1134121a4febac76ff1460d9e23c10c65710d5c97d407c6fe84edf4812933e",
+        "995994680f66f821a06b63d98c28666316651f6884fe03f2442dc84925b55f7c",
+        "a641a188d77caa56dfc0312e07cc1ba3cb5081ce125f8ebebaf43584b30ef9ed",
+        "e215e64362b4a47473df0e42eb0426919727a93e808d282aa208eae292c5c8ec",
+        "e29a9bcf7eb2a045ecd153da3c11ed94717a4f572226e2ce9d3c45ca4c122855",
+    },
+    "url": {"1b2314da8c8a0166afa076e93278d6a3e8d1823bcd07a25523ef3d12e8dccfa0"},
+    "html": {"3476915e95d737b56bae7ea0a54f37dee85c786b8e0062f5867c32b58bfd9b57"},
+    "txt": {"3000ccbcf02a851ce98e0ea93fc77786f9d1a87e942affa5ccd9dee8b56b48f7"},
 }
 
 
 def is_release_promo_file(item: GuangYaFile) -> bool:
-    """识别小体积的完整发布站推广标记，或内容已核实的推广短片。"""
+    """识别小体积的完整发布站推广标记，或内容已核实的推广附件。"""
     if item.is_dir is not False or type(item.size) is not int or item.size <= 0:
         return False
     if item.size <= 1024 * 1024 and _RELEASE_PROMO_FILENAME.fullmatch(item.name):
         return True
     content_id = item.etag or ""
-    if len(content_id) != 40 or media_extension(item.name) != "mp4":
+    signatures = _RELEASE_PROMO_SIGNATURES.get(media_extension(item.name))
+    if not signatures or len(content_id) != 40:
         return False
     signature = hashlib.sha256(f"{content_id.upper()}:{item.size}".encode()).hexdigest()
-    return signature in _RELEASE_PROMO_MP4_SIGNATURES
+    return signature in signatures
 
 
 def release_promo_snapshot(item: GuangYaFile) -> tuple[str, str, str, int, str, int]:

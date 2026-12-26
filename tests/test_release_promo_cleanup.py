@@ -11,6 +11,7 @@ import pytest
 
 from app import database as db
 from app.clients.guangya import GuangYaClient, GuangYaFile
+from app.clients.tmdb import TMDBClient
 from app.modules.directory_scrape import FixedMatchScraper
 from app.modules.organize import Organizer, OrganizeRules
 from app.modules.organize_confirmations import _cleanup_confirmed_source
@@ -178,7 +179,9 @@ def test_generic_empty_cleanup_and_disabled_organize_preserve_old_residue_until_
 def test_large_release_ads_require_exact_content_and_preserve_mixed_directories(drive, organizer, monkeypatch):
     size = 15_089_802
     gcid = "A" * 40
-    monkeypatch.setattr("app.modules.organize_scan._RELEASE_PROMO_MP4_SIGNATURES", {
+    from app.modules.organize_scan import _RELEASE_PROMO_SIGNATURES
+
+    monkeypatch.setitem(_RELEASE_PROMO_SIGNATURES, "mp4", {
         "b8f961d6f6844c4b3d2fafdaa7e3f0f5dd4f118ac41aa18ca4f2030d39dffa30",
     })
     for episode, directory in enumerate(("settled", "mixed", "unproven"), start=1):
@@ -206,16 +209,46 @@ def test_large_release_ads_require_exact_content_and_preserve_mixed_directories(
     assert drive.recycled == ["settled-clip", "settled"]
 
 
+def test_verified_promotion_companions_require_matching_type_content_size_and_entire_directory(
+    drive, organizer, monkeypatch,
+):
+    from app.modules.organize_scan import _RELEASE_PROMO_SIGNATURES
+
+    files = {"mp4": 11_057_812, "url": 44, "html": 145, "txt": 136}
+    for index, (ext, size) in enumerate(files.items()):
+        content = "ABCD"[index] * 40
+        digest = hashlib.sha256(f"{content}:{size}".encode()).hexdigest()
+        monkeypatch.setitem(_RELEASE_PROMO_SIGNATURES, ext, {digest})
+    for n, folder in enumerate(("clip", "page", "extra", "different", "renamed", "truncated"), 1):
+        drive.add(folder, "source", folder, is_dir=True)
+        record_episode(drive, folder, n)
+        for index, (ext, size) in enumerate(files.items()):
+            if (folder == "page") == (index < 2):
+                continue
+            key = f"{folder}-{ext}"
+            drive.add(key, folder, "推广附件." + ext.upper(), size)
+            drive.live[key].etag = "abcd"[index] * 40
+    drive.add("original-photo", "extra", "folder.jpg", 200)
+    drive.live["different-url"].etag = "e" * 40
+    drive.live["renamed-url"].name = "随片说明.txt"
+    drive.live["truncated-url"].size -= 1
+
+    rules = OrganizeRules(target_dir_id="archive", clean_empty=True, small_file_mb=80, link_strm=False)
+    _, stats = organizer.organize("source", rules, dry_run=False, post_actions=False)
+    assert stats["promo_files_recycled"] == 4 and stats["empty_dirs_cleaned"] == 2
+    assert set(drive.recycled) == {"clip", "clip-mp4", "clip-url", "page", "page-html", "page-txt"}
+    assert len(drive.list_dir("archive")) == 6
+
+
 def test_known_996gg_release_promo_requires_content_and_settled_video(drive, organizer, monkeypatch):
-    from app.modules.organize_scan import _RELEASE_PROMO_MP4_SIGNATURES
+    from app.modules.organize_scan import _RELEASE_PROMO_SIGNATURES
 
     name = "18+游戏大全(996gg.cc)-七龍珠H版-三國志H版-三國群淫傳等.mp4"
     size = 2_001_226
     # 不在仓库中保存真实网盘内容 ID，用合成 ID 回放同名异内容和改名场景。
     gcid = "a" * 40
     signature = hashlib.sha256(f"{gcid.upper()}:{size}".encode()).hexdigest()
-    monkeypatch.setattr("app.modules.organize_scan._RELEASE_PROMO_MP4_SIGNATURES",
-                        _RELEASE_PROMO_MP4_SIGNATURES | {signature})
+    monkeypatch.setitem(_RELEASE_PROMO_SIGNATURES, "mp4", {signature})
     for n, (key, title, length, content) in enumerate((
         ("promo", name, size, gcid),
         ("copy", name.replace(".mp4", " (1).MP4"), size, gcid),
@@ -607,6 +640,104 @@ def test_batch_rechecks_stale_promos_after_later_groups_without_replaying_writes
     assert all(g["status"] == "completed" and g["cleanup"]["empty_dirs_cleaned"] == 1
                for g in stats["group_results"])
     assert all(g["status"] == "completed" for g in stats["source_groups"])
+
+
+@pytest.mark.parametrize("new_member", ["", "other.mp4", f"{PROMO_STEM}.MP4"], ids=["stable", "unknown", "new-promo"])
+def test_batch_rechecks_parent_promos_after_confirming_child_is_empty(drive, monkeypatch, new_member):
+    from threading import Lock
+
+    from tests.test_organize_specials import _ExactTVClient
+
+    drive.add("parent", "source", "Example Show", is_dir=True)
+    drive.add("child", "parent", "Disc 02", is_dir=True)
+    drive.add("outer", "parent", "Example.Show.S01E01.1080p.mkv", 8_000_000)
+    drive.add("inner", "child", "Example.Show.S01E02.1080p.mkv", 8_000_000)
+    drive.add("promo", "parent", f"{PROMO_STEM}.DOC", 128)
+    old_child_entry = replace(drive.live["inner"])
+    original_list = drive.list_dir
+    seen_stale = created = False
+
+    def list_dir(parent):
+        nonlocal seen_stale, created
+        entries = original_list(parent)
+        if parent == "child" and not entries and parent in drive.live and not seen_stale:
+            seen_stale = True
+            return [old_child_entry]
+        if new_member and parent == "parent" and "child" in drive.recycled and not created:
+            created = True
+            drive.add("new", "parent", new_member, 128)
+            return original_list(parent)
+        return entries
+
+    monkeypatch.setattr(drive, "list_dir", list_dir)
+    scraper = TMDBScraper(client=cast(TMDBClient, _ExactTVClient()))
+    organizer = Organizer(client=cast(GuangYaClient, drive), scraper=scraper)
+    rules = OrganizeRules(target_dir_id="archive", clean_empty=True, notify_enabled=False,
+                          link_strm=False, small_file_mb=1, region_split=False, year_split=False,
+                          media_probe_enabled=False, media_info_enabled=False)
+    try:
+        _, stats = organizer.organize("source", rules, dry_run=False, automatic=True,
+                                      post_actions=False, execution_lock=Lock())
+    finally:
+        organizer.close()
+        scraper.close()
+
+    assert seen_stale and stats["moved"] == 2 and not stats["failed"]
+    if new_member:
+        assert created and {"new", "promo", "parent"} <= drive.live.keys()
+        assert drive.recycled == ["child"]
+    else:
+        assert drive.recycled == ["child", "promo", "parent"]
+        assert stats["promo_files_recycled"] == 1 and stats["empty_dirs_cleaned"] == 2
+
+
+@pytest.mark.parametrize("same_episode", [True, False], ids=["competing-versions", "different-episodes"])
+def test_organize_associates_sidecars_by_parent_when_subdirectory_names_match(drive, same_episode):
+    from app.modules.directory_scrape import DirectoryScrapeService
+    from unittest.mock import patch
+    from tests.test_organize_specials import _ExactTVClient
+
+    drive.add("parent", "source", "Example Show", is_dir=True)
+    for directory, number, size in [("first", 1, 8_000_000), ("second", 1 if same_episode else 2, 4_000_000)]:
+        drive.add(directory, "parent", "Disc 01", is_dir=True)
+        stem = f"Example.Show.S01E{number:02d}.1080p"
+        drive.add(f"{directory}-video", directory, f"{stem}.mkv", size)
+        drive.add(f"{directory}-nfo", directory, f"{stem}.nfo", 80)
+        drive.add(f"{directory}-sub", directory, f"{stem}.zh.srt", 80)
+    scraper = TMDBScraper(client=cast(TMDBClient, _ExactTVClient()))
+    organizer = Organizer(client=cast(GuangYaClient, drive), scraper=scraper)
+    rules = OrganizeRules(target_dir_id="archive", conflict_strategy=2, clean_empty=True,
+                          notify_enabled=False, link_strm=False, small_file_mb=1,
+                          region_split=False, year_split=False, media_info_enabled=False)
+    try:
+        service = DirectoryScrapeService(client=cast(GuangYaClient, drive), scraper=scraper, rules_loader=lambda: rules)
+        try:
+            inspection = service.inspect("admin", "parent")
+            with patch.object(scraper, "get_detail_with_credits", side_effect=scraper.client.detail):
+                preview = service.preview("admin", inspection["inspection_id"], "4242", "tv")
+            assert not preview["cloud_write"] and not drive.moves and not drive.recycled
+            assert {(item["file_id"], item["video_file_id"]) for item in preview["companion_plans"]} == {
+                (f"{parent}-{kind}", f"{parent}-video") for parent in ("first", "second") for kind in ("nfo", "sub")
+            }
+        finally:
+            service.close()
+        plans, stats = organizer.organize("source", rules, dry_run=False, automatic=True, post_actions=False)
+    finally:
+        organizer.close()
+        scraper.close()
+
+    assert {(plan.file_id, plan.original_parent_id) for plan in plans} == {
+        ("first-video", "first"), ("second-video", "second"),
+    }
+    assert stats["metadata_moved"] == (2 if same_episode else 4)
+    assert {"first-nfo", "first-sub"} <= drive.live.keys()
+    assert drive.live["first-nfo"].parent_id == drive.live["first-video"].parent_id
+    if same_episode:
+        assert {"second-video", "second-nfo", "second-sub"} <= set(drive.recycled)
+    else:
+        assert drive.live["second-nfo"].parent_id == drive.live["second-video"].parent_id
+    for row in db.list_organize_logs():
+        assert {item["original_parent_id"] for item in db.list_organize_log_items(row["id"])} == {row["original_parent_id"]}
 
 
 @pytest.mark.parametrize("next_state", ["empty", "new", "renamed", "moved", "stale", "cancel"])

@@ -32,7 +32,9 @@ def scrape(monkeypatch):
     monkeypatch.setattr("socket.socket.connect", deny_network)
     monkeypatch.setattr("socket.socket.connect_ex", deny_network)
     gcid, clip_size = "A" * 40, 15_089_802
-    monkeypatch.setattr("app.modules.organize_scan._RELEASE_PROMO_MP4_SIGNATURES", {
+    from app.modules.organize_scan import _RELEASE_PROMO_SIGNATURES
+
+    monkeypatch.setitem(_RELEASE_PROMO_SIGNATURES, "mp4", {
         hashlib.sha256(f"{gcid}:{clip_size}".encode()).hexdigest(),
     })
     marker = "【更多无水印高品质资源请访问 www.example.com】"

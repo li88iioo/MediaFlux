@@ -374,7 +374,7 @@ class _PlanPosition:
 
 @dataclass(slots=True)
 class _DirectoryCandidate:
-    """只有首次分页未完成时保留归档回执。取得完整清单后，复查只允许判空。"""
+    """批尾复查沿用原父目录、已知离开成员和待清空的子目录。"""
 
     parent_id: str
     name: str
@@ -384,6 +384,8 @@ class _DirectoryCandidate:
     release: bool
     trigger: str
     unread_targets: Mapping[str, str | None] | None = None
+    awaiting_children: frozenset[str] = frozenset()
+    frozen_promos: frozenset[tuple[str, str, str, int, str, int]] | None = None
 
 
 def archived_file_targets(stats: Mapping[str, Any]) -> dict[str, str | None]:
@@ -7865,12 +7867,12 @@ class Organizer:
 
     def _release_promos(
         self, dir_id: str, files: list[GuangYaFile], source_id: str,
-        departed: Mapping[str, str | None], pending: Mapping[str, _DirectoryCandidate],
+        departed: Mapping[str, str | None],
     ) -> list[GuangYaFile] | Literal["not_empty", "missing_receipt"]:
         """返回可回收推广文件或保留原因。空列表表示无残留或仅列出已移出成员。"""
         promos, stale = [], []
         for item in files:
-            if item.parent_id == dir_id and (item.file_id in departed or item.file_id in pending):
+            if item.parent_id == dir_id and item.file_id in departed:
                 stale.append(item)
                 continue
             if (not source_id or source_id == "0" or self._before_plan_write is not None
@@ -7884,8 +7886,7 @@ class Organizer:
             if not has_settled_release_video(dir_id, source_id):
                 return "missing_receipt"
             # 列表仍含已移动文件时，必须用文件详情逐个核对本次写入目标。
-            if any(f.file_id not in departed or not self._confirm_cleanup_departure(f, departed[f.file_id])
-                   for f in stale):
+            if any(not self._confirm_cleanup_departure(f, departed[f.file_id]) for f in stale):
                 return "not_empty"
         return promos
 
@@ -7940,9 +7941,13 @@ class Organizer:
                 return "unavailable"
             targets, candidate.unread_targets = candidate.unread_targets, None
             if files and targets is not None:
-                promos = self._release_promos(dir_id, files, candidate.source_id, targets, {})
+                promos = self._release_promos(dir_id, files, candidate.source_id, targets)
                 if isinstance(promos, str):
                     return promos
+                if candidate.frozen_promos is not None and any(
+                    release_promo_snapshot(item) not in candidate.frozen_promos for item in promos
+                ):
+                    return "not_empty"
                 candidate.removed = frozenset(f.file_id for f in files)
                 if not promos:
                     return "retry"
@@ -8000,6 +8005,7 @@ class Organizer:
         reports: dict[str, dict] = {key: Counter() for key in batches}
         remaining = [(key, fid, item) for key, group in batches.items() for fid, item in group.items()]
         retained: set[str] = set()
+        cleaned: set[str] = set()
         for delay in (0.35, 1.0):
             if not remaining or (cancel_check and cancel_check()):
                 break
@@ -8007,10 +8013,13 @@ class Organizer:
             retry = []
             for key, fid, item in remaining:
                 report = reports[key]
-                if item.removed & retained:
+                if (item.removed | item.awaiting_children) & retained:
                     # 已确定子目录仍有内容或无法回收，父目录随之保留。
                     report["not_empty"] += 1
                     retained.add(fid)
+                    continue
+                if item.awaiting_children - cleaned:
+                    retry.append((key, fid, item))
                     continue
                 if cancel_check and cancel_check():
                     retry.append((key, fid, item))
@@ -8024,7 +8033,9 @@ class Organizer:
                         retry.append((key, fid, item))
                     else:
                         report[outcome] += 1
-                        if outcome != "cleaned":
+                        if outcome == "cleaned":
+                            cleaned.add(fid)
+                        else:
                             retained.add(fid)
                 except OrganizeOperationCancelled:
                     report["stopped"] = 1
@@ -8040,7 +8051,7 @@ class Organizer:
             report = reports[key]
             if cancel_check and cancel_check():
                 report["stopped"] = 1
-            elif item.removed & retained:
+            elif (item.removed | item.awaiting_children) & retained:
                 report["not_empty"] += 1
             else:
                 report["delete_failures"] += 1
@@ -8134,8 +8145,13 @@ class Organizer:
                     if not cleanup_source_id or expected_locations is not None:
                         raise
                     files = None
+                awaiting = frozenset(
+                    item.file_id for item in (files or ())
+                    if item.is_dir and item.parent_id == dir_id and item.file_id in pending
+                )
                 promos = self._release_promos(
-                    dir_id, files or [], release_source_id, departed, pending,
+                    dir_id, [item for item in (files or ()) if item.file_id not in awaiting],
+                    release_source_id, departed,
                 )
                 if isinstance(promos, str):
                     counts[promos] += 1
@@ -8157,8 +8173,14 @@ class Organizer:
                     current.parent_id, current.name, frozenset(f.file_id for f in (files or ())),
                     protected, cleanup_source_id, bool(promos), trigger,
                     unread_targets=departed if files is None and release_source_id else None,
+                    awaiting_children=awaiting,
                 )
-                if files is None or (files and not promos):
+                if awaiting and promos:
+                    # 子目录的旧页尚未收口。已识别的父目录推广先留待完整复核，
+                    # 复核前到达的新推广文件也不属于本次已核清的范围。
+                    candidate.unread_targets = {**departed, **dict.fromkeys(awaiting)}
+                    candidate.frozen_promos = frozenset(map(release_promo_snapshot, promos))
+                if awaiting or files is None or (files and not promos):
                     pending[dir_id] = candidate
                     continue
                 if promos:
