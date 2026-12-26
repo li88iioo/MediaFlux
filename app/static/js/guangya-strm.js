@@ -412,11 +412,22 @@
         const completed=Math.max(0,Number(progress.completed||0));
         const total=Math.max(0,Number(progress.total||0));
         const percent=Math.max(0,Math.min(100,Number(progress.percent||0)));
+        const stage=progress.stage||'idle';
+        const scanWithoutTotal=!!s.running&&stage==='scan'&&total<=1;
+        const scanPages=progress.scan_pages;
         const progressStage=document.getElementById('strmProgressStage');
-        progressStage.textContent=metadataActive?(metadataQueue.enabled===false?'伴随同步已关闭 · 当前任务收尾中':'STRM 已完成 · 元数据后台处理中'):metadataPaused?'伴随元数据同步已关闭 · 队列暂停':metadataWaiting?(Number(metadataQueue.breaker_seconds||0)>0?'元数据队列等待重试（临时退避）':metadataQueue.consumer_active===false?'元数据队列等待消费者':'元数据队列等待后台领取'):String(progress.detail||progress.stage||(s.running?'正在同步':'等待任务'));
+        progressStage.textContent=metadataActive?(metadataQueue.enabled===false?'伴随同步已关闭 · 当前任务收尾中':'STRM 已完成 · 元数据后台处理中'):metadataPaused?'伴随元数据同步已关闭 · 队列暂停':metadataWaiting?(Number(metadataQueue.breaker_seconds||0)>0?'元数据队列等待重试（临时退避）':metadataQueue.consumer_active===false?'元数据队列等待消费者':'元数据队列等待后台领取'):String(progress.detail||(stage!=='idle'?stage:s.running?'正在准备同步':'等待任务'));
         lastStatusProgressText=progressStage.textContent;
-        document.getElementById('strmProgressCount').textContent=metadataActive||metadataPaused||metadataWaiting?`队列 ${metadataPending} 项${Number(metadataQueue.retry_wait||0)>0?` · ${Number(metadataQueue.retry_wait)} 项等待重试`:''}`:`${completed} / ${total} · ${percent}%`;
-        document.getElementById('strmProgressBar').style.transform=`scaleX(${metadataActive||metadataPaused||metadataWaiting?1:percent/100})`;
+        const showingMetadataQueue=metadataActive||metadataPaused||metadataWaiting;
+        const progressCount=document.getElementById('strmProgressCount');
+        if(showingMetadataQueue){
+            progressCount.textContent=`队列 ${metadataPending} 项${Number(metadataQueue.retry_wait||0)>0?` · ${Number(metadataQueue.retry_wait)} 项等待重试`:''}`;
+        }else if(scanWithoutTotal){
+            progressCount.textContent=Number.isSafeInteger(scanPages)&&scanPages>=0?`已读 ${scanPages.toLocaleString()} 页`:'正在读取';
+        }else{
+            progressCount.textContent=stage==='idle'?'—':`${completed} / ${total} · ${percent}%`;
+        }
+        document.getElementById('strmProgressBar').style.transform=`scaleX(${showingMetadataQueue?1:scanWithoutTotal?0:percent/100})`;
         const dot=document.getElementById('strmStatusDot');
         if(dot)dot.className='status-dot'+(s.running||metadataActive?' active':'');
         const runtime=Array.isArray(s.source_runtime)?s.source_runtime:[];
@@ -489,12 +500,12 @@
             if(!response.ok)throw new Error(`状态接口返回 ${response.status||'非 2xx'}`);
             const data=await response.json();
             if(!data||typeof data!=='object'||Array.isArray(data))throw new Error('状态接口响应无效');
-            if(serial!==statusRequestSerial)return {ok:true,stale:true};
+            if(controller.signal.aborted||serial!==statusRequestSerial)return {ok:true,stale:true};
             renderStatus(data);
             scheduleStatusPoll();
             return {ok:true,data};
         }catch(error){
-            if(error?.name==='AbortError'||serial!==statusRequestSerial)return {ok:false,stale:true,error};
+            if(controller.signal.aborted||error?.name==='AbortError'||serial!==statusRequestSerial)return {ok:false,stale:true,error};
             if(background&&lastStatusProgressText)renderStatusSyncError();
             else{
                 setTag('状态读取失败','var(--warning)');
@@ -576,7 +587,7 @@
         const refreshPending=allCodes.has('media_refresh_pending')&&!changed;
         document.getElementById('strmRunDetailSchedule').hidden=refreshPending||!(abnormal||changed);
         if(changed){
-            runDetailGuidance='等云盘目录内容稳定后，再执行完整校准。';
+            runDetailGuidance='请稍后再执行完整校准，无需改动云盘文件。';
         }else if(refreshPending){
             runDetailGuidance='请等待后台刷新，稍后查看媒体库状态。';
         }else if(abnormal){

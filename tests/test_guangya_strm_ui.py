@@ -13,7 +13,6 @@ class GuangyaStrmUiTests(unittest.TestCase):
     def test_tabs_restore_fragment_before_paint_and_keep_accessible_state(self):
         self.assertIn("document.documentElement.dataset.strmInitialTab", self.template)
         self.assertIn("window.history.replaceState", self.template)
-        self.assertIn("activateStrmTab(window.location?.hash?.slice(1)||''", self.template)
         for tab in ("config", "schedule", "diagnostics"):
             self.assertIn(f'id="strmTabButton_{tab}"', self.template)
             self.assertIn(f'aria-controls="strmTab_{tab}"', self.template)

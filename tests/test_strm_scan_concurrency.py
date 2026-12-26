@@ -1112,6 +1112,37 @@ class GuangYaSnapshotScanTests(unittest.TestCase):
             with patch.dict(client.rows[0], dirType=True), self.assertRaisesRegex(RuntimeError, "根目录"):
                 client.read_directory_snapshot(request_budget=5, max_items=200, source_id="root")
 
+    def test_slow_snapshot_reports_real_pages_while_next_page_is_blocked(self):
+        client = _SnapshotTreeClient()
+        events = []
+        notified = threading.Event()
+        coordinator = threading.get_ident()
+
+        def capped(**kwargs):
+            if kwargs["parent_id"] == "*":
+                kwargs["page_size"] = min(kwargs["page_size"], 100)
+                if kwargs["page"] == 1 and not notified.wait(2):
+                    raise RuntimeError("未收到读取中的页数")
+            return client.files(**kwargs)
+
+        def report(stage, done, total, detail):
+            if stage == "scan_pages":
+                events.append((done, total, detail, threading.get_ident()))
+                if done >= 3:
+                    notified.set()
+
+        assert client.raw is not None
+        client.raw.fs_files.side_effect = capped
+        with tempfile.TemporaryDirectory() as root, isolated_test_database(), patch(
+            "app.modules.strm._SCAN_PROGRESS_INTERVAL", 0.01,
+        ):
+            result = self.run_sync(root, client, on_progress=report, scan_workers=1)
+        self.assertIn((3, 0, "读取全账号清单", coordinator), events)
+        pages = [item[0] for item in events]
+        self.assertEqual(sorted(set(pages)), pages)
+        self.assertEqual((result["scan_pages"], result["directory_requests"]), (7, 7))
+        self.assertEqual((result["generated"], result["failed"]), (64, 0))
+
     def test_capped_snapshot_overlaps_pages_but_keeps_rounds_separate(self):
         client = _SnapshotTreeClient()
         second_page = threading.Event()

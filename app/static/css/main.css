@@ -4412,6 +4412,7 @@ body:has(.discovery-dialog[open]) { overflow: hidden; }
     .sidebar.open { transform: translateX(0); box-shadow: var(--mobile-sidebar-shadow); }
     body.sidebar-open::before { content: ""; position: fixed; inset: 0; z-index: 90; background: var(--mobile-overlay); mask-image: none; }
     .main { margin-left: 0; }
+    .strm-sync-page .main { transition: none; }
     .workspace-menu-btn { display: inline-grid; }
     .workspace-bar { padding-top: 18px; }
     #toggleSidebar { display: inline-grid; }

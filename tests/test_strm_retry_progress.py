@@ -10,14 +10,17 @@ import textwrap
 import unittest
 from contextlib import chdir, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app import database as db
 from app.repositories import strm as strm_repo
 from app.clients.guangya import GuangYaFile
 from app.modules import strm as strm_module
-from tests.support import IsolatedDatabaseTestCase, isolated_test_database
-from tests.support import PagedDirectoryTestMixin
+from tests.support import (
+    FakeTelegramBot, IsolatedDatabaseTestCase, PagedDirectoryTestMixin, fake_telebot_types,
+    isolated_test_database,
+)
 
 
 class _TreeClient(PagedDirectoryTestMixin):
@@ -457,11 +460,12 @@ class StrmProgressTests(IsolatedDatabaseTestCase):
         self.assertLessEqual(len(events), 11)
         self.assertGreaterEqual(len(events), 2)
 
-    def test_scheduler_emits_complete_only_after_all_sources_finish(self):
+    def test_scheduler_merges_live_scan_pages_and_completes_once_across_sources(self):
         from app.modules import scheduler as scheduler_module
 
         scheduler = scheduler_module.STRMScheduler()
         events = []
+        starting_progress = []
         empty_stats = {
             "total": 0, "generated": 0, "skipped": 0, "failed": 0,
             "metadata_total": 0, "metadata_generated": 0, "metadata_skipped": 0,
@@ -471,9 +475,21 @@ class StrmProgressTests(IsolatedDatabaseTestCase):
             "omitted_count": 0,
         }
 
-        def fake_sync(*args, **kwargs):
-            kwargs["on_progress"]("complete", 1, 1, "单源完成")
-            return dict(empty_stats)
+        def fake_sync(*, source_dir_id, on_progress, **kwargs):
+            on_progress("scan", 0, 1, "扫描云端目录")
+            on_progress("scan_pages", 3, 0, "读取全账号清单")
+            on_progress("scan_pages", 3, 0, "读取全账号清单")
+            on_progress("scan_pages", 2, 0, "复核全账号清单")
+            on_progress("scan_pages", 300, 0, "扫描账号 SECRET 目录 1234567890")
+            on_progress("scan", 2, 6, "按来源扫描云端目录")
+            on_progress("scan_pages", 4, 0, "复核云端来源目录")
+            on_progress("generate", 1, 2, "生成 STRM")
+            on_progress("scan_pages", 300, 0, "读取全账号清单")
+            on_progress("complete", 1, 1, "单源完成")
+            return {**empty_stats, "scan_pages": 8 if source_dir_id == "source-a" else 5}
+
+        def record(stage, completed, total, detail):
+            events.append(((stage, completed, total, detail), scheduler.active_progress()))
 
         values = {"GY_STRM_BASE_URL": "http://mediaflux.invalid", "STRM_ROOT": "/tmp/strm"}
         with patch.object(scheduler, "validate_config", return_value=""), patch.object(
@@ -489,12 +505,33 @@ class StrmProgressTests(IsolatedDatabaseTestCase):
         ), patch(
             "app.modules.scheduler.get", side_effect=lambda key, default="": values.get(key, default)
         ), patch("app.modules.scheduler.get_int", return_value=0):
+            # 上轮残留仅用于验证新任务受理的快照边界。
+            scheduler._progress = {
+                "stage": "scan", "completed": 0, "total": 1, "percent": 0,
+                "detail": "核对根目录", "scan_pages": 999,
+            }
             result = scheduler.run_blocking(
-                "manual", on_progress=lambda *event: events.append(event)
+                "manual", on_progress=record,
+                on_run_started=lambda _: starting_progress.append(scheduler.active_progress()),
             )
 
         self.assertTrue(result["ok"])
-        self.assertEqual([event[0] for event in events].count("complete"), 1)
+        self.assertEqual(result["stats"]["scan_pages"], 13)
+        self.assertEqual(starting_progress[0]["stage"], "idle")
+        self.assertNotIn("scan_pages", starting_progress[0])
+        self.assertEqual([event[0] for event, _ in events].count("complete"), 1)
+        samples = [(event, snapshot) for event, snapshot in events if event[0] == "scan_pages"]
+        self.assertEqual([event[1:3] for event, _ in samples], [(3, 0), (4, 0), (3, 0), (4, 0)])
+        self.assertEqual([snapshot["scan_pages"] for _, snapshot in samples], [3, 4, 11, 12])
+        self.assertEqual([snapshot["percent"] for _, snapshot in samples], [0, 33, 0, 33])
+        self.assertTrue(all(snapshot["stage"] == "scan" for _, snapshot in samples))
+        self.assertEqual([snapshot["detail"] for _, snapshot in samples],
+                         ["读取全账号清单", "复核云端来源目录"] * 2)
+        self.assertEqual([snapshot.get("scan_pages") for event, snapshot in events
+                          if event[:3] == ("scan", 0, 1)], [None, 8])
+        self.assertTrue(all("scan_pages" not in snapshot for event, snapshot in events
+                            if event[0] in {"generate", "complete"}))
+        self.assertEqual(scheduler.active_progress(), {})
 
     def test_telegram_progress_editor_has_a_hard_edit_limit(self):
         from app.bot import handlers
@@ -507,7 +544,7 @@ class StrmProgressTests(IsolatedDatabaseTestCase):
                 self.edits.append((text, chat_id, message_id))
 
         bot = Bot()
-        callback = handlers._make_strm_progress_editor(bot, "chat", 42)
+        callback = handlers._make_strm_progress_editor(bot, "chat", 42, active_progress=dict)
         for source in range(4):
             for stage in ("scan", "generate", "metadata", "cleanup", "complete"):
                 for percent in range(0, 101, 10):
@@ -516,6 +553,65 @@ class StrmProgressTests(IsolatedDatabaseTestCase):
         self.assertLessEqual(len(bot.edits), 6)
         self.assertTrue(bot.edits)
         self.assertTrue(all(item[1:] == ("chat", 42) for item in bot.edits))
+
+    def test_telegram_scan_updates_are_spaced_and_keep_the_terminal_message(self):
+        from app.bot import handlers
+        from app.bot.progress import TelegramProgress
+
+        bot = Mock()
+        bot.edit_message_text.return_value = True
+        progress = TelegramProgress(bot, fake_telebot_types(), "chat", "STRM", mode="edit", message_id=42)
+        snapshot = {"scan_pages": 3}
+        callback = handlers._make_strm_progress_editor(bot, "chat", progress, active_progress=lambda: snapshot)
+        with patch("app.bot.handlers.time.monotonic", return_value=100.0) as clock:
+            callback("scan", 0, 1, "扫描云端目录")
+            callback("scan_pages", 3, 0, "账号 SECRET 1234567890")
+            callback("scan_pages", 3, 0, "读取全账号清单")
+            callback("scan_pages", 3, 0, "读取全账号清单")
+            snapshot["scan_pages"] = 11
+            clock.return_value = 159.0
+            callback("scan_pages", 11, 0, "读取全账号清单")
+            clock.return_value = 160.0
+            callback("scan_pages", 3, 0, "复核全账号清单")
+            clock.return_value = 220.0
+            snapshot["scan_pages"] = 190
+            callback("scan_pages", 190, 0, "核对根目录")
+            callback("generate", 1, 2, "生成 STRM")
+            callback("metadata", 1, 2, "同步元数据")
+            callback("cleanup", 1, 2, "清理索引")
+            callback("refresh", 1, 2, "刷新媒体库")
+            self.assertEqual(bot.edit_message_text.call_count, 6)
+            self.assertTrue(progress.finish("同步完成回执"))
+        edits = [call.args for call in bot.edit_message_text.call_args_list]
+        self.assertTrue(all(args[1:] == ("chat", 42) for args in edits))
+        self.assertNotIn("0%", edits[0][0])
+        self.assertIn("读取全账号清单\n已读 3 页", edits[1][0])
+        self.assertIn("复核全账号清单\n已读 11 页", edits[2][0])
+        self.assertIn("生成 STRM\n进度: 50%", edits[3][0])
+        self.assertEqual(edits[-1][0], "同步完成回执")
+        self.assertNotRegex(str(edits), r"SECRET|1234567890|已读 190 页")
+        bot.send_message.assert_not_called()
+
+    def test_telegram_status_reads_scheduler_scan_pages_for_web_runs(self):
+        from app.bot import handlers
+        from app.modules.scheduler import STRMScheduler
+
+        scheduler = STRMScheduler()
+        scheduler._running = True
+        scheduler._set_progress("scan", 0, 1, "扫描云端目录")
+        scheduler._set_progress("scan_pages", 236, 0, "读取全账号清单")
+        bot = FakeTelegramBot()
+        manager = SimpleNamespace(task_status=lambda: {"status": "idle"})
+        with (
+            patch.object(handlers, "get", side_effect=lambda key, default="": "100" if key == "TG_CHAT_ID" else default),
+            patch.object(handlers, "_sync_running", False),
+            patch("app.modules.organize_tasks.get_organize_manager", return_value=manager),
+            patch("app.modules.scheduler.get_scheduler", return_value=scheduler),
+        ):
+            handlers._register_commands(bot, fake_telebot_types())
+            status = next(handler for filters, handler in bot.message_handlers if filters.get("commands") == ["status"])
+            status(SimpleNamespace(chat=SimpleNamespace(id=100)))
+        self.assertIn("STRM 同步：运行中 · 读取全账号清单 · 已读 236 页", bot.replies[-1][1])
 
 
 class StrmFailureApiUiTests(IsolatedDatabaseTestCase):
@@ -1825,7 +1921,7 @@ globalThis.__MEDIAFLUX_STRM_TEST_HOOK__=true;
     @classmethod
     def _run_node(cls, assertions: str) -> None:
         program = cls._DOM_STUB + "\n" + cls._template_script() + "\n" + assertions
-        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as handle:
+        with tempfile.NamedTemporaryFile("w", suffix=".cjs", encoding="utf-8", delete=False) as handle:
             handle.write(program)
             name = handle.name
         try:
@@ -1876,4 +1972,27 @@ globalThis.__MEDIAFLUX_STRM_TEST_HOOK__=true;
               if(!node('strmProgressCount').textContent.includes('5 / 10'))throw new Error('progress count not rendered');
               if(!node('strmSourceRuntime').textContent.includes('A'))throw new Error('source runtime not rendered');
             })().catch(error=>{console.error(error);process.exitCode=1;});
+        """))
+
+    def test_live_scan_page_count_keeps_known_stage_percentages(self):
+        self._run_node(textwrap.dedent(r"""
+            const assert=require('node:assert/strict');
+            const {renderStatus}=globalThis.__MEDIAFLUX_STRM_TEST_API__;
+            const count=node('strmProgressCount');
+            const phase=node('strmProgressStage');
+            const bar=node('strmProgressBar');
+            const scan={stage:'scan',completed:0,total:1,percent:0,detail:'读取全账号清单'};
+            renderStatus({running:true,progress:scan});
+            assert.equal(count.textContent,'正在读取');
+            renderStatus({running:true,progress:{...scan,scan_pages:1234}});
+            assert.equal(phase.textContent,'读取全账号清单');
+            assert.equal(count.textContent,`已读 ${(1234).toLocaleString()} 页`);
+            assert.equal(bar.style.transform,'scaleX(0)');
+            renderStatus({running:true,progress:{...scan,scan_pages:1240,completed:7,total:10,percent:70,detail:'复核云端来源目录'}});
+            assert.equal(phase.textContent,'复核云端来源目录');
+            assert.equal(count.textContent,'7 / 10 · 70%');
+            assert.equal(bar.style.transform,'scaleX(0.7)');
+            renderStatus({running:false,progress:{stage:'complete',completed:1,total:1,percent:100,detail:'同步完成'}});
+            assert.equal(count.textContent,'1 / 1 · 100%');
+            assert.equal(phase.textContent,'同步完成');
         """))

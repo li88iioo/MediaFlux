@@ -11,6 +11,8 @@ import json
 import os
 import socket
 import unittest
+from queue import Queue
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -127,8 +129,10 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
             body=response.content,
         )
 
-    def _open(self, path: str):
+    def _open(self, path: str, *, width: int | None = None):
         page = self.context.new_page()
+        if width is not None:
+            page.set_viewport_size({"width": width, "height": 844})
         page.set_default_timeout(5000)
         page.on("pageerror", lambda error: self.errors.append(str(error)))
         page.goto(ORIGIN + path)
@@ -804,6 +808,73 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                     self.assertEqual(self.config_posts[before:], [(200, {key: "0"})])
                     page.close()
 
+    def test_strm_live_scan_pages_through_the_real_schedule_api(self):
+        from playwright.sync_api import expect
+
+        from app.modules.scheduler import STRMScheduler
+
+        self._write(
+            GY_STRM_SOURCE_DIRS='[{"id":"fixture-source","name":"测试来源"}]',
+            GY_STRM_BASE_URL="http://media.invalid", STRM_ROOT=str(config.PATHS.strm_dir),
+        )
+        scheduler = STRMScheduler()
+        events: Queue[tuple[str, int, int, str] | None] = Queue()
+        started = Event()
+
+        def fake_sync(*, on_progress, **kwargs):
+            on_progress("scan", 0, 1, "扫描云端目录")
+            started.set()
+            while (event := events.get(timeout=20)) is not None:
+                on_progress(*event)
+            return {"scan_pages": 1234}
+
+        with (
+            patch("app.routes.strm_api.get_scheduler", return_value=scheduler),
+            patch("app.modules.scheduler.sync_strm", side_effect=fake_sync),
+            patch.object(scheduler, "_refresh_media_servers", return_value={}),
+        ):
+            self.assertTrue(scheduler.trigger("manual", sync_mode="full")["ok"])
+            try:
+                self.assertTrue(started.wait(5))
+                page = self._open("/guangya/strm#schedule", width=320)
+                expect(page.locator("#strmTabButton_schedule")).to_have_attribute("aria-selected", "true")
+                expect(page.locator("#strmTab_schedule")).to_be_visible()
+                expect(page.locator("#strmTab_config")).to_be_hidden()
+                phase = page.locator("#strmProgressStage")
+                count = page.locator("#strmProgressCount")
+                header = page.locator(".strm-runtime-status-box .status-box-head")
+                bar = page.locator("#strmProgressBar")
+                expect(count).to_have_text("正在读取")
+                initial = header.bounding_box()
+                assert initial is not None
+
+                events.put(("scan_pages", 1234, 0, "读取全账号清单"))
+                expect(phase).to_have_text("读取全账号清单")
+                expect(count).to_have_text(f"已读 {page.evaluate('(1234).toLocaleString()')} 页")
+                expect(bar).to_have_css("transform", "matrix(0, 0, 0, 1, 0, 0)")
+                reading = header.bounding_box()
+                assert reading is not None
+                self.assertAlmostEqual(reading["height"], initial["height"], delta=2)
+
+                events.put(("scan", 7, 10, "复核云端来源目录"))
+                expect(phase).to_have_text("复核云端来源目录")
+                expect(count).to_have_text("7 / 10 · 70%")
+                known = header.bounding_box()
+                assert known is not None
+                self.assertAlmostEqual(known["height"], initial["height"], delta=2)
+                for width in (390, 1280, 320):
+                    page.set_viewport_size({"width": width, "height": 844})
+                    self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                self.assertEqual(header.bounding_box(), known)
+            finally:
+                events.put(None)
+                self.assertTrue(scheduler._run_released_event.wait(8))
+
+            expect(phase).to_have_text("同步完成")
+            expect(count).to_have_text("1 / 1 · 100%")
+            expect(page.locator("#runStrmFullBtn")).to_be_enabled()
+        self.assertEqual(self.config_posts, [])
+
     def test_strm_diagnostics_load_while_config_is_pending_and_survive_failure(self):
         from playwright.sync_api import expect
 
@@ -916,8 +987,7 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
                 expect(detail).to_contain_text("光鸭目录分页总数发生变化，读取不完整")
                 expect(detail).to_contain_text("已跳过删除型清理、来源退役与空目录清理")
                 expect(detail).to_contain_text("暂无可单独重试的文件")
-                expect(detail).to_contain_text("目录内容稳定")
-                expect(detail).to_contain_text("完整校准")
+                expect(page.locator("#strmRunDetailNext")).to_have_text("请稍后再执行完整校准，无需改动云盘文件。")
                 expect(page.locator("#strmRunDetailReasons")).to_be_in_viewport(ratio=1)
                 self.assertNotRegex(detail.inner_html(), r"9000000000000000777|/private/fixture-strm|DO_NOT_RENDER")
                 self.assertEqual(page.locator("#refreshStrmRunDetailBtn").bounding_box(), refresh_before)
@@ -1004,6 +1074,7 @@ class ConfigBackfillBrowserTests(unittest.TestCase):
         self._write(STRM_SCHEDULE_CRON="0 4 * * *", STRM_SCHEDULE_ENABLED="1")
         page = self._open("/guangya/strm")
         page.locator("#strmTabButton_schedule").click()
+        self.assertEqual(page.url, ORIGIN + "/guangya/strm#schedule")
         before = config.ENV_FILE.read_bytes()
         page.locator('[data-key="STRM_SCHEDULE_CRON"]').fill("   ")
         page.locator("#saveStrmBtn").click()

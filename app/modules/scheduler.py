@@ -69,6 +69,11 @@ from app.sensitive_data import contains_sensitive_credential
 logger = get_logger(__name__)
 
 TASK_NAME = "strm_sync"
+STRM_SCAN_PROGRESS_LABELS = frozenset({
+    "扫描云端目录", "读取全账号清单", "复核全账号清单", "核对根目录",
+    "按来源扫描云端目录", "复核云端来源目录",
+})
+_IDLE_PROGRESS = {"stage": "idle", "completed": 0, "total": 1, "percent": 0, "detail": ""}
 _REFRESH_PENDING_LABEL = "待重试（等待配置恢复）"
 
 
@@ -614,9 +619,7 @@ class STRMScheduler:
         self._pending_organize_options: dict[str, Any] | None = None
         self._pending_organize_deadline: float | None = None
         self._pending_thread: Optional[threading.Thread] = None
-        self._progress = {
-            "stage": "idle", "completed": 0, "total": 1, "percent": 0, "detail": "",
-        }
+        self._progress = dict(_IDLE_PROGRESS)
         self._source_runtime: list[dict] = []
 
     def start(self) -> None:
@@ -800,6 +803,8 @@ class STRMScheduler:
                 self._running = True
                 self._current_trigger = trigger_type
                 self._run_options = {**options, "run_id": run_id}
+                self._progress = dict(_IDLE_PROGRESS)
+                self._source_runtime.clear()
             _update_strm_requests(
                 options, strm_run_id=run_id, strm_status="running", strm_error="", strm_finished_at=None
             )
@@ -1183,6 +1188,8 @@ class STRMScheduler:
             with self._state_lock:
                 self._running = True
                 self._current_trigger = trigger_type
+                self._progress = dict(_IDLE_PROGRESS)
+                self._source_runtime.clear()
                 self._run_options = {
                     "run_id": run_id,
                     "on_progress": on_progress,
@@ -1357,19 +1364,43 @@ class STRMScheduler:
             "last_run": self.run_record(last),
         }
 
-    def _set_progress(self, stage: str, completed: int, total: int, detail: str) -> None:
-        bounded_total = max(1, (total or 0))
-        bounded_completed = max(0, min((completed or 0), bounded_total))
-        payload = {
-            "stage": stage, "completed": bounded_completed, "total": bounded_total,
-            "percent": int(bounded_completed * 100 / bounded_total), "detail": (detail or ""),
-        }
+    def active_progress(self) -> dict:
+        """读取当前进程的实时进度，供 Telegram 状态查询复用。"""
         with self._state_lock:
-            self._progress = payload
+            return dict(self._progress) if self._running else {}
+
+    def _set_progress(
+        self, stage: str, completed: int, total: int, detail: str, *, prior_scan_pages: int = 0,
+    ) -> None:
+        with self._state_lock:
+            last_pages = int(self._progress.get("scan_pages", 0))
+            if stage == "scan_pages":
+                if (
+                    not self._running or self._progress["stage"] != "scan"
+                    or type(completed) is not int or completed < 0 or total != 0
+                    or detail not in STRM_SCAN_PROGRESS_LABELS
+                ):
+                    return
+                # 对外回调仍按来源计数，运行快照累计已结束来源的页数。
+                pages = prior_scan_pages + completed
+                if pages < last_pages or (
+                    self._progress.get("scan_pages") == pages and self._progress["detail"] == detail
+                ):
+                    return
+                self._progress.update(scan_pages=pages, detail=detail)
+            else:
+                total = max(1, (total or 0))
+                completed = max(0, min((completed or 0), total))
+                self._progress = {
+                    "stage": stage, "completed": completed, "total": total,
+                    "percent": int(completed * 100 / total), "detail": (detail or ""),
+                }
+                if stage == "scan" and (pages := max(prior_scan_pages, last_pages)):
+                    self._progress["scan_pages"] = pages
             callback = self._run_options.get("on_progress")
         if callable(callback):
             try:
-                callback(stage, bounded_completed, bounded_total, detail)
+                callback(stage, completed, total, detail)
             except Exception as exc:
                 log_throttled(
                     logger, logging.WARNING, f"strm-progress-callback:{stage}:{type(exc).__name__}",
@@ -1717,6 +1748,7 @@ class STRMScheduler:
             bool(sources) or (active_ids_complete and not _configured)
         )
         stopped = self._stop_event.is_set()
+        prior_scan_pages = 0
 
         for source_index, source in enumerate(sources):
             if self._stop_event.is_set():
@@ -1728,7 +1760,7 @@ class STRMScheduler:
 
             def source_progress(stage, completed, total, detail):
                 if stage != "complete":
-                    self._set_progress(stage, completed, total, detail)
+                    self._set_progress(stage, completed, total, detail, prior_scan_pages=prior_scan_pages)
 
             source_cleanup_actions: list = []
             current = sync_strm(
@@ -1748,6 +1780,7 @@ class STRMScheduler:
                 on_refresh_paths=refresh_policy,
                 refresh_policy=refresh_policy,
             )
+            prior_scan_pages += int(current.get("scan_pages") or 0)
             if adopted_prefix := current.get("adopted_prefix"):
                 source = {**source, "rel_prefix": adopted_prefix}
                 sources[source_index] = source

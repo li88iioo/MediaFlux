@@ -351,7 +351,7 @@ class StrmStatusPollingLifecycleTests(unittest.TestCase):
         status_block = _extract(
             source,
             "    function clearStatusPoll(){",
-            "\n    function getDiagnosticValue",
+            "\n    const runStates",
         )
         script = textwrap.dedent(
             f"""
@@ -378,7 +378,7 @@ class StrmStatusPollingLifecycleTests(unittest.TestCase):
             let activeStrmTab = 'schedule';
             const configReady = () => true;
             const setTag = () => {{throw new Error('background failure must preserve the stable tag');}};
-            const renderStatus = () => {{statusShouldPoll = true; lastStatusProgressText = '最近状态'; progress.textContent = '最近状态';}};
+            const renderStatus = data => {{statusShouldPoll = true; lastStatusProgressText = data.detail; progress.textContent = data.detail;}};
             let fetchImpl;
             const fetch = (...args) => fetchImpl(...args);
             {status_block}
@@ -393,18 +393,26 @@ class StrmStatusPollingLifecycleTests(unittest.TestCase):
               const first = loadStatus({{background: true}});
               const second = loadStatus({{background: true}});
               assert.equal(pending[0].signal.aborted, true);
-              pending[1].resolve({{ok: true, status: 200, json: async () => ({{running: true}})}});
+              pending[1].resolve({{ok: true, status: 200, json: async () => ({{running: true, detail: '已读 236 页'}})}});
               assert.equal((await second).ok, true);
               assert.equal((await first).stale, true);
               assert.equal(timers.at(-1).delay, STRM_STATUS_POLL_MS);
 
               fetchImpl = async () => ({{ok: false, status: 503, json: async () => ({{}})}});
               await pollStatus();
-              assert.match(progress.textContent, /状态同步失败，重试中/);
+              assert.equal(progress.textContent, '已读 236 页 · 状态同步失败，重试中');
               assert.equal(timers.at(-1).delay, STRM_STATUS_RETRY_MS);
 
+              // 模拟已经收到响应、JSON 解码却在离开页面后完成。
+              let finishJson;
+              fetchImpl = async () => ({{ok: true, json: () => new Promise(resolve => {{finishJson = resolve;}})}});
+              const late = loadStatus({{background: true}});
+              await Promise.resolve();
               document.hidden = true;
               visibilityHandler();
+              finishJson({{running: true, detail: '已读 3 页'}});
+              assert.equal((await late).stale, true);
+              assert.equal(progress.textContent, '已读 236 页 · 状态同步失败，重试中');
               assert.equal(pollTimer, null);
             }})().catch((error) => {{console.error(error); process.exit(1);}});
             """

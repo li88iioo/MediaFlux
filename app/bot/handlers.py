@@ -1730,6 +1730,7 @@ def _register_commands(bot, telebot):
     def cmd_status(msg):
         try:
             from app.modules.organize_tasks import get_organize_manager
+            from app.modules.scheduler import STRM_SCAN_PROGRESS_LABELS, get_scheduler
 
             organize = get_organize_manager().task_status()
             organize_status = str(organize.get("status") or "idle")
@@ -1744,11 +1745,18 @@ def _register_commands(bot, telebot):
             }.get(organize_status, organize_status)
             current = str(organize.get("current_source") or "").strip()
             pending = download_requests_repo.count_download_requests_requiring_attention()
+            sync_progress = get_scheduler().active_progress()
+            sync_label = "运行中" if sync_progress or _sync_running else "空闲"
+            if sync_progress.get("stage") == "scan" and "scan_pages" in sync_progress:
+                phase = sync_progress.get("detail")
+                if phase not in STRM_SCAN_PROGRESS_LABELS:
+                    phase = "扫描云端目录"
+                sync_label += f" · {phase} · 已读 {sync_progress['scan_pages']:,} 页"
             lines = [
                 "<b>MediaFlux 运行状态</b>",
                 f"光鸭整理：{html.escape(organize_label)}",
                 f"本地整理：{'运行中' if _local_organize_running else '空闲'}",
-                f"STRM 同步：{'运行中' if _sync_running else '空闲'}",
+                f"STRM 同步：{sync_label}",
                 f"下载待处理：{pending} 项",
             ]
             if current:
@@ -3383,41 +3391,69 @@ def _dispatch_download_callback(
 
 
 _MAX_STRM_PROGRESS_EDITS = 6
+_MAX_STRM_SCAN_PAGE_EDITS = 2
+_STRM_SCAN_PAGE_EDIT_INTERVAL = 60.0
 
 
-def _make_strm_progress_editor(bot, chat_id, progress_handle):
+def _make_strm_progress_editor(bot, chat_id, progress_handle, *, active_progress: Callable[[], dict]):
+    from app.modules.scheduler import STRM_SCAN_PROGRESS_LABELS
+
     edits = 0
+    page_edits = 0
+    next_page_edit_at = float("-inf")
+    last_pages = 0
+    current_stage = ""
     seen_stages: set[str] = set()
     labels = {
         "scan": "扫描云端目录",
         "generate": "生成 STRM",
         "metadata": "同步元数据",
         "cleanup": "清理索引",
+        "retirement": "清理已移除的 STRM 来源",
         "refresh": "刷新媒体库",
         "complete": "完成",
         "failed": "失败",
+        "stopped": "同步已停止",
         "retry": "重试失败项",
     }
 
     def update(stage, completed, total, detail):
-        nonlocal edits
-        if (
-            not progress_handle
-            or edits >= _MAX_STRM_PROGRESS_EDITS
-            or stage in seen_stages
-        ):
+        nonlocal edits, page_edits, next_page_edit_at, last_pages, current_stage
+        if not progress_handle or edits >= _MAX_STRM_PROGRESS_EDITS:
             return
-        seen_stages.add(str(stage))
-        bounded_total = max(1, int(total or 0))
-        percent = max(0, min(100, int(int(completed or 0) * 100 / bounded_total)))
-        text = f"光鸭 STRM 同步中\n阶段: {labels.get(str(stage), str(detail or stage))}\n进度: {percent}%"
+        if stage == "scan_pages":
+            if current_stage != "scan" or detail not in STRM_SCAN_PROGRESS_LABELS or total != 0:
+                return
+            pages = active_progress().get("scan_pages")
+            if type(pages) is not int or pages <= last_pages or page_edits >= _MAX_STRM_SCAN_PAGE_EDITS:
+                return
+            now = time.monotonic()
+            if now < next_page_edit_at:
+                return
+            text = f"光鸭 STRM 同步中\n阶段: {detail}\n已读 {pages:,} 页"
+            page_edits += 1
+            next_page_edit_at = now + _STRM_SCAN_PAGE_EDIT_INTERVAL
+            last_pages = pages
+        else:
+            label = labels.get(stage)
+            if not label:
+                return
+            current_stage = stage
+            if stage in seen_stages:
+                return
+            seen_stages.add(stage)
+            text = f"光鸭 STRM 同步中\n阶段: {label}"
+            bounded_total = max(1, int(total or 0))
+            if stage != "scan" or bounded_total > 1:
+                percent = max(0, min(100, int(int(completed or 0) * 100 / bounded_total)))
+                text += f"\n进度: {percent}%"
+        edits += 1
         try:
             updater = getattr(progress_handle, "update", None)
             if callable(updater):
                 updater(html.escape(text))
             else:
                 bot.edit_message_text(text, chat_id, progress_handle)
-            edits += 1
         except Exception as exc:
             logger.warning("Telegram STRM 进度编辑失败 type=%s", type(exc).__name__)
 
@@ -3614,11 +3650,12 @@ def _do_sync(chat_id, progress_handle=None, sync_mode: str = "full"):
     try:
         from app.modules.scheduler import get_scheduler
 
+        scheduler = get_scheduler()
         progress = _make_strm_progress_editor(
-            _bot or get_bot(), str(chat_id), progress_handle
+            _bot or get_bot(), str(chat_id), progress_handle, active_progress=scheduler.active_progress,
         )
         bind_run = getattr(progress_handle, "bind_task_run", None)
-        result = get_scheduler().run_blocking(
+        result = scheduler.run_blocking(
             "telegram", on_progress=progress, sync_mode=sync_mode,
             on_run_started=partial(bind_run, "strm_sync") if callable(bind_run) else None,
         )

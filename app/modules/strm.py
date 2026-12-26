@@ -332,6 +332,7 @@ _STRM_STEM_BYTES = MAX_PATH_COMPONENT_BYTES - 48
 _SUBTITLE_EXTENSIONS = frozenset({"srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi", "sami"})
 DEFAULT_SCAN_WORKERS = 15
 MAX_SCAN_WORKERS = 32
+_SCAN_PROGRESS_INTERVAL = 2.5
 # 账号分页反复矛盾时，逐目录读取和复核每个目录至少需要两个请求。
 _MAX_UNSTABLE_SOURCE_DIRECTORIES = 512
 DEFAULT_VERIFY_WORKERS = 8
@@ -2165,8 +2166,17 @@ class _BoundedProgress:
         if self._last.get(stage, -1) >= bucket:
             return
         self._last[stage] = bucket
+        self._notify(stage, bounded_completed, bounded_total, detail)
+
+    def scan_pages(self, pages: int, detail: str) -> None:
+        # 页数包含复核或重读，不能用它计算文件完成率。
+        if self.callback and pages > self._last.get("scan_pages", 0):
+            self._last["scan_pages"] = pages
+            self._notify("scan_pages", pages, 0, detail)
+
+    def _notify(self, stage: str, completed: int, total: int, detail: str) -> None:
         try:
-            self.callback(stage, bounded_completed, bounded_total, detail)
+            self.callback(stage, completed, total, detail)
         except Exception as exc:
             logger.warning("STRM 进度回调失败 stage=%s type=%s", stage, type(exc).__name__)
 
@@ -3254,6 +3264,7 @@ def _sync_strm_impl(
         snapshot_attempted = False
         recheck_required = False
         verified_ids: set[str] | None = None
+        next_progress = scan_started + _SCAN_PROGRESS_INTERVAL
 
         def recheck_directory(parent: str) -> list[GuangYaFile]:
             expected = observed_dirs[parent]
@@ -3415,6 +3426,17 @@ def _sync_strm_impl(
                 completed, _pending = wait(
                     tuple(inflight), timeout=0.05, return_when=FIRST_COMPLETED
                 )
+                if on_progress and read_metrics is not None and time.monotonic() >= next_progress:
+                    next_progress = time.monotonic() + _SCAN_PROGRESS_INTERVAL
+                    pages, phase = read_metrics.page_progress()
+                    if verified_ids is not None:
+                        detail = "复核云端来源目录"
+                    elif recheck_required:
+                        detail = "按来源扫描云端目录"
+                    else:
+                        detail = {"account": "读取全账号清单", "verify": "复核全账号清单",
+                                  "root": "核对根目录"}.get(phase, "扫描云端目录")
+                    progress.scan_pages(pages, detail)
                 if not completed:
                     continue
                 for future in completed:
@@ -3546,7 +3568,6 @@ def _sync_strm_impl(
     finally:
         if read_metrics is not None and callable(end_metrics):
             stats.update(client.end_read_metrics(read_metrics))
-    progress.emit("scan", 1, 1, "扫描云端目录")
     stats["scan_elapsed_seconds"] = round(time.monotonic() - scan_started, 3)
     if stop_requested("scan"):
         return stats
@@ -3563,6 +3584,7 @@ def _sync_strm_impl(
         )
         return stats
 
+    progress.emit("scan", 1, 1, "扫描云端目录")
     try:
         _recover_video_takeovers(source_key, strm_root, should_stop=should_stop)
     except _STRMStopped:
