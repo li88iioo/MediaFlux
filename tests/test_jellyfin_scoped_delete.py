@@ -724,6 +724,82 @@ class JellyfinScopedDeleteTests(IsolatedDatabaseTestCase):
                     {"movie-video", "nfo", "movie"} <= self.cloud.nodes.keys()
                 )
 
+    def test_all_exact_episode_references_from_nested_sources_recycle_once(self):
+        self.cloud.put(replace(self.cloud.nodes["source-b"], parent_id="source-a"))
+        first = self.video("shared", "Show.S01E01-E02.mkv", "season-b")
+        second = self.video("shared", "Show.S01E01-E02.mkv", "season-b", source_id="source-b")
+        self.file("subtitle", "Show.S01E01-E02.zh.srt", "season-b")
+        self.file("neighbor", "Show.S01E03.mkv", "season-b")
+        other_parent = self.video("other", "Other.S01E01.mkv", "season-a")
+
+        self.assert_rejected(self.payload("episode", None, first))
+        payload = self.fx.payload(first, second, other_parent)
+        payload["scopes"] = [
+            {"kind": "episode", "root": None, "paths": [path]} for path in payload["paths"]
+        ]
+        result = self.execute(payload)
+        self.assert_success(result, {"shared", "subtitle", "other"}, sources=("source-a", "source-b"))
+        self.assertEqual(result["stats"]["strm_indexes_retired"], 3)
+        self.assertEqual(self.cloud.events.count(("file", "shared")), 1)
+        self.assertIn("neighbor", self.cloud.nodes)
+        self.assertTrue(first.is_file() and second.is_file())
+
+    def test_shared_exact_scope_rechecks_all_source_ancestors_before_any_recycle(self):
+        self.cloud.put(replace(self.cloud.nodes["source-b"], parent_id="source-a"))
+        first = self.video("shared", "Show.S01E01.mkv", "season-b")
+        second = self.video("shared", "Show.S01E01.mkv", "season-b", source_id="source-b")
+        payload = self.payload("episode", None, first, second)
+        expected = deletion.prepare_delete(payload)
+        parent_reads = 0
+
+        def detach_outer_source(parent_id):
+            nonlocal parent_reads
+            if parent_id == "season-b":
+                parent_reads += 1
+                if parent_reads == 2:
+                    self.cloud.put(replace(self.cloud.nodes["source-b"], parent_id="library"))
+
+        self.cloud.after_list = detach_outer_source
+        result = deletion.execute_delete(payload, expected)
+        self.assertEqual(self.cloud.nodes["source-b"].parent_id, "library")
+        self.assertIn("已离开已配置 STRM 来源", result["error"])
+        self.assertFalse(result["ok"])
+        self.assert_no_write()
+        self.assertTrue(all(list_strm_path_owners(str(path)) for path in (first, second)))
+
+    def test_shared_reference_is_preserved_if_its_source_detaches_after_another_recycle(self):
+        self.cloud.put(replace(self.cloud.nodes["source-b"], parent_id="source-a"))
+        self.directory("first-dir", "A First")
+        first = self.video("first", "Other.S01E01.mkv", "first-dir")
+        outer = self.video("shared", "Show.S01E01.mkv", "season-b")
+        inner = self.video("shared", "Show.S01E01.mkv", "season-b", source_id="source-b")
+
+        def detach_outer_source(file_id):
+            self.assertEqual(file_id, "first")
+            self.cloud.put(replace(self.cloud.nodes["source-b"], parent_id="library"))
+
+        self.cloud.after_delete = detach_outer_source
+        result = self.execute(self.payload("episode", None, first, outer, inner))
+        self.assertFalse(result["ok"])
+        self.assertIn("已离开已配置 STRM 来源", result["error"])
+        self.assertEqual(result["completed"], 1)
+        self.assertEqual(self.cloud.events, [("file", "first")])
+        self.assertTrue(all(list_strm_path_owners(str(path)) for path in (outer, inner)))
+        self.fx.assert_retired("source-a")
+
+    def test_episode_keeps_same_stem_custom_video_and_shared_subtitle(self):
+        for strm_exts, organize_exts in (("mkv， .MXF", ""), ("", "mxf"), ("mkv,mxf", "mxf")):
+            with self.subTest(strm=strm_exts, organize=organize_exts):
+                self.reset_case()
+                first, second, _ = self.show()
+                self.fx.values.update(STRM_VIDEO_EXTS=strm_exts, GY_ORGANIZE_VIDEO_EXTS=organize_exts)
+                self.file("other-version", "Show.S01E01.MXF", "season-1")
+                self.file("shared-subtitle", "Show.S01E01.zh.srt", "season-1")
+
+                self.assert_success(self.execute(self.payload("episode", None, first)), {"episode-1"})
+                self.assertTrue({"other-version", "shared-subtitle", "episode-2"} <= self.cloud.nodes.keys())
+                self.assertTrue(list_strm_path_owners(str(second)))
+
     def test_same_stem_other_version_owns_its_companions_by_longest_complete_stem(self):
         for other_name, own_nfo, other_nfo in (
             ("Movie.extended.mkv", "Movie.nfo", "Movie.extended.nfo"),
@@ -1060,7 +1136,7 @@ class JellyfinScopedDeleteTests(IsolatedDatabaseTestCase):
         self.assertNotIn("secret-must-not-appear", json.dumps(result))
         self.assertEqual(
             [(row["file_id"], row["status"]) for row in self.fx.audits()],
-            [("movie-video", "success"), ("nfo", "failed")],
+            [("movie-video", "success"), ("nfo", "interrupted")],
         )
         self.assertTrue({"movie", "nfo"} <= self.cloud.nodes.keys())
         self.cloud.provider.delete_empty_directory.assert_not_called()
@@ -1210,16 +1286,23 @@ class JellyfinScopedDeleteTests(IsolatedDatabaseTestCase):
         self.cloud.provider.delete_empty_directory.assert_not_called()
 
     def test_tree_scope_checks_configured_video_extensions_not_just_indexed_mkv(self):
-        for extensions in ("mxf", "mkv， .mxf"):
-            with self.subTest(extensions=extensions):
-                self.reset_case()
-                first, second, _ = self.show()
-                self.fx.values["GY_ORGANIZE_VIDEO_EXTS"] = extensions
-                self.file("unindexed-video", "Unindexed.mxf", "season-1")
-                self.assert_rejected(
-                    self.payload("season", first.parent, first, second)
-                )
-                self.assertIn("unindexed-video", self.cloud.nodes)
+        for config_key, extensions in (
+            ("GY_ORGANIZE_VIDEO_EXTS", "mxf"),
+            ("GY_ORGANIZE_VIDEO_EXTS", "mkv， .mxf"),
+            ("STRM_VIDEO_EXTS", "mkv， .MXF"),
+        ):
+            for kind in ("season", "series"):
+                with self.subTest(config_key=config_key, extensions=extensions, kind=kind):
+                    self.reset_case()
+                    selected, root, _ = self.scope_tree(kind)
+                    self.fx.values[config_key] = extensions
+                    self.file("unindexed-video", "Unindexed.mxf", "season-1")
+                    result = self.execute(self.payload(kind, root, *selected))
+                    self.assertFalse(result["ok"])
+                    self.assertIn("未选中或未同步", result["error"])
+                    self.assert_no_write()
+                    self.assertIn("unindexed-video", self.cloud.nodes)
+                    self.assertTrue(all(list_strm_path_owners(str(path)) for path in selected))
 
     def test_series_new_unselected_episode_after_plan_prevents_every_write(self):
         self.directory("show", "Show")

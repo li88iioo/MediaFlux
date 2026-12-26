@@ -499,7 +499,7 @@ class JellyfinDeleteTests(IsolatedDatabaseTestCase):
                     self.provider.list_recycle.assert_called_once_with()
                     audits = self.audits()
                     self.assertEqual([(row["file_id"], row["trigger"], row["status"]) for row in audits],
-                                     [("file-a", "jellyfin_delete", "failed")])
+                                     [("file-a", "jellyfin_delete", "interrupted")])
                     self.assertIn("结果待人工核对", audits[0]["provider_result"])
                     self.assertNotIn("secret-token", json.dumps(audits))
                     self.assert_retired()
@@ -547,7 +547,7 @@ class JellyfinDeleteTests(IsolatedDatabaseTestCase):
         self.assertEqual([item["file_id"] for item in result["items"]], ["file-a"])
         self.assertEqual(self.provider.delete.call_args_list, [call(["file-a"]), call(["file-b"])])
         self.assertEqual([(row["file_id"], row["status"]) for row in self.audits()],
-                         [("file-a", "success"), ("file-b", "failed")])
+                         [("file-a", "success"), ("file-b", "interrupted")])
         self.assert_retired("source-a")
         self.assertTrue(all(path.is_file() for path in paths))
         self.assertEqual(list_strm_path_owners(str(paths[0])), [])

@@ -5,6 +5,7 @@ using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.IO;
 using MediaFlux.Jellyfin.Configuration;
 using Moq;
@@ -72,12 +73,86 @@ public sealed class ScopeDeleteTests
         var second = f.Episode("光鸭云盘/Source/selected/b.strm", parent: folder).Object;
         using var response = childFirst ? await f.Batch(first, folder) : await f.Batch(folder, first);
         Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
-        Assert.Equal(1, f.Handler.DeletePosts); Assert.Equal(2, f.NativeDeletes);
+        Assert.Equal(1, f.Handler.DeletePosts); Assert.Equal(1, f.NativeDeletes);
+        Assert.Equal(new[] { first.Id, second.Id }.Order(), f.NativeChildDeletes.Order());
         using var payload = JsonDocument.Parse(f.Handler.DeleteBody!);
         var scope = Assert.Single(payload.RootElement.GetProperty("scopes").EnumerateArray());
         Assert.Equal("folder", scope.GetProperty("kind").GetString());
         Assert.Equal(new[] { first.Path, second.Path }.Order(), scope.GetProperty("paths").EnumerateArray().Select(p => p.GetString()).Order());
         ExportMfContract(f, childFirst ? "child-first" : "folder-first");
+    }
+
+    [Theory]
+    [InlineData("parent-first")]
+    [InlineData("child-first")]
+    [InlineData("repeat-id")]
+    [InlineData("detached-child")]
+    public async Task NativeBatchDeletesEverySelectionAfterOverlappingIds(string selection)
+    {
+        using var f = new TestFixture();
+        var series = f.Series("show");
+        var season = f.Season("show/Season 1", series);
+        var episode = f.Episode("show/Season 1/show.S01E01.strm", parent: season).Object;
+        var outside = f.Episode("show-extra/other.S01E01.strm").Object;
+        var unselected = f.Episode("show-extra/other.S01E02.strm").Object;
+        var calls = new List<Guid>();
+        f.Library.Setup(m => m.DeleteItem(It.IsAny<BaseItem>(), It.IsAny<DeleteOptions>(), true))
+            .Callback((BaseItem item, DeleteOptions options, bool _) =>
+            {
+                Assert.True(options.DeleteFileLocation);
+                calls.Add(item.Id);
+                var children = item is Folder folder ? folder.GetRecursiveChildren(false) : [];
+                foreach (var path in item.GetDeletePaths())
+                {
+                    if (path.IsDirectory && Directory.Exists(path.FullName)) Directory.Delete(path.FullName, true);
+                    else if (File.Exists(path.FullName)) File.Delete(path.FullName);
+                }
+                foreach (var removed in children.Append(item)) f.Items.Remove(removed.Id);
+                if (f.Items.GetValueOrDefault(item.ParentId) is Folder parent) parent.ReleaseCachedChildren();
+            });
+        BaseItem[] selected = selection switch
+        {
+            "parent-first" or "detached-child" => [series, season, episode, outside],
+            "child-first" => [episode, season, series, outside],
+            _ => [episode, episode, outside],
+        };
+        if (selection == "detached-child")
+        {
+            f.Handler.OnPoll = () =>
+            {
+                episode.ParentId = Guid.Empty;
+                season.ReleaseCachedChildren();
+            };
+        }
+
+        using var response = await f.Batch(selected);
+
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Equal(1, f.Handler.DeletePosts);
+        using var payload = JsonDocument.Parse(f.Handler.DeleteBody!);
+        var scopes = payload.RootElement.GetProperty("scopes").EnumerateArray().ToArray();
+        Assert.Equal(2, scopes.Length);
+        Assert.Equal(new[] { episode.Path, outside.Path }.Order(),
+            payload.RootElement.GetProperty("paths").EnumerateArray().Select(p => p.GetString()).Order());
+        Assert.False(File.Exists(episode.Path));
+        Assert.False(File.Exists(outside.Path));
+        Assert.True(File.Exists(unselected.Path));
+        Assert.DoesNotContain(episode.Id, f.Items.Keys);
+        Assert.DoesNotContain(outside.Id, f.Items.Keys);
+        Assert.Contains(unselected.Id, f.Items.Keys);
+        if (selection == "repeat-id")
+        {
+            Assert.Equal(new[] { episode.Id, outside.Id }, calls);
+            Assert.Contains(series.Id, f.Items.Keys);
+            Assert.Contains(season.Id, f.Items.Keys);
+        }
+        else
+        {
+            Guid[] expected = selection == "detached-child" ? [series.Id, episode.Id, outside.Id] : [series.Id, outside.Id];
+            Assert.Equal(expected, calls);
+            Assert.DoesNotContain(series.Id, f.Items.Keys);
+            Assert.DoesNotContain(season.Id, f.Items.Keys);
+        }
     }
 
     [Theory]

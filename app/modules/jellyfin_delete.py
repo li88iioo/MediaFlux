@@ -37,6 +37,7 @@ from app.modules.strm import (
     _strm_target,
     configured_strm_source_plans,
     safe_path_component,
+    validate_strm_extensions,
 )
 from app.repositories.strm import list_strm_file_owners, list_strm_path_owners, retire_deleted_strm_files
 
@@ -191,15 +192,17 @@ def _snapshot(item) -> tuple:
     )
 
 
-def _verify_cloud_file(client, target: DeleteTarget, directories: dict, parents: dict, frozen_dirs=None):
-    item = client.file_info(target.file_id)
-    if item is None or item.is_dir or str(item.file_id) != target.file_id:
+def _verify_cloud_file(client, references: list[DeleteTarget], directories: dict, parents: dict, frozen_dirs=None):
+    file_id = references[0].file_id
+    item = client.file_info(file_id)
+    if item is None or item.is_dir or str(item.file_id) != file_id:
         raise DirectoryScrapeConflictError("云端文件已不存在或类型变化；不会重试回收站删除")
-    if (item.name, str(item.etag), int(item.size)) != (target.name, target.etag, target.size):
+    identity = (item.name, str(item.etag), int(item.size))
+    if any(identity != (target.name, target.etag, target.size) for target in references):
         raise DirectoryScrapeConflictError("云端文件与 STRM 索引不一致，请先同步核对")
     current = item
     ancestors = {"0"}
-    visited = {target.file_id}
+    visited = {file_id}
     while True:
         if frozen_dirs and current.file_id in frozen_dirs and _snapshot(current) != _snapshot(frozen_dirs[current.file_id]):
             raise DirectoryScrapeConflictError("作品目录归属或名称已变化，已停止删除")
@@ -221,7 +224,7 @@ def _verify_cloud_file(client, target: DeleteTarget, directories: dict, parents:
         current = parents[parent_id]
         if current is None or not current.is_dir or str(current.file_id) != parent_id:
             raise DirectoryScrapeConflictError("无法确认云端文件的父目录")
-    if target.source_id not in ancestors:
+    if any(target.source_id not in ancestors for target in references):
         raise DirectoryScrapeConflictError("云端文件已离开已配置 STRM 来源，已取消删除")
     candidate = DeleteCandidate(item.file_id, item.name, item.parent_id, item.size, item.etag)
     try:
@@ -233,7 +236,8 @@ def _verify_cloud_file(client, target: DeleteTarget, directories: dict, parents:
 
 
 def _video_extensions() -> set[str]:
-    extensions = set(DEFAULT_ORGANIZE_VIDEO_EXTS) | {"strm", "iso"}
+    extensions, _ = validate_strm_extensions(config.get("STRM_VIDEO_EXTS", ""), ())
+    extensions.update(DEFAULT_ORGANIZE_VIDEO_EXTS, ("strm", "iso"))
     extensions.update(Organizer._parse_exts((config.get("GY_ORGANIZE_VIDEO_EXTS", "") or ""), set()))
     return {"." + ext.lstrip(".") for ext in extensions}
 
@@ -301,12 +305,13 @@ def _cloud_plan(client, expected, candidates, listings, parents):
     entries_seen = 0
     for (kind, local_root), targets in groups.items():
         selected = {target.file_id for target in targets}
-        root_ids = set()
-        for target in targets:
-            directory_id = candidates[target.file_id].parent_id
-            if target.scope_root:
-                # 目录权限必须绑定到实际云端层级，不能把旧索引路径或折叠路径
-                # 的字面层数当作另一个云端目录的删除授权。
+        source_id = targets[0].source_id
+        if targets[0].scope_root:
+            # 目录权限必须绑定同一个来源及实际云端层级。精确文件范围的每条引用
+            # 已校验过来源祖先，可以共享同一个云端目录的伴随归属判断。
+            root_ids = set()
+            for target in targets:
+                directory_id = candidates[target.file_id].parent_id
                 cloud_parts, current = [], directory_id
                 while current != target.source_id:
                     if current not in parents or len(cloud_parts) >= 64:
@@ -325,12 +330,10 @@ def _cloud_plan(client, expected, candidates, listings, parents):
                     if directory_id in protected or directory_id == target.source_id:
                         raise DirectoryScrapeConflictError("不能扩大删除到来源根或归档根目录")
                     directory_id = parents[directory_id].parent_id
-            root_ids.add(directory_id)
-        if len(root_ids) != 1 or len({target.source_id for target in targets}) != 1:
-            raise DirectoryScrapeConflictError("同一媒体范围不能跨云端目录或 STRM 来源")
-        root_id = root_ids.pop()
-        source_id = targets[0].source_id
-        if targets[0].scope_root:
+                root_ids.add(directory_id)
+            if len(root_ids) != 1 or any(target.source_id != source_id for target in targets):
+                raise DirectoryScrapeConflictError("同一媒体范围不能跨云端目录或 STRM 来源")
+            root_id = root_ids.pop()
             if root_id in protected:
                 raise DirectoryScrapeConflictError("不能删除来源根或归档根目录")
             tree_files, tree_dirs, tree_listings, stack = [], {}, {}, [(root_id, 0)]
@@ -418,8 +421,14 @@ def execute_delete(payload: dict, expected: tuple[DeleteTarget, ...]) -> dict:
     try:
         if not client.logged_in:
             raise DirectoryScrapeConflictError("光鸭未登录，请先在 MF 登录")
+        references: dict[str, list[DeleteTarget]] = {}
+        for target in expected:
+            references.setdefault(target.file_id, []).append(target)
         listings, parents = {}, {}
-        candidates = {target.file_id: _verify_cloud_file(client, target, listings, parents) for target in expected}
+        candidates = {
+            file_id: _verify_cloud_file(client, originals, listings, parents)
+            for file_id, originals in references.items()
+        }
         files, directories, full_roots, protected, inventories, file_guards = _cloud_plan(
             client, expected, candidates, listings, parents,
         )
@@ -430,8 +439,9 @@ def execute_delete(payload: dict, expected: tuple[DeleteTarget, ...]) -> dict:
         # 到后续项才发现其早已变化。无范围扩展的旧文件请求已有同等预检。
         fresh_listings, fresh_parents = {}, {}
         for file_id, target in files.items():
+            originals = references.setdefault(file_id, [target])
             if inventories or file_id not in candidates:
-                current = _verify_cloud_file(client, target, fresh_listings, fresh_parents, directories)
+                current = _verify_cloud_file(client, originals, fresh_listings, fresh_parents, directories)
                 if file_id in candidates and current != candidates[file_id]:
                     raise DirectoryScrapeConflictError("规划期间云端媒体已变化，已取消整批删除")
                 candidates[file_id] = current
@@ -440,21 +450,20 @@ def execute_delete(payload: dict, expected: tuple[DeleteTarget, ...]) -> dict:
         _check_inventory(client, inventories, inventories, set())
         if inventories and prepare_delete(payload) != expected:
             raise DirectoryScrapeConflictError("写入前 STRM 或媒体范围已变化，已取消整批删除")
-        references = {}
         removed = set()
-        for target in expected:
-            references.setdefault(target.file_id, []).append(target)
-        for file_id, target in files.items():
+        for file_id, originals in references.items():
             if any(str(row["strm_path"]) not in selected_paths for row in list_strm_file_owners(file_id)):
                 raise DirectoryScrapeConflictError("云端文件出现新的 STRM 引用，已停止后续删除")
-            for original in references.get(file_id, []):
+            for original in originals:
+                if not original.path:
+                    continue
                 rows = list_strm_path_owners(original.path)
                 if (Path(original.path).resolve() != Path(original.path) or len(rows) != 1
                     or _indexed_target(original.path, rows[0]) != replace(original, scope_kind="file", scope_root="")
                     or not _fingerprint_matches(Path(original.path), original.fingerprint)):
                     raise DirectoryScrapeConflictError("执行前 STRM 身份发生变化，已停止后续删除")
             fresh_listings = {}
-            candidate = _verify_cloud_file(client, target, fresh_listings, {}, directories)
+            candidate = _verify_cloud_file(client, originals, fresh_listings, {}, directories)
             if candidate != candidates[file_id]:
                 raise DirectoryScrapeConflictError("云端对象在执行前发生变化，已停止后续删除")
             _check_inventory(client, inventories, file_guards.get(file_id, ()), removed, fresh_listings)
@@ -464,7 +473,7 @@ def execute_delete(payload: dict, expected: tuple[DeleteTarget, ...]) -> dict:
                 candidate=candidate, safe_failure_message="云端删除结果未能确认，请在 MF 核对删除审计，不要盲目重试",
             )
             completed.append({"file_id": file_id, "audit_id": audit["audit_id"]})
-            retired_targets.extend(asdict(item) for item in references.get(file_id, [target]))
+            retired_targets.extend(asdict(item) for item in originals)
             removed.add(file_id)
         # 不调用递归目录删除。云端新增内容会让安全空目录删除拒绝，绝不会被顺带删除。
         organizer = Organizer(client=client, recognition_enabled=False)

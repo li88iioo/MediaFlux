@@ -56,7 +56,7 @@ public sealed class ExplicitDeleteFilter(Plugin plugin, ILibraryManager library,
                 Plugin.RequireCredentials(config);
                 if (!Plugin.CacheCurrent(config))
                     throw new PluginFault("MF 范围缓存不属于当前连接配置；请先关闭插件并重新同步。本地删除已取消。");
-                async Task Recheck(bool completed, CancellationToken checkToken)
+                async Task<BaseItem[]> Recheck(bool completed, CancellationToken checkToken)
                 {
                     plugin.EnsureUnchanged(config);
                     var currentUser = users.GetUserById(userId)
@@ -66,9 +66,19 @@ public sealed class ExplicitDeleteFilter(Plugin plugin, ILibraryManager library,
                     if (currentItems.Any(i => !i.CanDelete(currentUser)))
                         throw new PluginFault("等待期间删除权限已变化；本地删除已取消。如已提交云任务，请核对 MF 日志。", 401);
                     await DeletePlanner.RecheckAsync(plan, currentItems, mappings, library, currentUser, completed, checkToken).ConfigureAwait(false);
+                    return currentItems;
                 }
                 await mf.DeleteAsync(config, plan, t => Recheck(false, t), token).ConfigureAwait(false);
-                await Recheck(true, token).ConfigureAwait(false);
+                items = await Recheck(true, token).ConfigureAwait(false);
+            }
+            if (ids.Length > 1 && context.ActionArguments.ContainsKey("ids"))
+            {
+                token.ThrowIfCancellationRequested();
+                // Match LibraryManager's native recursive index deletion, excluding linked children.
+                var coveredIds = items.OfType<Folder>().SelectMany(folder => folder.GetRecursiveChildren(false))
+                    .Select(child => child.Id).ToHashSet();
+                context.ActionArguments["ids"] = items.Where(item => !coveredIds.Contains(item.Id))
+                    .Select(item => item.Id).ToArray();
             }
         }
         catch (PluginFault fault)
