@@ -1258,7 +1258,9 @@ def _audit_library_episodes_with_client(
         elif source["status"] != "ready" or source["batch_remaining"]:
             source_resume_blocked = True
     earliest_source_boundary = min(source_boundaries, default=None)
-    cross_source_gap_unknown = len(safe_sources) > 1 and source_resume_blocked
+    catalog_gap_unknown = any(source["catalog_truncated"] for source in safe_sources) or (
+        len(safe_sources) > 1 and source_resume_blocked
+    )
     source_incomplete = source_resume_blocked or any(
         item["status"] != "ready" or item["truncated"] or item["deadline_exhausted"]
         for item in safe_sources
@@ -1424,7 +1426,7 @@ def _audit_library_episodes_with_client(
         unobserved = remote["expected"] - local
         # 缺少完整目录或游标边界时，未读来源可能有同一作品的其他副本。
         unverifiable_gap = bool(unobserved) and (
-            cross_source_gap_unknown or group["local_truncated"] or group["ignored_unknown"] > 0
+            catalog_gap_unknown or group["local_truncated"] or group["ignored_unknown"] > 0
         )
         missing = [] if unverifiable_gap else sorted(unobserved)
         data["unknown_air_date_count"] += remote["unknown_air_date_count"]

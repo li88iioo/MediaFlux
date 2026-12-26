@@ -13,6 +13,7 @@ from typing import Any
 
 from app.modules.resource_candidates import (
     MAX_RESOURCE_CANDIDATES,
+    candidate_verification_targets,
     validate_safe_resource_snapshot,
 )
 from app.agent.kernel.references import ReferenceError, ReferenceStore
@@ -188,8 +189,7 @@ def resource_download_arguments(snapshot: dict[str, Any], positions: list[int], 
     candidates = {item["position"]: item for item in snapshot["candidates"]}
     selected = [candidates[position] for position in positions]
     arguments: dict[str, Any] = {"result_ids": [item["result_id"] for item in selected], "target": target}
-    goals = [deepcopy(goal) for goal in snapshot.get("_verification_targets", [])
-             if goal["result_id"] in arguments["result_ids"]]
+    goals = candidate_verification_targets(snapshot, arguments["result_ids"])
     for item in selected:
         proof = item.get("_verification_context")
         if isinstance(proof, dict) and not any(goal["result_id"] == item["result_id"] for goal in goals):

@@ -652,22 +652,28 @@ class MediaLibraryEpisodeAuditTests(unittest.TestCase):
             audit_library_episodes,
         )
 
-        sources = self._sources()[:1]
-        sources[0]["unmapped_count"] = 1
-        sources[0]["truncated"] = True
-        with patch(
-            "app.modules.episode_audit.inspect_library_series_sources",
-            return_value=sources,
-        ), patch(
-            "app.modules.episode_audit.TMDBClient", return_value=self._tmdb_client()
-        ):
-            result = audit_library_episodes({"as_of": "2026-08-03", "max_series": 50})
-
-        self.assertFalse(result.ok)
-        self.assertEqual(result.status, "inconclusive")
-        self.assertEqual(result.data["unmapped_series_count"], 1)
-        self.assertTrue(result.data["sources"][0]["truncated"])
-        self.assertEqual(result.data["updates_available_count"], 1)
+        for catalog_truncated in (False, True):
+            sources = self._sources()[:1]
+            sources[0].update(unmapped_count=1, truncated=catalog_truncated,
+                              catalog_truncated=catalog_truncated, series_total=2 + catalog_truncated)
+            with self.subTest(catalog_truncated=catalog_truncated), patch(
+                "app.modules.episode_audit.inspect_library_series_sources",
+                return_value=sources,
+            ), patch(
+                "app.modules.episode_audit.TMDBClient", return_value=self._tmdb_client()
+            ):
+                result = audit_library_episodes({"as_of": "2026-08-03", "max_series": 50})
+                self.assertFalse(result.ok)
+                self.assertEqual(result.status, "inconclusive")
+                self.assertEqual(result.data["unmapped_series_count"], 1)
+                self.assertIs(result.data["sources"][0]["catalog_truncated"], catalog_truncated)
+                self.assertEqual(result.data["up_to_date_count"], 1)
+                self.assertEqual(result.data["updates_available_count"], 0 if catalog_truncated else 1)
+                [finding] = result.data["findings"]
+                self.assertEqual(finding["missing_count"], None if catalog_truncated else 2)
+                self.assertEqual(finding["missing_sample"], [] if catalog_truncated else [
+                    {"season": 1, "episode": 2}, {"season": 1, "episode": 3},
+                ])
 
     def test_missing_tmdb_seasons_or_episodes_is_inconclusive(self):
         from app.modules.episode_audit import (

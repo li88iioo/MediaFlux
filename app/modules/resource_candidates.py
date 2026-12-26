@@ -48,6 +48,17 @@ def _set_candidate_target(source: dict, target: dict) -> None:
         source["query"] = ranked
 
 
+def resource_goal_key(goal: Mapping[str, Any]) -> tuple:
+    return (goal["result_id"], goal.get("tmdb_id", ""), goal["season"], goal["episode"],
+            goal.get("as_of", ""), goal.get("library_name", ""))
+
+
+def candidate_verification_targets(snapshot: Mapping[str, Any], result_ids: list[str]) -> list[dict]:
+    selected = set(result_ids)
+    return [{key: deepcopy(value) for key, value in goal.items() if key != "_workflow_id"}
+            for goal in snapshot.get("_verification_targets", []) if goal["result_id"] in selected]
+
+
 def capture_candidates(result: dict, arguments: dict, service, search_id: str) -> dict:
     """只记录服务实际返回的完整批次；未下载，不解析链接。"""
     from app.agent.domains.resources.selection import candidate_item
@@ -72,7 +83,9 @@ def capture_candidates(result: dict, arguments: dict, service, search_id: str) -
                     goal = {"result_id": identity, "query": proof["title"], "tmdb_id": proof["tmdb_id"],
                             "season": episode["season"], "episode": episode["episode"],
                             "as_of": proof["as_of"], "library_name": proof.get("library_name", "")}
-                    targets.setdefault(tuple(goal.items()), goal)
+                    if workflow_id := group.get("workflow_id"):
+                        goal["_workflow_id"] = workflow_id
+                    targets[resource_goal_key(goal)] = goal
         goals = list(targets.values())
     proof_by_id = {goal["result_id"]: goal for goal in reversed(goals)}
     candidates, display, private = [], [], []
@@ -89,7 +102,7 @@ def capture_candidates(result: dict, arguments: dict, service, search_id: str) -
         source = deepcopy(raw)
         if proof := proof_by_id.get(identity):
             source["_verification_context"] = {"title": proof["query"],
-                **{key: value for key, value in proof.items() if key not in {"result_id", "query"}}}
+                **{key: value for key, value in proof.items() if key not in {"result_id", "query", "_workflow_id"}}}
         if identity in qualities:
             source["quality"] = qualities[identity]
         display.append(candidate_item(source, position))
@@ -134,6 +147,7 @@ def candidate_sources(snapshot: Mapping[str, Any]) -> list[dict]:
              "pages": coverage.get("pages", [coverage] if coverage else [])}]))
     for source in sources:
         query = source["query"] = _candidate_query(source["query"])
+        source.pop("_preference_matched_ids", None)
         for page in source["pages"]:
             if "_coverage_query" in page:
                 page["_coverage_query"] = _candidate_query(page["_coverage_query"])
@@ -173,10 +187,14 @@ def merge_candidates(previous: dict | None, current: dict) -> dict:
                 same["matching_ids"] = list(dict.fromkeys(
                     [identity for identity in same.get("matching_ids", []) if identity not in source["result_ids"]]
                     + source["matching_ids"]))
-            if "_preference_matched_ids" in same or "_preference_matched_ids" in source:
+            if "_rank_preferences" in same or "_rank_preferences" in source:
                 observed = set(source["result_ids"])
-                same["_preference_matched_ids"] = [identity for identity in same.get("_preference_matched_ids", [])
-                                                   if identity not in observed] + source.get("_preference_matched_ids", [])
+                untouched = [
+                    {**rank, "result_ids": ids}
+                    for rank in same.get("_rank_preferences", [])
+                    if (ids := [identity for identity in rank["result_ids"] if identity not in observed])
+                ]
+                same["_rank_preferences"] = untouched + source.get("_rank_preferences", [])
             same["result_ids"] = list(dict.fromkeys(same["result_ids"] + source["result_ids"]))
             same["pages"].extend(source["pages"])
     merged["_sources"] = sources
@@ -193,11 +211,9 @@ def merge_candidates(previous: dict | None, current: dict) -> dict:
         if key != "_private_items":
             for position, item in enumerate(merged[key], 1):
                 item["position"] = position
-    goals = deepcopy(previous["_verification_targets"])
-    for goal in current["_verification_targets"]:
-        if goal not in goals:
-            goals.append(deepcopy(goal))
-    merged["_verification_targets"] = goals
+    goals = {resource_goal_key(goal): deepcopy(goal)
+             for batch in (previous, current) for goal in batch["_verification_targets"]}
+    merged["_verification_targets"] = list(goals.values())
     return merged
 
 
@@ -222,11 +238,10 @@ def reranked_candidates(snapshot: dict | None, result: dict, preferences: dict |
     source["result_ids"] = [item["result_id"] for item in items]
     source["matching_ids"] = [item["result_id"] for item in matched_episode_items({"items": items})]
     overrides = {key: preferences[key] for key in CANDIDATE_PREFERENCE_FIELDS if preferences and key in preferences}
-    # 排序已核对原检索条件和显式覆盖，只记住本次实际重排且合格的 ID。
-    source.pop("_preference_matched_ids", None)
+    source.pop("_rank_preferences", None)
     if overrides:
-        validate_preference_updates(overrides)
-        source["_preference_matched_ids"] = source["matching_ids"]
+        source["_rank_preferences"] = [{"result_ids": source["matching_ids"],
+                                        "overrides": validate_preference_updates(overrides)}]
     source["_display_items"] = [candidate_item({**known[item["result_id"]], "quality": item["quality"]}, position)
                                 for position, item in enumerate(items, 1)]
     return {**snapshot, "_sources": [source],
@@ -326,7 +341,7 @@ def select_candidates(
         raise ValueError("result_ids 必须全部来自当前会话实际读取的资源搜索结果")
     queries, allowed, considered, considered_sources = [], set(), set(), set()
     sources = candidate_sources(snapshot)
-    preferences = owner_media_preferences(owner) if any("items" not in source["query"] for source in sources) else {}
+    preferences = owner_media_preferences(owner)
     for index, source in enumerate(sources):
         identities = [identity for identity in result_ids if identity in source["result_ids"]]
         if not identities:
@@ -341,14 +356,18 @@ def select_candidates(
         filtered, technical_filter = filter_technical_candidates([by_id[identity] for identity in identities], quality)
         if "matching_ids" in source:
             filtered = [item for item in filtered if item["result_id"] in source["matching_ids"]]
-        # search_missing 的 items 查询已通过 matching_ids 保留当次生效的偏好，包含显式覆盖。
-        if "items" not in query:
-            overrides = query.get("preference_overrides") or {}
-            limits = {key: overrides.get(key, preferences[key]) for key in CANDIDATE_PREFERENCE_FIELDS}
-            if limits["minimum_resolution"] != "any" or limits["excluded_keywords"]:
-                preference_matched = set(source.get("_preference_matched_ids", ()))
-                filtered = [item for item in filtered if item["result_id"] in preference_matched
-                            or resource_preference_match(item, limits)["eligible"]]
+        # 临时排序只覆盖明确调整的字段，其他限制随当前用户偏好复核。
+        overrides = query.get("preference_overrides") or {}
+        limits = {key: overrides.get(key, preferences[key]) for key in CANDIDATE_PREFERENCE_FIELDS}
+        rank_overrides = {identity: rank["overrides"] for rank in source.get("_rank_preferences", [])
+                          for identity in rank["result_ids"]}
+        matching = []
+        for item in filtered:
+            effective = {**limits, **rank_overrides.get(item["result_id"], {})}
+            if ((effective["minimum_resolution"] == "any" and not effective["excluded_keywords"])
+                    or resource_preference_match(item, effective)["eligible"]):
+                matching.append(item)
+        filtered = matching
         allowed.update(item["result_id"] for item in filtered)
         queries.append({key: deepcopy(value) for key, value in source.items()
                         if not key.startswith("_") and key not in {"matching_ids", "pages"}})
@@ -368,8 +387,7 @@ def select_candidates(
     return {"ok": True, "status": "found" if selected else "empty",
             "summary": f"已筛选{len(selected)}项资源候选" if selected else "本轮不展示资源候选",
             "result_ids": [item["result_id"] for item in selected],
-            "verification_targets": [deepcopy(goal) for goal in snapshot.get("_verification_targets", [])
-                                     if goal["result_id"] in {item["result_id"] for item in selected}],
+            "verification_targets": candidate_verification_targets(snapshot, [item["result_id"] for item in selected]),
             "effective_query": queries[0]["query"] if len(queries) == 1 else {},
             **({"technical_filter": queries[0]["technical_filter"]} if len(queries) == 1 else {}),
             "queries": queries, "coverage_notice": notice,
@@ -396,12 +414,15 @@ def presentation_snapshot(scope: dict, selection: dict) -> dict:
                 chosen = [{**deepcopy(item), "position": order[item["result_id"]]}
                           for item in source["_display_items"] if item["result_id"] in query["result_ids"]]
                 display.update((item["result_id"], item) for item in chosen)
-                frozen = {**source, "result_ids": list(query["result_ids"]), "_display_items": chosen}
+                frozen: dict[str, Any] = {**source, "result_ids": list(query["result_ids"]), "_display_items": chosen}
                 if "matching_ids" in frozen:
                     frozen["matching_ids"] = [identity for identity in frozen["matching_ids"] if identity in query["result_ids"]]
-                if "_preference_matched_ids" in frozen:
-                    frozen["_preference_matched_ids"] = [identity for identity in frozen["_preference_matched_ids"]
-                                                          if identity in query["result_ids"]]
+                if "_rank_preferences" in frozen:
+                    frozen["_rank_preferences"] = [
+                        {**rank, "result_ids": ids}
+                        for rank in frozen["_rank_preferences"]
+                        if (ids := [identity for identity in rank["result_ids"] if identity in query["result_ids"]])
+                    ]
                 snapshot["_sources"].append(frozen)
     snapshot["_display_items"] = list(display.values())
     snapshot["_display_items"].sort(key=lambda item: item["position"])

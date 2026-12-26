@@ -346,6 +346,43 @@ def test_episode_card_uses_matching_results_and_can_rerank_observed_candidates(n
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize(("override", "preference_change", "shown"), [
+    (None, {"excluded_keywords": ["WEB-DL"]}, False),
+    ({"minimum_resolution": "any"}, {"excluded_keywords": ["WEB-DL"]}, False),
+    ({"minimum_resolution": "any", "excluded_keywords": []}, {"excluded_keywords": ["WEB-DL"]}, True),
+    ({"excluded_keywords": []}, {"minimum_resolution": "2160p"}, False),
+    ({"minimum_resolution": "any"}, {"minimum_resolution": "2160p"}, True),
+])
+def test_cold_presentation_rechecks_preference_fields_not_overridden_by_ranking(
+    native, override, preference_change, shown,
+):
+    from app.database import media_owner_digest
+    from app.repositories.media_experience import set_media_preferences
+
+    async def exercise():
+        pipeline = native.pipeline()
+        context = await context_for(native.store)
+        result = await read(pipeline, context, season=1, episode=1)
+        ids = [item["result_id"] for item in result["items"]]
+        if override is not None:
+            ranked, _ = await rpc_call(pipeline, context, "resources.rank_episode", {
+                "search": result, "season": 1, "episode": 1, "preferences": override,
+            })
+            assert "error" not in ranked, ranked
+        original, view = await display(pipeline, context, ids)
+        assert view and len(view["items"]) == 1 and original["result"]["result_ids"]
+        set_media_preferences(media_owner_digest(context.owner), expected_revision=0, updates=preference_change)
+        cold = SQLiteKernelStore(secret_provider=lambda: SECRET)
+        lease, _ = await cold.begin_turn(owner=context.owner, session_id=context.session_id, request_id="rank-next")
+        fresh = replace(context, lease=lease, turn_id=lease.turn_id,
+                        request_id="rank-next", cancellation=CancellationToken())
+        updated, view = await display(native.pipeline(cold), fresh, ids)
+        assert updated["result"]["result_ids"] == (original["result"]["result_ids"] if shown else [])
+        assert bool(view) is shown
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize('title,match,coverage', [
     ('Example  S01E02  1080p WEB-DL', 'exact_episode', None),
     ('Example.S01E02.1080p（CHT）', 'exact_episode', None),
@@ -848,7 +885,7 @@ def test_mixed_search_keeps_only_explicit_card_items(native, monkeypatch, channe
     monkeypatch.setattr(downloads.episode_audit, 'audit_series_episodes', audit)
     monkeypatch.setattr(downloads, 'download_target_readiness', lambda target: {target: True})
     monkeypatch.setattr(downloads, 'guangya_download_credential_generation', lambda: 'fixture-generation')
-    monkeypatch.setattr(downloads, 'indexer_download_destination', lambda *_: {
+    monkeypatch.setattr(downloads, 'indexer_download_destination', lambda *_, route=None: {
         'gy_target_dir': 'offline-fixture', 'gy_target_name': '离线接收目录',
     })
 

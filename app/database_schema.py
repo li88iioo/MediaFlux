@@ -1556,7 +1556,8 @@ CREATE TABLE IF NOT EXISTS agent_missing_media_workflows (
                         'stale','cancelled')),
     revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    library_name TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_agent_missing_workflows_owner_updated
     ON agent_missing_media_workflows(owner_digest, updated_at DESC, workflow_id);

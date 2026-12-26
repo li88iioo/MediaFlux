@@ -12,7 +12,7 @@ from typing import Any
 from app import database as db
 from app.agent import effect_completion
 from app.agent.confirmation_contract import build_confirmation_contract
-from app.modules.resource_candidates import _deserialize_private_item, _serialize_private_item
+from app.modules.resource_candidates import _deserialize_private_item, _serialize_private_item, resource_goal_key
 from app.agent.errors import ToolPipelineError
 from app.agent.feature_gate import (
     AgentRuntimeDisabled, RuntimeFenceError, read_runtime_fence, require_runtime_fence,
@@ -1048,10 +1048,14 @@ def resource_download_tool() -> KernelToolSpec:
                 if target == "preferred":
                     target, _ = resolve_download_target(context.owner)
                 binding = arguments.get("_resource_selection")
+                workflow_ids = {resource_goal_key(goal): goal["_workflow_id"]
+                                for goal in (binding or {}).get("workflow_goals", [])}
                 arguments = {key: value for key, value in arguments.items() if not key.startswith("_")}
                 arguments["target"] = target
                 service = get_indexer_service()
                 editing = context.editing_effect_plan
+                if editing is not None and arguments["result_ids"] != editing.arguments["result_ids"]:
+                    editing = None
                 if editing is not None:
                     restore_frozen_resources(service, editing)
                 preview, snapshot = preflight(service, arguments)
@@ -1076,9 +1080,11 @@ def resource_download_tool() -> KernelToolSpec:
         return PreparedEffect(
             preview=preview.to_dict(), snapshot_fingerprint=snapshot_fingerprint, arguments=arguments,
             metadata={"risk": "write", "source_kind": "indexer_results", "resource_items": private_items,
+                      **({"confirmation_deadline": editing.expires_at} if editing else {}),
                       **({"resource_selection": binding} if binding else {}),
                       **({"verification_targets": verifications, "missing_media_candidates": [
-                          {"result_id": identity, "verification": proof, "candidate_title": item["title"], "target": target}
+                          {"result_id": identity, "verification": proof, "candidate_title": item["title"], "target": target,
+                           "workflow_id": workflow_ids.get(resource_goal_key({**proof, "result_id": identity})) if binding else ""}
                           for identity, item in zip(arguments["result_ids"], private_items)
                           for proof in verifications.get(identity, [])
                       ]} if verifications else {}),

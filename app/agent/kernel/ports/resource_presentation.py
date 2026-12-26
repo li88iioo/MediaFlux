@@ -206,13 +206,15 @@ class ResourceSelection:
 
         if tool.name != "resources.download" or context.active_effect_plan is not None:
             return
-        if (plan := context.editing_effect_plan) is not None:
+        if ((plan := context.editing_effect_plan) is not None
+                and arguments["result_ids"] == plan.arguments["result_ids"]):
             # 改目标继续采用原确认卡上的资源编号与复核目标。
-            if arguments["result_ids"] != plan.arguments["result_ids"]:
-                raise ToolPipelineError("确认卡的资源选择已变化，请重新预检。", code="selection_mismatch")
+            goals = plan.arguments.get("verification_targets") or []
+            if arguments.get("verification_targets") and arguments["verification_targets"] != goals:
+                raise ToolPipelineError("确认卡的复核范围已变化，请从对应候选重新预检。", code="selection_mismatch")
             if binding := plan.metadata.get("resource_selection"):
                 resolved["_resource_selection"] = binding
-            if goals := plan.arguments.get("verification_targets"):
+            if goals:
                 resolved["verification_targets"] = goals
             return
         state = await state_store.load(owner=context.owner, session_id=context.session_id)
@@ -250,9 +252,11 @@ class ResourceSelection:
         goals = resource_download_arguments(snapshot, positions).get("verification_targets")
         if goals and not resolved.get("verification_targets"):
             resolved["verification_targets"] = goals
-        resolved["_resource_selection"] = {
-            "ref": reference, "positions": dict(zip(identities, positions)),
-        }
+        binding = {"ref": reference, "positions": dict(zip(identities, positions))}
+        if workflow_goals := [goal for goal in snapshot.get("_verification_targets", [])
+                              if goal["result_id"] in identities and goal.get("_workflow_id")]:
+            binding["workflow_goals"] = workflow_goals
+        resolved["_resource_selection"] = binding
 
     def plan_updates(self, tool, arguments, plan):
         binding = plan.metadata.get("resource_selection")

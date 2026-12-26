@@ -2061,6 +2061,13 @@ def _migrate_download_sources_v52(conn: sqlite3.Connection) -> None:
     conn.execute("DROP INDEX IF EXISTS idx_rss_entries_item_guid")
 
 
+def _migrate_missing_workflow_library_v53(conn: sqlite3.Connection) -> None:
+    """历史流程的库范围无可靠证据，保留 NULL。"""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(agent_missing_media_workflows)")}
+    if columns and "library_name" not in columns:
+        conn.execute("ALTER TABLE agent_missing_media_workflows ADD COLUMN library_name TEXT")
+
+
 _SCHEMA_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _migrate_agent_session_context_v2,
     2: _migrate_agent_session_context_v3,
@@ -2113,4 +2120,5 @@ _SCHEMA_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     49: _migrate_strm_metadata_refresh_handoff_v50,
     50: _migrate_media_download_target_scope_v51,
     51: _migrate_download_sources_v52,
+    52: _migrate_missing_workflow_library_v53,
 }

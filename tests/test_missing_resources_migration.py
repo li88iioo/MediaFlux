@@ -22,6 +22,7 @@ def legacy(monkeypatch):
         "CHECK(source_tool IN ('library.search_missing_episode_resources','library.search_missing_season_resources'))",
     )
     conn.executescript(schema)
+    conn.execute("ALTER TABLE agent_missing_media_workflows DROP COLUMN library_name")
     conn.execute("ALTER TABLE download_requests DROP COLUMN share_retry_count")
     conn.executemany(
         "INSERT INTO download_requests(id,request_key,kind,status,gy_status,created_at,updated_at) "
@@ -120,7 +121,7 @@ def test_v39_upgrade_preserves_all_entities_and_foreign_keys(legacy):
         for r in legacy.execute(
             "SELECT * FROM agent_missing_media_workflows ORDER BY workflow_id"
         )
-    ] == [{**r, "source_tool": "resources.search_missing"} for r in parents]
+    ] == [{**r, "source_tool": "resources.search_missing", "library_name": None} for r in parents]
     assert [
         dict(r)
         for r in legacy.execute(
@@ -245,7 +246,7 @@ def test_real_file_database_startup_migrates_old_rows_and_keeps_submission(
                 for r in conn.execute(f"SELECT * FROM {parent} ORDER BY workflow_id")
             ]
             assert current == [
-                (*r[:2], "resources.search_missing", *r[3:]) for r in parents
+                (*r[:2], "resources.search_missing", *r[3:], None) for r in parents
             ]
             assert [
                 tuple(r) for r in conn.execute(f"SELECT * FROM {child} ORDER BY id")
@@ -257,3 +258,51 @@ def test_real_file_database_startup_migrates_old_rows_and_keeps_submission(
                 == request_id
             )
             assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_v52_upgrade_preserves_legacy_unknown_library_without_guessing():
+    from dataclasses import asdict
+
+    from app.repositories import agent_download_verification as verification
+    from tests.support import isolated_test_database
+    from tests.test_agent_missing_media_workflows import _VERIFICATION, _search_result
+
+    owner = "v52-missing-workflow-owner"
+    with isolated_test_database():
+        repo = verification.SQLiteMissingMediaWorkflowRepository()
+        old_pending = repo.capture_search(owner=owner, **_search_result())
+        ref = repo.select_candidate(owner=owner, verification=_VERIFICATION, candidate_title="The.Show.S02E03", target="qb")
+        assert ref is not None and ref.workflow_id == old_pending
+        request, _ = download_requests_repo.create_download_request("v52-legacy-workflow", "magnet")
+        assert repo.attach_submission(workflow_ref=asdict(ref), request_id=request, verification_enqueued=True)
+        old_selectable = repo.capture_search(owner=owner, **_search_result())
+        assert verification.enqueue_agent_download_verification(
+            request, targets=[{**_VERIFICATION, "library_name": "动漫"}], owner=owner,
+        ) == "queued"
+        with db.get_conn() as conn:
+            conn.execute("ALTER TABLE agent_missing_media_workflows DROP COLUMN library_name")
+            conn.execute("PRAGMA user_version=52")
+
+        db.init_db()
+        with db.get_conn() as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 53
+            assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+        rows = {row["workflow_id"]: row for row in repo.list_for_owner(owner=owner)}
+        assert set(rows) == {old_pending, old_selectable}
+        assert all(row["library_name"] is None for row in rows.values())
+        assert rows[old_pending]["download_request_id"] == request
+        assert repo.select_candidate(owner=owner, verification=_VERIFICATION, candidate_title="The.Show.S02E03", target="qb") is None
+        current = repo.capture_search(owner=owner, **_search_result())
+        new_ref = repo.select_candidate(owner=owner, verification=_VERIFICATION, candidate_title="The.Show.S02E03", target="qb")
+        assert new_ref is not None and new_ref.workflow_id == current
+        job = verification.claim_due_agent_download_verification()
+        assert job is not None
+        assert verification.update_agent_download_verification(
+            request, status="visible", result="visible", attempts=1, next_check_at=db.now(),
+            expected_lease_generation=job["lease_generation"],
+            targets=[{**job["targets"][0], "result": "visible"}],
+        )
+        rows = {row["workflow_id"]: row for row in repo.list_for_owner(owner=owner)}
+        assert (rows[current]["library_name"], rows[current]["state"]) == ("", "confirmation_required")
+        assert (rows[old_pending]["library_name"], rows[old_pending]["state"]) == (None, "attention")
+        assert (rows[old_selectable]["library_name"], rows[old_selectable]["state"]) == (None, "selection_required")

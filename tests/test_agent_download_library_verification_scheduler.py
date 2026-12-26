@@ -52,6 +52,25 @@ class MutableClock:
 
 
 class DownloadVerificationPreparationTests(unittest.TestCase):
+    def test_numeric_title_cannot_reuse_a_different_shows_tmdb_audit(self):
+        def audit(arguments, *, refresh):
+            self.assertTrue(refresh)
+            return EpisodeAuditResult(True, "updates_available", "missing", {
+                **_CONTEXT, "title": arguments["query"], "tmdb_id": arguments.get("tmdb_id") or "999",
+                "target_episode": 3, "target_missing": True,
+            })
+
+        common = {"season": 2, "episode": 3, "as_of": _CONTEXT["as_of"], "library_name": "动漫库"}
+        title = {**common, "result_id": "by-title", "query": "24"}
+        tmdb = {**common, "result_id": "by-id", "query": "另一部剧", "tmdb_id": "24"}
+        for order in ([title, tmdb], [tmdb, title]):
+            with self.subTest(first=order[0]["result_id"]), patch(
+                "app.indexers.downloads.episode_audit.audit_series_episodes", side_effect=audit,
+            ):
+                result = prepare_download_verifications(Mock(), ["by-title", "by-id"], order)
+                self.assertEqual(result["by-title"][0]["tmdb_id"], "999")
+                self.assertEqual(result["by-id"][0]["tmdb_id"], "24")
+
     def test_preparation_groups_pack_targets_by_resource_and_shares_authoritative_audit(self):
         service = Mock()
         target = {"query": "alias", "tmdb_id": "12345", "season": 2,

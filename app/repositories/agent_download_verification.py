@@ -20,8 +20,11 @@ from app.modules.resource_candidates import safe_text
 from app.repositories.download_requests import DOWNLOAD_TARGETS
 
 
-def _target_identity(target: dict) -> tuple:
-    return tuple(target[key] for key in ("tmdb_id", "season", "episode", "library_name"))
+_TARGET_FIELDS = ("tmdb_id", "season", "episode", "library_name")
+
+
+def _target_identity(target: dict | sqlite3.Row) -> tuple:
+    return tuple(target[key] for key in _TARGET_FIELDS)
 
 
 def _job(row: sqlite3.Row | None) -> dict | None:
@@ -464,6 +467,7 @@ class MissingMediaWorkflowRepository(Protocol):
         verification: dict[str, Any],
         candidate_title: str,
         target: str,
+        workflow_id: str = "",
     ) -> MissingWorkflowRef | None: ...
 
     def attach_submission(
@@ -507,51 +511,45 @@ class SQLiteMissingMediaWorkflowRepository:
         if not items:
             return None
         source_tool = "resources.search_missing"
-        parsed: dict[str, Any] = {**base, "items": list(items.values())}
         workflow_id = secrets.token_urlsafe(18)
         now = db.now()
-        state = _rollup_state(tuple(item["state"] for item in parsed["items"]))
+        state = _rollup_state(tuple(item["state"] for item in items.values()))
+        library_name = base.get("library_name", "")
+        covered = ",".join("?" for _ in items)
         with db.get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            # 仅废弃旧未受理候选；已提交任务独立等待核验，不能随重搜丢失关联。
+            # 只替换本次覆盖的同库季集，历史未知范围及已提交任务仍保持原归属。
             stale_rows = conn.execute(
-                "SELECT DISTINCT w.workflow_id FROM agent_missing_media_workflows w "
-                "JOIN agent_missing_media_workflow_items i ON i.workflow_id=w.workflow_id "
-                "WHERE w.owner_digest=? AND w.title=? AND w.tmdb_id=? AND w.season=? "
-                "AND i.state IN ('search_ready','selection_required','confirmation_required')",
-                (
-                    owner_digest,
-                    parsed["title"],
-                    parsed["tmdb_id"],
-                    parsed["season"],
-                ),
+                "UPDATE agent_missing_media_workflow_items SET state='stale',"
+                "revision=revision+1,updated_at=? WHERE workflow_id IN ("
+                "SELECT workflow_id FROM agent_missing_media_workflows "
+                "WHERE owner_digest=? AND tmdb_id=? AND season=? AND as_of=? AND library_name=?"
+                f") AND episode IN ({covered}) "
+                "AND state IN ('search_ready','selection_required','confirmation_required') "
+                "RETURNING workflow_id",
+                (now, owner_digest, base["tmdb_id"], base["season"], base["as_of"], library_name, *items),
             ).fetchall()
-            for row in stale_rows:
-                conn.execute(
-                    "UPDATE agent_missing_media_workflow_items SET state='stale',"
-                    "revision=revision+1,updated_at=? WHERE workflow_id=? "
-                    "AND state IN ('search_ready','selection_required','confirmation_required')",
-                    (now, row["workflow_id"]),
-                )
-                _refresh_workflow(conn, workflow_id=row["workflow_id"], updated_at=now)
+            for stale_id in {row["workflow_id"] for row in stale_rows}:
+                _refresh_workflow(conn, workflow_id=stale_id, updated_at=now)
             conn.execute(
                 "INSERT INTO agent_missing_media_workflows("
                 "workflow_id,owner_digest,source_tool,title,tmdb_id,season,as_of,state,"
-                "revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,?,?)",
+                "revision,created_at,updated_at,library_name) VALUES(?,?,?,?,?,?,?,?,1,?,?,?)",
                 (
                     workflow_id,
                     owner_digest,
                     source_tool,
-                    parsed["title"],
-                    parsed["tmdb_id"],
-                    parsed["season"],
-                    parsed["as_of"],
+                    base["title"],
+                    base["tmdb_id"],
+                    base["season"],
+                    base["as_of"],
                     state,
                     now,
                     now,
+                    library_name,
                 ),
             )
-            for item in parsed["items"]:
+            for item in items.values():
                 conn.execute(
                     "INSERT INTO agent_missing_media_workflow_items("
                     "item_id,workflow_id,title,tmdb_id,season,episode,as_of,state,"
@@ -559,11 +557,11 @@ class SQLiteMissingMediaWorkflowRepository:
                     (
                         secrets.token_urlsafe(18),
                         workflow_id,
-                        parsed["title"],
-                        parsed["tmdb_id"],
-                        parsed["season"],
+                        base["title"],
+                        base["tmdb_id"],
+                        base["season"],
                         item["episode"],
-                        parsed["as_of"],
+                        base["as_of"],
                         item["state"],
                         now,
                         now,
@@ -579,6 +577,7 @@ class SQLiteMissingMediaWorkflowRepository:
         verification: dict[str, Any],
         candidate_title: str,
         target: str,
+        workflow_id: str = "",
     ) -> MissingWorkflowRef | None:
         owner_digest = self._owner_digest(owner)
         safe_verification = _verification_projection(verification)
@@ -597,17 +596,19 @@ class SQLiteMissingMediaWorkflowRepository:
                 "SELECT i.item_id,i.workflow_id,i.revision FROM "
                 "agent_missing_media_workflow_items i "
                 "JOIN agent_missing_media_workflows w ON w.workflow_id=i.workflow_id "
-                "WHERE w.owner_digest=? AND i.title=? AND i.tmdb_id=? AND i.season=? "
-                "AND i.episode=? AND i.as_of=? "
+                "WHERE w.owner_digest=? AND i.tmdb_id=? AND i.season=? AND i.episode=? "
+                "AND i.as_of=? AND w.library_name=? AND (?='' OR i.workflow_id=?) "
                 "AND i.state IN ('selection_required','search_ready') "
                 "ORDER BY i.id DESC LIMIT 1",
                 (
                     owner_digest,
-                    safe_verification["title"],
                     safe_verification["tmdb_id"],
                     safe_verification["season"],
                     safe_verification["episode"],
                     safe_verification["as_of"],
+                    safe_verification.get("library_name", ""),
+                    workflow_id,
+                    workflow_id,
                 ),
             ).fetchone()
             if row is None:
@@ -629,11 +630,7 @@ class SQLiteMissingMediaWorkflowRepository:
             )
             if cursor.rowcount != 1:
                 return None
-            conn.execute(
-                "UPDATE agent_missing_media_workflows SET state='confirmation_required',"
-                "revision=revision+1,updated_at=? WHERE workflow_id=?",
-                (now, str(row["workflow_id"])),
-            )
+            _refresh_workflow(conn, workflow_id=row["workflow_id"], updated_at=now)
             return MissingWorkflowRef(
                 workflow_id=str(row["workflow_id"]),
                 item_id=str(row["item_id"]),
@@ -656,17 +653,25 @@ class SQLiteMissingMediaWorkflowRepository:
         now = db.now()
         with db.get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            item = conn.execute(
+                "SELECT i.tmdb_id,i.season,i.episode,w.library_name "
+                "FROM agent_missing_media_workflow_items i JOIN agent_missing_media_workflows w USING(workflow_id) "
+                "WHERE i.item_id=? AND i.workflow_id=?",
+                (ref.item_id, ref.workflow_id),
+            ).fetchone()
+            if item is None or item["library_name"] is None:
+                return False
             verified = conn.execute(
-                "SELECT status,result,targets_json FROM agent_download_verifications WHERE request_id=?",
+                "SELECT status,targets_json FROM agent_download_verifications WHERE request_id=?",
                 (request,),
             ).fetchone()
-            if verified is not None and verified["status"] in {"visible", "attention"}:
-                item = conn.execute(
-                    "SELECT tmdb_id,season,episode FROM agent_missing_media_workflow_items WHERE item_id=? AND workflow_id=?",
-                    (ref.item_id, ref.workflow_id),
-                ).fetchone()
-                next_state = _verification_item_state(item, json.loads(verified["targets_json"]))
-                error_code = "" if next_state == "visible" else "verification_attention"
+            if verified is not None:
+                matches = _matching_verification_targets(item, json.loads(verified["targets_json"]))
+                if not matches:
+                    return False
+                if verified["status"] in {"visible", "attention"}:
+                    next_state = _verification_item_state(matches)
+                    error_code = "" if next_state == "visible" else "verification_attention"
             cursor = conn.execute(
                 "UPDATE agent_missing_media_workflow_items SET state=?,"
                 "download_request_id=?,revision=revision+1,last_error_code=?,updated_at=? "
@@ -772,7 +777,7 @@ class SQLiteMissingMediaWorkflowRepository:
             return tuple(
                 connection.execute(
                     "SELECT w.workflow_id,w.source_tool,w.title,w.tmdb_id,w.season,w.as_of,"
-                    "w.state,w.revision,w.created_at,w.updated_at,"
+                    "w.state,w.revision,w.created_at,w.updated_at,w.library_name,"
                     "i.item_id,i.episode,i.state AS item_state,i.target,"
                     "i.download_request_id,i.last_error_code,i.updated_at AS item_updated_at "
                     "FROM agent_missing_media_workflows w "
@@ -947,13 +952,18 @@ def _sync_verification_workflows(
 ) -> None:
     """复核终态与追加目标均在下载单的写事务内更新已关联的补库项。"""
     rows = conn.execute(
-        "SELECT item_id,workflow_id,tmdb_id,season,episode,state,last_error_code FROM agent_missing_media_workflow_items "
-        "WHERE download_request_id=? AND state IN ('submitted','verification_pending','attention','visible')",
+        "SELECT i.item_id,i.workflow_id,i.tmdb_id,i.season,i.episode,i.state,i.last_error_code,w.library_name "
+        "FROM agent_missing_media_workflow_items i JOIN agent_missing_media_workflows w USING(workflow_id) "
+        "WHERE i.download_request_id=? AND i.state IN ('submitted','verification_pending','attention','visible') "
+        "AND (w.library_name IS NOT NULL OR i.state IN ('submitted','verification_pending'))",
         (request_id,),
     ).fetchall()
     changed = set()
     for row in rows:
-        state = _verification_item_state(row, targets) if targets is not None else "verification_pending"
+        if targets is None and row["library_name"] is None:
+            continue
+        state = (_verification_item_state(_matching_verification_targets(row, targets))
+                 if targets is not None else "verification_pending")
         error = "verification_attention" if state == "attention" else ""
         if (row["state"], row["last_error_code"]) == (state, error):
             continue
@@ -966,13 +976,14 @@ def _sync_verification_workflows(
         _refresh_workflow(conn, workflow_id=workflow_id, updated_at=now)
 
 
-def _verification_item_state(item: Any, targets: list[dict]) -> str:
-    if item is None:
-        return "attention"
-    identity = (item["tmdb_id"], item["season"], item["episode"])
-    matches = [target for target in targets if
-               (target.get("tmdb_id"), target.get("season"), target.get("episode")) == identity]
-    # 工作流不区分媒体库；同一集在所有指定库中均已核实，才投影为可见。
+def _matching_verification_targets(item: sqlite3.Row, targets: list[dict]) -> list[dict]:
+    if item["library_name"] is None:
+        return []
+    identity = _target_identity(item)
+    return [target for target in targets if tuple(target.get(key) for key in _TARGET_FIELDS) == identity]
+
+
+def _verification_item_state(matches: list[dict]) -> str:
     return "visible" if matches and all(target.get("result") == "visible" for target in matches) else "attention"
 
 

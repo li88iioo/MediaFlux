@@ -236,21 +236,24 @@ class MissingMediaWorkflowTests(IsolatedDatabaseTestCase):
         self.assertIsNone(item["download_request_id"])
 
     def test_selection_submission_restart_and_visible_verification_form_closed_loop(self):
-        self.repository.capture_search(owner="session-a", **_search_result())
+        scoped = {**_VERIFICATION, "library_name": "动漫库"}
+        search = _search_result()
+        search["verification"].update(scoped)
+        self.repository.capture_search(owner="session-a", **search)
         ref = self.repository.select_candidate(
             owner="session-a",
-            verification=_VERIFICATION,
+            verification=scoped,
             candidate_title="The.Show.S02E03.1080p",
             target="qb",
         )
         assert (ref) is not None
         self.assertIsNone(self.repository.select_candidate(
             owner="session-a",
-            verification=_VERIFICATION,
+            verification=scoped,
             candidate_title="must-not-reuse",
             target="qb",
         ))
-        context = workflow_followup_context({**_VERIFICATION, "library_name": "动漫库"}, ref)
+        context = workflow_followup_context(scoped, ref)
         parsed = parse_recent_download_verification_context(context)
         assert (parsed) is not None
         self.assertEqual((parsed.season, parsed.episode), (2, 3))
@@ -263,7 +266,7 @@ class MissingMediaWorkflowTests(IsolatedDatabaseTestCase):
 
         request_id, created = download_requests_repo.create_download_request(
             "workflow-closed-loop",
-            "magnet", verification_targets=[{**_VERIFICATION, "library_name": "动漫库"}], verification_owner="session-a",
+            "magnet", verification_targets=[scoped], verification_owner="session-a",
             title="The Show S02E03",
             origin="agent:session-a",
         )

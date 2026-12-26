@@ -17,7 +17,6 @@ from app.agent.domains.downloads.recent_submissions import (
 from app.repositories.agent_download_verification import (
     MissingMediaWorkflowRepository,
     SQLiteMissingMediaWorkflowRepository,
-    verification_from_followup_context,
     workflow_followup_context,
     workflow_ref_from_context,
 )
@@ -64,12 +63,15 @@ class MissingMediaWorkflowRuntime:
                     continue
                 candidate_title = str(raw.get("candidate_title") or "").strip()
                 target = str(raw.get("target") or "").strip().lower()
-                workflow_ref = self.repository.select_candidate(
+                workflow_id = raw.get("workflow_id", "")
+                # 旧候选快照可继续核对原媒体库，无法绑定到后来建立的进度。
+                workflow_ref = (self.repository.select_candidate(
                     owner=owner,
                     verification=verification,
                     candidate_title=candidate_title,
                     target=target,
-                )
+                    workflow_id=workflow_id,
+                ) if isinstance(workflow_id, str) else None)
                 context = workflow_followup_context(verification, workflow_ref)
                 if context is None:
                     contexts.append(None)
@@ -129,15 +131,10 @@ class MissingMediaWorkflowRuntime:
             try:
                 request_id = raw.get("request_id")
                 job = agent_download_verification_repo.get_agent_download_verification(request_id) if type(request_id) is int and request_id > 0 else None
-                proof = verification_from_followup_context(context)
                 workflow_ref = workflow_ref_from_context(context)
-                keys = ("tmdb_id", "season", "episode", "library_name")
-                if (job and job["owner"] == owner and proof and workflow_ref
-                        and any(all(target.get(key, "") == proof.get(key, "") for key in keys)
-                                for target in job["targets"])):
-                    self.repository.attach_submission(workflow_ref=workflow_ref,
+                if job and job["owner"] == owner and workflow_ref:
+                    attached = self.repository.attach_submission(workflow_ref=workflow_ref,
                         request_id=raw["request_id"], verification_enqueued=True)
-                    attached = True
             except Exception as exc:  # 已受理下载与复核意图不受 workflow 镜像失败影响
                 logger.warning("Agent 下载复核关联失败 type=%s", type(exc).__name__)
             if not attached:

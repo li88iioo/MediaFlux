@@ -110,7 +110,7 @@ def prepare_download_verifications(
     if not isinstance(targets, list):
         raise ValueError("verification targets 必须是列表")
     selected = set(result_ids)
-    grouped: dict[tuple, list[tuple[str, dict]]] = {}
+    claims: list[tuple[str, dict]] = []
     seen: set[str] = set()
     for target in targets:
         if not isinstance(target, dict):
@@ -126,11 +126,19 @@ def prepare_download_verifications(
         arguments = episode_audit.normalize_episode_audit_arguments(arguments)
         if arguments.get("season") is None or arguments.get("target_episode") is None:
             raise ValueError("复核目标必须指定 season 和 episode")
-        key = (arguments["tmdb_id"] or arguments["query"], arguments["season"],
-               arguments["as_of"], arguments.get("library_name", ""))
-        grouped.setdefault(key, []).append((result_id, arguments))
+        claims.append((result_id, arguments))
     for result_id in seen:
         service.get_result(result_id, scope=scope)
+    return _audit_missing_targets(claims)
+
+
+def _audit_missing_targets(claims: list[tuple[str, dict]], *, frozen: bool = False) -> dict[str, list[dict]]:
+    grouped: dict[tuple, list[tuple[str, dict]]] = {}
+    for result_id, target in claims:
+        # 数字片名与作品编号是两个不同的检索范围。
+        key = (target["tmdb_id"], "" if target["tmdb_id"] else target["query"],
+               target["season"], target["as_of"], target.get("library_name", ""))
+        grouped.setdefault(key, []).append((result_id, target))
     prepared: dict[str, list[dict]] = {}
     for group in grouped.values():
         arguments = dict(group[0][1])
@@ -143,10 +151,31 @@ def prepare_download_verifications(
             )
             if verification is None:
                 raise ValueError("服务端审计未确认指定季集缺失，不能登记自动复核")
+            if frozen and any(verification[k] != target[k] for k in ("tmdb_id", "library_name", "as_of")):
+                raise ValueError("缺集目标所属作品、日期或媒体库已变化")
             bucket = prepared.setdefault(result_id, [])
             if verification not in bucket:
                 bucket.append(verification)
     return prepared
+
+
+def recheck_download_verifications(targets: dict[str, list[dict]]) -> None:
+    """解析全部资源之后，再核对冻结的库与季集。标题变化不影响同一 TMDB 作品。"""
+    claims = []
+    try:
+        for result_id, proofs in targets.items():
+            if not proofs:
+                raise ValueError("缺少待核对的季集")
+            for proof in proofs:
+                item = normalize_episode_verification(proof)
+                if not item:
+                    raise ValueError("无效的缺集目标")
+                item["query"] = item.pop("title")
+                item["target_episode"] = item.pop("episode")
+                claims.append((result_id, item))
+        _audit_missing_targets(claims, frozen=True)
+    except ValueError as exc:
+        raise DownloadSnapshotChanged(public_message="缺集状态已变化或无法核实，请重新核对媒体库后再下载") from exc
 
 
 def enqueue_download_verification(
@@ -1435,6 +1464,10 @@ async def submit_indexer_download_batch(
                 scope=scope, expected_snapshot=item, check_cancelled=check_cancelled)
 
     resolved = await asyncio.gather(*(resolve(item) for item in snapshot["resources"]), return_exceptions=True)
+    if verification_targets:
+        if check_cancelled is not None:
+            check_cancelled()
+        await asyncio.to_thread(recheck_download_verifications, verification_targets)
     groups: list[tuple[set[str], list[int]]] = []
     for index, value in enumerate(resolved):
         if isinstance(value, BaseException):

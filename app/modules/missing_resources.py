@@ -649,6 +649,7 @@ def missing_workflows(*, owner: str, limit: int = 10, offset: int = 0) -> dict:
                     "tmdb_id",
                     "season",
                     "as_of",
+                    "library_name",
                     "state",
                     "revision",
                     "created_at",
