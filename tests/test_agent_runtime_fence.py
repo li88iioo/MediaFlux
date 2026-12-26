@@ -387,7 +387,7 @@ def test_real_strm_api_enters_fence_before_sqlite_writer(runtime_env):
     assert read_record_result_3['phase'] == 'stable'
 
 
-@pytest.mark.parametrize('reason', ['invalid', 'derived_override'])
+@pytest.mark.parametrize('reason', ['invalid', 'derived_override', 'output_file', 'subdir_file', 'empty_sources'])
 def test_rejected_strm_publication_preserves_state_and_allows_retry(runtime_env, reason):
     from types import SimpleNamespace
     from app.routes import api
@@ -415,7 +415,21 @@ def test_rejected_strm_publication_preserves_state_and_allows_retry(runtime_env,
         rejected = {**changes, 'QB_PASSWORD': 'bad\0value'}
         overrides = config._STARTUP_ENV_OVERRIDES
         environment = {}
-        if reason == 'derived_override':
+        expected_status = 500
+        if reason in ('output_file', 'subdir_file', 'empty_sources'):
+            from app.modules.strm import STRM_SUBDIR
+
+            root = runtime_env.strm_dir / 'invalid'
+            occupied = root / STRM_SUBDIR if reason == 'subdir_file' else root
+            occupied.parent.mkdir(parents=True, exist_ok=True)
+            occupied.write_text('preserve me', encoding='utf-8')
+            rejected = {**changes, 'STRM_ROOT': str(root)}
+            if reason == 'empty_sources':
+                rejected['GY_STRM_SOURCE_DIRS'] = '[]'
+            changes['STRM_ROOT'] = str(runtime_env.strm_dir / 'valid')
+            expected_status = 400
+        elif reason == 'derived_override':
+            expected_status = 409
             changes['GY_ORGANIZE_SOURCE_DIRS'] = '[{"id":"22","name":"new"}]'
             rejected = dict(changes)
             overrides = overrides | {'GY_ORGANIZE_NSFW_SOURCE_IDS'}
@@ -423,7 +437,7 @@ def test_rejected_strm_publication_preserves_state_and_allows_retry(runtime_env,
         with patch.object(config, '_STARTUP_ENV_OVERRIDES', overrides), patch.dict(os.environ, environment):
             response = api.save_config(request, rejected)
         assert isinstance(response, JSONResponse)
-        assert response.status_code == (409 if reason == 'derived_override' else 500)
+        assert response.status_code == expected_status
         if reason == 'derived_override':
             assert json.loads(bytes(response.body)) == {'error': '目标配置由运行环境覆盖: GY_ORGANIZE_NSFW_SOURCE_IDS'}
         assert config.ENV_FILE.read_bytes() == before

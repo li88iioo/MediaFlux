@@ -2014,14 +2014,28 @@ def _normalize_strm_source_snapshot(
     return normalized
 
 
+def strm_occupied_prefixes(strm_root: str) -> set[str]:
+    """配置发布前检查输出目录，并为来源分配保留同一次读取的结果。"""
+    from app.modules.strm import STRM_SUBDIR
+
+    if not strm_root.strip():
+        return set()
+    try:
+        return {path.name for path in (Path(strm_root.strip()).expanduser() / STRM_SUBDIR).iterdir()}
+    except FileNotFoundError:
+        return set()
+
+
 def _write_strm_source_snapshot(
     conn: sqlite3.Connection,
     sources: dict[str, str],
     strm_root: str,
     previous_sources: dict[str, str] | None = None,
     previous_root: str = "",
+    *,
+    occupied_prefixes: set[str] | None = None,
 ) -> None:
-    from app.modules.strm import STRM_SUBDIR, plan_strm_sources
+    from app.modules.strm import plan_strm_sources
 
     strm_root = strm_root.strip()
     current_root = _absolute_strm_root(strm_root)
@@ -2060,15 +2074,11 @@ def _write_strm_source_snapshot(
         if retired["source_id"] in sources:
             remember_root((retired["source_id"],), retired["strm_root"])
     remember_root(sources, current_root)
-    occupied: set[str] = set()
-    if strm_root and sources.keys() - prefixes.keys():
-        try:
-            occupied = {path.name for path in (Path(strm_root).expanduser() / STRM_SUBDIR).iterdir()}
-        except FileNotFoundError:
-            pass
+    if occupied_prefixes is None and sources.keys() - prefixes.keys():
+        occupied_prefixes = strm_occupied_prefixes(strm_root)
     planned = plan_strm_sources(
         [{"id": source_id, "name": name} for source_id, name in sources.items()],
-        prefixes=prefixes, occupied_prefixes=occupied,
+        prefixes=prefixes, occupied_prefixes=occupied_prefixes,
     )
     prefixes.update({row["id"]: row["rel_prefix"] for row in planned})
     _save_strm_source_snapshot(conn, _StrmSourceSnapshot(sources, current_root, prefixes, output_roots))
@@ -2264,6 +2274,7 @@ def reconcile_strm_retired_sources_transaction(
     configured_strm_root: str = "",
     previous_sources: Iterable[object] | None = None,
     previous_strm_root: str = "",
+    occupied_prefixes: set[str] | None = None,
 ):
     """在配置发布事务内同步 STRM 退役、待办和来源快照。
 
@@ -2296,6 +2307,7 @@ def reconcile_strm_retired_sources_transaction(
                 _normalize_strm_source_snapshot(previous_sources)
                 if previous_sources is not None else None,
                 previous_strm_root,
+                occupied_prefixes=occupied_prefixes,
             )
         _apply_strm_source_reconciliation(conn, active_ids, normalized_retired)
         yield list(normalized_retired)

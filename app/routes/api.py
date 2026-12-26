@@ -1476,36 +1476,36 @@ def save_config(request: Request, data: Any = Body(default=None)):
             previous_values = {key: previous_file_values.get(key) for key in changed_keys}
             persist_started = time.perf_counter()
             strm_reconcile_required = new_strm_sources is not None and bool(strm_scope_keys & changed_keys)
-            retirement = nullcontext([])
-            publication = nullcontext()
-            if strm_reconcile_required:
-                from app import database as db
-
-                new_ids = {item["id"] for item in new_strm_sources or []}
-                retired_sources = [
-                    (source["id"], source.get("name") or source["id"], old_strm_root)
-                    for source in old_strm_sources if source["id"] not in new_ids
-                ]
-                retirement = db.reconcile_strm_retired_sources_transaction(
-                    sorted(new_ids), retired_sources,
-                    configured_sources=new_strm_sources or [],
-                    configured_strm_root=persisted_updates.get("STRM_ROOT", old_strm_root) or "",
-                    previous_sources=old_strm_sources,
-                    previous_strm_root=old_strm_root,
-                )
-                publication = config.runtime_config_publication(persisted_updates)
             config_persisted = False
             try:
                 with ExitStack() as write_scope:
-                    if strm_scope_keys & changed_keys:
+                    retirement = nullcontext([])
+                    if strm_reconcile_required:
+                        from app import database as db
                         from app.modules.strm import STRM_OPERATION_LOCK
 
-                        # 来源发布与清理共用文件锁；持配置锁时只能非阻塞获取，
-                        # 避免运行中 STRM 读取配置与保存操作反向等待。
+                        # 来源发布与清理共用文件锁；持配置锁时只允许非阻塞获取。
                         if not STRM_OPERATION_LOCK.acquire(blocking=False):
                             return api_error("STRM 正在写入或清理，请完成后再保存来源或输出目录", 409)
                         write_scope.callback(STRM_OPERATION_LOCK.release)
-                    write_scope.enter_context(publication)
+                        root = persisted_updates.get("STRM_ROOT", old_strm_root) or ""
+                        try:
+                            occupied = db.strm_occupied_prefixes(root)
+                        except (OSError, RuntimeError, ValueError):
+                            return api_error("STRM 输出目录不可用，请检查路径是否为目录及读取权限", 400)
+                        new_ids = {item["id"] for item in new_strm_sources or []}
+                        retired_sources = [
+                            (source["id"], source.get("name") or source["id"], old_strm_root)
+                            for source in old_strm_sources if source["id"] not in new_ids
+                        ]
+                        retirement = db.reconcile_strm_retired_sources_transaction(
+                            sorted(new_ids), retired_sources,
+                            configured_sources=new_strm_sources or [],
+                            configured_strm_root=root, occupied_prefixes=occupied,
+                            previous_sources=old_strm_sources,
+                            previous_strm_root=old_strm_root,
+                        )
+                        write_scope.enter_context(config.runtime_config_publication(persisted_updates))
                     try:
                         with retirement as retired_source_ids:
                             config.set_and_save(persisted_updates)
