@@ -558,19 +558,20 @@ def test_telegram_callback_real_kv_next_turn_title_and_web_isolation():
                        'TG_AGENT_ALLOWED_USER_IDS': '7'})
         bot = Mock()
         bot.edit_message_text.return_value = True
+        topic_session = agent_adapter.telegram_agent_session_id('-100123', '7', 41, is_forum=True)
         def select(model):
-            token = prefs.create_model_callback(owner, 'profile-topic', 41, action='select', model_id=model)
+            token = prefs.create_model_callback(owner, topic_session, 41, action='select', model_id=model, menu_id='menu-' + model)
             call = SimpleNamespace(id='callback', data='tgm:' + token, from_user=SimpleNamespace(id=7),
-                message=SimpleNamespace(chat=SimpleNamespace(id=-100123), message_id=1, message_thread_id=41))
+                message=SimpleNamespace(chat=SimpleNamespace(id=-100123, is_forum=True), message_id=1, message_thread_id=41))
             agent_adapter.handle_agent_model_callback(bot, call, telebot)
-            assert prefs.get_telegram_model_preference(owner, 'profile-topic') == model
-            assert model in db.kv_get(prefs._key(owner, 'profile-topic'))
+            assert prefs.get_telegram_model_preference(owner, topic_session) == model
+            assert model in db.kv_get(prefs._key(owner, topic_session))
         state = InMemorySessionStateStore()
         catalog = ToolCatalog([])
         session = AgentSession(model=OpenAICompatibleModelAdapter(ProviderSettings.from_config(), client_factory=wire.factory),
             catalog=catalog, pipeline=ToolPipeline(catalog=catalog, state_store=state), state_store=state,
              model_selector=select_channel_model)
-        async def turn(channel='telegram', principal=owner, session_id='profile-topic'):
+        async def turn(channel='telegram', principal=owner, session_id=topic_session):
             events = [e async for e in session.run(AgentInput(message='hello', owner=principal,
                 session_id=session_id, channel=channel))]
             assert events[-1].type.value == 'turn.completed', [(e.type.value, e.payload) for e in events]
@@ -583,10 +584,10 @@ def test_telegram_callback_real_kv_next_turn_title_and_web_isolation():
         asyncio.run(turn(session_id='other-session'))
         asyncio.run(turn(principal='tg:v1:-100123\x1f8'))
         with patch.dict(OpenAICompatibleModelAdapter.__init__.__kwdefaults__, client_factory=wire.factory):
-            assert asyncio.run(_generate_private_topic_title(owner=owner, session_id='profile-topic',
+            assert asyncio.run(_generate_private_topic_title(owner=owner, session_id=topic_session,
                                                             first_user_message='hello')) == 'Topic'
         assert prefs.get_telegram_model_preference(owner, 'other-session') == ''
-        assert prefs.get_telegram_model_preference('tg:v1:-100123\x1f8', 'profile-topic') == ''
+        assert prefs.get_telegram_model_preference('tg:v1:-100123\x1f8', topic_session) == ''
     assert [call['body']['model'] for call in wire.requests] == [
         'gpt-5', 'alias-one', 'alias-two', 'gpt-5', 'gpt-5', 'gpt-5', 'alias-two']
     for index, call in enumerate(wire.requests):

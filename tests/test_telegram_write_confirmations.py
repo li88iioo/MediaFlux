@@ -5,6 +5,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 from app import database as db
+from app.agent.confirmation import SQLiteConfirmationStore
 from app.modules.telegram_write_confirmations import (
     SQLiteTelegramWriteConfirmationStore,
     TelegramWriteConfirmationError,
@@ -193,6 +194,54 @@ class SQLiteTelegramWriteConfirmationStoreTests(IsolatedDatabaseTestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             outcomes = sorted(pool.map(claim_once, action_ids))
         self.assertEqual(outcomes, ["claimed", "invalid"])
+
+    def test_reissuing_one_download_in_general_retires_only_that_requests_old_card(self):
+        def issue(request_id, thread):
+            return SQLiteTelegramWriteConfirmationStore().create_pair(
+                chat_id=-100, user_id=9, message_thread_id=thread,
+                operation="download_request", value={"request_id": request_id, "target": "qb"},
+            )
+
+        old_confirm, old_cancel = issue(17, 101)
+        other_confirm, _ = issue(18, 101)
+        general, general_cancel = issue(17, None)
+        cold = SQLiteTelegramWriteConfirmationStore()
+        for action in (old_confirm, old_cancel):
+            with self.assertRaisesRegex(TelegramWriteConfirmationError, "已过期或已处理"):
+                cold.claim(action, chat_id=-100, user_id=9, message_thread_id=101)
+        with self.assertRaisesRegex(TelegramWriteConfirmationError, "不属于当前话题"):
+            cold.claim(general, chat_id=-100, user_id=9, message_thread_id=101)
+        self.assertEqual(cold.claim(general, chat_id=-100, user_id=9)["value"]["request_id"], 17)
+        self.assertEqual(cold.claim(
+            other_confirm, chat_id=-100, user_id=9, message_thread_id=101,
+        )["value"]["request_id"], 18)
+        with self.assertRaisesRegex(TelegramWriteConfirmationError, "已过期或已处理"):
+            cold.claim(general_cancel, chat_id=-100, user_id=9)
+
+    def test_reissued_download_rejects_a_preupgrade_card_after_new_card_is_consumed(self):
+        def legacy_action(request_id):
+            ticket = SQLiteConfirmationStore().issue(
+                owner="tg:v1:-100\x1f9\x1fthread:101",
+                tool_name="telegram.write_action",
+                arguments={"operation": "download_request", "actions": [
+                    {"decision": "confirm", "value": {"request_id": request_id, "target": "qb"}},
+                ]},
+            )
+            return f"{ticket.confirmation_id}.0"
+
+        old, unrelated = legacy_action(17), legacy_action(18)
+        store = SQLiteTelegramWriteConfirmationStore()
+        new, _ = store.create_pair(
+            chat_id=-100, user_id=9, operation="download_request",
+            value={"request_id": 17, "target": "qb"},
+        )
+        self.assertEqual(store.claim(new, chat_id=-100, user_id=9)["value"]["request_id"], 17)
+        cold = SQLiteTelegramWriteConfirmationStore()
+        with self.assertRaisesRegex(TelegramWriteConfirmationError, "已过期或已处理"):
+            cold.claim(old, chat_id=-100, user_id=9, message_thread_id=101)
+        self.assertEqual(cold.claim(
+            unrelated, chat_id=-100, user_id=9, message_thread_id=101,
+        )["value"]["request_id"], 18)
 
 
 if __name__ == "__main__":

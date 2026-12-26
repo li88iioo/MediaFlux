@@ -225,6 +225,8 @@ class TelegramIndexerWorker:
         chat_id: str | int = "",
         user_id: str | int = "",
         message_id: str = "",
+        expected_target_revision: str | None = None,
+        telegram_thread_id: int | None = None,
     ) -> dict[str, Any]:
         async def run(service):
             return await download_indexer_result_public(
@@ -234,6 +236,8 @@ class TelegramIndexerWorker:
                 chat_id=str(chat_id),
                 user_id=str(user_id),
                 message_id=message_id,
+                expected_target_revision=expected_target_revision,
+                telegram_thread_id=telegram_thread_id,
             )
 
         return self._call(run, timeout=130.0)

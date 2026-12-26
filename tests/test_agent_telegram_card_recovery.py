@@ -456,6 +456,44 @@ def test_cancel_candidate_button_preview_reopens_current_batch(rig, native, monk
         assert conn.execute("SELECT count(*) FROM download_requests").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("action", ["preview", "cancel"])
+def test_callback_answer_timeout_does_not_interrupt_preview_or_cancel(rig, native, monkeypatch, action):
+    published = rig.send("展示本次搜索的候选", model=cases.presenter(cases.A))
+    card = rig.card_for(published, field="candidate_ref")
+    assert rig.click(card, "e") == "选择已更新"
+    assert rig.click(card, "i1") == "选择已更新"
+    if action == "cancel":
+        rig.click(card, "p")
+        assert rig.pending() is not None
+        data = cases.button_data(card, prefix="agk:x:")
+    else:
+        data = cases.button_data(card, action="p")
+    answer = rig.bot.answer_callback_query
+
+    def timeout(*args, **kwargs):
+        answer(*args, **kwargs)
+        raise TimeoutError("Telegram callback answer timed out")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(rig.bot, "answer_callback_query", timeout)
+        rig.click(card, data=data)
+    assert rig.preview.call_count == 1
+    if action == "preview":
+        pending = rig.pending()
+        assert pending is not None
+        assert pending.arguments["result_ids"] == [cases.candidate_id(published.candidate_view, 1)]
+        assert "等待确认" in card.text
+    else:
+        assert rig.pending() is None
+        assert "没有执行" in card.text and card.reply_markup is None
+    settled_text = card.text
+    reopen(native, monkeypatch)
+    rig.click(card, data=data)
+    assert card.text == settled_text and rig.preview.call_count == 1
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT count(*) FROM download_requests").fetchone()[0] == 0
+
+
 def test_cancel_replacement_preview_reopens_the_original_button_selected_batch(rig, native, monkeypatch):
     search = rig.send("展示搜索结果", model=cases.presenter(cases.A))
     candidate = search.candidate_view

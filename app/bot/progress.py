@@ -12,11 +12,11 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 from app import database as db
 from app.bot.telegram_compat import (
@@ -35,6 +35,7 @@ logger = get_logger(__name__)
 
 _PENDING_KEY = "telegram_pending_operations_v1"
 _pending_lock = threading.RLock()
+_recovery_lock = threading.Lock()
 _active_lock = threading.RLock()
 _active: dict[str, "TelegramProgress"] = {}
 _MAX_PENDING_OPERATIONS = 256
@@ -313,7 +314,15 @@ class TelegramProgress:
     def terminal_outcome_unknown(self) -> bool:
         return bool(self._terminal_result and self._terminal_result.outcome_unknown)
 
-    def begin(self, rendered: str, *, repeat_typing: bool = True) -> "TelegramProgress":
+    @property
+    def terminal_edit_rate_limited(self) -> bool:
+        result = self._terminal_result
+        return bool(result and result.status_code == 429 and result.message_id and not result.outcome_unknown)
+
+    def begin(
+        self, rendered: str, *, repeat_typing: bool = True,
+        task_run: tuple[str, int] | None = None,
+    ) -> "TelegramProgress":
         source = self.source_message
         self.message_thread_id = _normalized_message_thread_id(
             getattr(source, "message_thread_id", None)
@@ -375,7 +384,7 @@ class TelegramProgress:
         if self.mode in {"edit", "draft", "rich_draft"}:
             self._last_rendered = rendered
 
-        _register_pending({
+        pending = {
             "id": self.operation_id,
             "chat_id": str(self.chat_id),
             "label": self.label[:160],
@@ -385,7 +394,10 @@ class TelegramProgress:
             "message_thread_id": self.message_thread_id,
             "started_at": int(time.time()),
             "deadline": int(time.time() + max(30.0, float(self.timeout_seconds))),
-        })
+        }
+        if task_run is not None:
+            pending.update(task_name=task_run[0], task_run_id=task_run[1])
+        _register_pending(pending)
         _register_active(self)
         threading.Thread(
             target=partial(self._typing_heartbeat, repeat_typing),
@@ -491,7 +503,7 @@ class TelegramProgress:
         )
 
     def _settle_terminal_result(
-        self, result: TelegramSendResult, rendered: str,
+        self, result: TelegramSendResult, rendered: str, *, resource_search_result: bool = False,
     ) -> None:
         self._terminal_result = result
         if result.ok:
@@ -507,7 +519,7 @@ class TelegramProgress:
             # 在 recover_stale_operations() 中同样隔离。
             _remove_pending(self.operation_id)
             return
-        if result.retryable:
+        if result.retryable and (not resource_search_result or self.terminal_edit_rate_limited):
             _update_pending(
                 self.operation_id,
                 terminal_text=rendered,
@@ -679,11 +691,13 @@ class TelegramProgress:
         *,
         reply_markup: Any = None,
         clear_reply_markup: bool = False,
+        resource_search_result: bool = False,
     ) -> bool:
         return self.finish_many(
             (rendered,),
             reply_markup=reply_markup,
             clear_reply_markup=clear_reply_markup,
+            resource_search_result=resource_search_result,
         )
 
     def finish_many(
@@ -692,6 +706,7 @@ class TelegramProgress:
         *,
         reply_markup: Any = None,
         clear_reply_markup: bool = False,
+        resource_search_result: bool = False,
     ) -> bool:
         """可靠结束进度，并把超长终态按顺序发送为多条完整消息。"""
 
@@ -703,6 +718,8 @@ class TelegramProgress:
         with self._io_lock:
             if not self._claim_finished():
                 return False
+            if resource_search_result:
+                _update_pending(self.operation_id, resource_search_result=True)
             result = TelegramSendResult(
                 ok=False, error="TelegramSenderUnavailable", status_code=503,
             )
@@ -792,10 +809,10 @@ class TelegramProgress:
                         result.status_code or "-",
                     )
                     break
-            self._settle_terminal_result(result, settled_text)
+            self._settle_terminal_result(result, settled_text, resource_search_result=resource_search_result)
             return result.ok
 
-    def dismiss(self, fallback_text: str = "任务已完成。") -> bool:
+    def dismiss(self, fallback_text: str = "任务已完成。", *, cleanup_only: bool = False) -> bool:
         """仅移除临时进度，不把清理失败升级为需要重投的业务终态。
 
         ``finish()`` 负责可靠投递真正的成功/失败结果；``dismiss()`` 只用于
@@ -811,7 +828,7 @@ class TelegramProgress:
                     success = self._clear_draft()
                 elif self.mode in {"edit", "reply"} and self.message_id is not None:
                     success = self._delete_placeholder()
-                    if not success and self.mode == "edit":
+                    if not success and self.mode == "edit" and not cleanup_only:
                         self.bot.edit_message_text(
                             html.escape(fallback_text), self.chat_id, self.message_id
                         )
@@ -821,6 +838,11 @@ class TelegramProgress:
             finally:
                 _remove_pending(self.operation_id)
             return success
+
+    def defer_to_organize_summary(self) -> bool:
+        """汇总仍在投递时关闭进度更新，保留原位回复供明确未投递时收尾。"""
+        with self._io_lock:
+            return self._claim_finished()
 
     @contextmanager
     def bind_delivery(self, event_key: str) -> Generator[None, None, None]:
@@ -872,26 +894,78 @@ def _generic_interrupted_text(label: str) -> str:
     )
 
 
-def _task_run_recovery_text(row: dict[str, Any], label: str) -> str:
-    """依据精确 task run 恢复终态；无法确认时保持保守中断文案。"""
-    fallback = _generic_interrupted_text(label)
-    if str(row.get("task_name") or "") != "guangya_organize":
-        return fallback
+def _bound_task_run(row: dict[str, Any]) -> dict[str, Any] | None:
+    task_name = str(row.get("task_name") or "")
+    if task_name not in {"guangya_organize", "strm_sync"}:
+        return None
     try:
         run_id = int(row.get("task_run_id") or 0)
     except (TypeError, ValueError):
-        return fallback
+        return None
     if run_id <= 0:
-        return fallback
+        return None
+    run = db.get_task_run(run_id)
+    return dict(run) if run is not None and run["task_name"] == task_name else None
+
+
+def _json_object(value: Any) -> dict[str, Any]:
     try:
-        task_run = db.get_task_run(run_id)
-    except Exception as exc:
-        logger.info("Telegram 整理终态读取失败 type=%s", type(exc).__name__)
-        return fallback
-    if task_run is None or str(task_run["task_name"] or "") != "guangya_organize":
+        result = json.loads(str(value or "{}"))
+    except (TypeError, ValueError):
+        return {}
+    return result if isinstance(result, dict) else {}
+
+
+def organize_summary_delivery(
+    task_id: str, chat_id: object, message_thread_id: int | None,
+) -> tuple[Literal["absent", "pending", "owned"], int]:
+    """只承认本次整理在原聊天、原话题的正式汇总。"""
+    from app.modules.telegram_notification_center import notification_thread_event_key
+    from app.repositories.telegram_notifications import get_notification
+
+    if not task_id or not chat_id:
+        return "absent", 0
+    key = notification_thread_event_key(f"organize:{task_id}", topic="organize", chat_id=str(chat_id))
+    row = get_notification(key)
+    if row is None or str(row.get("chat_id")) != str(chat_id):
+        return "absent", 0
+    route = _json_object(row.get("event_json")).get("_delivery_route")
+    if route is not None and (not isinstance(route, dict) or route.get("chat_id") != str(chat_id)):
+        return "absent", 0
+    thread_id = _normalized_message_thread_id(route.get("message_thread_id")) if isinstance(route, dict) else None
+    if thread_id != message_thread_id:
+        return "absent", 0
+    message_id = int(row.get("message_id") or 0)
+    if row.get("sent_at") and int(row.get("delivered_revision") or 0) > 0:
+        return "owned", message_id
+    if row.get("status") == "outcome_unknown":
+        return "owned", 0
+    if row.get("status") in {"pending", "sending", "retry_wait"}:
+        return "pending", 0
+    return "absent", 0
+
+
+def _task_run_recovery_text(task_run: dict[str, Any] | None, label: str) -> str:
+    """依据精确 task run 恢复终态；无法确认时保持保守中断文案。"""
+    fallback = _generic_interrupted_text(label)
+    if task_run is None:
         return fallback
 
     status = str(task_run["status"] or "").strip().lower()
+    if task_run["task_name"] == "strm_sync":
+        if task_run["trigger_type"] != "telegram":
+            return fallback
+        titles = {
+            "success": "光鸭 STRM 同步全部完成",
+            "partial": "光鸭 STRM 同步部分完成",
+            "skipped": "光鸭 STRM 同步已停止",
+            "failed": "光鸭 STRM 同步失败",
+        }
+        title = titles.get(status)
+        return (
+            f"<b>{title}</b>\n查看运行 #{int(task_run['id'])} 了解本次同步详情。"
+            if title else fallback
+        )
     error = str(task_run["error"] or "").strip()
     interrupted = status == "failed" and "上次进程在整理任务运行期间中断" in error
     titles = {
@@ -904,12 +978,12 @@ def _task_run_recovery_text(row: dict[str, Any], label: str) -> str:
     if not title:
         return fallback
 
-    stats: dict[str, Any] = {}
-    try:
-        result = json.loads(str(task_run["result"] or "{}"))
-        if isinstance(result, dict) and isinstance(result.get("stats"), dict):
-            stats = result["stats"]
-    except (TypeError, ValueError):
+    result = _json_object(task_run.get("result"))
+    if isinstance(result.get("counters"), dict) or isinstance(result.get("stats"), dict):
+        from app.modules.organize_results import read_organize_result
+
+        stats = read_organize_result(result)["counters"]
+    else:
         stats = {}
     def safe_count(key: str) -> int:
         try:
@@ -990,8 +1064,17 @@ def recover_stale_operations(
     telebot_module: Any = None,
     *,
     operation_ids: Iterable[str] | None = None,
+    resource_search_view: Callable[[], tuple[str, Any] | None] | None = None,
 ) -> int:
     """应用启动后依据持久化任务记录收尾上次 TG 长任务。"""
+    with _recovery_lock:
+        return _recover_operations(bot, telebot_module, operation_ids, resource_search_view)
+
+
+def _recover_operations(
+    bot: Any, telebot_module: Any, operation_ids: Iterable[str] | None,
+    resource_search_view: Callable[[], tuple[str, Any] | None] | None,
+) -> int:
     try:
         with _pending_lock:
             rows = _load_pending()
@@ -1022,6 +1105,32 @@ def recover_stale_operations(
                 recovered_ids.add(operation_id)
                 recovered += 1
                 continue
+        label = str(row.get("label") or "Telegram 任务")
+        try:
+            task_run = _bound_task_run(row)
+            organize_command = bool(
+                label == "光鸭整理" and task_run is not None
+                and task_run["task_name"] == "guangya_organize" and task_run["trigger_type"] == "telegram"
+            )
+            if organize_command and task_run is not None:
+                summary, summary_id = organize_summary_delivery(
+                    str(_json_object(task_run.get("result")).get("task_id") or ""), chat_id,
+                    _normalized_message_thread_id(row.get("message_thread_id")),
+                )
+                if summary == "pending":
+                    continue
+                if summary == "owned":
+                    _clear_stale_draft(bot, telebot_module, row)
+                    message_id = int(row.get("message_id") or 0)
+                    delete = getattr(bot, "delete_message", None)
+                    if message_id and message_id != summary_id and callable(delete):
+                        call_telegram_delivery(partial(delete, chat_id, message_id))
+                    recovered_ids.add(operation_id)
+                    recovered += 1
+                    continue
+        except Exception as exc:
+            logger.info("Telegram 原任务回执核对失败 type=%s", type(exc).__name__)
+            continue
         if _retry_wait_seconds(row) > 0:
             continue
         _clear_stale_draft(bot, telebot_module, row)
@@ -1032,6 +1141,13 @@ def recover_stale_operations(
 
         delivery_state = str(row.get("terminal_delivery_state") or "")
         terminal_operation = str(row.get("terminal_operation") or "")
+        resource_search_result = bool(row.get("resource_search_result"))
+        if resource_search_result and (
+            delivery_state != "retry_wait" or terminal_operation != "edit" or not row.get("message_id")
+        ):
+            recovered_ids.add(operation_id)
+            recovered += 1
+            continue
         if delivery_state == "outcome_unknown" or (
             delivery_state == "sending" and terminal_operation == "send"
         ):
@@ -1045,8 +1161,7 @@ def recover_stale_operations(
             recovered += 1
             continue
 
-        label = str(row.get("label") or "Telegram 任务")
-        text = str(row.get("terminal_text") or "") or _task_run_recovery_text(row, label)
+        text = str(row.get("terminal_text") or "") or _task_run_recovery_text(task_run, label)
         result = TelegramSendResult(
             ok=False, error="TelegramSenderUnavailable", status_code=503,
         )
@@ -1056,6 +1171,11 @@ def recover_stale_operations(
             edit_kwargs: dict[str, Any] = {"parse_mode": "HTML"}
             if bool(row.get("clear_reply_markup")):
                 edit_kwargs["reply_markup"] = None
+            if resource_search_result:
+                view = resource_search_view() if resource_search_view is not None else None
+                text, edit_kwargs["reply_markup"] = view or (
+                    "<b>搜索结果已过期</b>\n请重新发送 /media_search 查询。", None,
+                )
             _update_pending(
                 operation_id,
                 terminal_text=text,
@@ -1067,7 +1187,7 @@ def recover_stale_operations(
                 partial(edit, text, chat_id, int(message_id), **edit_kwargs),
                 message_id=int(message_id),
             )
-            if not result.ok and telegram_edit_fallback_allowed(result):
+            if not resource_search_result and not result.ok and telegram_edit_fallback_allowed(result):
                 logger.info(
                     "Telegram 中断任务原消息被明确拒绝编辑，改发新消息 %s",
                     telegram_error_summary(result),
@@ -1079,6 +1199,10 @@ def recover_stale_operations(
         else:
             message_id = None
 
+        if message_id is None and (organize_command or resource_search_result):
+            recovered_ids.add(operation_id)
+            recovered += 1
+            continue
         if message_id is None and not result.outcome_unknown:
             sender = getattr(bot, "send_message", None)
             if callable(sender):
@@ -1111,7 +1235,7 @@ def recover_stale_operations(
             recovered_ids.add(operation_id)
             recovered += 1
             continue
-        if result.retryable:
+        if result.retryable and (not resource_search_result or result.status_code == 429):
             _update_pending(
                 operation_id,
                 terminal_text=text,

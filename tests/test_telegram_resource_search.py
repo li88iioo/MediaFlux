@@ -398,8 +398,8 @@ class TelegramResourceSearchViewTests(unittest.TestCase):
         self.assertNotIn("作品 A [1080p]", bot.edits[0][0][0])
         self.assertEqual(bot.answers[0][0][1], "已切换资源范围")
 
-    @patch("app.config.get", return_value="离线")
-    def test_target_picker_uses_qb_guangya_both_and_back_actions(self, _config):
+    @patch.dict("os.environ", {"OFFLINE_TARGET_DIR_NAME": "离线"})
+    def test_target_picker_uses_qb_guangya_both_and_back_actions(self):
         text, markup = _resource_target_view(
             _TELEBOT,
             self.session_id,
@@ -426,6 +426,36 @@ class TelegramResourceSearchViewTests(unittest.TestCase):
             self.store.resolve_action(
                 markup.buttons[0].callback_data.split(":", 1)[1], "100", "9"
             )
+
+    def test_special_targets_display_real_source_and_reject_changed_folder(self):
+        from app.bot import handlers
+
+        item = {**_items()[0], "site_id": "sukebei"}
+        sid = self.store.create_session(chat_id="100", user_id="9", query="作品", items=[item], sites=_sites())
+        sources = [{"id": "601", "name": "专用一"}]
+        bot = Mock()
+        with (
+            patch("app.modules.organize_sources.list_nsfw_download_sources", side_effect=lambda: list(sources)),
+            patch("app.modules.telegram_resource_search.get_telegram_resource_search_store", return_value=self.store),
+            patch("app.bot.handlers.threading.Thread") as thread,
+        ):
+            _, markup = _resource_target_view(_TELEBOT, sid, "r1", chat_id="100", user_id="9", store=self.store)
+            self.assertEqual(markup.buttons[1].text, "光鸭·专用一")
+            call = SimpleNamespace(
+                id="download", data=markup.buttons[1].callback_data, from_user=SimpleNamespace(id=9),
+                message=SimpleNamespace(chat=SimpleNamespace(id=100), message_id=77),
+            )
+            _handle_resource_search_callback(bot, call, _TELEBOT)
+            self.assertIn("目标：光鸭·专用一", bot.edit_message_text.call_args.args[0])
+            call.data = bot.edit_message_text.call_args.kwargs["reply_markup"].buttons[0].callback_data
+            sources[0] = {"id": "602", "name": "专用一"}
+            handlers._handle_write_confirmation_callback(bot, call, _TELEBOT)
+            self.assertIn("变化", bot.edit_message_text.call_args.args[0])
+            thread.assert_not_called()
+            sources.clear()
+            text, markup = _resource_target_view(_TELEBOT, sid, "r1", chat_id="100", user_id="9", store=self.store)
+            self.assertIn("尚未配置", text)
+            self.assertEqual([b.text for b in markup.buttons], ["qBittorrent", "返回资源列表"])
 
     def test_download_action_requires_single_use_confirmation_before_dispatch(self):
         from app.modules.telegram_write_confirmations import (

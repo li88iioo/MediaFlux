@@ -199,6 +199,7 @@ def test_real_batch_and_sqlite_group_twelve_links_before_any_agent_or_legacy_dow
     def dispatch(item, target, **kwargs):
         assert item.offline_selection.file_indexes == (17,)
         assert kwargs["chat_id"] == "-100" and kwargs["user_id"] == "9"
+        assert kwargs["telegram_thread_id"] == 41
         request_id, created = download_requests.create_download_request(
             magnet_batch.request_key(item), "magnet", title=item.title, origin="telegram", initial_targets=target,
         )
@@ -453,6 +454,52 @@ def test_failure_retry_repreviews_only_retryable_unaccepted_choices(bot, monkeyp
     bot.click(card, "确认提交 1 项")
     assert submit.call_args.args == ("retry-token",)
     assert submit.call_args.kwargs["items"] == [{"id": 2, "file_indexes": [9]}]
+
+
+def test_retry_requires_explicit_target_when_original_destination_disappears(bot, monkeypatch):
+    original = _snapshot(_item(1), _item(2), target="qb")
+    refreshed = _snapshot(_item(1), _item(2), token="retry-token")
+    refreshed["targets"] = [option for option in refreshed["targets"] if option["target"] == "guangya"]
+    preview = Mock(side_effect=[original, refreshed])
+    submit = Mock(side_effect=[
+        _receipt(_outcome(1, "failed", retryable=True), _outcome(2, "partial")),
+        _receipt(_outcome(1)),
+    ])
+    monkeypatch.setattr(magnet_batch, "preview", preview)
+    monkeypatch.setattr(magnet_batch, "submit", submit)
+    card = bot.deliver(bot.message("\n".join(_magnet(i) for i in (1, 2))))
+    bot.click(card, "确认提交 2 项")
+    assert submit.call_args.kwargs["target"] == "qb"
+    bot.click(card, "重新预览可重试项")
+    assert "原下载目标已不可用" in card.text and "#2" not in card.text
+    assert not any(button.text.startswith("确认提交") for button in card.reply_markup.buttons)
+    assert submit.call_count == 1
+    bot.click(card, "切换下载目标")
+    bot.click(card, "光鸭")
+    bot.click(card, "确认提交 1 项")
+    assert submit.call_args.kwargs["target"] == "guangya"
+    assert submit.call_args.kwargs["items"] == [{"id": 1, "file_indexes": [9]}]
+
+
+def test_append_leaves_destination_unselected_when_original_target_disappears(bot, monkeypatch):
+    original = _snapshot(_item(1), target="qb")
+    merged = _snapshot(_item(1), _item(2), token="append-token")
+    merged["targets"] = [option for option in merged["targets"] if option["target"] == "guangya"]
+    preview = Mock(side_effect=[original, merged])
+    submit = Mock(return_value=_receipt(_outcome(1), _outcome(2)))
+    monkeypatch.setattr(magnet_batch, "preview", preview)
+    monkeypatch.setattr(magnet_batch, "submit", submit)
+    card = bot.deliver(bot.message(f"选文件 {_magnet(1)}"))
+    bot.deliver(bot.message(f"追加 {_magnet(2)}", number=22, reply=card))
+    assert preview.call_args.kwargs["append_to"] == original["token"]
+    assert not any(button.text.startswith("确认提交") for button in card.reply_markup.buttons)
+    submit.assert_not_called()
+    bot.click(card, "切换下载目标")
+    bot.click(card, "光鸭")
+    bot.click(card, "确认提交 2 项")
+    assert submit.call_args.args == ("append-token",)
+    assert submit.call_args.kwargs["target"] == "guangya"
+    assert [item["id"] for item in submit.call_args.kwargs["items"]] == [1, 2]
 
 
 @pytest.mark.parametrize("lost_edit", [False, True], ids=["edited", "edit-response-lost"])

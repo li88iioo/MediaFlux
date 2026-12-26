@@ -245,6 +245,7 @@
             all.addEventListener('click', () => {
                 row.chosen = new Set(row.files.filter(file => !file.locked).map(file => file.index));
                 row.retryFilesChanged = false;
+                choose(row, row.chosen.size > 0);
                 sync();
             });
             const fileList = node('ul');
@@ -266,6 +267,7 @@
                     if (check.checked) row.chosen.add(file.index);
                     else row.chosen.delete(file.index);
                     row.retryFilesChanged = false;
+                    choose(row, row.chosen.size > 0);
                     sync();
                 });
             }

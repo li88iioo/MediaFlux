@@ -218,6 +218,13 @@ class TelegramTopicAndModelPreferenceTests(unittest.TestCase):
         self.assertEqual(download_request_thread(17), 41)
         bind_download_request_thread(17, 42)
         self.assertEqual(download_request_thread(17), 42)
+        bind_download_request_thread(17, None)
+        bind_download_request_thread(17, 0, only_if_unbound=True)
+        self.assertEqual(download_request_thread(17), 42)
+        bind_download_request_thread(17, 0)
+        self.assertIsNone(download_request_thread(17))
+        bind_download_request_thread(17, 42, only_if_unbound=True)
+        self.assertIsNone(download_request_thread(17))
 
     def _channel(self, *, url="https://provider.example/v1", protocol="responses", key="secret-one"):
         values = {

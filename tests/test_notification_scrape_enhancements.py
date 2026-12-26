@@ -232,7 +232,8 @@ class NotificationEmojiTests(unittest.TestCase):
             self.assertTrue(handlers._organize_running)
             return next(states)
 
-        def dismiss_progress(_fallback):
+        def dismiss_progress(*, cleanup_only):
+            self.assertTrue(cleanup_only)
             self.assertFalse(lock.locked())
             self.assertFalse(handlers._organize_running)
 
@@ -240,6 +241,7 @@ class NotificationEmojiTests(unittest.TestCase):
         progress.dismiss.side_effect = dismiss_progress
         with (
             patch.object(handlers, "_task_lock", lock),
+            patch.object(handlers, "organize_summary_delivery", return_value=("owned", 700)) as receipt,
             patch.object(handlers, "_organize_running", True),
             patch.object(handlers.time, "sleep"),
             patch("app.modules.organize_tasks.get_organize_manager", return_value=manager),
@@ -253,14 +255,16 @@ class NotificationEmojiTests(unittest.TestCase):
         send_mock.assert_not_called()
         progress.begin.assert_called_once_with(
             "<b>光鸭整理进行中</b>\n范围：1 个来源目录", repeat_typing=False,
+            task_run=("guangya_organize", 41),
         )
-        progress.bind_task_run.assert_called_once_with("guangya_organize", 41)
+        progress.bind_task_run.assert_not_called()
         progress.dismiss_source_message.assert_called_once_with()
         self.assertEqual(manager.task_result.call_args_list, [call("task-1"), call("task-1")])
         manager.task_status.assert_not_called()
         progress.update.assert_called_once()
         self.assertIn("媒体目录：1/2 · 片名", progress.update.call_args.args[0])
-        progress.dismiss.assert_called_once_with("光鸭整理已结束。")
+        receipt.assert_called_once_with("task-1", "123", None)
+        progress.dismiss.assert_called_once_with(cleanup_only=True)
         progress.finish.assert_not_called()
 
     def test_organize_command_keeps_terminal_result_when_summary_was_not_sent(self):
@@ -280,13 +284,19 @@ class NotificationEmojiTests(unittest.TestCase):
                 }
                 progress = Mock(mode="", message_thread_id=None, source_message=None)
                 handlers._task_lock.acquire()
-                with patch("app.modules.organize_tasks.get_organize_manager", return_value=manager):
+                with patch("app.modules.organize_tasks.get_organize_manager", return_value=manager), patch.object(
+                    handlers, "organize_summary_delivery", return_value=("absent", 0),
+                ):
                     handlers._do_organize(
                         "123", [{"id": "source", "name": "电影"}], "target", progress
                     )
 
                 self.assertFalse(handlers._task_lock.locked())
-                progress.bind_task_run.assert_called_once_with("guangya_organize", 42)
+                progress.begin.assert_called_once_with(
+                    "<b>光鸭整理进行中</b>\n范围：1 个来源目录", repeat_typing=False,
+                    task_run=("guangya_organize", 42),
+                )
+                progress.bind_task_run.assert_not_called()
                 progress.dismiss_source_message.assert_called_once_with()
                 manager.task_result.assert_called_once_with("task-2")
                 manager.task_status.assert_not_called()
@@ -302,14 +312,20 @@ class NotificationEmojiTests(unittest.TestCase):
         manager = Mock()
         manager.start.return_value = {"ok": True, "task_id": "task-missing", "run_id": 43}
         manager.task_result.return_value = None
-        progress = Mock(message_thread_id=None, source_message=None)
+        progress = Mock(mode="", message_thread_id=None, source_message=None)
         handlers._task_lock.acquire()
-        with patch("app.modules.organize_tasks.get_organize_manager", return_value=manager):
+        with patch("app.modules.organize_tasks.get_organize_manager", return_value=manager), patch.object(
+                    handlers, "organize_summary_delivery", return_value=("absent", 0),
+                ):
             handlers._do_organize(
                 "123", [{"id": "source", "name": "电影"}], "target", progress
             )
 
-        progress.bind_task_run.assert_called_once_with("guangya_organize", 43)
+        progress.begin.assert_called_once_with(
+            "<b>光鸭整理进行中</b>\n范围：1 个来源目录", repeat_typing=False,
+            task_run=("guangya_organize", 43),
+        )
+        progress.bind_task_run.assert_not_called()
         manager.task_result.assert_called_once_with("task-missing")
         manager.task_status.assert_not_called()
         progress.dismiss.assert_not_called()

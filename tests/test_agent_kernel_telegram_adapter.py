@@ -1302,7 +1302,7 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
             access[1],
             access[2],
             patch(
-                "app.modules.telegram_model_preferences.resolve_model_callback",
+                "app.modules.telegram_model_preferences.claim_model_callback",
                 return_value={
                     "session_id": "tg-topic-session",
                     "action": "page",
@@ -1425,39 +1425,53 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
         self.assertEqual(json.loads(send.call_args.kwargs["params"]["reply_markup"]), {"inline_keyboard": []})
 
     def test_model_selection_and_cancel_explicitly_remove_the_keyboard(self):
+        from app.modules.telegram_model_preferences import create_model_callback
+
         import telebot
         for action in ("select", "cancel"):
             with self.subTest(action=action):
                 bot = FakeBot()
-                call = Call("tgm:abcdefgh", Message("/model"))
+                source = Message("/model")
+                owner, session, thread = adapter._session_for_source(source.chat.id, source.from_user.id, source)
                 access = self._patch_access()
                 with (
                     access[0], access[1], access[2],
-                    patch("app.modules.telegram_model_preferences.resolve_model_callback", return_value={"session_id": "topic-session", "action": action, "model_id": "model-2"}),
                     patch("app.modules.telegram_model_preferences.set_telegram_model_preference") as save,
                 ):
+                    token = create_model_callback(
+                        owner, session, thread, action=action, model_id="model-2", menu_id=f"menu-{action}",
+                    )
+                    call = Call(f"tgm:{token}", source)
                     adapter.handle_agent_model_callback(bot, call, telebot)
                 self.assertEqual(bot.edits[-1][3]["reply_markup"].to_dict(), {"inline_keyboard": []})
                 if action == "select":
-                    save.assert_called_once_with(adapter.telegram_agent_owner(call.message.chat.id, call.from_user.id), "topic-session", "model-2")
+                    save.assert_called_once()
+                    self.assertEqual(save.call_args.args, (owner, session, "model-2"))
+                    self.assertIsNotNone(save.call_args.kwargs["conn"])
                     self.assertIn("已更新", bot.edits[-1][0])
                 else:
                     save.assert_not_called()
                     self.assertIn("未改变", bot.edits[-1][0])
 
     def test_model_menu_failure_does_not_claim_success(self):
+        from app.modules.telegram_model_preferences import create_model_callback
+
         import telebot
         for failed_stage in ("save", "edit"):
             with self.subTest(stage=failed_stage):
                 bot = FakeBot()
-                call = Call("tgm:abcdefgh", Message("/model"))
+                source = Message("/model")
+                owner, session, thread = adapter._session_for_source(source.chat.id, source.from_user.id, source)
                 access = self._patch_access()
                 with (
                     access[0], access[1], access[2],
-                    patch("app.modules.telegram_model_preferences.resolve_model_callback", return_value={"session_id": "topic-session", "action": "select", "model_id": "model-2"}),
                     patch("app.modules.telegram_model_preferences.set_telegram_model_preference", side_effect=RuntimeError("write failed") if failed_stage == "save" else None),
                     patch.object(bot, "edit_message_text", side_effect=RuntimeError("transport failed")) as edit,
                 ):
+                    token = create_model_callback(
+                        owner, session, thread, action="select", model_id="model-2", menu_id=f"failure-{failed_stage}",
+                    )
+                    call = Call(f"tgm:{token}", source)
                     adapter.handle_agent_model_callback(bot, call, telebot)
                 self.assertTrue(bot.answers[-1][2]["show_alert"])
                 if failed_stage == "save":
@@ -1466,6 +1480,39 @@ class AgentKernelTelegramAdapterTests(unittest.TestCase):
                 else:
                     self.assertIn("模型已保存", bot.answers[-1][1])
                     self.assertIn("按钮消息更新失败", bot.answers[-1][1])
+
+    def test_model_menu_stops_accepting_actions_after_scope_change_or_cancellation(self):
+        import telebot
+        from app.modules.telegram_model_preferences import create_model_callback
+        from app.modules.telegram_topic_routing import set_topic_mode
+
+        source = Message("/model", user_id=7)
+        source.message_thread_id = 41
+        bot = FakeBot()
+        owner = adapter.telegram_agent_owner(source.chat.id, source.from_user.id)
+        set_topic_mode(owner, False)
+        self.addCleanup(set_topic_mode, owner, False)
+        access = self._patch_access()
+        with access[0], access[1], access[2], patch(
+            "app.modules.telegram_model_preferences.set_telegram_model_preference",
+        ) as save:
+            _, shared, thread = adapter._session_for_source(source.chat.id, source.from_user.id, source)
+            old = create_model_callback(owner, shared, thread, action="select", model_id="model-1", menu_id="old-menu")
+            set_topic_mode(owner, True)
+            adapter.handle_agent_model_callback(bot, Call(f"tgm:{old}", source), telebot)
+            self.assertIn("过期", bot.answers[-1][1])
+            self.assertFalse(bot.edits)
+
+            _, scoped, _ = adapter._session_for_source(source.chat.id, source.from_user.id, source)
+            cancel = create_model_callback(owner, scoped, thread, action="cancel", menu_id="new-menu")
+            page = create_model_callback(owner, scoped, thread, action="page", page=1, menu_id="new-menu")
+            adapter.handle_agent_model_callback(bot, Call(f"tgm:{cancel}", source), telebot)
+            self.assertIn("未改变", bot.edits[-1][0])
+            original = list(bot.edits)
+            adapter.handle_agent_model_callback(bot, Call(f"tgm:{page}", source), telebot)
+            self.assertEqual(bot.edits, original)
+            self.assertIn("过期", bot.answers[-1][1])
+            save.assert_not_called()
 
     def test_model_page_uses_fixed_12_second_list_timeout(self):
         message = Message("/model", user_id=7, message_id=44)

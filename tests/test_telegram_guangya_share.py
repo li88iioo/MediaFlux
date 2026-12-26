@@ -5,6 +5,7 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
@@ -45,6 +46,8 @@ def inspected_payload(count: int = 3) -> dict:
 
 
 class FakeShareClient:
+    file_info: Mock
+
     def __init__(self, inspected: dict | None = None) -> None:
         self.logged_in = True
         self.credential_generation = 0
@@ -405,12 +408,10 @@ class ShareTransferRequestTests(IsolatedDatabaseTestCase):
     def test_existing_deterministic_staging_is_reused_after_pre_persist_crash(self):
         from app.modules.share_transfer import create_share_request
 
-        self.client.list_dir = Mock(return_value=[
-            SimpleNamespace(
-                file_id="staging-recovered", name="MediaFlux-share-recovered",
-                is_dir=True, size=0,
-            )
-        ])
+        recovered = SimpleNamespace(file_id="staging-recovered", name="MediaFlux-share-recovered",
+                                    parent_id="dir-target", is_dir=True, size=0)
+        self.client.list_dir = Mock(side_effect=lambda parent: [recovered] if parent == "dir-target" else [])
+        self.client.file_info = Mock(side_effect=lambda file_id: recovered if file_id == recovered.file_id else None)
         tracker = Mock()
         with patch("app.modules.share_transfer.get", side_effect=lambda key, default="": {
             "GY_ORGANIZE_TARGET_DIR": "archive-target",
@@ -441,13 +442,12 @@ class ShareTransferRequestTests(IsolatedDatabaseTestCase):
 
         state = {"created": False}
         staging_name = "MediaFlux-share-recovery-a1b2c3d4"
+        recovered = SimpleNamespace(file_id="staging-after-error", name=staging_name,
+                                    parent_id="dir-target", is_dir=True, size=0)
 
         def list_dir(parent_id="0"):
-            if state["created"]:
-                return [SimpleNamespace(
-                    file_id="staging-after-error", name=staging_name,
-                    is_dir=True, size=0,
-                )]
+            if state["created"] and parent_id == "dir-target":
+                return [recovered]
             return []
 
         def create_dir(name, parent_id="0", *, before_write):
@@ -456,6 +456,7 @@ class ShareTransferRequestTests(IsolatedDatabaseTestCase):
             raise TimeoutError("response lost after create")
 
         self.client.list_dir = Mock(side_effect=list_dir)
+        self.client.file_info = Mock(side_effect=lambda file_id: recovered if file_id == recovered.file_id else None)
         self.client.create_dir = Mock(side_effect=create_dir)
         tracker = Mock()
         with patch("app.modules.share_transfer.get", side_effect=lambda key, default="": {
@@ -985,6 +986,80 @@ class TelegramShareConfirmationTests(IsolatedDatabaseTestCase):
                     _handle_share_callback(bot, call, FAKE_TELEBOT)
                     self.assertIn("下载记录核对", bot.answer_callback_query.call_args.args[1])
                     self.assertEqual(len(client.restore_calls), attempt)
+
+    def test_stale_share_confirmation_and_unconfirmed_keyboard_updates(self):
+        from app.bot.handlers import _handle_share_callback, _share_selection_view
+        from app.modules import share_transfer
+
+        for target_id, scenario in enumerate(("concurrent", "lost edit", "lost answer")):
+            with self.subTest(scenario=scenario):
+                store, client, bot = share_transfer.ShareTransferPreviewStore(), FakeShareClient(), Mock()
+                preview = store.create(
+                    client.inspected, 100, 200, target_id=str(target_id),
+                    credential_generation=client.credential_generation, account_key=client.share_account_key(),
+                )
+                store.select_none(preview, 100, 200)
+                store.toggle(preview, "file-1", 100, 200)
+                body, initial = _share_selection_view(
+                    FAKE_TELEBOT, preview, chat_id="100", user_id="200", store=store,
+                )
+                self.assertIn("已选择: 1 / 3", body)
+                message = SimpleNamespace(chat=SimpleNamespace(id=100), message_id=5, message_thread_id=42)
+                reached, resume = Event(), Event()
+                resolve = store.resolve_action
+
+                def resolve_then_hold(*args):
+                    action = resolve(*args)
+                    if scenario == "concurrent" and action["action"] == "confirm" and not reached.is_set():
+                        reached.set()
+                        if not resume.wait(3):
+                            raise RuntimeError("timed out waiting for the new selection")
+                    return action
+
+                def click(label, keyboard=initial):
+                    data = next(button.callback_data for button in keyboard.buttons if button.text == label)
+                    call = SimpleNamespace(id=label, data=data, message=message, from_user=SimpleNamespace(id=200))
+                    _handle_share_callback(bot, call, FAKE_TELEBOT)
+
+                with (
+                    patch.object(store, "resolve_action", side_effect=resolve_then_hold),
+                    patch.object(share_transfer, "get_share_transfer_store", return_value=store),
+                    patch.object(share_transfer, "GuangYaClient", return_value=client),
+                    patch("app.modules.download_tracker.get_download_tracker"),
+                    patch("app.bot.handlers.threading.Thread",
+                          side_effect=lambda *, target, args, **_: SimpleNamespace(start=lambda: target(*args))),
+                ):
+                    if scenario == "concurrent":
+                        stale = Thread(target=click, args=("确认转存",))
+                        stale.start()
+                        try:
+                            self.assertTrue(reached.wait(2))
+                            click("全选")
+                        finally:
+                            resume.set()
+                            stale.join(4)
+                        self.assertFalse(stale.is_alive())
+                    else:
+                        failed = bot.edit_message_text if scenario == "lost edit" else bot.answer_callback_query
+                        failed.side_effect = TimeoutError("Telegram timeout")
+                        click("全选")
+                        failed.side_effect = None
+                        click("确认转存")
+                        if scenario == "lost edit":
+                            # 重按旧键盘只重绘本轮选集，旧确认始终拒绝写入。
+                            click("全选")
+                    self.assertFalse(client.restore_calls)
+                    with db.get_conn() as conn:
+                        self.assertEqual(conn.execute("SELECT count(*) FROM download_requests").fetchone()[0], target_id)
+                    self.assertIn("已选择: 3 / 3", bot.edit_message_text.call_args.args[0])
+                    current = bot.edit_message_text.call_args.kwargs["reply_markup"]
+                    click("确认转存", current)
+                    self.assertEqual(client.restore_calls[0][1:], (["file-1", "file-2", "file-3"], str(target_id)))
+                    self.assertIn("转存完成", bot.edit_message_text.call_args.args[0])
+                    original_receipt = bot.edit_message_text.call_args
+                    click("确认转存", current)
+                    self.assertEqual(bot.edit_message_text.call_args, original_receipt)
+                    self.assertEqual(len(client.restore_calls), 1)
 
 
 class ShareApiSecurityTests(IsolatedDatabaseTestCase):

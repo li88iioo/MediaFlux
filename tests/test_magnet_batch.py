@@ -115,6 +115,16 @@ def test_source_pages_duplicates_queries_and_append_cancel(cloud_backend):
     assert not cloud_backend.staging and not count()
 
 
+def test_release_title_with_question_does_not_override_user_download_instruction(cloud_backend):
+    body = f"【为什么周日总是下雨？】第 1–2 集\n来源：https://publisher.invalid/album\n{link(7)}\n{link(8)}\n{link(7)}"
+    for user in ("请先只查进度，不要下载", "这两条有什么区别？", "取消这两条下载"):
+        assert batch.preview(user + "\n" + body, owner=OWNER, automatic=True) == {"chat": True}
+    assert not cloud_backend.transport.cloud_resolve_url.called
+    result = batch.preview("请把这两条下载到光鸭\n" + body, owner=OWNER, automatic=True)
+    assert (result["total"], result["duplicates"]) == (2, 1)
+    assert count() == 0 and not cloud_backend.creates
+
+
 def test_reject_invalid_choices_before_any_admission(cloud_backend):
     data = batch.preview(link(1) + "\n" + link(2), owner=OWNER)
     data["items"][1]["files"][2]["locked"] = False

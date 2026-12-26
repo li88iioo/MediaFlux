@@ -19,16 +19,17 @@ import html
 import logging
 import threading
 import time
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any
 
 from app.repositories.download_requests import download_display_title
 
 if TYPE_CHECKING:
     from telebot import TeleBot
 
-    from app.indexers.downloads import _DownloadDestination
+    from app.indexers.downloads import DownloadRoute, _DirectDispatchOptions, _DownloadDestination
     from app.modules.local_media_models import LocalMediaSource
 
 from app.repositories import organize_confirmations as organize_confirmations_repo
@@ -37,7 +38,7 @@ from app.repositories import local_media as local_media_repo
 from app.repositories import rss as rss_repo
 from app.agent.owner_routes import normalize_delivery_route
 from app.bot import guangya_qr
-from app.bot.progress import TelegramProgress, send_typing
+from app.bot.progress import TelegramProgress, organize_summary_delivery, send_typing
 from app.bot.telegram_compat import call_telegram_edit, telegram_error_summary
 from app.config import get, get_bool
 from app.logger import get_logger, log_throttled
@@ -51,15 +52,6 @@ from app.notifier import (
 )
 
 logger = get_logger(__name__)
-
-
-class _DownloadDispatchKwargs(TypedDict, total=False):
-    nsfw_source_id: str
-    destination: _DownloadDestination
-
-
-class _DownloadDispatchOptions(TypedDict, total=False):
-    kwargs: _DownloadDispatchKwargs
 
 
 _bot: TeleBot | None = None
@@ -234,7 +226,9 @@ def _download_target_picker_view(
     )
 
     def choice(option: dict[str, Any]):
-        value: dict[str, object] = {"request_id": request_id, "target": option["target"]}
+        value: dict[str, object] = {
+            "request_id": request_id, "target": option["target"], "target_revision": option["target_revision"],
+        }
         if "nsfw_source_id" in option:
             value["nsfw_source_id"] = option["nsfw_source_id"]
         if "gy_target_dir" in option:
@@ -442,6 +436,19 @@ def _edit_write_confirmation_message(
     except Exception as exc:
         logger.info("Telegram 整理提示未送达 type=%s", type(exc).__name__)
         return False
+
+
+def _answer_callback_notice(bot, call, text=None, *, show_alert: bool = False) -> None:
+    """按钮应答独立于已受理操作和正式回执。"""
+    try:
+        if show_alert:
+            bot.answer_callback_query(call.id, text, show_alert=True)
+        elif text is None:
+            bot.answer_callback_query(call.id)
+        else:
+            bot.answer_callback_query(call.id, text)
+    except Exception as exc:
+        logger.info("Telegram 按钮应答未送达 (%s)", type(exc).__name__)
 
 
 def _show_organize_login_check(bot, telebot, source, user_id: str, detail: str) -> None:
@@ -749,6 +756,24 @@ def _resource_search_view(
     return "\n".join(lines), markup
 
 
+def _resource_download_labels(item: dict, route: DownloadRoute) -> tuple[dict[str, str], str]:
+    from app.indexers.downloads import download_target_labels, indexer_download_destination
+    from app.indexers.errors import IndexerValidationError
+
+    try:
+        destination = indexer_download_destination(item, "guangya", route=route)
+    except IndexerValidationError as exc:
+        return {"qb": "qBittorrent"}, exc.public_message
+    rules = route.cloud_rules
+    name = destination.get("gy_target_name")
+    if name:
+        return download_target_labels(name), ""
+    notice = ""
+    if rules and rules.secondary_enabled and rules.secondary_dir_id and rules.secondary_keywords:
+        notice = f"匹配分流关键词时将保存到光鸭·{rules.secondary_dir_name or '分流目录'}。"
+    return download_target_labels(rules.target_dir_name if rules else None), notice
+
+
 def _resource_target_view(
     telebot,
     session_id: str,
@@ -776,9 +801,13 @@ def _resource_target_view(
     )
     text = f"<b>选择下载目标</b>\n{title}\n{html.escape(_resource_item_meta(item))}"
     markup = telebot.types.InlineKeyboardMarkup(row_width=3)
-    from app.indexers.downloads import download_target_labels
+    from app.indexers.downloads import capture_download_route
 
-    for target, label in download_target_labels().items():
+    route = capture_download_route("both")
+    labels, notice = _resource_download_labels(item, route)
+    if notice:
+        text += "\n" + html.escape(notice)
+    for target, label in labels.items():
         markup.add(
             _resource_action_button(
                 telebot,
@@ -788,7 +817,7 @@ def _resource_target_view(
                 user_id,
                 label,
                 "download",
-                {"result_id": result_id, "target": target},
+                {"result_id": result_id, "target": target, "target_revision": route.revision(target)},
             )
         )
     markup.add(
@@ -833,8 +862,7 @@ def _share_selection_view(
     from app.modules.share_transfer import get_share_transfer_store
 
     store = store or get_share_transfer_store()
-    snapshot = store.snapshot(preview_id, chat_id, user_id)
-    store.begin_actions(preview_id, chat_id, user_id)
+    snapshot = store.begin_actions(preview_id, chat_id, user_id)
     files = list(snapshot["files"])
     pages = max(1, (len(files) + _SHARE_PAGE_SIZE - 1) // _SHARE_PAGE_SIZE)
     page = max(0, min(page, pages - 1))
@@ -909,7 +937,8 @@ def _share_selection_view(
     )
     markup.add(
         _share_action_button(
-            telebot, store, preview_id, chat_id, user_id, "确认转存", "confirm"
+            telebot, store, preview_id, chat_id, user_id, "确认转存", "confirm",
+            {key: snapshot[key] for key in ("selected_ids", "target_id", "target_name")},
         ),
         _share_action_button(
             telebot, store, preview_id, chat_id, user_id, "取消", "cancel"
@@ -945,7 +974,6 @@ def _share_target_view(
 
     store = store or get_share_transfer_store()
     store.snapshot(preview_id, chat_id, user_id)
-    store.begin_actions(preview_id, chat_id, user_id)
     owns_client = client is None
     client = client or GuangYaClient()
     try:
@@ -957,6 +985,7 @@ def _share_target_view(
     finally:
         if owns_client:
             close_guangya_client(client)
+    store.begin_actions(preview_id, chat_id, user_id)
     pages = max(
         1, (len(directories) + _SHARE_DIR_PAGE_SIZE - 1) // _SHARE_DIR_PAGE_SIZE
     )
@@ -1088,8 +1117,9 @@ def _recover_stale_progress_until_delivered(
     *,
     operation_ids: tuple[str, ...],
     delays: tuple[float, ...] = (2.0, 8.0, 30.0, 120.0, 300.0),
+    resource_search_view: Callable[[], tuple[str, Any] | None] | None = None,
 ) -> int:
-    """持续重试启动前遗留回执；只处理调用方同步截取的启动快照。"""
+    """持续重试调用方已指定的进度回执。"""
     from app.bot.progress import (
         pending_stale_operation_count,
         recover_stale_operations,
@@ -1100,11 +1130,10 @@ def _recover_stale_progress_until_delivered(
     total_recovered = 0
     attempt = 0
     while not stop_event.is_set():
-        total_recovered += recover_stale_operations(
-            bot,
-            telebot_module,
-            operation_ids=operation_ids,
-        )
+        options: dict[str, Any] = {"operation_ids": operation_ids}
+        if resource_search_view is not None:
+            options["resource_search_view"] = resource_search_view
+        total_recovered += recover_stale_operations(bot, telebot_module, **options)
         pending = pending_stale_operation_count(operation_ids)
         if pending == 0:
             break
@@ -1118,6 +1147,20 @@ def _recover_stale_progress_until_delivered(
         if stop_event.wait(max(0.1, float(delay))):
             break
     return total_recovered
+
+
+def _start_progress_recovery_for(
+    progress: TelegramProgress,
+    *,
+    resource_search_view: Callable[[], tuple[str, Any] | None] | None = None,
+) -> None:
+    """交接单条已经停止前台更新的进度，随本代 Bot 一起退出。"""
+    threading.Thread(
+        target=_recover_stale_progress_until_delivered,
+        args=(progress.bot, progress.telebot, _progress_recovery_stop or threading.Event()),
+        kwargs={"operation_ids": (progress.operation_id,), "resource_search_view": resource_search_view},
+        name="tg-progress-terminal-recovery", daemon=True,
+    ).start()
 
 
 def init_bot(stop_event: threading.Event | None = None):
@@ -1487,8 +1530,8 @@ def _register_commands(bot, telebot):
             f"应用会话隔离：{app_state}\n"
             f"Telegram 平台：{platform_state}\n"
             f"平台话题权限：{user_state}\n\n"
-            "此开关只控制 MediaFlux 按 Telegram topic 隔离会话与路由回复；"
-            "不会替 BotFather 开关平台能力，也不会自动创建话题。"
+            "此开关控制 MediaFlux 是否为每个私聊话题保留独立会话。回复始终发回原话题。"
+            "平台话题能力由 BotFather 管理。"
         )
 
     def topic_menu_markup():
@@ -1676,7 +1719,8 @@ def _register_commands(bot, telebot):
         sections.append("\n".join(agent_lines))
         sections.append(
             "<b>私聊话题</b>\n/topic — 查看或切换应用话题会话隔离；"
-            "平台能力需先在 BotFather 启用。"
+            "平台能力需先在 BotFather 启用。\n"
+            "论坛群组按话题独立保存 Agent 对话和模型；/stop 只停止当前话题的会话。"
         )
         sections.append("<b>运行状态</b>\n/status — 查看整理、同步与待处理状态")
         _reply_to_source(bot,msg, "\n\n".join(sections))
@@ -1982,6 +2026,27 @@ def _register_commands(bot, telebot):
         if row is None:
             _reply_to_source(bot,msg, "未找到该 RSS 条目，请发送 /rss_dl 查看待下载 ID")
             return
+        from app.modules import rss_delivery
+        from app.modules.rss import rss_entry_delivery
+        from app.modules.rss_subscriptions import RSSSubscriptionError
+
+        delivery = rss_entry_delivery(row)
+        if delivery["review_required"]:
+            _reply_to_source(bot, msg, "RSS 下载结果待核对，请先查看下载中心，勿直接重复提交。")
+            return
+        if row["status"] == "skipped":
+            _reply_to_source(bot, msg, "该条目已跳过，未提交下载。")
+            return
+        op = "retry" if row["status"] == "failed" or delivery["retryable"] else "download"
+        try:
+            preview, revision = rss_delivery.prepare(op, {"entry_ids": [eid]})
+        except RSSSubscriptionError as exc:
+            _reply_to_source(bot, msg, f"RSS 下载未提交：{html.escape(str(exc))}")
+            return
+        if preview["status"] != "confirmation_required":
+            _reply_to_source(bot, msg, html.escape(preview["summary"]))
+            return
+        target = "qBittorrent" if preview["data"]["target"] == "qbittorrent" else "光鸭"
         title = " ".join(str(row["title"] or "未命名条目").split())
         if len(title) > 80:
             title = title[:79].rstrip() + "…"
@@ -1991,14 +2056,14 @@ def _register_commands(bot, telebot):
             chat_id=chat_id,
             user_id=user_id,
             operation="rss_download",
-            value={"entry_id": eid},
+            value={"entry_id": eid, "operation": op, "expected_revision": revision},
             message_thread_id=_telegram_thread_id(msg),
         )
         _reply_to_source(bot,
             msg,
             "<b>确认提交 RSS 下载</b>\n"
             f"条目：#{eid} {html.escape(title)}\n"
-            "确认后将按该订阅配置提交到下载后端。",
+            f"目标：{target}\n确认后将{'重试' if op == 'retry' else '提交'}此条目。",
             reply_markup=markup,
         )
 
@@ -2343,29 +2408,28 @@ def _run_rss_refresh(
         _reply_to_source(bot,msg, text)
 
 
-def _run_rss_download(bot, msg, eid: int, progress: TelegramProgress | None) -> None:
-    try:
-        from app.modules.rss import RSSEngine
+def _run_rss_download(
+    bot, msg, eid: int, progress: TelegramProgress | None, operation: str, revision: str,
+) -> None:
+    from app.modules import rss_delivery
+    from app.modules.rss_subscriptions import RSSSubscriptionError
 
-        result = RSSEngine().download(eid)
-        if result.get("review_required"):
-            detail = html.escape(
-                str(
-                    result.get("error")
-                    or "提交结果待核对，请先检查下载器状态，勿直接重复提交"
-                )
-            )
-            text = f"<b>RSS 下载结果待核对</b>\n{detail}"
-        elif result.get("error"):
-            text = f"<b>RSS 下载提交失败</b>\n{html.escape(str(result['error']))}"
-        elif result.get("ok"):
-            method = html.escape(str(result.get("method") or "下载器"))
+    try:
+        result = rss_delivery.execute(operation, {"entry_ids": [eid]}, expected_context=revision)
+    except RSSSubscriptionError as exc:
+        text = f"<b>RSS 下载未提交</b>\n{html.escape(str(exc))}，请重新发送 /rss_dl {eid}。"
+    except Exception as exc:
+        logger.error("Telegram RSS 下载未取得回执 entry#%s type=%s", eid, type(exc).__name__)
+        text = "<b>RSS 下载结果待核对</b>\n请先检查下载器状态，勿直接重复提交。"
+    else:
+        data = result.get("data") or {}
+        if data.get("outcome_unknown"):
+            text = "<b>RSS 下载结果待核对</b>\n请先检查下载器状态，勿直接重复提交。"
+        elif data.get("submitted") == 1:
+            method = "qBittorrent" if data["target"] == "qbittorrent" else "光鸭"
             text = f"<b>RSS 下载已提交</b>\n条目：#{eid}\n目标：{method}"
         else:
-            text = "<b>RSS 下载提交失败</b>\n请检查下载器配置与资源地址。"
-    except Exception as exc:
-        logger.error("Telegram RSS 下载失败 entry#%s type=%s", eid, type(exc).__name__)
-        text = "<b>RSS 下载提交失败</b>\n下载器或资源暂时不可用，请稍后重试。"
+            text = html.escape(result["summary"])
     if progress is not None:
         progress.finish(text)
     else:
@@ -2376,6 +2440,7 @@ def _run_telegram_resource_search(
     bot, msg, telebot, query: str, progress: TelegramProgress | None
 ) -> None:
     from app.modules.telegram_resource_search import (
+        TelegramResourceSearchError,
         get_telegram_indexer_worker,
         get_telegram_resource_search_store,
     )
@@ -2399,7 +2464,17 @@ def _run_telegram_resource_search(
             store=store,
         )
         if progress is not None:
-            progress.finish(text, reply_markup=markup)
+            progress.finish(text, reply_markup=markup, resource_search_result=True)
+            if progress.terminal_edit_rate_limited:
+                def still_valid_view() -> tuple[str, Any] | None:
+                    try:
+                        return _resource_search_view(
+                            telebot, session_id, chat_id=chat_id, user_id=user_id, store=store,
+                        )
+                    except TelegramResourceSearchError:
+                        return None
+
+                _start_progress_recovery_for(progress, resource_search_view=still_valid_view)
         else:
             _reply_to_source(bot,msg, text, reply_markup=markup)
     except Exception as exc:
@@ -2438,7 +2513,7 @@ def _handle_resource_search_callback(bot, call, telebot) -> None:
                 page=int(value.get("page") or 0),
                 store=store,
             )
-            bot.answer_callback_query(call.id, "已切换资源范围")
+            _answer_callback_notice(bot, call, "已切换资源范围")
             bot.edit_message_text(
                 text,
                 call.message.chat.id,
@@ -2460,7 +2535,7 @@ def _handle_resource_search_callback(bot, call, telebot) -> None:
                 page=int(value.get("page") or 0),
                 store=store,
             )
-            bot.answer_callback_query(call.id, "请选择下载目标")
+            _answer_callback_notice(bot, call, "请选择下载目标")
             bot.edit_message_text(
                 text,
                 call.message.chat.id,
@@ -2484,23 +2559,29 @@ def _handle_resource_search_callback(bot, call, telebot) -> None:
             )
             if item is None:
                 raise TelegramResourceSearchError("资源结果已失效，请重新搜索")
-            from app.indexers.downloads import download_target_labels
+            from app.indexers.downloads import capture_download_route
 
-            labels = download_target_labels()
+            route = capture_download_route("both")
+            if value.get("target_revision") != route.revision(target):
+                raise TelegramResourceSearchError("下载目标已变化，请返回资源列表重新选择")
+            labels, notice = _resource_download_labels(item, route)
+            if target not in labels:
+                raise TelegramResourceSearchError(notice or "该目标已不可用，请重新选择")
+            hint = html.escape(notice) + "\n" if target != "qb" and notice else ""
             markup = _write_confirmation_markup(
                 telebot,
                 chat_id=chat_id,
                 user_id=user_id,
                 operation="resource_download",
-                value={"result_id": result_id, "target": target},
+                value={"result_id": result_id, "target": target, "target_revision": route.revision(target)},
                 message_thread_id=_telegram_thread_id(call),
             )
-            bot.answer_callback_query(call.id, "请确认下载操作")
+            _answer_callback_notice(bot, call, "请确认下载操作")
             bot.edit_message_text(
                 "<b>确认提交资源下载</b>\n"
                 f"资源：{html.escape(_truncate_resource_text(item.get('title'), 120, fallback='未命名资源'))}\n"
                 f"目标：{html.escape(labels[target])}\n"
-                "确认后将创建下载请求并连接对应后端。",
+                f"{hint}确认后将创建下载请求并连接对应后端。",
                 call.message.chat.id,
                 call.message.message_id,
                 reply_markup=markup,
@@ -2508,15 +2589,16 @@ def _handle_resource_search_callback(bot, call, telebot) -> None:
             return
         raise TelegramResourceSearchError("不支持的操作")
     except (TelegramResourceSearchError, ValueError, TypeError) as exc:
-        bot.answer_callback_query(call.id, str(exc), show_alert=True)
+        _answer_callback_notice(bot, call, str(exc), show_alert=True)
     except Exception as exc:
         logger.warning("Telegram 媒体资源操作失败 type=%s", type(exc).__name__)
-        bot.answer_callback_query(call.id, "操作失败，请重新搜索", show_alert=True)
+        _answer_callback_notice(bot, call, "操作失败，请重新搜索", show_alert=True)
 
 
 def _handle_write_confirmation_callback(bot, call, telebot) -> None:
     from app.indexers.downloads import (
         DirectDownloadPreconditionError,
+        capture_download_route,
         download_target_destination,
         require_download_target_ready,
     )
@@ -2553,7 +2635,7 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
             return
         if operation == "organize_login_check":
             if not login_check_button or value.get("message_id") != call.message.message_id:
-                bot.answer_callback_query(call.id, "该按钮不属于当前确认卡", show_alert=True)
+                _answer_callback_notice(bot, call, "该按钮不属于当前确认卡", show_alert=True)
                 return
             if action["decision"] == "qr":
                 _request_guangya_qr(bot, telebot, call, generation=str(value.get("generation") or ""))
@@ -2569,26 +2651,16 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
                 user_id=user_id,
             )
             if row is None:
-                _edit_write_confirmation_message(
-                    bot,
-                    call.message,
-                    "下载请求已失效",
-                    "该请求已处理或不属于当前会话。",
-                )
-                bot.answer_callback_query(
-                    call.id,
+                _answer_callback_notice(bot, call,
                     "该请求已处理或不属于你",
                     show_alert=True,
                 )
                 return
             if action["decision"] == "cancel":
                 if not download_requests_repo.cancel_pending_download_request(request_id):
-                    _edit_write_confirmation_message(
-                        bot, call.message, "下载请求已处理", "请勿重复操作。"
-                    )
-                    bot.answer_callback_query(call.id, "该请求已处理", show_alert=True)
+                    _answer_callback_notice(bot, call, "该请求已处理", show_alert=True)
                     return
-                bot.answer_callback_query(call.id, "下载请求已取消")
+                _answer_callback_notice(bot, call, "下载请求已取消")
                 if callable(getattr(bot, "edit_message_text", None)):
                     bot.edit_message_text(
                         "<b>下载请求已取消</b>",
@@ -2610,8 +2682,7 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
                         "未提交下载",
                         "该地址是普通网页，不是可识别的下载直链。",
                     )
-                    bot.answer_callback_query(
-                        call.id,
+                    _answer_callback_notice(bot, call,
                         "普通网页不会创建下载任务",
                         show_alert=True,
                     )
@@ -2621,12 +2692,15 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
                 raise TelegramWriteConfirmationError("下载确认参数无效")
             nsfw_source_id = str(value["nsfw_source_id"] or "").strip() if "nsfw_source_id" in value else None
             item = _pending_download_input(row)
+            revision = str(value.get("target_revision") or "")
             try:
+                route = capture_download_route(target)
                 destination = download_target_destination(
                     item, target, nsfw_source_id=nsfw_source_id,
-                    expected_gy_target_dir=str(value.get("gy_target_dir") or ""),
+                    expected_gy_target_dir=str(value.get("gy_target_dir") or ""), rules=route.cloud_rules,
                 )
                 require_download_target_ready(target)
+                route.require_revision(target, revision)
             except DirectDownloadPreconditionError as exc:
                 notice = str(exc)
                 picker_text, keyboard = _download_target_picker_view(
@@ -2650,22 +2724,12 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
                 except Exception as edit_exc:
                     logger.info("Telegram 下载目标卡更新失败 type=%s", type(edit_exc).__name__)
                     _reply_to_source(bot, call.message, picker_text, reply_markup=keyboard)
-                bot.answer_callback_query(call.id, notice, show_alert=True)
+                _answer_callback_notice(bot, call, notice, show_alert=True)
                 return
-            from app.modules.telegram_topic_routing import bind_download_request_thread
-
-            bind_download_request_thread(
-                request_id, _telegram_thread_id(call), only_if_unbound=False
-            )
             _edit_write_confirmation_message(
                 bot, call.message, "下载请求已确认", "正在提交到所选下载目标…"
             )
-            bot.answer_callback_query(call.id, "正在提交下载任务")
-            thread_options: _DownloadDispatchOptions = {}
-            if nsfw_source_id:
-                thread_options["kwargs"] = {"nsfw_source_id": nsfw_source_id}
-            elif destination:
-                thread_options["kwargs"] = {"destination": destination}
+            _answer_callback_notice(bot, call, "正在提交下载任务")
             threading.Thread(
                 target=_dispatch_download_callback,
                 args=(
@@ -2675,20 +2739,26 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
                     request_id,
                     target,
                 ),
+                kwargs={
+                    "destination": destination,
+                    "nsfw_source_id": nsfw_source_id,
+                    "expected_target_revision": revision,
+                    "telegram_owner": (chat_id, user_id),
+                    "telegram_thread_id": _telegram_thread_id(call) or 0,
+                },
                 name=f"tg-download-{request_id}",
                 daemon=True,
-                **thread_options,
             ).start()
             return
         if action["decision"] == "cancel":
-            bot.answer_callback_query(call.id, "操作已取消")
+            _answer_callback_notice(bot, call, "操作已取消")
             _edit_write_confirmation_message(bot, call.message, "操作已取消")
             return
         if operation == "sync_gy":
             _edit_write_confirmation_message(
                 bot, call.message, "STRM 同步已确认", "正在执行完整同步…"
             )
-            bot.answer_callback_query(call.id, "已确认，开始完整同步")
+            _answer_callback_notice(bot, call, "已确认，开始完整同步")
             if not _start_sync_gy(bot, telebot, call.message):
                 _edit_write_confirmation_message(
                     bot,
@@ -2703,7 +2773,7 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
                 raise TelegramWriteConfirmationError("整理范围无效")
             label = _ORGANIZE_LABELS[scope]
             _edit_write_confirmation_message(bot, call.message, f"{label}已确认", "正在创建整理任务…")
-            bot.answer_callback_query(call.id, f"已确认，开始{label}")
+            _answer_callback_notice(bot, call, f"已确认，开始{label}")
             _start_organize(bot, telebot, call.message, scope, user_id)
             return
         if operation == "resource_download":
@@ -2711,10 +2781,12 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
             target = str(value.get("target") or "")
             if not result_id or target not in {"qb", "guangya", "both"}:
                 raise TelegramWriteConfirmationError("下载确认参数无效")
+            revision = str(value.get("target_revision") or "")
+            capture_download_route(target, expected_revision=revision)
             _edit_write_confirmation_message(
                 bot, call.message, "资源下载已确认", "正在提交到所选下载目标…"
             )
-            bot.answer_callback_query(call.id, "正在提交下载任务")
+            _answer_callback_notice(bot, call, "正在提交下载任务")
             threading.Thread(
                 target=_dispatch_resource_download,
                 args=(
@@ -2725,6 +2797,10 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
                     target,
                     user_id,
                 ),
+                kwargs={
+                    "expected_target_revision": revision,
+                    "telegram_thread_id": _telegram_thread_id(call) or 0,
+                },
                 name="tg-media-download",
                 daemon=True,
             ).start()
@@ -2748,7 +2824,7 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
                 "完成后会在本消息返回结果。"
             )
             confirmation_progress = progress
-            bot.answer_callback_query(call.id, "已确认，开始刷新")
+            _answer_callback_notice(bot, call, "已确认，开始刷新")
             if callable(getattr(bot, "send_message", None)):
                 threading.Thread(
                     target=_run_rss_refresh,
@@ -2775,6 +2851,10 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
         if operation == "rss_download":
             raw_entry_id: Any = value.get("entry_id")
             entry_id = int(raw_entry_id)
+            op = str(value.get("operation") or "")
+            revision = str(value.get("expected_revision") or "")
+            if op not in {"download", "retry"} or not revision:
+                raise TelegramWriteConfirmationError(f"请重新发送 /rss_dl {entry_id} 确认下载目标")
             _edit_write_confirmation_message(
                 bot, call.message, "RSS 下载已确认", f"正在提交条目 #{entry_id}…"
             )
@@ -2790,27 +2870,27 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
                 "正在解析资源并连接下载器…"
             )
             confirmation_progress = progress
-            bot.answer_callback_query(call.id, "已确认，开始提交")
+            _answer_callback_notice(bot, call, "已确认，开始提交")
             if callable(getattr(bot, "send_message", None)):
                 threading.Thread(
                     target=_run_rss_download,
-                    args=(bot, call.message, entry_id, progress),
+                    args=(bot, call.message, entry_id, progress, op, revision),
                     name=f"tg-rss-download-{entry_id}",
                     daemon=True,
                 ).start()
             else:
-                _run_rss_download(bot, call.message, entry_id, progress)
+                _run_rss_download(bot, call.message, entry_id, progress, op, revision)
             progress.dismiss_source_message()
             return
         raise TelegramWriteConfirmationError("不支持的确认操作")
     except (TelegramWriteConfirmationError, TypeError, ValueError) as exc:
         message = str(exc)
-        # 旧整理按钮可能迟到，当前原卡可能已有检查按钮或终态。
-        if claimed or (not organize_button and "已过期或已处理" in message):
+        # 未领取的迟到点击只返回应答，原卡可能已有正式回执。
+        if claimed:
             _edit_write_confirmation_message(
                 bot, call.message, "确认已失效", message or "请重新发起操作。"
             )
-        bot.answer_callback_query(call.id, message, show_alert=True)
+        _answer_callback_notice(bot, call, message, show_alert=True)
     except Exception as exc:
         logger.warning("Telegram 写操作确认失败 type=%s", type(exc).__name__)
         if confirmation_progress is not None:
@@ -2821,7 +2901,7 @@ def _handle_write_confirmation_callback(bot, call, telebot) -> None:
             _edit_write_confirmation_message(
                 bot, call.message, "操作未启动", "处理确认时发生异常，请重新发起。"
             )
-        bot.answer_callback_query(call.id, "操作失败，请重新发起", show_alert=True)
+        _answer_callback_notice(bot, call, "操作失败，请重新发起", show_alert=True)
 
 
 def _dispatch_resource_download(
@@ -2831,6 +2911,9 @@ def _dispatch_resource_download(
     result_id: str,
     target: str,
     user_id: str = "",
+    *,
+    expected_target_revision: str | None = None,
+    telegram_thread_id: int | None = None,
 ) -> None:
     from app.modules.download_tracker import get_download_tracker
     from app.modules.telegram_resource_search import get_telegram_indexer_worker
@@ -2842,7 +2925,13 @@ def _dispatch_resource_download(
             chat_id=str(chat_id),
             user_id=user_id,
             message_id=str(message_id),
+            expected_target_revision=expected_target_revision,
+            telegram_thread_id=telegram_thread_id,
         )
+    except Exception as exc:
+        logger.warning("Telegram 资源站下载回执异常 type=%s", type(exc).__name__)
+        text = "未取得下载回执，请先在下载中心核对，避免重复提交。"
+    else:
         labels = {"qb": "qBittorrent", "guangya": "光鸭云盘"}
         succeeded_items = list(result.get("succeeded") or [])
         failed_items = list(result.get("failed") or [])
@@ -2851,6 +2940,8 @@ def _dispatch_resource_download(
         status = str(result.get("status") or "failed")
         if status == "duplicate":
             text = "<b>该资源已提交</b>\n请勿重复创建下载任务。"
+        elif status == "manual_review":
+            text = f"<b>下载提交结果待核对</b>\n请求：#{int(result.get('request_id') or 0)}，请在下载中心核实。"
         elif result.get("ok"):
             text = (
                 "<b>下载任务已提交</b>\n"
@@ -2860,20 +2951,18 @@ def _dispatch_resource_download(
             if failed:
                 text += f"\n失败：{html.escape(failed)}"
             text += "\n" + _download_follow_up_text(succeeded_items)
-            get_download_tracker().reload()
+            try:
+                get_download_tracker().reload()
+            except Exception as exc:
+                logger.warning("Telegram 资源下载跟踪唤醒失败 type=%s", type(exc).__name__)
         else:
             text = "下载提交失败\n" + html.escape(
                 str(result.get("error") or "请检查下载器配置")
             )
+    try:
         bot.edit_message_text(text, chat_id, message_id, reply_markup=None)
     except Exception as exc:
-        logger.warning("Telegram 资源站下载失败 type=%s", type(exc).__name__)
-        try:
-            bot.edit_message_text(
-                "下载处理失败，请稍后重试", chat_id, message_id, reply_markup=None
-            )
-        except Exception as reply_exc:
-            logger.info("Telegram 失败提示未送达 type=%s", type(reply_exc).__name__)
+        logger.info("Telegram 资源下载回执未送达 type=%s", type(exc).__name__)
 
 
 def _handle_organize_batch_callback(bot, call) -> None:
@@ -3000,8 +3089,8 @@ def _inspect_telegram_share(bot, msg, share_url: str, telebot) -> None:
         _reply_to_source(bot,msg, "光鸭分享解析失败，请检查链接或提取码")
 
 
-def _edit_share_message(bot, call, text: str, markup=None) -> None:
-    bot.edit_message_text(
+def _edit_share_message(bot, call, text: str, markup=None):
+    return bot.edit_message_text(
         text,
         call.message.chat.id,
         call.message.message_id,
@@ -3020,123 +3109,85 @@ def _handle_share_callback(bot, call, telebot) -> None:
         preview_id = resolved["preview_id"]
         action = resolved["action"]
         value = resolved.get("value")
-
-        if action == "cancel":
-            store.discard(preview_id, chat_id, user_id)
-            bot.answer_callback_query(call.id, "已取消")
-            _edit_share_message(bot, call, "光鸭分享转存已取消")
-            return
-        if action == "toggle":
-            value = value if isinstance(value, dict) else {}
-            store.toggle(preview_id, str(value.get("file_id") or ""), chat_id, user_id)
-            page = int(value.get("page") or 0)
-            text, markup = _share_selection_view(
-                telebot,
-                preview_id,
-                chat_id=chat_id,
-                user_id=user_id,
-                page=page,
-                store=store,
-            )
-        elif action == "all":
-            store.select_all(preview_id, chat_id, user_id)
-            text, markup = _share_selection_view(
-                telebot,
-                preview_id,
-                chat_id=chat_id,
-                user_id=user_id,
-                page=int(value or 0),
-                store=store,
-            )
-        elif action == "none":
-            store.select_none(preview_id, chat_id, user_id)
-            text, markup = _share_selection_view(
-                telebot,
-                preview_id,
-                chat_id=chat_id,
-                user_id=user_id,
-                page=int(value or 0),
-                store=store,
-            )
-        elif action == "files":
-            text, markup = _share_selection_view(
-                telebot,
-                preview_id,
-                chat_id=chat_id,
-                user_id=user_id,
-                page=int(value or 0),
-                store=store,
-            )
-        elif action == "target":
-            value = value if isinstance(value, dict) else {}
-            text, markup = _share_target_view(
-                telebot,
-                preview_id,
-                chat_id=chat_id,
-                user_id=user_id,
-                parent_id=str(value.get("parent_id") or "0"),
-                parent_name=str(value.get("parent_name") or "根目录"),
-                page=int(value.get("page") or 0),
-                trail=value.get("trail") or [],
-                store=store,
-            )
-        elif action == "choose_target":
-            value = value if isinstance(value, dict) else {}
-            store.set_target(
-                preview_id,
-                str(value.get("target_id") or "0"),
-                str(value.get("target_name") or "根目录"),
-                chat_id,
-                user_id,
-            )
-            text, markup = _share_selection_view(
-                telebot,
-                preview_id,
-                chat_id=chat_id,
-                user_id=user_id,
-                store=store,
-            )
-        elif action == "confirm":
-            accepted = accept_share_request(
-                preview_id, chat_id, user_id=user_id,
-                tracker_chat_id=chat_id, store=store,
-            )
-            if isinstance(accepted, dict):
-                _deliver_share_receipt(bot, call, accepted)
-                notice = "请查看转存回执"
-            else:
-                worker = threading.Thread(
-                    target=_dispatch_share_transfer_callback,
-                    args=(bot, call, accepted),
-                    name=f"tg-share-{preview_id[:8]}",
-                    daemon=True,
-                )
+        with store.card_action(preview_id, chat_id, user_id, resolved["revision"]) as redraw:
+            if redraw and action in {"cancel", "confirm"}:
+                raise ValueError("这张确认已过期，请刷新卡片后核对选集和目录")
+            if action == "cancel":
+                store.discard(preview_id, chat_id, user_id)
+                _answer_callback_notice(bot, call, "已取消")
                 try:
-                    worker.start()
-                except RuntimeError:
-                    _dispatch_share_transfer_callback(bot, call, accepted)
-                notice = "已受理，结果以转存回执为准"
+                    _edit_share_message(bot, call, "光鸭分享转存已取消")
+                except Exception as exc:
+                    logger.info("Telegram 光鸭分享取消回执未送达 (%s)", type(exc).__name__)
+                return
+            if action == "confirm":
+                accepted = accept_share_request(
+                    preview_id, chat_id, user_id=user_id, tracker_chat_id=chat_id,
+                    selected_ids=value["selected_ids"], target_id=value["target_id"],
+                    target_name=value["target_name"], action_revision=resolved["revision"],
+                    store=store,
+                )
+                if isinstance(accepted, dict):
+                    _deliver_share_receipt(bot, call, accepted)
+                    notice = "请查看转存回执"
+                else:
+                    worker = threading.Thread(
+                        target=_dispatch_share_transfer_callback,
+                        args=(bot, call, accepted),
+                        name=f"tg-share-{preview_id[:8]}",
+                        daemon=True,
+                    )
+                    try:
+                        worker.start()
+                    except RuntimeError:
+                        _dispatch_share_transfer_callback(bot, call, accepted)
+                    notice = "已受理，结果以转存回执为准"
+                _answer_callback_notice(bot, call, notice)
+                return
+
+            scope = {"chat_id": chat_id, "user_id": user_id, "store": store}
+            if action == "target":
+                text, markup = _share_target_view(
+                    telebot, preview_id, **scope,
+                    parent_id=str(value.get("parent_id") or "0"),
+                    parent_name=str(value.get("parent_name") or "根目录"),
+                    page=int(value.get("page") or 0), trail=value.get("trail") or [],
+                )
+            elif action in {"toggle", "all", "none", "choose_target", "files"}:
+                page = int((value.get("page") if action == "toggle" else
+                            0 if action == "choose_target" else value) or 0)
+                if not redraw:
+                    if action == "toggle":
+                        store.toggle(preview_id, str(value.get("file_id") or ""), chat_id, user_id)
+                    elif action == "all":
+                        store.select_all(preview_id, chat_id, user_id)
+                    elif action == "none":
+                        store.select_none(preview_id, chat_id, user_id)
+                    elif action == "choose_target":
+                        store.set_target(
+                            preview_id, value["target_id"], value["target_name"], chat_id, user_id,
+                        )
+                text, markup = _share_selection_view(telebot, preview_id, **scope, page=page)
+            else:
+                raise ValueError("操作已过期或无效")
             try:
-                bot.answer_callback_query(call.id, notice)
+                edited = _edit_share_message(bot, call, text, markup)
+                if edited is False:
+                    raise RuntimeError("Telegram 未确认分享卡更新")
             except Exception as exc:
-                logger.info("Telegram 光鸭分享确认应答未送达 (%s)", type(exc).__name__)
-            return
-        else:
-            raise ValueError("操作已过期或无效")
-        bot.answer_callback_query(call.id)
-        _edit_share_message(bot, call, text, markup)
+                logger.info("Telegram 光鸭分享卡更新未确认 (%s)", type(exc).__name__)
+                _answer_callback_notice(bot, call, "选集已保留。若仍见旧卡，请点原按钮刷新。", show_alert=True)
+                return
+            store.actions_delivered(preview_id, chat_id, user_id)
+        _answer_callback_notice(bot, call)
     except (TypeError, ValueError) as exc:
         message = str(exc) or "操作已过期或无效"
         if "过期" in message:
             message += "。若已确认，请在下载记录核对转存结果"
-        bot.answer_callback_query(
-            call.id, message, show_alert=True
-        )
+        _answer_callback_notice(bot, call, message, show_alert=True)
     except Exception as exc:
         logger.warning("Telegram 光鸭分享操作失败 (%s)", type(exc).__name__)
-        bot.answer_callback_query(
-            call.id, "无法核实操作结果，请先在下载记录核对", show_alert=True
-        )
+        _answer_callback_notice(bot, call, "无法核实操作结果，请先在下载记录核对", show_alert=True)
 
 
 def _dispatch_share_transfer_callback(bot, call, submission) -> None:
@@ -3225,8 +3276,11 @@ def _dispatch_download_callback(
     *,
     nsfw_source_id: str | None = None,
     destination: _DownloadDestination | None = None,
+    expected_target_revision: str | None = None,
+    telegram_owner: tuple[str, str] | None = None,
+    telegram_thread_id: int | None = None,
 ) -> None:
-    from app.indexers.downloads import DirectDownloadPreconditionError, nsfw_download_destination
+    from app.indexers.downloads import DirectDownloadPreconditionError, capture_download_route, nsfw_download_destination
     from app.modules.download_dispatcher import (
         dispatch_request,
         public_dispatch_summary,
@@ -3239,6 +3293,11 @@ def _dispatch_download_callback(
             if target != "guangya":
                 raise DirectDownloadPreconditionError("NSFW 下载目标无效")
             resolved_destination = nsfw_download_destination(nsfw_source_id)
+        options: _DirectDispatchOptions = {}
+        if expected_target_revision is not None:
+            options = capture_download_route(target, expected_revision=expected_target_revision).dispatch_options()
+        if telegram_owner is not None and telegram_thread_id is not None:
+            options.update(telegram_owner=telegram_owner, telegram_thread_id=telegram_thread_id)
     except DirectDownloadPreconditionError as exc:
         try:
             bot.edit_message_text(
@@ -3256,7 +3315,7 @@ def _dispatch_download_callback(
         return
 
     try:
-        result = dispatch_request(request_id, target, **resolved_destination)
+        result = dispatch_request(request_id, target, **resolved_destination, **options)
         summary = public_dispatch_summary(result)
     except Exception as exc:
         logger.error(
@@ -3558,8 +3617,10 @@ def _do_sync(chat_id, progress_handle=None, sync_mode: str = "full"):
         progress = _make_strm_progress_editor(
             _bot or get_bot(), str(chat_id), progress_handle
         )
+        bind_run = getattr(progress_handle, "bind_task_run", None)
         result = get_scheduler().run_blocking(
-            "telegram", on_progress=progress, sync_mode=sync_mode
+            "telegram", on_progress=progress, sync_mode=sync_mode,
+            on_run_started=partial(bind_run, "strm_sync") if callable(bind_run) else None,
         )
         if result.get("ok"):
             if progress_handle is not None:
@@ -3697,12 +3758,14 @@ def _show_organize_admission_failure(
 
 def _begin_organize_progress(
     progress: TelegramProgress, title: str, detail: str, *, repeat_typing: bool = True,
+    task_run: tuple[str, int] | None = None,
 ) -> None:
     if not progress.mode:
         try:
             progress.begin(
                 f"<b>{html.escape(title)}</b>\n{html.escape(detail)}",
                 repeat_typing=repeat_typing,
+                task_run=task_run,
             )
         except Exception as exc:
             logger.warning("Telegram 整理进度启动失败 type=%s", type(exc).__name__)
@@ -3756,10 +3819,11 @@ def _run_guangya_organize_stage(
             "stats": {},
         }
     if progress is not None:
+        run_id = result.get("run_id")
         _begin_organize_progress(
             progress, progress_title, f"范围：{len(sources)} 个来源目录", repeat_typing=False,
+            task_run=("guangya_organize", run_id) if isinstance(run_id, int) and run_id > 0 else None,
         )
-        progress.bind_task_run("guangya_organize", result.get("run_id"))
     _detach_organize_confirmation(progress, accepted_title="整理任务已接纳")
 
     last_state = ""
@@ -4155,10 +4219,22 @@ def _do_organize(
                 error_code=state["error_code"], user_id=user_id,
             ):
                 return
-            if state.get("notification_sent"):
-                progress.dismiss("光鸭整理已结束。")
-            else:
+            try:
+                summary, summary_id = organize_summary_delivery(
+                    str(state.get("id") or ""), chat_id, progress.message_thread_id,
+                )
+            except Exception as exc:
+                logger.info("Telegram 整理汇总投递状态读取失败 type=%s", type(exc).__name__)
+                summary, summary_id = "pending", 0
+            if summary == "absent":
                 progress.finish(_organize_terminal_progress(state))
+            elif summary == "owned":
+                if summary_id and summary_id == progress.message_id:
+                    progress.handoff()
+                else:
+                    progress.dismiss(cleanup_only=True)
+            elif progress.defer_to_organize_summary():
+                _start_progress_recovery_for(progress)
         elif str(state.get("status") or "") == "failed":
             send_event_result(
                 NotificationEvent(

@@ -12,8 +12,8 @@ import secrets
 import threading
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-from typing import Generator, Any, Callable
+from dataclasses import dataclass, field
+from typing import Generator, Any, Callable, TypedDict
 
 from app.repositories import download_requests as download_requests_repo
 from app.clients.guangya import GuangYaClient, close_guangya_client
@@ -54,6 +54,10 @@ class ShareTransferAccountUnavailable(ValueError):
 
 class _ShareTransferClaimLost(RuntimeError):
     """原提交已被恢复或替换，不能继续写入云端。"""
+
+
+class _ShareStagingUnverified(RuntimeError):
+    """已绑定的隔离目录不能安全重用。"""
 
 
 def _share_generation(client: GuangYaClient) -> int | None:
@@ -112,6 +116,9 @@ class _PreviewEntry:
     expires_at: float
     consumed_selection: tuple[str, ...] | None = None
     consumed_target_id: str = ""
+    action_revision: int = 0
+    delivered_revision: int = 0
+    card_lock: threading.RLock = field(default_factory=threading.RLock)
 
 
 @dataclass(frozen=True)
@@ -122,6 +129,14 @@ class _ShareAction:
     action: str
     value: Any
     expires_at: float
+    revision: int
+
+
+class _ResolvedShareAction(TypedDict):
+    preview_id: str
+    action: str
+    value: Any
+    revision: int
 
 
 class ShareTransferPreviewStore:
@@ -337,6 +352,7 @@ class ShareTransferPreviewStore:
         selected_ids: list[str] | tuple[str, ...] | None = None,
         target_id: str | None = None,
         target_name: str | None = None,
+        action_revision: int | None = None,
     ) -> ShareTransferSnapshot:
         """锁定预览上下文；相同参数可重复读取以支持幂等响应。"""
         with self._lock:
@@ -351,6 +367,13 @@ class ShareTransferPreviewStore:
                 raise ValueError("选择中包含不属于该分享的文件")
             chosen_target = (target_id if target_id is not None else entry.target_id or "0").strip() or "0"
             chosen_name = (target_name if target_name is not None else entry.target_name or "根目录").strip() or "根目录"
+            if action_revision is not None and (
+                action_revision != entry.action_revision
+                or entry.consumed_selection is not None
+                or set(selected) != entry.selected_ids
+                or (chosen_target, chosen_name) != (entry.target_id, entry.target_name)
+            ):
+                raise ValueError("这张确认已过期，请核对当前选集和目录后再确认")
             if entry.consumed_selection is None:
                 entry.consumed_selection = selected
                 entry.consumed_target_id = chosen_target
@@ -387,10 +410,34 @@ class ShareTransferPreviewStore:
         ]:
             self._actions.pop(action_id, None)
 
-    def begin_actions(self, preview_id: str, chat_id: str | int, user_id: str | int = "") -> None:
+    def begin_actions(self, preview_id: str, chat_id: str | int, user_id: str | int = "") -> dict[str, Any]:
         with self._lock:
             entry = self._entry_locked(preview_id, chat_id, user_id, mutable=True)
-            self._clear_actions_locked(entry.preview_id)
+            entry.action_revision += 1
+            return self.snapshot(preview_id, chat_id, user_id)
+
+    @contextmanager
+    def card_action(
+        self, preview_id: str, chat_id: str, user_id: str, revision: int,
+    ) -> Generator[bool, None, None]:
+        """按同一消息串行处理操作；投递未知时旧键盘只可重绘。"""
+        with self._lock:
+            entry = self._entry_locked(preview_id, chat_id, user_id, mutable=True)
+        with entry.card_lock:
+            with self._lock:
+                self._entry_locked(preview_id, chat_id, user_id, mutable=True)
+                redraw = revision != entry.action_revision
+                if redraw and entry.delivered_revision == entry.action_revision:
+                    raise ValueError("操作已过期，请使用当前卡片")
+            yield redraw
+
+    def actions_delivered(self, preview_id: str, chat_id: str, user_id: str) -> None:
+        with self._lock:
+            entry = self._entry_locked(preview_id, chat_id, user_id, mutable=True)
+            entry.delivered_revision = entry.action_revision
+            for key, action in tuple(self._actions.items()):
+                if action.preview_id == preview_id and action.revision != entry.action_revision:
+                    del self._actions[key]
 
     def create_action(
         self,
@@ -412,12 +459,13 @@ class ShareTransferPreviewStore:
                 action=action,
                 value=value,
                 expires_at=entry.expires_at,
+                revision=entry.action_revision,
             )
             while len(self._actions) > self._max_actions:
                 self._actions.pop(next(iter(self._actions)), None)
             return action_id
 
-    def resolve_action(self, action_id: str, chat_id: str | int, user_id: str | int = "") -> dict[str, Any]:
+    def resolve_action(self, action_id: str, chat_id: str | int, user_id: str | int = "") -> _ResolvedShareAction:
         now = self._clock()
         with self._lock:
             self._prune_locked(now)
@@ -427,11 +475,13 @@ class ShareTransferPreviewStore:
             if action is None or action.owner_key != owner:
                 raise ValueError("操作已过期或无效")
             self._entry_locked(action.preview_id, chat_id, user_id, mutable=True)
-            del self._actions[key]
+            if action.action in {"confirm", "cancel"}:
+                del self._actions[key]
             return {
                 "preview_id": action.preview_id,
                 "action": action.action,
                 "value": action.value,
+                "revision": action.revision,
             }
 
     @property
@@ -613,6 +663,23 @@ def _find_share_staging_dir(client: GuangYaClient, parent_id: str, name: str) ->
     return unique[0] if unique else ""
 
 
+def _verify_empty_share_staging(client: GuangYaClient, directory_id: str, parent_id: str, name: str) -> None:
+    def matches() -> bool:
+        info = client.file_info(directory_id)
+        return (
+            info is not None and info.is_dir
+            and (info.file_id, info.parent_id, info.name) == (directory_id, parent_id, name)
+        )
+
+    error = "原分享隔离目录身份或内容无法核对，已停止重试，请检查原目录"
+    try:
+        verified = bool(directory_id and parent_id and name and matches() and not client.list_dir(directory_id) and matches())
+    except Exception as exc:
+        raise _ShareStagingUnverified(error) from exc
+    if not verified:
+        raise _ShareStagingUnverified(error)
+
+
 def _result_from_existing(row, *, public_target: str | None = None, legacy: bool = False) -> dict[str, Any]:
     status = "manual_review" if legacy else str(row["status"] or "")
     private = public_target is None
@@ -653,6 +720,7 @@ def accept_share_request(
     tracker_chat_id: str | None = None,
     client: GuangYaClient | None = None,
     store: ShareTransferPreviewStore | None = None,
+    action_revision: int | None = None,
 ) -> ShareTransferSubmission | dict[str, Any]:
     """冻结选集及目录，持久认领一次转存，或返回同一请求的现有状态。"""
     store = store or get_share_transfer_store()
@@ -663,6 +731,7 @@ def accept_share_request(
         selected_ids=selected_ids,
         target_id=target_id,
         target_name=target_name,
+        action_revision=action_revision,
     )
     if client is not None and (snapshot.credential_generation is not None or client.logged_in):
         _require_share_generation(client, snapshot.credential_generation)
@@ -749,10 +818,10 @@ def execute_share_request(
             return None
         return get_share_request_result(request_id)
 
-    def preparation_failed(error: str) -> dict[str, Any]:
+    def preparation_failed(error: str, *, status: str = "failed") -> dict[str, Any]:
         stale = finish(
             success=False, target_dir_id=effective_target_id if isolated else snapshot.target_id,
-            target_dir_name=effective_target_name, title=title, error=error,
+            target_dir_name=effective_target_name, title=title, error=error, failure_status=status,
             isolated=isolated, staging_parent_dir=staging_parent_id, staging_name=staging_name,
             staging_cleanup_status="retained" if isolated or creating_staging else "",
         )
@@ -761,7 +830,7 @@ def execute_share_request(
         return {
             "success": False, "created": True, "duplicate": False,
             "retried": retried, "request_id": request_id, "count": 0,
-            "status": "failed", "error": error,
+            "status": status, "error": error,
         }
 
     existing = download_requests_repo.get_download_request(request_id)
@@ -771,13 +840,12 @@ def execute_share_request(
         return _result_from_existing(existing)
 
     isolated = bool(existing["gy_isolated"] and existing["gy_target_dir"])
+    reusing_staging = isolated
     effective_target_id = str(existing["gy_target_dir"]) if isolated else snapshot.target_id
     effective_target_name = persisted_target_name
     staging_parent_id = str(existing["gy_staging_parent_dir"] or "")
     staging_name = str(existing["gy_staging_name"] or "")
     if isolated:
-        staging_parent_id = staging_parent_id or snapshot.target_id
-        staging_name = staging_name or _share_staging_name(request_id)
         effective_target_name = str(existing["gy_target_name"] or f"{persisted_target_name} / {staging_name}")
     creating_staging = False
     restore_started = False
@@ -797,6 +865,11 @@ def execute_share_request(
     def before_restore() -> None:
         nonlocal restore_started
         check_write()
+        if reusing_staging:
+            if staging_parent_id != snapshot.target_id:
+                raise _ShareStagingUnverified("原分享隔离目录的父级已变化，已停止重试，请检查原目录")
+            _verify_empty_share_staging(runtime_client, effective_target_id, staging_parent_id, staging_name)
+            check_write()
         restore_started = True
 
     try:
@@ -829,6 +902,7 @@ def execute_share_request(
                         effective_target_id = _find_share_staging_dir(
                             runtime_client, staging_parent_id, staging_name
                         )
+                        reusing_staging = bool(effective_target_id)
                         if not effective_target_id:
                             try:
                                 effective_target_id = (
@@ -848,6 +922,7 @@ def execute_share_request(
                                 if not effective_target_id:
                                     raise
                                 creating_staging = False
+                                reusing_staging = True
                     except (ShareTransferAccountChanged, _ShareTransferClaimLost):
                         raise
                     except Exception as exc:
@@ -859,12 +934,12 @@ def execute_share_request(
                         return preparation_failed(error)
                     effective_target_name = f"{persisted_target_name} / {staging_name}"
                     isolated = True
-                if not download_requests_repo.bind_download_request_guangya_staging(
-                    request_id, staging_id=effective_target_id, share_attempt=attempt,
-                    parent_id=staging_parent_id, staging_name=staging_name,
-                    target_name=effective_target_name,
-                ):
-                    return get_share_request_result(request_id)
+                    if not download_requests_repo.bind_download_request_guangya_staging(
+                        request_id, staging_id=effective_target_id, share_attempt=attempt,
+                        parent_id=staging_parent_id, staging_name=staging_name,
+                        target_name=effective_target_name,
+                    ):
+                        return get_share_request_result(request_id)
 
             check_write()
             try:
@@ -875,7 +950,7 @@ def execute_share_request(
                 )
                 success = bool(result.get("success"))
                 retry_safe = bool(result.get("retry_safe", False))
-            except (ShareTransferAccountChanged, _ShareTransferClaimLost):
+            except (ShareTransferAccountChanged, _ShareTransferClaimLost, _ShareStagingUnverified):
                 raise
             except Exception as exc:
                 success = retry_safe = False
@@ -930,6 +1005,8 @@ def execute_share_request(
             }
     except _ShareTransferClaimLost:
         return get_share_request_result(request_id)
+    except _ShareStagingUnverified as exc:
+        return preparation_failed(str(exc), status="manual_review")
     except ShareTransferAccountChanged as exc:
         rejected = preparation_failed(str(exc))
         if not rejected["created"]:

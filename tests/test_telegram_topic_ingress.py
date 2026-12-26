@@ -90,6 +90,35 @@ class TelegramTopicIngressTests(IsolatedDatabaseTestCase):
             _session_for_source(100, 100, self.received[1])[1],
         )
 
+    def test_forum_topics_and_general_use_distinct_sessions_without_the_private_switch(self):
+        group, user = -100123, 100
+        forum = {"id": group, "type": "supergroup", "is_forum": True}
+        messages = [
+            update(number, chat_id=group, actor_id=user, chat=forum, **fields)
+            for number, fields in enumerate((
+                {"message_thread_id": 501, "is_topic_message": True},
+                {"message_thread_id": 502, "is_topic_message": True},
+                {},
+                {"message_thread_id": 1, "is_topic_message": True},
+            ), start=601)
+        ]
+        self.bot.process_new_updates(messages)
+        topic_a, topic_b, general, general_with_id = [
+            _session_for_source(group, user, message)[1] for message in self.received
+        ]
+        self.assertEqual(len({topic_a, topic_b, general}), 3)
+        self.assertEqual(general, general_with_id)
+        self.assertNotEqual(general, telegram_agent_session_id(group, user))
+        route = routing.create_session_callback_route(
+            agent_adapter.telegram_agent_owner(group, user), telegram_agent_session_id(group, user), 501,
+        )
+        self.assertEqual(routing.resolve_session_callback_route(
+            agent_adapter.telegram_agent_owner(group, user), route, 501,
+        ), telegram_agent_session_id(group, user))
+        self.assertFalse(routing.resolve_session_callback_route(
+            agent_adapter.telegram_agent_owner(group, user), route, 502,
+        ))
+
     def test_route_and_naming_are_ready_before_any_worker_is_dispatched(self):
         updates = [update(500, created=True), update(501)]
 

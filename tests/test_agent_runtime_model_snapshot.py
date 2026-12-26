@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -156,7 +157,7 @@ def scope():
 
 def select(model):
     owner, session_id = scope()
-    token = prefs.create_model_callback(owner, session_id, 41, action='select', model_id=model)
+    token = prefs.create_model_callback(owner, session_id, 41, action='select', model_id=model, menu_id=secrets.token_urlsafe(6))
     call = SimpleNamespace(id='callback', data='tgm:' + token, from_user=SimpleNamespace(id=7), message=source())
     bot = Mock()
     bot.edit_message_text.return_value = True

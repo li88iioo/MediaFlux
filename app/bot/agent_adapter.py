@@ -12,6 +12,8 @@ import html
 import json
 import logging
 import re
+import secrets
+import sqlite3
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -57,6 +59,7 @@ from app.modules.telegram_write_confirmations import (
     TelegramWriteConfirmationError,
     get_telegram_write_confirmation_store,
 )
+from app.modules.telegram_topic_routing import telegram_session_scope
 
 if TYPE_CHECKING:
     from app.modules.telegram_notification_center import NotificationPublishResult
@@ -124,17 +127,11 @@ def telegram_agent_owner(chat_id: object, user_id: object) -> str:
 
 
 def telegram_agent_session_id(
-    chat_id: object, user_id: object, message_thread_id: Any = None
+    chat_id: object, user_id: object, message_thread_id: Any = None, *,
+    is_forum: bool = False, conn: sqlite3.Connection | None = None,
 ) -> str:
     owner = telegram_agent_owner(chat_id, user_id)
-    try:
-        thread_id = int(message_thread_id or 0)
-    except (TypeError, ValueError):
-        thread_id = 0
-    if thread_id > 0:
-        from app.modules.telegram_topic_routing import telegram_session_scope
-
-        owner = telegram_session_scope(owner, thread_id)
+    owner = telegram_session_scope(owner, message_thread_id, is_forum=is_forum, conn=conn)
     digest = hashlib.sha256(
         b"mediaflux-agent-tg-session:v1\0" + owner.encode()
     ).hexdigest()
@@ -239,10 +236,16 @@ def _delivery_route(source: Any, *, owner: str) -> dict[str, Any]:
     }, owner=owner)
 
 
-def _session_for_source(chat_id: object, user_id: object, source: Any) -> tuple[str, str, object]:
+def _session_for_source(
+    chat_id: object, user_id: object, source: Any, *, conn: sqlite3.Connection | None = None,
+) -> tuple[str, str, object]:
     owner = telegram_agent_owner(chat_id, user_id)
     thread_id = getattr(source, "message_thread_id", None)
-    session_id = telegram_agent_session_id(chat_id, user_id, thread_id)
+    session_id = telegram_agent_session_id(
+        chat_id, user_id, thread_id,
+        is_forum=getattr(getattr(source, "chat", None), "is_forum", None) is True,
+        conn=conn,
+    )
     return owner, session_id, thread_id
 
 
@@ -386,7 +389,8 @@ def _preview_lines(
                     continue
                 title = compact_path(item.get("title"), limit=240) or "未命名资源"
                 site = _safe_text(item.get("site_name"), limit=60)
-                suffix = f" · {site}" if site else ""
+                size = _safe_text(item.get("size_text"), limit=40)
+                suffix = "".join(f" · {value}" for value in (site, size) if value)
                 lines.append(f"• {html.escape(title + suffix)}")
             if len(resources) > 5:
                 lines.append(f"• 另有 {len(resources) - 5} 项，可点“查看完整计划”逐页查看")
@@ -1153,10 +1157,6 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
             bot.answer_callback_query(call.id, "候选按钮已失效，请重新搜索。", show_alert=True)
         else:
             bot.answer_callback_query(call.id, "旧操作已失效，请重新发起", show_alert=True)
-            with suppress(Exception):
-                bot.edit_message_reply_markup(
-                    call.message.chat.id, call.message.message_id, reply_markup=None,
-                )
         return
     route_token = match.group("route")
     try:
@@ -1257,7 +1257,8 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
         if match.group("action") == "d" and page_text is None:
             bot.answer_callback_query(call.id, "页码无效，请用 /agent_plan 重新查看。", show_alert=True)
             return
-        bot.answer_callback_query(call.id, "读取原冻结计划，不重新规划，也不延长有效期")
+        with suppress(Exception):
+            bot.answer_callback_query(call.id, "读取原冻结计划，不重新规划，也不延长有效期")
         try:
             result = publish_current_plan(
                 runtime, owner=owner, session_id=session_id, delivery_route=envelope.delivery_route,
@@ -1276,7 +1277,8 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
             bot.send_message(chat_id, "原计划暂时无法读取，请稍后重试 /agent_plan。", **_thread_kwargs(call.message))
         return
     if match.group("action") == "e":
-        bot.answer_callback_query(call.id, "只解释，不执行或修改计划，有效期不延长")
+        with suppress(Exception):
+            bot.answer_callback_query(call.id, "只解释，不执行或修改计划，有效期不延长")
         try:
             view = asyncio.run(runtime.telegram.explain(ExplainEnvelope(
                 owner=envelope.owner, session_id=envelope.session_id, plan_id=envelope.plan_id,
@@ -1311,7 +1313,8 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
         from app.bot.agent_delivery import PLAN_CANCELLED_TEXT, publish_plan_cancellation
 
         _settle_candidate_draft(owner, session_id, envelope.plan_id, html.escape(PLAN_CANCELLED_TEXT))
-        bot.answer_callback_query(call.id, "已取消")
+        with suppress(Exception):
+            bot.answer_callback_query(call.id, "已取消")
         if state is not None:
             try:
                 current = asyncio.run(runtime.store.load(owner=owner, session_id=session_id))
@@ -1321,7 +1324,8 @@ def handle_agent_callback(bot: Any, call: Any, telebot_module: Any = None) -> No
                 logger.warning("Telegram Agent 取消后读取原卡状态失败 type=%s", type(exc).__name__)
         return
 
-    bot.answer_callback_query(call.id, "正在核对确认计划")
+    with suppress(Exception):
+        bot.answer_callback_query(call.id, "正在核对确认计划")
     from app.bot.agent_delivery import publish_foreground_turn
 
     progress = TelegramProgress(
@@ -1546,10 +1550,12 @@ def _telegram_model_page(
     ]
     markup = telebot_module.types.InlineKeyboardMarkup(row_width=2)
 
+    menu_id = secrets.token_urlsafe(6)
+
     def button(label: str, action: str, *, model_id: str = "", target_page: int = page):
         token = create_model_callback(
             owner, session_id, message_thread_id,
-            action=action, model_id=model_id, page=target_page,
+            action=action, model_id=model_id, page=target_page, menu_id=menu_id,
         )
         return telebot_module.types.InlineKeyboardButton(label, callback_data=f"tgm:{token}")
 
@@ -1636,16 +1642,21 @@ def handle_agent_model_callback(
     if telebot_module is None:
         bot.answer_callback_query(call.id, "模型选择界面暂不可用", show_alert=True)
         return
-    owner = telegram_agent_owner(chat_id, user_id)
     source = call.message
+    owner = telegram_agent_owner(chat_id, user_id)
     thread_id = getattr(source, "message_thread_id", None)
     token = str(getattr(call, "data", "")).partition(":")[2]
-    from app.modules.telegram_model_preferences import (
-        resolve_model_callback,
-        set_telegram_model_preference,
-    )
+    from app.modules.telegram_model_preferences import claim_model_callback
 
-    route = resolve_model_callback(owner, token, thread_id)
+    try:
+        route = claim_model_callback(
+            owner, token, thread_id,
+            current_session=lambda conn: _session_for_source(chat_id, user_id, source, conn=conn)[1],
+        )
+    except Exception as exc:
+        logger.warning("Telegram 模型菜单操作未保存 type=%s", type(exc).__name__)
+        bot.answer_callback_query(call.id, "模型切换失败，请重试", show_alert=True)
+        return
     if route is None:
         bot.answer_callback_query(
             call.id,
@@ -1653,10 +1664,11 @@ def handle_agent_model_callback(
             show_alert=True,
         )
         return
-    session_id = str(route["session_id"])
+    session_id = route["session_id"]
     action = route["action"]
     if action == "page":
-        bot.answer_callback_query(call.id, "正在刷新当前渠道模型列表")
+        with suppress(Exception):
+            bot.answer_callback_query(call.id, "正在刷新当前渠道模型列表")
         try:
             _telegram_model_page(
                 bot,
@@ -1679,12 +1691,6 @@ def handle_agent_model_callback(
         return
     if action == "select":
         model_id = str(route.get("model_id") or "")
-        try:
-            set_telegram_model_preference(owner, session_id, model_id)
-        except Exception as exc:
-            logger.warning("Telegram 会话模型保存失败 type=%s", type(exc).__name__)
-            bot.answer_callback_query(call.id, "模型切换失败，请重试", show_alert=True)
-            return
         body = (
             "<b>当前会话模型已更新</b>\n"
             f"模型：<code>{html.escape(model_id)}</code>\n"

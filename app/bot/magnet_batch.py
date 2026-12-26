@@ -176,7 +176,7 @@ class _Card:
             if retain and option["target"] == old_target.get("target")
             and option.get("nsfw_source_id") == old_target.get("nsfw_source_id")
         ), None)
-        if self.target_index is None:
+        if not retain:
             self.target_index = next((
                 index for index, option in enumerate(self.targets)
                 if option["target"] == snapshot["target"] and "nsfw_source_id" not in option
@@ -614,7 +614,10 @@ class BatchCards:
                 magnet_batch.cancel(snapshot["token"], owner=card.owner)
                 raise ValueError("本次预览的资源与回执不一致，请在下载中心核对失败项。")
             card.install({**snapshot, "items": rows, "total": len(rows), "invalid": 0, "duplicates": 0}, retain=True, retry=True)
-            card.notice = "已重新解析。若文件清单有变化或需要整包，请重新选择。"
+            card.notice = (
+                "已重新解析。若文件清单有变化或需要整包，请重新选择。"
+                if card.target else "原下载目标已不可用，请选择下载目标后重新确认。"
+            )
         elif action == "cancel":
             magnet_batch.cancel(card.token, owner=card.owner)
             card.closed = "已取消此批次。"

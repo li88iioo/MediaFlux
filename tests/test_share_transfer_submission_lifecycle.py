@@ -39,7 +39,7 @@ def test_cancelled_share_finalizes_request_and_preserves_staging(stage, expected
     from app.agent.kernel.state_types import CancellationToken
 
     token = CancellationToken()
-    client = FakeShareClient()
+    client = StagingShareClient()
     store = ShareTransferPreviewStore()
     preview = store.create(client.inspected, "chat", "user",
                            credential_generation=client.credential_generation, account_key=client.share_account_key())
@@ -64,7 +64,7 @@ def test_cancelled_share_finalizes_request_and_preserves_staging(stage, expected
     def list_dir(parent_id: str = "0") -> list[SimpleNamespace]:
         if stage == "before_create":
             token.cancel()
-        return []
+        return StagingShareClient.list_dir(client, parent_id)
 
     def get(_key, _default=""):
         if stage == "before_restore_without_staging":
@@ -157,7 +157,84 @@ def test_share_cancel_after_known_acceptance_preserves_completed_result():
         tracker.return_value.reload.assert_called_once()
 
 
-class LifecycleShareClient(FakeShareClient, Mock):
+class StagingShareClient(FakeShareClient):
+    def file_info(self, file_id):
+        return next((SimpleNamespace(file_id=file_id, name=name, parent_id=parent, is_dir=True)
+                     for name, parent in self.create_dir_calls if file_id == f"staging-{parent}"), None)
+
+    def list_dir(self, parent_id="0"):
+        return [] if self.file_info(parent_id) else super().list_dir(parent_id)
+
+
+@pytest.mark.parametrize("change", [
+    "none", "moved", "renamed", "replacement", "not_directory", "nonempty", "unreadable", "moved_during_read",
+])
+def test_retry_only_restores_into_the_same_empty_staging_directory(change):
+    client = StagingShareClient()
+    first_attempt = True
+    original_restore = client.restore_share
+
+    def restore(access_token, file_ids, target_dir_id, *, cancel_check=None):
+        nonlocal first_attempt
+        if first_attempt:
+            first_attempt = False
+            return {"success": False, "retry_safe": True}
+        return original_restore(access_token, file_ids, target_dir_id, cancel_check=cancel_check)
+
+    client.restore_share = restore
+    with isolated_test_database(), patch("app.modules.share_transfer.get", return_value="archive"), patch(
+        "app.modules.download_tracker.get_download_tracker"
+    ) as tracker:
+        def submit():
+            store = ShareTransferPreviewStore()
+            preview = store.create(client.inspected, "chat", "user",
+                                   credential_generation=0, account_key=client.share_account_key())
+            return create_share_request(preview, ["file-1"], "target", "chat", user_id="user",
+                                        client=cast(GuangYaClient, client), store=store)
+
+        first = submit()
+        assert first["status"] == "failed"
+        row = download_requests_repo.get_download_request(first["request_id"])
+        assert row is not None
+        staging = client.file_info(row["gy_target_dir"])
+        assert staging is not None
+        if change == "moved":
+            staging.parent_id = "other"
+        elif change == "renamed":
+            staging.name = "我的资料"
+        elif change == "not_directory":
+            staging.is_dir = False
+        elif change == "replacement":
+            staging.file_id = "different-id"
+        client.file_info = Mock(return_value=staging)
+        if change == "nonempty":
+            client.list_dir = Mock(return_value=[SimpleNamespace(file_id="unrelated-file")])
+        elif change == "unreadable":
+            client.list_dir = Mock(side_effect=OSError("directory unavailable"))
+        elif change == "moved_during_read":
+            def move_during_read(_parent):
+                staging.parent_id = "other"
+                return []
+
+            client.list_dir = Mock(side_effect=move_during_read)
+
+        retried = submit()
+        final = download_requests_repo.get_download_request(first["request_id"])
+        assert final is not None
+        assert retried["request_id"] == first["request_id"]
+        assert final["gy_target_dir"] == row["gy_target_dir"]
+        assert len(client.create_dir_calls) == 1
+        if change == "none":
+            assert retried["status"] == final["status"] == "completed"
+            assert len(client.restore_calls) == tracker.return_value.reload.call_count == 1
+        else:
+            assert retried["status"] == final["status"] == "manual_review"
+            assert final["gy_staging_cleanup_status"] == "retained"
+            assert submit()["duplicate"]
+            assert len(client.restore_calls) == tracker.return_value.reload.call_count == 0
+
+
+class LifecycleShareClient(StagingShareClient, Mock):
     """保留共享替身行为，以真实客户端 spec 约束测试 Mock。"""
 
     def __init__(self):

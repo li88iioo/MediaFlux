@@ -174,7 +174,7 @@ def render(
         return str(draft.get("result_html") or "本次处理已结束，请核对实际下载状态。"), None
     markup = telebot.types.InlineKeyboardMarkup(row_width=3)
     handle = draft["handle"]
-    if owner and session_id and message_thread_id is not None:
+    if owner and session_id:
         from app.modules.telegram_topic_routing import create_session_callback_route
 
         route = create_session_callback_route(owner, session_id, message_thread_id)
@@ -428,7 +428,8 @@ def handle_callback(
     except Exception:
         bot.answer_callback_query(call.id, "当前候选暂时无法核对，请稍后重试。", show_alert=True)
         return
-    bot.answer_callback_query(call.id, "正在预检，尚未下载")
+    with suppress(Exception):
+        bot.answer_callback_query(call.id, "正在预检，尚未下载")
     try:
         result = asyncio.run(runtime.telegram.query(QueryEnvelope(
             owner=owner, session_id=session_id,

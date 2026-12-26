@@ -76,8 +76,8 @@ def plan_detail_pages(approval: ApprovalView) -> list[str]:
         for index, item in enumerate(resources, 1):
             if isinstance(item, Mapping):
                 lines.append(f"\n<b>{index}.</b> " + html.escape(str(item.get("title") or "未命名资源")))
-                for key, label in (("site_name", "来源"), ("count", "数量")):
-                    if item.get(key) is not None:
+                for key, label in (("site_name", "来源"), ("size_text", "大小"), ("count", "数量")):
+                    if item.get(key) not in (None, ""):
                         lines.append(label + "：" + html.escape(str(item[key])))
     else:
         lines.append(html.escape(json.dumps(data or dict(approval.preview), ensure_ascii=False, indent=2)))

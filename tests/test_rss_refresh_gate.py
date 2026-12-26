@@ -1299,7 +1299,7 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
             "action": "subscribe",
         }
         expected_revision = rss_subscription_refresh_revision(subscription)
-        entry = {"id": 9, "title": "示例 RSS 条目"}
+        entry = {"id": 9, "title": "示例 RSS 条目", "status": "pending"}
         with patch(
             "app.bot.handlers.get",
             side_effect=lambda key, default="": "100" if key == "TG_CHAT_ID" else default,
@@ -1309,8 +1309,11 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
             "app.modules.rss.RSSEngine.refresh",
             return_value={"total": 8, "new": 3, "skipped": 5},
         ) as refresh, patch(
-            "app.modules.rss.RSSEngine.download",
-            return_value={"ok": True, "method": "qBittorrent"},
+            "app.modules.rss_delivery.prepare",
+            return_value=({"status": "confirmation_required", "data": {"target": "qbittorrent"}}, "frozen"),
+        ) as prepare, patch(
+            "app.modules.rss_delivery.execute",
+            return_value={"status": "completed", "data": {"submitted": 1, "target": "qbittorrent"}},
         ) as download:
             handlers._register_commands(bot, telebot)
             refresh_handler = next(
@@ -1358,7 +1361,9 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
             ))
 
         refresh.assert_called_once_with(7, expected_revision=expected_revision)
-        download.assert_called_once_with(9)
+        prepare.assert_called_once_with("download", {"entry_ids": [9]})
+        self.assertIn("目标：qBittorrent", bot.replies[1][1])
+        download.assert_called_once_with("download", {"entry_ids": [9]}, expected_context="frozen")
         self.assertIn("正在刷新 RSS 订阅", bot.messages[0][1])
         edit_texts = [row[2] for row in bot.edits]
         self.assertTrue(any("RSS 刷新已确认" in text for text in edit_texts))
@@ -1394,12 +1399,10 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
         self.assertIn("RSS 刷新部分完成", refresh_text)
         self.assertIn("暂不可用源：2", refresh_text)
 
-        with patch("app.modules.rss.RSSEngine.download", return_value={
-            "ok": False,
-            "error": "提交结果待核对，请先检查下载器状态，勿直接重复提交",
-            "review_required": True,
+        with patch("app.modules.rss_delivery.execute", return_value={
+            "ok": False, "status": "review_required", "data": {"outcome_unknown": 1},
         }):
-            handlers._run_rss_download(bot, msg, 9, None)
+            handlers._run_rss_download(bot, msg, 9, None, "download", "frozen")
         download_text = bot.replies[-1][1]
         self.assertIn("RSS 下载结果待核对", download_text)
         self.assertIn("勿直接重复提交", download_text)
@@ -1775,7 +1778,7 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
         self.assertIn("操作未启动", edit_texts[-1])
         self.assertIsNone(bot.edits[-1][3].get("reply_markup"))
 
-    def test_consumed_confirmation_replay_marks_original_card_expired(self):
+    def test_consumed_confirmation_replay_keeps_original_progress(self):
         from app.modules.telegram_write_confirmations import (
             reset_telegram_write_confirmation_store_for_tests,
         )
@@ -1788,7 +1791,7 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
             side_effect=lambda key, default="": "100" if key == "TG_CHAT_ID" else default,
         ), patch(
             "app.bot.handlers._maintenance_task_busy", return_value=False
-        ), patch("app.bot.handlers._start_sync_gy", return_value=True):
+        ), patch("app.bot.handlers._start_sync_gy", return_value=True) as start_sync:
             handlers._register_commands(bot, telebot)
             sync_handler = next(
                 handler for filters, handler in bot.message_handlers
@@ -1808,10 +1811,14 @@ class RSSRefreshSurfaceTests(IsolatedDatabaseTestCase):
                 message=SimpleNamespace(chat=SimpleNamespace(id=100), message_id=11),
             )
             confirmation_handler(callback)
+            original_edits = list(bot.edits)
             confirmation_handler(callback)
 
-        self.assertIn("确认已失效", bot.edits[-1][2])
+        start_sync.assert_called_once()
+        self.assertEqual(bot.edits, original_edits)
+        self.assertIn("STRM 同步已确认", bot.edits[-1][2])
         self.assertIsNone(bot.edits[-1][3].get("reply_markup"))
+        self.assertIn("已过期或已处理", bot.answers[-1][0][1])
         self.assertTrue(bot.answers[-1][1].get("show_alert"))
 
     def test_organize_start_rechecks_current_configuration_before_locking(self):

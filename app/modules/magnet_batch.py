@@ -43,11 +43,18 @@ _MAX_FILES = 4096
 _TTL = 900
 _MAGNET = re.compile(r"""magnet:\?(?:(?!magnet:\?)[^\s<>"\x60，；、。！？【】（）])+""", re.IGNORECASE)
 _WEB_URL = re.compile(r"https?://\S+", re.IGNORECASE)
+_TITLE = re.compile(
+    r"《[^《》\r\n]+》|^[ \t]*(?:【[^】\r\n]+】|\[[^\]\r\n]+\])(?=[ \t]*(?:"
+    r"第[ \t]*[0-9一二三四五六七八九十]+(?:[ \t]*[-–—~～至][ \t]*[0-9一二三四五六七八九十]+)?[ \t]*[集季话話]"
+    r"|(?:S\d{1,3}[ ._-]*)?E\d{1,4}\b))", re.IGNORECASE | re.MULTILINE,
+)
 _ASK = re.compile(
     r"不要(?:下载|提交|添加)|(?:别|先不|暂不|不用)(?:帮我)?(?:下载|提交|添加)|"
     r"什么|为什么|怎样|怎么|哪[些个条部里]|能否|是否|能不能|有什么|[？?]|"
     r"帮我(?:看|查)|查一下|解释|对比|比较|分析|诊断|查进度|查状态|只查|只看|"
     r"有没有|查重|区别|吗(?:$|\s|[，。！])|"
+    r"(?:取消|撤销|停止)(?:这[两几二三四五\d]+条|本批|全部)?(?:的)?(?:下载|提交|添加)|"
+    r"(?:取消|撤销)(?:这[两几二三四五\d]+条|本批|全部)|"
     r"\b(?:why|what|where|how|explain|compare|do not download|don't download)\b", re.IGNORECASE,
 )
 # 预览不建立下载请求。每次限量并发解析，写入仍由原下载准入逐项串行处理。
@@ -189,7 +196,7 @@ def preview(text: str, *, owner: str, automatic: bool = False, append_to: str = 
         raise ValueError(f"请提供不超过 {MAX_TEXT} 字符的磁力文本")
     if type(automatic) is not bool or not isinstance(append_to, str):
         raise ValueError("无效的批量导入参数")
-    instruction = _WEB_URL.sub("", _MAGNET.sub("", text))
+    instruction = _TITLE.sub("", _WEB_URL.sub("", _MAGNET.sub("", text)))
     if automatic and (not _MAGNET.search(text) or _ASK.search(instruction)):
         return {"chat": True}
     with _guard:
@@ -283,11 +290,18 @@ def _dispatch(batch: _Batch, number: int, item: DownloadInput, option: dict) -> 
         logger.info("批量下载预检失败 position=%s type=%s", number, type(exc).__name__)
         return dict(receipt, status="failed", message="配置或登录状态已变化，请重新解析", retryable=True)
 
-    route = parse_telegram_owner_route(batch.owner.partition("|")[0])
+    owner, separator, topic = batch.owner.partition("|thread=")
+    route = parse_telegram_owner_route(owner)
+    thread_id = None
+    if route:
+        if separator and (not re.fullmatch(r"[1-9][0-9]{0,15}", topic)):
+            return dict(receipt, status="failed", message="原 Telegram 话题无法核对，请重新预览")
+        thread_id = int(topic) if separator else 0
     try:
         result = downloads.submit_direct_download(
             item, target, origin="telegram" if route else "web", expected_snapshot=snapshot,
             chat_id=route.chat_id if route else "", user_id=route.user_id if route else "",
+            telegram_thread_id=thread_id,
             expected_previous_id=batch.rows[number - 1]["request_id"] or 0,
             nsfw_source_id=source_id, expected_gy_target_dir=option.get("gy_target_dir"),
         )

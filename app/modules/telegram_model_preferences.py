@@ -6,7 +6,9 @@ import hashlib
 import json
 import re
 import secrets
+import sqlite3
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from app import config
@@ -46,7 +48,7 @@ def _callback_key(owner: str, token: str) -> str:
 
 def create_model_callback(
     owner: str, session_id: str, thread_id: object, *,
-    action: str, model_id: str = "", page: int | str | float = 0,
+    action: str, model_id: str = "", page: int | str | float = 0, menu_id: str = "",
 ) -> str:
     """Create a short-lived owner/session/thread-bound model-menu callback."""
     from app.modules.telegram_topic_routing import _maybe_prune_expired_routes
@@ -61,6 +63,8 @@ def create_model_callback(
         raise ValueError("Telegram model callback topic is invalid")
     if action not in {"select", "page", "cancel"}:
         raise ValueError("Telegram model callback action is invalid")
+    if menu_id and not _MODEL_CALLBACK_TOKEN_RE.fullmatch(menu_id):
+        raise ValueError("Telegram model menu is invalid")
     normalized_model = normalize_provider_model_id(model_id)
     if action == "select" and not normalized_model:
         raise ValueError("Provider model ID is invalid")
@@ -80,6 +84,7 @@ def create_model_callback(
                 "action": action,
                 "model_id": normalized_model,
                 "page": page_value,
+                "menu_id": menu_id,
                 "channel": provider_channel_fingerprint(config.get_many((
                     "AGENT_LLM_API_URL", "AGENT_LLM_PROTOCOL", "AGENT_LLM_API_KEY",
                 ))),
@@ -115,6 +120,35 @@ def resolve_model_callback(
     return route
 
 
+def claim_model_callback(
+    owner: str, token: str, thread_id: object, *,
+    current_session: Callable[[sqlite3.Connection], str],
+) -> dict[str, Any] | None:
+    """领取这一页唯一动作。选中模型与关闭同页按钮在同一事务完成。"""
+    route = resolve_model_callback(owner, token, thread_id)
+    if route is None:
+        return None
+    menu_id = route.get("menu_id")
+    if not isinstance(menu_id, str) or not _MODEL_CALLBACK_TOKEN_RE.fullmatch(menu_id):
+        return None
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        session_id = current_session(conn)
+        if route["session_id"] != session_id or not expiry_is_live(route.get("expires_at")):
+            return None
+        claimed = conn.execute(
+            "INSERT OR IGNORE INTO settings_kv(key,value,updated_at) VALUES(?,?,?)",
+            (_callback_key(owner, "used." + menu_id), "1", db.now()),
+        )
+        if not claimed.rowcount:
+            return None
+        if route["action"] == "select":
+            set_telegram_model_preference(
+                owner, session_id, route["model_id"], conn=conn, channel=route["channel"],
+            )
+    return route
+
+
 def get_telegram_model_preference(
     owner: str, session_id: str, *, settings: ProviderSettings | None = None,
 ) -> str:
@@ -138,18 +172,20 @@ def get_telegram_model_preference(
 
 
 def set_telegram_model_preference(
-    owner: str, session_id: str, model_id: str
+    owner: str, session_id: str, model_id: str, *,
+    conn: sqlite3.Connection | None = None, channel: str = "",
 ) -> None:
     normalized = normalize_provider_model_id(model_id)
     if not normalized:
         raise ValueError("Provider model ID is invalid")
-    db.kv_set(
-        _key(owner, session_id),
-        json.dumps(
-            {"model_id": normalized, "channel": provider_channel_fingerprint(config.get_many((
-                "AGENT_LLM_API_URL", "AGENT_LLM_PROTOCOL", "AGENT_LLM_API_KEY",
-            )))},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ),
+    value = json.dumps(
+        {"model_id": normalized, "channel": channel or provider_channel_fingerprint(config.get_many((
+            "AGENT_LLM_API_URL", "AGENT_LLM_PROTOCOL", "AGENT_LLM_API_KEY",
+        )))},
+        ensure_ascii=False, separators=(",", ":"),
     )
+    key = _key(owner, session_id)
+    if conn is None:
+        db.kv_set(key, value)
+    else:
+        db.kv_set_conn(conn, key, value)

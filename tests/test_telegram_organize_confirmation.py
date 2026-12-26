@@ -2115,6 +2115,7 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         moved = int(outcome != "no_changes")
         group["files"][0]["file_id"] = file_id
         group["files"][0]["size"] = 128 * 1024**2
+        group["files"][0]["recognition_parent_path"] = "下载/长瀞同学 2nd Attack"
         group["candidates"].append({
             "tmdb_id": "999999", "media_type": "tv",
             "title": "错误候选", "year": "2020", "score": 0.7,
@@ -2248,7 +2249,7 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         self.assertEqual(args[:5], (
             "Nagatoro - 04.mp4", "105556", "不要欺负我，长瀞同学", "2021", "tv"
         ))
-        self.assertEqual(kwargs["parent_path"], "长瀞同学 2nd Attack")
+        self.assertEqual(kwargs["parent_path"], "下载/长瀞同学 2nd Attack")
         self.assertNotIn("rejected_tmdb_ids", kwargs)
         self.assertFalse(post_action_kwargs[0]["notify_result"])
         self.assertEqual(post_action_kwargs[0]["strm_debounce_seconds"], 8)
@@ -2260,6 +2261,8 @@ class ConfirmationPersistenceTests(IsolatedDatabaseTestCase):
         get_organize_confirmation_result_17 = organize_confirmations_repo.get_organize_confirmation(token)
         assert get_organize_confirmation_result_17 is not None
         self.assertEqual(get_organize_confirmation_result_17["status"], "completed")
+        frozen_file, = json.loads(get_organize_confirmation_result_17["payload_json"])["files"]
+        self.assertEqual(frozen_file["recognition_parent_path"], kwargs["parent_path"])
         card = current_card()
         self.assertEqual(card.message_id, 77)
         self.assertGreater(card.revision, initial_cards[0].revision)

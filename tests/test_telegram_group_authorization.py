@@ -601,6 +601,9 @@ class TelegramGroupWriteAuthorizationTests(unittest.TestCase):
             self.assertIn("成人影视 A", nsfw_buttons[0].text)
             self.assertIn("成人影视 B", nsfw_buttons[1].text)
 
+            from app.indexers.downloads import download_target_revision
+
+            revision = download_target_revision("guangya")
             selected = nsfw_buttons[1]
             call = SimpleNamespace(
                 id="nsfw-source-choice",
@@ -631,7 +634,13 @@ class TelegramGroupWriteAuthorizationTests(unittest.TestCase):
         thread.assert_called_once()
         self.assertEqual(
             thread.call_args.kwargs["kwargs"],
-            {"nsfw_source_id": "adult-b"},
+            {
+                "nsfw_source_id": "adult-b",
+                "destination": {"gy_target_dir": "adult-b", "gy_target_name": "成人影视 B"},
+                "expected_target_revision": revision,
+                "telegram_owner": ("100", "9"),
+                "telegram_thread_id": 0,
+            },
         )
         bind_owner.assert_called_once_with(77, chat_id="100", user_id="9")
         self.assertTrue(bot.edits[0][1]["reply_markup"] is None)
@@ -671,7 +680,12 @@ class TelegramGroupWriteAuthorizationTests(unittest.TestCase):
                 action = get_telegram_write_confirmation_store().claim(
                     markup.buttons[3].callback_data[4:], chat_id="100", user_id="9",
                 )
-                self.assertEqual(action["value"], {"request_id": 77, "target": "both", "gy_target_dir": "default"})
+                from app.indexers.downloads import download_target_revision
+
+                self.assertEqual(action["value"], {
+                    "request_id": 77, "target": "both", "gy_target_dir": "default",
+                    "target_revision": download_target_revision("both"),
+                })
 
     def test_single_nsfw_source_is_named_and_stored_in_ticket(self):
         from app.bot import handlers
@@ -706,7 +720,7 @@ class TelegramGroupWriteAuthorizationTests(unittest.TestCase):
         )
         self.assertEqual(action["value"]["nsfw_source_id"], "adult-only")
 
-    def test_ordinary_qb_picker_keeps_existing_dispatch_call_shape(self):
+    def test_ordinary_qb_picker_freezes_endpoint_and_dispatch_owner(self):
         from app.bot import handlers
         from app.modules.telegram_write_confirmations import (
             reset_telegram_write_confirmation_store_for_tests,
@@ -767,7 +781,18 @@ class TelegramGroupWriteAuthorizationTests(unittest.TestCase):
 
         thread.assert_called_once()
         self.assertEqual(thread.call_args.kwargs["args"][-1], "qb")
-        self.assertNotIn("kwargs", thread.call_args.kwargs)
+        options = thread.call_args.kwargs["kwargs"]
+        self.assertEqual(options["telegram_owner"], ("100", "9"))
+        self.assertEqual(options["telegram_thread_id"], 0)
+        self.assertFalse(options["destination"])
+        self.assertFalse(options["nsfw_source_id"])
+        self.assertTrue(options["expected_target_revision"])
+        # 已排队到实际连接之间切换下载器，不得使用新端点。
+        with patch.dict("os.environ", {"QB_URL": "http://127.0.0.1:48081"}), patch(
+            "app.modules.download_dispatcher.dispatch_request"
+        ) as dispatch:
+            thread.call_args.kwargs["target"](*thread.call_args.kwargs["args"], **options)
+        dispatch.assert_not_called()
 
     def test_both_cannot_be_confirmed_after_qb_is_removed_and_cloud_remains_available(self):
         from app.bot import handlers

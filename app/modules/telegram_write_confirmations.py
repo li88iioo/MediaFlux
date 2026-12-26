@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import sqlite3
 import time
 from collections.abc import Callable
 from typing import Any, Literal
@@ -15,7 +16,8 @@ from app.agent.errors import AgentToolError
 
 _TELEGRAM_WRITE_TOOL = "telegram.write_action"
 _CALLBACK_ID_RE = re.compile(
-    r"(?P<ticket>[A-Za-z0-9_-]{16,56})\.(?P<index>[0-9]{1,4})\Z"
+    r"(?P<ticket>[A-Za-z0-9_-]{16,56})\.(?P<index>[0-9]{1,4})"
+    r"(?:\.(?P<request>[1-9][0-9]{0,18}))?\Z"
 )
 _ConfirmationScope = Literal["", "organize_login_check"]
 
@@ -59,9 +61,9 @@ def _bounded_ticket_factory(factory: Callable[[], str]) -> Callable[[], str]:
 class TelegramWriteConfirmationStore:
     """把 Telegram 按钮组映射到统一 ConfirmationStore。
 
-    一个按钮组只签发一张 canonical ticket，按钮仅携带该 ticket 的选择索引。
-    新组会替换同一 Telegram owner 的旧确认，领取任一按钮后整组以及同会话旧票据
-    一并失效，与 Agent 文本确认保持完全相同的一次性/世代语义。
+    一个按钮组只签发一张 canonical ticket，按钮携带该 ticket 的选择索引。
+    普通组沿用 Telegram 用户和话题范围。下载请求组按同一请求替换跨话题旧卡，
+    并在领取前核对新卡的物理话题。任一按钮领取后其整组失效。
     """
 
     def __init__(
@@ -140,15 +142,31 @@ class TelegramWriteConfirmationStore:
             actions,
             max_actions=self.max_actions,
         )
+        owner = _telegram_owner(chat_id, user_id, message_thread_id, scope=scope)
+        arguments: dict[str, Any] = {"operation": operation_name, "actions": normalized}
+        request_suffix = ""
+        if operation_name == "download_request" and normalized[0]["value"].get("request_id") is not None:
+            request = str(normalized[0]["value"].get("request_id") or "")
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", request) or any(
+                str(item["value"].get("request_id")) != request for item in normalized
+            ):
+                raise ValueError("下载确认组必须绑定同一请求")
+            arguments["thread_id"] = int(message_thread_id) if message_thread_id is not None else None
+            owner = f"{_telegram_owner(chat_id, user_id, scope=scope)}\x1fdownload:{request}"
+            request_suffix = "." + request
         ticket = self._store.issue(
-            owner=_telegram_owner(str(chat_id), str(user_id), message_thread_id, scope=scope),
+            owner=owner,
             tool_name=_TELEGRAM_WRITE_TOOL,
-            arguments={"operation": operation_name, "actions": normalized},
+            arguments=arguments,
             replace_active_ticket=True,
         )
-        return tuple(
-            f"{ticket.confirmation_id}.{index}" for index in range(len(normalized))
+        action_ids = tuple(
+            f"{ticket.confirmation_id}.{index}{request_suffix}" for index in range(len(normalized))
         )
+        if len(action_ids[-1]) > 60:
+            self._store.discard(owner=owner, confirmation_id=ticket.confirmation_id)
+            raise ValueError("Telegram 确认按钮标识过长")
+        return action_ids
 
     def create_pair(
         self,
@@ -184,7 +202,12 @@ class TelegramWriteConfirmationStore:
             raise TelegramWriteConfirmationError("确认已过期或已处理，请重新发起")
         ticket_id = match.group("ticket")
         choice_index = int(match.group("index"))
-        owner = _telegram_owner(str(chat_id), str(user_id), message_thread_id, scope=scope)
+        thread_owner = _telegram_owner(chat_id, user_id, message_thread_id, scope=scope)
+        request = match.group("request")
+        owner = (
+            f"{_telegram_owner(chat_id, user_id, scope=scope)}\x1fdownload:{request}"
+            if request else thread_owner
+        )
         owner_match = self._store.ticket_owner_match(
             owner=owner,
             confirmation_id=ticket_id,
@@ -193,21 +216,18 @@ class TelegramWriteConfirmationStore:
             raise TelegramWriteConfirmationError("该确认不属于当前用户")
         if owner_match is None:
             raise TelegramWriteConfirmationError("确认已过期或已处理，请重新发起")
-        try:
-            ticket = self._store.claim_and_rotate_owner(
-                owner=owner,
-                confirmation_id=ticket_id,
-            )
-        except AgentToolError as exc:
-            raise TelegramWriteConfirmationError(
-                "确认已过期或已处理，请重新发起"
-            ) from exc
-        if ticket.tool_name != _TELEGRAM_WRITE_TOOL:
-            raise TelegramWriteConfirmationError("确认内容无效，请重新发起")
-        operation = ticket.arguments.get("operation")
-        actions = ticket.arguments.get("actions")
+        evidence = self._store.inspect_ticket(owner=owner, confirmation_id=ticket_id)
+        if evidence is None:
+            raise TelegramWriteConfirmationError("确认已过期或已处理，请重新发起")
+        if request:
+            thread_id = int(message_thread_id) if message_thread_id is not None else None
+            if evidence.arguments.get("thread_id") != thread_id:
+                raise TelegramWriteConfirmationError("该确认不属于当前话题")
+        operation = evidence.arguments.get("operation")
+        actions = evidence.arguments.get("actions")
         if (
-            not isinstance(operation, str)
+            evidence.tool_name != _TELEGRAM_WRITE_TOOL
+            or not isinstance(operation, str)
             or not operation
             or not isinstance(actions, list)
             or choice_index >= len(actions)
@@ -216,10 +236,33 @@ class TelegramWriteConfirmationStore:
         selected = actions[choice_index]
         if not isinstance(selected, dict):
             raise TelegramWriteConfirmationError("确认内容无效，请重新发起")
-        decision = selected.get("decision")
-        value = selected.get("value")
+        decision, value = selected.get("decision"), selected.get("value")
         if not isinstance(decision, str) or not decision or not isinstance(value, dict):
             raise TelegramWriteConfirmationError("确认内容无效，请重新发起")
+
+        # 升级前的下载卡只有话题范围。新范围一经签发，旧卡即失效，
+        # 即使新卡已经领取，持久世代仍可在同一领取事务内证明换卡。
+        legacy_request = str(value.get("request_id") or "") if operation == "download_request" and not request else ""
+
+        def check_reissued(conn: sqlite3.Connection | None) -> None:
+            if conn is None or not legacy_request:
+                return
+            request_owner = f"{_telegram_owner(chat_id, user_id, scope=scope)}\x1fdownload:{legacy_request}"
+            if conn.execute(
+                "SELECT 1 FROM agent_confirmation_epochs WHERE owner_digest=?",
+                (SQLiteConfirmationStore._owner_digest(request_owner),),
+            ).fetchone():
+                raise AgentToolError("下载请求确认卡已替换", code="confirmation_invalid")
+
+        try:
+            self._store.claim_and_rotate_owner(
+                owner=owner, confirmation_id=ticket_id,
+                before_claim=check_reissued if legacy_request else None,
+            )
+        except AgentToolError as exc:
+            raise TelegramWriteConfirmationError(
+                "确认已过期或已处理，请重新发起"
+            ) from exc
         return {
             "decision": decision,
             "operation": operation,

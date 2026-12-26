@@ -106,9 +106,9 @@ def select(model, owner, session_id):
 
     from app.bot import agent_adapter
     from app.modules import telegram_model_preferences as prefs
-    token = prefs.create_model_callback(owner, session_id, 41, action='select', model_id=model)
+    token = prefs.create_model_callback(owner, session_id, 41, action='select', model_id=model, menu_id='menu-' + model)
     call = SimpleNamespace(id='callback', data='tgm:' + token, from_user=SimpleNamespace(id=7),
-        message=SimpleNamespace(chat=SimpleNamespace(id=-100123), message_id=1, message_thread_id=41))
+        message=SimpleNamespace(chat=SimpleNamespace(id=-100123, is_forum=True), message_id=1, message_thread_id=41))
     bot = Mock()
     bot.edit_message_text.return_value = True
     agent_adapter.handle_agent_model_callback(bot, call, telebot)
@@ -207,11 +207,12 @@ def test_tg_callback_effective_model_and_web_default(harness, config_api):
     publish(config_api, [row('small', output=1024), row('smaller', output=512)])
     session = bootstrap.build_agent_kernel_runtime().session
     owner = agent_adapter.telegram_agent_owner('-100123', '7')
-    complete(turn(session, 'telegram', owner, 'topic'))
+    topic = agent_adapter.telegram_agent_session_id('-100123', '7', 41, is_forum=True)
+    complete(turn(session, 'telegram', owner, topic))
     for name in ('small', 'smaller'):
-        select(name, owner, 'topic')
-        complete(turn(session, 'telegram', owner, 'topic'))
-    complete(turn(session, 'api', owner, 'topic'))
+        select(name, owner, topic)
+        complete(turn(session, 'telegram', owner, topic))
+    complete(turn(session, 'api', owner, topic))
     assert [r['body']['model'] for r in wire.requests] == [MODEL, 'small', 'smaller', MODEL]
     assert [cap(r['body']) for r in wire.requests] == [6000, 1024, 512, 6000]
     assert [t['output_tokens'] for t in traces] == [6000, 1024, 512, 6000]
@@ -243,19 +244,20 @@ def test_current_turn_native_tool_group_keeps_model_budget(harness, config_api):
     publish(config_api, [row('first'), row('second', output=512)], AGENT_LLM_API_URL=BASE,
             AGENT_LLM_PROTOCOL='anthropic_messages')
     owner = agent_adapter.telegram_agent_owner('-100123', '7')
-    select('first', owner, 'topic')
+    topic = agent_adapter.telegram_agent_session_id('-100123', '7', 41, is_forum=True)
+    select('first', owner, topic)
     original = wire.handler
     opaque = {'type': 'thinking', 'thinking': 'fixture-thought', 'signature': 'opaque/signature+unchanged=='}
     async def tool_then_answer(request):
         result = await original(request)
         if len(wire.requests) == 1:
-            select('second', owner, 'topic')
+            select('second', owner, topic)
             return httpx.Response(200, json={'content': [opaque, {'type': 'tool_use', 'id': 'native-call-1',
                 'name': 'agent__run_code', 'input': {'code': "print('fixture')"}}], 'stop_reason': 'tool_use'})
         return result
     wire.handler = tool_then_answer
     session = bootstrap.build_agent_kernel_runtime().session
-    complete(turn(session, 'telegram', owner, 'topic'))
+    complete(turn(session, 'telegram', owner, topic))
     assert len(wire.requests) == 2
     assert [r['body']['model'] for r in wire.requests] == ['first', 'first']
     assert [cap(r['body']) for r in wire.requests] == [1024, 1024]
@@ -263,7 +265,7 @@ def test_current_turn_native_tool_group_keeps_model_budget(harness, config_api):
     assert any(opaque in m['content'] for m in replay if isinstance(m['content'], list))
     assert any(block.get('tool_use_id') == 'native-call-1' for m in replay
                if isinstance(m['content'], list) for block in m['content'])
-    complete(turn(session, 'telegram', owner, 'topic'))
+    complete(turn(session, 'telegram', owner, topic))
     assert wire.requests[-1]['body']['model'] == 'second'
     assert cap(wire.requests[-1]['body']) == 512
     assert [t['output_tokens'] for t in traces] == [1024, 1024, 1024, 512]

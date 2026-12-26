@@ -18,6 +18,8 @@ from app.bot.progress import (
     cancel_active_operations,
     recover_stale_operations,
 )
+from app.modules import telegram_notification_center as center
+from app.notifier import NotificationEvent, TelegramSendResult
 from tests.support import IsolatedDatabaseTestCase
 
 
@@ -570,6 +572,56 @@ class TelegramProgressTests(IsolatedDatabaseTestCase):
         self.assertEqual(len(bot.messages), 1)
         self.assertEqual(db.kv_get("telegram_pending_operations_v1"), "[]")
 
+    def test_resource_search_retries_only_original_edit_with_valid_results_or_expiry(self):
+        class TelegramRateLimited(RuntimeError):
+            result_json = {"error_code": 429, "parameters": {"retry_after": 10}}
+
+        class RateLimitedOnce(_EditBot):
+            def edit_message_text(self, text, chat_id, message_id, **kwargs):
+                super().edit_message_text(text, chat_id, message_id, **kwargs)
+                if len(self.edits) == 1:
+                    raise TelegramRateLimited("Too Many Requests")
+
+        for expires in (False, True):
+            with self.subTest(expires=expires), patch("app.bot.progress.time.time", return_value=1000) as now:
+                bot = RateLimitedOnce()
+                progress = TelegramProgress(bot, _TELEBOT, "100", "资源搜索：风铃").begin("搜索中")
+                markup = object()
+                self.assertFalse(progress.finish("搜索结果", reply_markup=markup, resource_search_result=True))
+                self.assertTrue(progress.terminal_edit_rate_limited)
+                ids = (progress.operation_id,)
+                self.assertEqual(recover_stale_operations(bot, operation_ids=ids), 0)
+                self.assertEqual(len(bot.edits), 1)
+                now.return_value = 1011
+                renderer = (lambda: None) if expires else (lambda: ("搜索结果", markup))
+                self.assertEqual(recover_stale_operations(bot, operation_ids=ids, resource_search_view=renderer), 1)
+                self.assertEqual(len(bot.messages), 1)
+                self.assertEqual([edit[:2] for edit in bot.edits], [("100", 21)] * 2)
+                text, options = bot.edits[-1][2:]
+                if expires:
+                    self.assertIn("请重新发送 /media_search", text)
+                    self.assertIsNone(options["reply_markup"])
+                else:
+                    self.assertEqual(text, "搜索结果")
+                    self.assertIs(options["reply_markup"], markup)
+
+    def test_strm_recovery_reports_bound_run_when_newer_run_has_failed(self):
+        run_id = db.add_task_run("strm_sync", "telegram")
+        db.finish_task_run(run_id, "success")
+        newer_run_id = db.add_task_run("strm_sync", "telegram")
+        db.finish_task_run(newer_run_id, "failed", error="later failure")
+        _register_pending({
+            "id": "strm-completed", "chat_id": "100", "label": "光鸭 STRM 完整同步",
+            "mode": "edit", "message_id": 21, "task_name": "strm_sync", "task_run_id": run_id,
+        })
+        bot = _EditBot()
+        self.assertEqual(recover_stale_operations(bot), 1)
+        self.assertEqual(len(bot.edits), 1)
+        self.assertIn("STRM 同步全部完成", bot.edits[0][2])
+        self.assertIn(f"运行 #{run_id} ", bot.edits[0][2])
+        self.assertNotIn("later failure", bot.edits[0][2])
+        self.assertEqual(bot.messages, [])
+
     def test_bind_task_run_updates_only_the_existing_pending_operation(self):
         bot = _EditBot()
         progress = TelegramProgress(bot, _TELEBOT, "100", "光鸭整理", timeout_seconds=60)
@@ -610,6 +662,54 @@ class TelegramProgressTests(IsolatedDatabaseTestCase):
         self.assertIn("视频 3", rendered)
         self.assertIn("已移动 2", rendered)
         self.assertNotIn("已中断", rendered)
+
+    def test_restart_retires_only_the_placeholder_owned_by_the_original_summary(self):
+        cases = ("sent", "retry_wait", "outcome_unknown", "suppressed", "other_topic", "other_task", "delete_failed")
+        for case in cases:
+            with self.subTest(case=case):
+                task_id = f"task-{case}"
+                run_id = db.add_task_run("guangya_organize", "telegram")
+                db.finish_task_run(run_id, "success", result=json.dumps({"task_id": task_id}))
+                _register_pending({
+                    "id": task_id, "chat_id": "100", "message_thread_id": 50, "label": "光鸭整理",
+                    "mode": "edit", "message_id": 21, "task_name": "guangya_organize", "task_run_id": run_id,
+                })
+                bot = _FailingDeleteBot() if case == "delete_failed" else _EditBot()
+                result = {
+                    "outcome_unknown": TelegramSendResult(ok=False, error="ReadTimeout", status_code=408),
+                    "retry_wait": TelegramSendResult(ok=False, error="RateLimited", status_code=429),
+                }.get(case, TelegramSendResult(ok=True, message_id=88))
+                with (
+                    patch("app.modules.telegram_notification_policy.notifications_enabled", return_value=True) as enabled,
+                    patch.object(center, "send_event_result", return_value=result) as send,
+                    patch.object(db, "now", return_value="2026-12-26 21:00:00") as now,
+                ):
+                    summary = center.publish_notification_thread(
+                        f"organize:{'unrelated' if case == 'other_task' else task_id}",
+                        NotificationEvent("光鸭整理完成"), topic="organize", chat_id="100",
+                        delivery_route={"chat_id": "100", "message_thread_id": 51 if case == "other_topic" else 50},
+                        deliver_now=False,
+                    )
+                    enabled.return_value = case != "suppressed"
+                    center.drain_telegram_notifications(event_key=summary.event_key)
+                    if case == "retry_wait":
+                        self.assertEqual(recover_stale_operations(bot, operation_ids=(task_id,)), 0)
+                        self.assertEqual(bot.edits, [])
+                        self.assertEqual(bot.deleted, [])
+                        now.return_value = "2026-12-26 21:01:00"
+                        send.return_value = TelegramSendResult(ok=True, message_id=88)
+                        center.drain_telegram_notifications(event_key=summary.event_key)
+                    self.assertEqual(recover_stale_operations(bot, operation_ids=(task_id,)), 1)
+                    self.assertEqual(recover_stale_operations(bot, operation_ids=(task_id,)), 0)
+                self.assertEqual(bot.messages, [])
+                if case in {"sent", "retry_wait", "outcome_unknown"}:
+                    self.assertEqual(bot.deleted, [("100", 21)])
+                if case in {"suppressed", "other_topic", "other_task"}:
+                    self.assertEqual(len(bot.edits), 1)
+                    self.assertEqual(bot.edits[0][:2], ("100", 21))
+                    self.assertIn("光鸭整理完成", bot.edits[0][2])
+                else:
+                    self.assertEqual(bot.edits, [])
 
     def test_restart_recovery_distinguishes_process_interruption_from_failure(self):
         cases = (
