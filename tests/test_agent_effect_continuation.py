@@ -27,6 +27,7 @@ from app.agent.kernel.pipeline import ToolPipeline
 from app.agent.kernel.session import AgentSession
 from app.agent.kernel.state_types import AgentInput
 from app.agent.models import ToolContext, ToolResult
+from app.clients.guangya import GuangYaWriteRejected
 from app.modules import organize_tasks
 from app.repositories import organize_operation_jobs as jobs
 from tests.support import agent_llm_enabled as agent_llm_enabled  # noqa: PLC0414
@@ -117,7 +118,7 @@ def _session(store, script, client, reads, *, stack):
 async def _ready_case(tmp_path, *, channel='web', route=None, fail_write=False, runtime_settings=None, source_script=None):
     class RefusingClient(_OfflineClient):
         def rename(self, *_args, **_kwargs):
-            raise RuntimeError('offline Provider refused rename')
+            raise GuangYaWriteRejected("rename", code="conflict")
     provider = RefusingClient() if fail_write else _OfflineClient()
     installation = initialized_web_runtime() if runtime_settings is not None else isolated_test_database()
     with installation, _offline_runtime(tmp_path, provider) as stack, _paused_manager():

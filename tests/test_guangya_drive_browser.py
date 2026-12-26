@@ -120,7 +120,7 @@ class GuangyaDriveBrowserTests(unittest.TestCase):
                 if path == API + "/token/validate":
                     route.fulfill(json={"has_access_token": True, "valid": True, "validation_status": "valid"})
                     return
-                if path == FILE_CHANGE:
+                if path in {FILE_CHANGE, API + "/delete-item"}:
                     self.writes.append(request.post_data_json)
                     route.fulfill(status=202, json={"ok": True, "task_id": TASK_ID, "queued": True})
                     return
@@ -196,7 +196,9 @@ class GuangyaDriveBrowserTests(unittest.TestCase):
             with self.page.expect_response(f"**{WRITER_STATUS}?*") as queued:
                 self.activate(button)
         self.assertEqual(submission.value.status, 202)
-        self.assertEqual(self.writes, [expected_body])
+        written, = self.writes
+        self.assertRegex(written["confirmation_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(written, {**expected_body, "confirmation_id": written["confirmation_id"]})
         self.assertEqual(queued.value.json()["tasks"][0]["status"], "queued")
 
     def complete_writer(self):
@@ -331,6 +333,26 @@ class GuangyaDriveBrowserTests(unittest.TestCase):
         expect(self.page.locator("#gyBreadcrumb")).to_contain_text(KEYWORD)
         expect(self.page.locator("#appToastContainer").get_by_text("移动完成", exact=True)).to_be_visible()
         self.assert_fits_phone(self.search_input, self.page.locator("#gySortSelect"))
+
+    def test_delete_refreshes_current_page_of_same_search(self):
+        self.open_inbox(width=390)
+        self.search_drive()
+        target = self.drive_list.locator(f'[data-media-id="{MATCHED_FILE["file_id"]}"]')
+        target.locator(".gy-dir-action-btn").click()
+        self.page.locator('[data-browser-action="delete-item"]').click()
+        with self.page.expect_response("**/delete-item") as submission:
+            self.page.locator("#appConfirmSubmit").click()
+        self.assertEqual(submission.value.status, 202)
+        self.page.locator("#gyNextSearchPage").click()
+        expect(self.drive_list.get_by_text(MATCHED_TRAILER["name"], exact=True)).to_be_visible()
+        replacement = drive_item("new-page-item", "当前页后的资源.mkv", "inbox")
+        self.search_pages["2"] = [replacement]
+        self.complete_writer()
+        expect(self.page.locator("#gySearchPageLabel")).to_contain_text("第 2 页")
+        expect(self.drive_list.get_by_text(replacement["name"], exact=True)).to_be_visible()
+        expect(self.drive_list.get_by_text(MATCHED_TRAILER["name"], exact=True)).to_have_count(0)
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.writes[0]["file_id"], MATCHED_FILE["file_id"])
 
     def test_create_folder_inline_before_up_on_narrow_phone(self):
         self.open_inbox(width=320)

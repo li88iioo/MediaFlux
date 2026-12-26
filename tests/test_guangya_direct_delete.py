@@ -6,13 +6,15 @@ import re
 import unittest
 from unittest.mock import Mock, patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 from app import database as db
-from app.clients.guangya import GuangYaFile, GuangYaReadRejected
+from app.clients.guangya import GuangYaFile, GuangYaReadRejected, GuangYaWriteRejected
 from app.config import web_credentials
 from app.main import create_app
-from app.modules.directory_scrape_errors import DirectoryScrapePublicError
+from app.modules.directory_scrape_errors import DirectoryScrapePublicError, OrganizeWriteOutcomeUnknown
+from app.modules.guangya_fs_change import execute_browser_file_operation
 from app.modules.organize import OrganizeRules
 from tests.support import InitializedWebTestCase, isolated_test_database
 
@@ -44,7 +46,7 @@ class GuangYaDirectDeleteApiTests(InitializedWebTestCase):
         self.provider.file_info.side_effect = infos.get
 
         self.manager = Mock()
-        self.manager.start_operation.return_value = {
+        self.manager.start_durable_operation.return_value = {
             "ok": True,
             "task_id": "delete-task-1",
             "message": "删除光鸭目录项已启动",
@@ -109,7 +111,8 @@ class GuangYaDirectDeleteApiTests(InitializedWebTestCase):
         }
 
     def _scheduled_callback(self):
-        return self.manager.start_operation.call_args.args[2]
+        payload = self.manager.start_durable_operation.call_args.kwargs["payload"]
+        return lambda: execute_browser_file_operation(self.provider, payload, cancel_check=lambda: None)
 
     def test_directory_listing_marks_only_configured_video_extensions(self):
         response = self.client.get("/api/guangya/dirs?parent_id=root")
@@ -155,8 +158,8 @@ class GuangYaDirectDeleteApiTests(InitializedWebTestCase):
     def test_delete_item_submits_single_writer_task_and_callback_audits_provider(self):
         for file_id, is_dir in (("junk", False), ("folder", True)):
             with self.subTest(file_id=file_id):
-                self.manager.start_operation.reset_mock()
-                self.manager.start_operation.return_value = {
+                self.manager.start_durable_operation.reset_mock()
+                self.manager.start_durable_operation.return_value = {
                     "ok": True,
                     "task_id": f"delete-{file_id}",
                     "message": "删除光鸭目录项已启动",
@@ -169,7 +172,7 @@ class GuangYaDirectDeleteApiTests(InitializedWebTestCase):
 
                 self.assertEqual(response.status_code, 202)
                 self.assertEqual(response.json()["task_id"], f"delete-{file_id}")
-                args = self.manager.start_operation.call_args
+                args = self.manager.start_durable_operation.call_args
                 self.assertEqual(args.args[:2], ("删除光鸭目录项", "Season 1" if is_dir else " 广告.txt "))
                 repeated = self.client.post(
                     "/api/guangya/delete-item", json=self._delete_payload(file_id, is_dir=is_dir), headers=self.headers,
@@ -177,7 +180,7 @@ class GuangYaDirectDeleteApiTests(InitializedWebTestCase):
                 self.assertEqual(repeated.status_code, 202)
                 first_key = args.kwargs["dedupe_key"]
                 self.assertTrue(first_key)
-                self.assertEqual(first_key, self.manager.start_operation.call_args.kwargs["dedupe_key"])
+                self.assertEqual(first_key, self.manager.start_durable_operation.call_args.kwargs["dedupe_key"])
 
                 result = self._scheduled_callback()()
                 self.assertTrue(result["ok"])
@@ -193,7 +196,7 @@ class GuangYaDirectDeleteApiTests(InitializedWebTestCase):
                 self.provider.delete.reset_mock()
 
     def test_delete_callback_hides_provider_error_and_records_safe_audit(self):
-        self.provider.delete.side_effect = RuntimeError("opaque-provider-secret")
+        self.provider.delete.side_effect = GuangYaWriteRejected("delete", message="opaque-provider-secret")
         response = self.client.post(
             "/api/guangya/delete-item",
             json=self._delete_payload("junk"),
@@ -211,6 +214,35 @@ class GuangYaDirectDeleteApiTests(InitializedWebTestCase):
             ).fetchone()
         self.assertEqual(audit["status"], "failed")
         self.assertNotIn("opaque-provider-secret", str(audit["error"]))
+
+    def test_disconnect_after_delete_reconciles_original_id_or_remains_unknown(self):
+        for can_read_recycle in (True, False):
+            with self.subTest(can_read_recycle=can_read_recycle):
+                original = GuangYaFile("junk", " 广告.txt ", False, 64, "etag-junk", "root", updated_at=77)
+                self.provider.file_info.side_effect = None
+                self.provider.file_info.return_value = original
+                self.provider.list_recycle.side_effect = None if can_read_recycle else httpx.ReadTimeout("unavailable")
+                self.provider.list_recycle.return_value = [original]
+                self.provider.delete.reset_mock()
+
+                def write_then_disconnect(_ids):
+                    self.provider.file_info.return_value = None
+                    raise httpx.RemoteProtocolError("connection closed after write")
+
+                self.provider.delete.side_effect = write_then_disconnect
+                answer = self.client.post("/api/guangya/delete-item", json=self._delete_payload("junk"), headers=self.headers)
+                self.assertEqual(answer.status_code, 202)
+                if can_read_recycle:
+                    self.assertTrue(self._scheduled_callback()()["ok"])
+                else:
+                    with self.assertRaisesRegex(OrganizeWriteOutcomeUnknown, "勿重复提交"):
+                        self._scheduled_callback()()
+                self.provider.delete.assert_called_once_with(["junk"])
+                with db.get_conn() as conn:
+                    audit = conn.execute(
+                        "SELECT status FROM organize_delete_audit ORDER BY id DESC LIMIT 1",
+                    ).fetchone()
+                self.assertEqual(audit["status"], "success" if can_read_recycle else "interrupted")
 
     def test_delete_item_validates_request_and_rejects_busy_writer(self):
         missing_id = self.client.post(
@@ -230,7 +262,7 @@ class GuangYaDirectDeleteApiTests(InitializedWebTestCase):
         )
         self.assertEqual(invalid_type.status_code, 400)
 
-        self.manager.start_operation.return_value = {
+        self.manager.start_durable_operation.return_value = {
             "ok": False,
             "error": "网盘整理任务正在运行",
         }
@@ -267,8 +299,8 @@ class GuangYaDirectDeleteApiTests(InitializedWebTestCase):
                     self.provider.file_info.side_effect = lambda key: {
                         "junk": GuangYaFile("junk", " 广告.txt ", False, 64, "etag-junk", "root", updated_at=77)
                     }.get(key)
-                self.manager.start_operation.reset_mock()
-                self.manager.start_operation.return_value = {
+                self.manager.start_durable_operation.reset_mock()
+                self.manager.start_durable_operation.return_value = {
                     "ok": True, "task_id": f"task-{name}", "message": "started"
                 }
                 response = self.client.post(

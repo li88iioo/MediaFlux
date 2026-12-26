@@ -1159,11 +1159,11 @@ class OrganizeDurableOperationManagerTests(IsolatedDatabaseTestCase):
         ):
             self.assertEqual(recover_orphaned_organize_operation_jobs(), len(cases) + 1)
 
-        # 缺少签名任务绑定的旧 payload 在队列侧即拒绝，不再送入计划恢复读取器。
-        self.assertEqual(can_resume.call_count, 2)
+        # 已过期任务可只读查签名终态。无终态仍待核验，旧任务绑定仍在队列侧拒绝。
+        self.assertEqual(can_resume.call_count, 3)
         self.assertEqual(
             {str(call.args[0].get("case")) for call in can_resume.call_args_list},
-            {"false", "raises"},
+            {"false", "raises", "expired"},
         )
         get_organize_operation_job_result_2 = get_organize_operation_job(str(cases["cancelled"]["job_id"]))
         assert get_organize_operation_job_result_2 is not None

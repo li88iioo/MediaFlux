@@ -946,6 +946,15 @@ print(json.dumps({"pid": os.getpid(), "job_id": row["job_id"], "stats": result["
             ],
         )
 
+    def test_manual_review_keeps_completed_and_unknown_items_after_restart(self):
+        self._assert_durable_stats_reach_waiter(
+            {"total": 2, "created": 0, "renamed": 1, "unknown": 1, "failed": 0},
+            terminal="manual_review", operation_items=[
+                {"position": 1, "operation": "rename", "label": "改名：A → A-done", "status": "completed", "completed_actions": ["rename"]},
+                {"position": 2, "operation": "move", "label": "移动：B → archive", "status": "unknown", "completed_actions": [], "reason": "write_outcome_unknown"},
+            ],
+        )
+
     def test_cancelled_worker_preserves_verified_and_unstarted_items(self):
         self._assert_durable_stats_reach_waiter(
             {"total": 2, "created": 0, "renamed": 1, "failed": 0},
@@ -983,7 +992,7 @@ print(json.dumps({"pid": os.getpid(), "job_id": row["job_id"], "stats": result["
                 self.assertEqual(public.data["task"]["stats"], {})
 
         execution_result = {
-            "partial": terminal == "partial", "requires_manual": False,
+            "partial": terminal in {"partial", "manual_review"}, "requires_manual": terminal == "manual_review",
             "stats": {**stats, "internal_file_id": "private-item"},
             "copy_tasks": {"1": "private-copy-task-id"},
             "stage_sources": {

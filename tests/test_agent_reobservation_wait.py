@@ -348,9 +348,15 @@ async def failed_background_candidate(case, prepared, client):
         rows = conn.execute("SELECT * FROM organize_operation_jobs").fetchall()
     assert len(rows) == 1 and rows[0]["status"] == "pending"
     worker = _run_real_worker(jobs.claim_organize_operation_job(rows[0]["job_id"]))
-    get_organize_operation_job_result = jobs.get_organize_operation_job(rows[0]["job_id"])
-    assert get_organize_operation_job_result is not None
-    assert get_organize_operation_job_result["status"] in {"failed", "partial"}
+    job = jobs.get_organize_operation_job(rows[0]["job_id"])
+    assert job is not None
+    # 改名已发出，丢失回执且未能回读核实。只能待核验，不能当成确定失败重试。
+    assert job["status"] == "manual_review"
+    result = json.loads(job["result_json"])
+    assert result["stats"]["unknown"] == 1 and result["stats"]["failed"] == 0
+    item, = result["operation_items"]
+    assert item["operation"] == "rename" and item["status"] == "unknown"
+    assert item["reason"] == "write_outcome_unknown" and item["completed_actions"] == []
     assert client.write_calls == [("rename", "admitted.mp4")]
     assert case.media.executed == ["A"] and case.media.target("A").is_file()
     assert not case.media.source("A").exists()
@@ -362,6 +368,8 @@ async def failed_background_candidate(case, prepared, client):
     original_receipt = receipt(state, plan_id)
     wait = state.metadata["effect_waits"][plan_id]
     assert wait["final_result"]["ok"] is False
+    assert wait["final_result"]["status"] == "manual_review"
+    assert wait["final_result"]["data"]["operation_items"] == [item]
     assert effect_payload(state, wait["continuation"])["origin"]["reobservation_source"] == source
     # 冷 store 只读出密文来源；公开候选与普通 state JSON 不能夹带 source。
     assert PRIVATE not in json.dumps(state.to_payload(), ensure_ascii=False)

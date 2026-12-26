@@ -57,18 +57,21 @@ from app.repositories.download_staging import (
 )
 from app.repositories.organize_history import next_unsettled_organize_task_run, recover_return_receipts, settle_organize_task_run
 from app.repositories.organize_operation_jobs import (
+    BROWSER_FS_CHANGE_VERSION,
     CLOUD_COPY_PENDING_CODE,
     FROZEN_DIRECTORY_SCRAPE_VERSION,
     OrganizeOperationAdmissionError,
     OrganizeOperationCancelled,
     OrganizeOperationExpired,
     OrganizeOperationQueueFullError,
+    checkpoint_browser_copy,
     claim_organize_operation_job,
     count_pending_organize_operation_jobs,
     count_running_organize_operation_jobs,
     defer_organize_operation_job,
     enqueue_organize_operation_job,
     fail_pending_organize_operation_job,
+    find_browser_file_job,
     finish_organize_operation_job,
     get_organize_operation_job,
     get_organize_operation_job_for_owner,
@@ -272,6 +275,8 @@ def _operation_result_status(result: object) -> str:
     """按执行回执判定终态，单次/持久化操作共用，不能把返回字典当成功。"""
     if not isinstance(result, dict):
         return "completed"
+    if result.get("requires_manual") is True:
+        return "manual_review"
     if result.get("success") is False or result.get("ok") is False or result.get("failed"):
         return "partial" if result.get("completed") or result.get("partial") else "failed"
     if result.get("partial") is True:
@@ -954,7 +959,7 @@ class OrganizeTaskManager:
         except ValueError:
             row = None
         if row is None or row["purged_at"] is not None or (
-            web_owner is not None and row["job_kind"] != "directory_scrape"
+            web_owner is not None and row["job_kind"] not in {"directory_scrape", "agent_guangya_fs_change"}
         ):
             return None
         try:
@@ -1176,6 +1181,10 @@ class OrganizeTaskManager:
                 if self._shutting_down:
                     return {"ok": False, "error": "服务正在停止，暂不接受新的整理操作"}
                 available = self._worker is None and not self._has_unpersisted_settlement_locked()
+            if job_kind == "agent_guangya_fs_change" and payload.get("version") == BROWSER_FS_CHANGE_VERSION:
+                existing = find_browser_file_job(owner=owner, dedupe_key=dedupe_key, job_id=job_id)
+                if existing is not None:
+                    return self._durable_replay_receipt(existing)
             if not queue_if_busy:
                 if not available or not self._lock.acquire(blocking=False):
                     return busy
@@ -1213,22 +1222,8 @@ class OrganizeTaskManager:
                     "retryable": True, "error_code": "durable_queue_write_failed",
                 }
             task_id = str(row["job_id"] or "")
-            status = str(row["status"] or "")
             if replayed:
-                position = (
-                    organize_operation_queue_position(task_id)
-                    if status == "pending" else 0
-                )
-                return {
-                    "ok": True, "task_id": task_id,
-                    "message": (
-                        f"{operation}已排队" if status == "pending"
-                        else f"{operation}正在执行"
-                    ),
-                    "queued": status == "pending",
-                    "queue_position": position,
-                    "replayed": True,
-                }
+                return self._durable_replay_receipt(row)
 
             with self._state_lock:
                 can_launch_now = (
@@ -1290,6 +1285,20 @@ class OrganizeTaskManager:
                 ),
                 "queued": queued, "queue_position": position,
             }
+
+    @staticmethod
+    def _durable_replay_receipt(row) -> dict:
+        task_id = str(row["job_id"])
+        status = str(row["status"])
+        queued = status == "pending"
+        suffix = "已排队" if queued else "正在执行" if status == "running" else "已有受理记录"
+        return {
+            "ok": True, "task_id": task_id,
+            "message": f"{row['operation']}{suffix}",
+            "queued": queued,
+            "queue_position": organize_operation_queue_position(task_id) if queued else 0,
+            "replayed": True,
+        }
 
     def _launch_durable_operation_with_lock(self, row: Any) -> dict:
         task_id = str(row["job_id"] or "")
@@ -1391,8 +1400,19 @@ class OrganizeTaskManager:
             return {"status": "manual_review", "summary": "旧名称/清理任务已退役，请核验原对象后重新预览",
                     "stats": {"unknown": 1}, "cloud_write": False}
         if kind == "agent_guangya_fs_change":
-            from app.modules.guangya_fs_change import execute_fs_change_plan
+            from app.modules.guangya_fs_change import execute_browser_file_operation, execute_fs_change_plan
 
+            if payload.get("version") == BROWSER_FS_CHANGE_VERSION:
+                client = GuangYaClient()
+                try:
+                    return execute_browser_file_operation(
+                        client, payload, cancel_check=cancel_check,
+                        record_copy=lambda provider_task, item: checkpoint_browser_copy(
+                            task_id, lease_generation=generation, task_id=provider_task, item=item,
+                        ),
+                    )
+                finally:
+                    close_guangya_client(client)
             return execute_fs_change_plan(
                 payload, cancel_check=cancel_check, lease_generation=generation
             )
@@ -1421,9 +1441,14 @@ class OrganizeTaskManager:
                 result = getattr(exc, "operation_result", {})
                 cancelled = isinstance(exc, OrganizeOperationCancelled)
                 expired = isinstance(exc, OrganizeOperationExpired)
-                status = "cancelled" if cancelled else "manual_review" if expired or isinstance(exc, GuangYaFSCheckpointError) else "failed"
+                requires_review = (
+                    expired
+                    or isinstance(exc, (GuangYaFSCheckpointError, OrganizeWriteOutcomeUnknown))
+                    or (isinstance(result, dict) and result.get("requires_manual") is True)
+                )
+                status = "manual_review" if requires_review else "cancelled" if cancelled else "failed"
                 error_code = "" if cancelled else type(exc).__name__
-                error = "" if cancelled else (
+                error = "" if status == "cancelled" else (
                     public_error_message(exc) if isinstance(exc, DirectoryScrapePublicError)
                     else str(exc) if expired
                     else "操作检查点未能保存，请核对云端结果，勿重复提交" if status == "manual_review"

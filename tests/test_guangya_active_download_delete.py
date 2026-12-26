@@ -11,6 +11,7 @@ from app.repositories import organize_confirmations as organize_confirmations_re
 from app.repositories import download_requests as download_requests_repo
 from app.clients.guangya import GuangYaFile, GuangYaReadRejected
 from app.modules import download_staging_cleanup as cleanup
+from app.modules.guangya_fs_change import execute_browser_file_operation
 from app.modules.directory_scrape_errors import (
     DirectoryScrapeConflictError,
     public_error_message,
@@ -46,7 +47,7 @@ class _DeleteCase:
         self.provider = Mock(logged_in=True, credential_generation=1)
         self.provider.file_info.side_effect = self.nodes.get
         self.manager = Mock()
-        self.manager.start_operation.return_value = {"ok": True, "task_id": "delete-task"}
+        self.manager.start_durable_operation.return_value = {"ok": True, "task_id": "delete-task"}
         self.sequence = 0
 
     def request(self, **fields):
@@ -82,12 +83,15 @@ class _DeleteCase:
         })
         assert response.status_code == 202
         assert json.loads(bytes(response.body))["task_id"] == "delete-task"
-        call = self.manager.start_operation.call_args
+        call = self.manager.start_durable_operation.call_args
         assert call.args[:2] == ("删除光鸭目录项", item.name)
         assert call.kwargs["dedupe_key"]
         self.provider.file_info.assert_not_called()
         self.provider.delete.assert_not_called()
-        return call.args[2]
+        assert call.kwargs['job_kind'] == 'agent_guangya_fs_change'
+        assert call.kwargs['queue_if_busy'] is False
+        payload = call.kwargs['payload']
+        return lambda: execute_browser_file_operation(self.provider, payload, cancel_check=lambda: None)
 
     @staticmethod
     def audit():
@@ -140,6 +144,7 @@ def delete_case():
         case = _DeleteCase()
         with (
             patch.object(routes, "require_api_login"),
+            patch.object(routes, "csrf_token", return_value="browser-delete-case"),
             patch.object(routes, "read_guangya_credential_generation", return_value=1),
             patch.object(routes, "GuangYaClient", return_value=case.provider),
             patch("app.modules.organize_tasks.get_organize_manager", return_value=case.manager),

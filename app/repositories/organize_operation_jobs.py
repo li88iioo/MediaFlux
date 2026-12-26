@@ -28,6 +28,7 @@ _ALLOWED_KINDS = {
 _TERMINAL_STATUSES = {"completed", "partial", "failed", "cancelled", "manual_review"}
 _MAX_JSON_BYTES = 131_072
 FROZEN_DIRECTORY_SCRAPE_VERSION = 4
+BROWSER_FS_CHANGE_VERSION = 2
 _MAX_FROZEN_DIRECTORY_SCRAPE_BYTES = 8 * 1024 * 1024
 _MAX_RESULT_JSON_BYTES = 1_048_576
 _MAX_TEXT = 240
@@ -57,7 +58,7 @@ _ALLOWED_RESULT_STATS = {
     "empty_dirs_cleaned", "empty_dir_cleanup_not_empty", "source_dir_cleanup_not_empty",
     "strm_triggered", "strm_trigger_failed", "strm_scope_unknown", "strm_trigger_skipped",
     "quarantined", "empty_deleted", "verification_failed",
-    "precondition_failed", "trashed", "created", "copied",
+    "precondition_failed", "trashed", "created", "copied", "deleted", "unchanged", "unknown",
 }
 _ALLOWED_OPERATION_ITEM_OPS = {
     "rename", "move", "relocate", "copy", "trash", "create_directory",
@@ -233,7 +234,9 @@ def _sanitize_operation_items(value: object) -> list[dict[str, Any]]:
     return items
 
 
-def sanitize_organize_operation_result(value: object, *, web_scrape_id: str = "") -> dict[str, Any]:
+def sanitize_organize_operation_result(
+    value: object, *, web_scrape_id: str = "", browser_file_change: bool = False,
+) -> dict[str, Any]:
     """仅保留安全统计与有界、脱敏的逐项执行回执。"""
     if not isinstance(value, dict):
         return {}
@@ -261,6 +264,16 @@ def sanitize_organize_operation_result(value: object, *, web_scrape_id: str = ""
         result["stats"] = stats
     if "operation_items" in value:
         result["operation_items"] = _sanitize_operation_items(value["operation_items"])
+    if browser_file_change:
+        # 已登录的原会话可以读取项目的实际名称，保留合法的首尾空格。
+        for key in ("operation", "target_dir_id", "name", "file_id"):
+            if isinstance(value.get(key), str):
+                result[key] = value[key][:1024]
+        for key in ("ok", "is_dir"):
+            if type(value.get(key)) is bool:
+                result[key] = value[key]
+        if type(value.get("audit_id")) is int:
+            result["audit_id"] = value["audit_id"]
     if web_scrape_id and isinstance(value.get("directory"), str):
         log_ids = value.get("log_ids")
         result.update(
@@ -356,15 +369,18 @@ def _cloud_plan_job_payload(
         raise ValueError("光鸭云盘任务参数损坏") from exc
     if (
         not isinstance(payload, dict)
-        or int(payload.get("version") or 0) != 1
         or not hmac.compare_digest(
             str(payload.get("owner_digest") or ""),
             str(row["owner_digest"] or ""),
         )
+    ):
+        raise ValueError("光鸭云盘任务身份参数损坏")
+    if payload.get("version") == BROWSER_FS_CHANGE_VERSION:
+        return payload
+    if (
+        payload.get("version") != 1
         or not re.fullmatch(r"[0-9a-f]{32}", str(payload.get("plan_id") or ""))
-        or not re.fullmatch(
-            r"[0-9a-f]{64}", str(payload.get("plan_fingerprint") or "")
-        )
+        or not re.fullmatch(r"[0-9a-f]{64}", str(payload.get("plan_fingerprint") or ""))
     ):
         raise ValueError("光鸭云盘任务身份参数损坏")
     return payload
@@ -376,6 +392,8 @@ def _bind_fs_change_plan_to_job(row: dict[str, Any] | sqlite3.Row) -> None:
         return
     payload = _cloud_plan_job_payload(row)
     assert payload is not None
+    if payload.get("version") == BROWSER_FS_CHANGE_VERSION:
+        return
     from app.modules.guangya_fs_change import bind_fs_change_plan_job
 
     bind_fs_change_plan_job(
@@ -385,6 +403,32 @@ def _bind_fs_change_plan_to_job(row: dict[str, Any] | sqlite3.Row) -> None:
         job_id=str(row["job_id"] or ""),
         queue_until_epoch=float(row["expires_at"] or 0),
     )
+
+
+def checkpoint_browser_copy(
+    job_id: str, *, lease_generation: int, task_id: str, item: dict[str, Any],
+) -> None:
+    """原 Provider 复制号及源快照与当前执行租约一起落盘。"""
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM organize_operation_jobs WHERE job_id=? AND status='running' "
+            "AND lease_generation=? AND purged_at IS NULL",
+            (_safe_job_id(job_id), lease_generation),
+        ).fetchone()
+        payload = _cloud_plan_job_payload(row) if row is not None else None
+        if (not payload or payload.get("version") != BROWSER_FS_CHANGE_VERSION
+                or payload.get("operation") != "copy" or "copy_checkpoint" in payload):
+            raise OrganizeOperationAdmissionError()
+        payload["copy_checkpoint"] = {"task_id": task_id, "item": item}
+        raw = _safe_json(payload, field="光鸭复制核验参数")
+        auth = _payload_auth(
+            job_id=job_id, owner_digest=row["owner_digest"], job_kind=row["job_kind"], payload_json=raw,
+        )
+        conn.execute(
+            "UPDATE organize_operation_jobs SET payload_json=?,payload_auth=? WHERE job_id=?",
+            (raw, auth, job_id),
+        )
 
 
 def _sync_cloud_plan_terminal(
@@ -400,7 +444,7 @@ def _sync_cloud_plan_terminal(
         payload = _cloud_plan_job_payload(row)
         if payload is None:
             return
-        if job_kind == "agent_guangya_fs_change":
+        if job_kind == "agent_guangya_fs_change" and payload.get("version") == 1:
             from app.modules.guangya_fs_change import finalize_fs_change_plan_job
 
             stats = result.get("stats") if isinstance(result, dict) else {}
@@ -523,6 +567,10 @@ def enqueue_organize_operation_job(
         # job_id 必须进入签名后的私有 payload，使执行器能够对计划状态做
         # queued(job_id) -> running(job_id) 的 CAS，而不是只靠易竞态的文件状态。
         payload_to_store["job_id"] = safe_id
+    browser_file_change = (
+        safe_kind == "agent_guangya_fs_change"
+        and payload_to_store.get("version") == BROWSER_FS_CHANGE_VERSION
+    )
     # 目录检查最多接受两万项。逐文件规格随原任务保留，沿用单行事务和原有签名。
     max_payload_bytes = _MAX_FROZEN_DIRECTORY_SCRAPE_BYTES if (
         safe_kind == "directory_scrape" and payload_to_store.get("version") == FROZEN_DIRECTORY_SCRAPE_VERSION
@@ -542,7 +590,9 @@ def enqueue_organize_operation_job(
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _expire_pending(conn, current_epoch)
-        existing = conn.execute(
+        existing = _find_browser_file_job(
+            conn, owner_digest, digest, safe_id,
+        ) if browser_file_change else conn.execute(
             "SELECT * FROM organize_operation_jobs WHERE owner_digest=? "
             "AND dedupe_digest=? AND status IN ('pending','running') "
             "ORDER BY created_at,job_id LIMIT 1",
@@ -597,8 +647,36 @@ def enqueue_organize_operation_job(
                 on_admitted(conn, row, replayed)
             except Exception as exc:
                 raise OrganizeOperationAdmissionError() from exc
-        _bind_fs_change_plan_to_job(row)
+        if not browser_file_change:
+            _bind_fs_change_plan_to_job(row)
         return row, replayed
+
+
+def _find_browser_file_job(conn, owner_digest: str, dedupe_digest: str, job_id: str | None):
+    if job_id:
+        row = conn.execute(
+            "SELECT * FROM organize_operation_jobs WHERE job_id=? AND owner_digest=? AND purged_at IS NULL",
+            (job_id, owner_digest),
+        ).fetchone()
+        if row is not None:
+            if row["job_kind"] != "agent_guangya_fs_change" or row["dedupe_digest"] != dedupe_digest:
+                raise OrganizeOperationAdmissionError()
+            return row
+    # 同一对象的未决写入即使已冷启动也继续返回同一回执，避免重发复制/移动。
+    return conn.execute(
+        "SELECT * FROM organize_operation_jobs WHERE owner_digest=? AND dedupe_digest=? "
+        "AND job_kind='agent_guangya_fs_change' AND purged_at IS NULL "
+        "AND status IN ('pending','running','manual_review') ORDER BY created_at DESC LIMIT 1",
+        (owner_digest, dedupe_digest),
+    ).fetchone()
+
+
+def find_browser_file_job(*, owner: str, dedupe_key: str, job_id: str | None):
+    owner_digest = organize_operation_owner_digest(owner)
+    with get_conn() as conn:
+        return _find_browser_file_job(
+            conn, owner_digest, organize_operation_dedupe_digest(owner_digest, dedupe_key), job_id,
+        )
 
 
 def get_organize_operation_job(job_id: str) -> sqlite3.Row | None:
@@ -724,6 +802,9 @@ def _fs_job_recovery(row: sqlite3.Row) -> dict[str, Any]:
         payload = _cloud_plan_job_payload(row)
         if payload is None:
             raise ValueError("missing operation payload")
+        if payload.get("version") == BROWSER_FS_CHANGE_VERSION:
+            copy_in_flight = payload.get("operation") == "copy" and bool(row["started_at"])
+            return {"resumable": bool(copy_in_flight and payload.get("copy_checkpoint")), "copy_in_flight": copy_in_flight}
         from app.modules.guangya_fs_change import inspect_fs_change_plan_recovery
         return inspect_fs_change_plan_recovery(
             payload, job_id=str(row["job_id"]),
@@ -852,8 +933,13 @@ def finish_organize_operation_job(
         ).fetchone()
         if row is None:
             return False
+        try:
+            payload = _cloud_plan_job_payload(row)
+        except (TypeError, ValueError):
+            payload = None  # 破损参数仍可结算为失败回执。
         safe_result_payload = sanitize_organize_operation_result(
             result or {}, web_scrape_id=safe_id if row["job_kind"] == "directory_scrape" else "",
+            browser_file_change=(payload or {}).get("version") == BROWSER_FS_CHANGE_VERSION,
         )
         safe_result = _safe_json(
             safe_result_payload, field="光鸭操作任务结果", max_bytes=_MAX_RESULT_JSON_BYTES,
@@ -935,7 +1021,6 @@ def recover_orphaned_organize_operation_jobs() -> int:
     timestamp = now()
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        current_epoch = time.time()
         cloud_rows = conn.execute(
             "SELECT * FROM organize_operation_jobs "
             "WHERE status='running' AND job_kind IN "
@@ -955,13 +1040,28 @@ def recover_orphaned_organize_operation_jobs() -> int:
                 str(row["job_kind"] or "") != "agent_guangya_fs_change"
                 or bool(row["cancel_requested"])
                 or row["purged_at"] is not None
-                or float(row["expires_at"] or 0) <= current_epoch
                 or not verify_organize_operation_payload(row)
             ):
                 continue
-            if not _fs_job_recovery(row)["resumable"]:
+            recovery = _fs_job_recovery(row)
+            if not recovery["resumable"]:
                 continue
             resume_checked_at = time.time()
+            if recovery.get("terminal"):
+                # 原计划已有签名终态，即使执行期限已过也能只读补回回执。
+                result = _safe_json(
+                    sanitize_organize_operation_result(recovery["result"]),
+                    field="光鸭操作任务结果", max_bytes=_MAX_RESULT_JSON_BYTES,
+                )
+                conn.execute(
+                    "UPDATE organize_operation_jobs SET status=?,lease_generation=lease_generation+1,"
+                    "reference='',payload_json='{}',payload_auth='',result_json=?,error_code='',error='',"
+                    "finished_at=?,updated_at=? WHERE job_id=?",
+                    (recovery["terminal"], result, timestamp, timestamp, row["job_id"]),
+                )
+                resumed_job_ids.add(str(row["job_id"]))
+                _trim_terminal_history(conn, str(row["owner_digest"]))
+                continue
             cur = conn.execute(
                 "UPDATE organize_operation_jobs SET status='pending',"
                 "lease_generation=lease_generation+1,error_code=CASE WHEN error_code=? THEN error_code ELSE 'WorkerInterruptedResume' END,"

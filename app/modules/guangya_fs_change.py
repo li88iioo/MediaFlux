@@ -45,7 +45,9 @@ from app.modules.guangya_workspace import (
 from app.modules.organize_delete_audit import (
     DeleteCandidate,
     execute_recycle_bin_delete,
+    record_blocked_delete,
 )
+from app.modules.organize_execution import assert_staging_write_allowed
 from app.modules.process_lock import CrossProcessLock
 from app.modules.strm import cloud_change_sources, trigger_cloud_changes
 from app.modules.web_secret import get_web_secret
@@ -277,7 +279,7 @@ def inspect_fs_change_plan_recovery(
         if plan.get("status") == "running" and execution.get("checkpoint_version") == 2:
             execution = _read_fs_checkpoints(plan)
         resumable = bool(
-            plan.get("status") in {"running", "completed", "partial"}
+            plan.get("status") in {"running", "completed", "partial", "manual_review"}
             and execution.get("checkpoint_version") == 2
             and 0 < int(execution.get("lease_generation") or 0) <= lease_generation
             and len(execution.get("operation_items") or []) == len(plan.get("operations") or [])
@@ -292,9 +294,25 @@ def inspect_fs_change_plan_recovery(
             )
             for index, (item, outcome) in enumerate(zip(plan["operations"], execution["operation_items"]), 1)
         )
+        if plan.get("status") in {"completed", "partial", "manual_review"}:
+            return {"resumable": True, "copy_in_flight": active,
+                    "terminal": plan["status"], "result": _terminal_fs_result(plan["status"], execution)}
         return {"resumable": True, "copy_in_flight": active}
     except (GuangYaFSChangeError, TypeError, ValueError, KeyError):
         return unknown
+
+
+def _terminal_fs_result(status: str, execution: dict[str, Any]) -> dict[str, Any]:
+    outcomes = execution["operation_items"]
+    stats = dict(execution.get("stats") or {})
+    if status == "manual_review" and "unknown" not in stats:
+        # 旧检查点把结果未知也累计到了失败数。
+        unknown = sum(row["status"] == "unknown" for row in outcomes)
+        if unknown:
+            stats["unknown"] = unknown
+            stats["failed"] = max(0, stats.get("failed", 0) - unknown)
+    return {"stats": stats, "operation_items": outcomes,
+            "partial": status != "completed", "requires_manual": status == "manual_review"}
 
 
 def _append_journal(plan_id: str, event: dict[str, Any]) -> None:
@@ -2078,6 +2096,109 @@ def _validate_browser_target(client: GuangYaClient, target_dir_id: str, source_d
         current_id = folder.parent_id
 
 
+def execute_browser_file_operation(
+    client: GuangYaClient, payload: dict[str, Any], *, cancel_check: Callable[[], None],
+    record_copy: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """执行已经按 Web 会话受理的单项光鸭操作。"""
+    copy_checkpoint = payload.get("copy_checkpoint")
+    if copy_checkpoint:
+        if client.credential_generation != payload["credential_generation"] or not client.logged_in:
+            raise OrganizeWriteOutcomeUnknown("光鸭登录已变化，请在原账号核对已受理的复制，勿重复提交")
+        item = copy_checkpoint["item"]
+        _verify_browser_copy(client, item, copy_checkpoint["task_id"], cancel_check=cancel_check)
+        return {"ok": True, "operation": "copy", "target_dir_id": item["target_id"],
+                "name": item["source"]["name"], "stats": {"copied": 1}}
+    if client.credential_generation != payload["credential_generation"]:
+        raise DirectoryScrapeStateError("光鸭登录已变化，请刷新目录后重试")
+    if not client.logged_in:
+        raise DirectoryScrapeStateError("光鸭未登录，请重新登录后再试")
+    operation = payload["operation"]
+    if operation != "delete":
+        return execute_browser_file_change(
+            client, operation, target_dir_id=payload["target_dir_id"],
+            name=payload["name"], file_id=payload["file_id"],
+            expected_parent_id=payload["expected_parent_id"], expected_name=payload["expected_name"],
+            cancel_check=cancel_check, record_copy=record_copy,
+        )
+
+    file_id = payload["file_id"]
+    item = require_browser_item(client, file_id, "项目")
+    if payload["expected_name"] and item.name != payload["expected_name"]:
+        raise DirectoryScrapeConflictError("项目名称已变化，请刷新后重新确认")
+    if payload["expected_parent_id"] and item.parent_id != payload["expected_parent_id"]:
+        raise DirectoryScrapeConflictError("项目所在目录已变化，请刷新后重新确认")
+    if payload["expected_is_dir"] is not None and item.is_dir is not payload["expected_is_dir"]:
+        raise DirectoryScrapeConflictError("项目类型已变化，请刷新后重新确认")
+    if payload["expected_etag"] and (item.etag or "") != payload["expected_etag"]:
+        raise DirectoryScrapeConflictError("项目版本已变化，请刷新后重新确认")
+    if payload["expected_updated_at"] and (item.updated_at or 0) != payload["expected_updated_at"]:
+        raise DirectoryScrapeConflictError("项目更新时间已变化，请刷新后重新确认")
+    candidate = DeleteCandidate(file_id, item.name, item.parent_id, max(0, item.size or 0), item.etag or "")
+    try:
+        assert_guangya_download_delete_allowed(client, item)
+    except DirectoryScrapeConflictError as exc:
+        record_blocked_delete(trigger="web_direct_delete", reason=str(exc), candidate=candidate)
+        raise
+
+    def delete_verified_item():
+        cancel_check()
+        try:
+            assert_guangya_download_delete_allowed(client, item)
+        except DirectoryScrapeConflictError as exc:
+            setattr(exc, "provider_write_not_started", True)
+            raise
+        return client.delete([file_id])
+
+    audit = execute_recycle_bin_delete(
+        client, trigger="web_direct_delete", reason="用户已在 Web 目录浏览中确认移入回收站",
+        candidate=candidate, safe_failure_message="光鸭删除项目失败，请稍后重试",
+        delete_operation=delete_verified_item,
+    )
+    return {"ok": True, "file_id": file_id, "is_dir": item.is_dir,
+            "audit_id": audit["audit_id"], "stats": {"deleted": 1}}
+
+
+def _verify_browser_copy(
+    client: GuangYaClient, item: dict[str, Any], task_id: str, *, cancel_check: Callable[[], None] | None,
+) -> None:
+    source, target = item["source"], item["target_id"]
+    name = source["name"]
+    copied: GuangYaFile | None = None
+
+    def verify() -> bool:
+        nonlocal copied
+        if task_id and not _copy_task_completed(client, task_id):
+            return False
+        copied = _copy_target_entry(client, target, source, name)
+        return copied is not None
+
+    try:
+        verified = (bool(task_id) or not source["is_dir"]) and _wait_for_fs_verification(
+            verify, copy_task_id=task_id, cancel_check=cancel_check,
+        )
+        if verified and source["is_dir"]:
+            # 先确认根目录可见，再核对一次完整子树。
+            verified = copied is not None and _copy_output(
+                client, item, {}, cancel_check, name=name, copied_id=copied.file_id,
+            ) is not None
+    except GuangYaWriteRejected as exc:
+        raise DirectoryScrapeStateError("光鸭复制任务失败，请核对目标目录后再试") from exc
+    except GuangYaFSCopyPending as exc:
+        exc.operation_result = {"stats": {"copied": 0}}
+        raise
+    except Exception:  # 云端复制已经提交，读取异常不能视为未执行。
+        verified = False
+    if not verified:
+        message = (
+            "光鸭目录复制结果暂未确认，请核对目标目录及子项，勿重复提交"
+            if source["is_dir"] else "光鸭复制结果暂未确认，请核对目标目录，勿重复提交"
+        )
+        if source["is_dir"] and task_id and re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", task_id):
+            message += f"（光鸭任务号 {task_id}）"
+        raise OrganizeWriteOutcomeUnknown(message)
+
+
 def execute_browser_file_change(
     client: GuangYaClient,
     operation: str,
@@ -2087,6 +2208,8 @@ def execute_browser_file_change(
     file_id: str,
     expected_parent_id: str,
     expected_name: str,
+    cancel_check: Callable[[], None] | None = None,
+    record_copy: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """持有统一 Writer 时复核浏览器选中的 ID，并执行和核验单步写入。"""
     source = None
@@ -2124,54 +2247,43 @@ def execute_browser_file_change(
         except Exception as exc:
             raise DirectoryScrapeConflictError("无法完整读取源目录，未提交复制") from exc
 
-    copy_task_id = ""
-    unknown = "光鸭写入结果暂未确认，请核对目标目录后再试"
-    if directory_copy:
-        unknown = "光鸭目录复制结果暂未确认，请核对目标目录及子项，勿重复提交"
-
-    def review_copy_outcome(message: str) -> OrganizeWriteOutcomeUnknown:
-        if directory_copy and copy_task_id and re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", copy_task_id):
-            message += f"（光鸭任务号 {copy_task_id}）"
-        return OrganizeWriteOutcomeUnknown(message)
+    if cancel_check is not None:
+        cancel_check()
+    assert_staging_write_allowed(
+        client, source_parent_id=(source_dir_id or source.parent_id) if source is not None else "",
+        target_id=target_dir_id,
+    )
+    unknown = "光鸭写入结果暂未确认，请核对目标目录，勿重复提交"
 
     try:
         if operation == "copy":
             copy_task_id = client.copy([file_id], target_dir_id)
-            copied: GuangYaFile | None = None
-
-            def verify_copy() -> bool:
-                nonlocal copied
-                if copy_task_id and not _copy_task_completed(client, copy_task_id):
-                    return False
-                copied = _copy_target_entry(client, target_dir_id, item["source"], name)
-                return copied is not None
-
-            verified = (bool(copy_task_id) or not directory_copy) and _wait_for_fs_verification(
-                verify_copy, copy_task_id=copy_task_id,
-            )
-            if directory_copy and verified:
-                # 轻量轮询确认根目录可见，再核对一次完整子树，避免重复扫描大目录。
-                verified = copied is not None and _copy_output(
-                    client, item, {}, None, name=name, copied_id=copied.file_id,
-                ) is not None
+            if copy_task_id and record_copy is not None:
+                record_copy(copy_task_id, item)
+            _verify_browser_copy(client, item, copy_task_id, cancel_check=cancel_check)
+            verified = True
         else:
             created_id = ""
             if operation == "mkdir":
                 created_id = client.create_dir(name, target_dir_id)
             else:
                 client.move([file_id], target_dir_id)
-            verified = verify_guangya_write(lambda: _verify_after(client, item, created_id))
+            verified = verify_guangya_write(lambda: _verify_after(client, item, created_id), cancel_check=cancel_check)
     except GuangYaWriteRejected as exc:
-        if exc.code == "task_failed":
-            raise DirectoryScrapeStateError("光鸭复制任务失败，请核对目标目录后再试") from exc
         raise DirectoryScrapeStateError("光鸭拒绝了写入，请刷新目录并检查目标权限或同名占用") from exc
-    except GuangYaFSCopyPending as exc:
-        raise review_copy_outcome("光鸭已受理复制，云端仍在处理中，请稍后核对目标目录") from exc
+    except (GuangYaFSCopyPending, DirectoryScrapeStateError):
+        raise
     except Exception as exc:  # noqa: BLE001 - SDK异常无法区分写入前后。
         logger.warning("光鸭浏览器写入未能核验 operation=%s type=%s", operation, type(exc).__name__)
-        raise review_copy_outcome(unknown) from exc
+        if operation == "move":
+            try:
+                if _verify_after(client, item, ""):
+                    return {**receipt, "stats": {"moved": 1}}
+            except Exception:
+                pass  # 远端后置条件读不到时保留待核验。
+        raise OrganizeWriteOutcomeUnknown(unknown) from exc
     if not verified:
-        raise review_copy_outcome(unknown)
+        raise OrganizeWriteOutcomeUnknown(unknown)
     return {**receipt, "stats": {_operation_stat_key(item["op"]): 1}}
 
 
@@ -2201,6 +2313,22 @@ def _apply_fs_operation(
                 checkpoint()  # 先落盘意图，崩溃后不得把已发起当作未开始。
                 if cancel_check is not None:
                     cancel_check()  # fsync期间到达的取消也必须在发请求前生效。
+                try:
+                    source_dir = str(source.get("file_id" if source.get("is_dir") else "parent_id") or "")
+                    target = (
+                        _directory_id(item, created_targets, role="parent") if action == "create_directory"
+                        else _directory_id(item, created_targets) if action in {"move", "copy"}
+                        else ""
+                    )
+                    if source.get("is_dir") and action in {"move", "trash"}:
+                        assert_guangya_download_delete_allowed(
+                            client, GuangYaFile(source_dir, str(source["name"]), True,
+                                                parent_id=str(source["parent_id"])),
+                            action="移动" if action == "move" else "删除",
+                        )
+                    assert_staging_write_allowed(client, source_parent_id=source_dir, target_id=target)
+                except DirectoryScrapeConflictError as exc:
+                    raise GuangYaFSChangeStale(str(exc)) from exc
             except Exception:
                 outcome.clear()
                 outcome.update(before_write)  # 日志未能保存时本阶段尚未发起。
@@ -2232,13 +2360,18 @@ def _apply_fs_operation(
                         str(source["file_id"]), expected_etag=(current.etag or ""),
                         expected_updated_at=max(0, (current.updated_at or 0)),
                     )
-                execute_recycle_bin_delete(
-                    client, trigger="agent_guangya_fs_change", reason="Agent 已确认的光鸭文件变更计划",
-                    candidate=DeleteCandidate(file_id=str(source["file_id"]), name=str(source.get("name") or ""),
-                        parent_id=str(source.get("parent_id") or "0"), size=max(0, int(source.get("size") or 0)),
-                        gcid=str(source.get("etag") or "")),
-                    safe_failure_message="光鸭对象移入回收站失败", delete_operation=delete_operation,
-                )
+                try:
+                    execute_recycle_bin_delete(
+                        client, trigger="agent_guangya_fs_change", reason="Agent 已确认的光鸭文件变更计划",
+                        candidate=DeleteCandidate(file_id=str(source["file_id"]), name=str(source.get("name") or ""),
+                            parent_id=str(source.get("parent_id") or "0"), size=max(0, int(source.get("size") or 0)),
+                            gcid=str(source.get("etag") or "")),
+                        safe_failure_message="光鸭对象移入回收站失败", delete_operation=delete_operation,
+                    )
+                except RuntimeError as exc:
+                    if isinstance(exc.__cause__, GuangYaWriteRejected):
+                        raise exc.__cause__ from None
+                    raise
             else:
                 raise GuangYaFSChangeError("光鸭变更计划包含未知操作")
             # 写入已返回；trash 的成功审计也已落盘。后续失败属于回读，不是审计丢失。
@@ -2354,16 +2487,27 @@ def _reconcile_fs_operations(client, operations, outcomes, created_targets, stat
                         outcome.update(status="partial", completed_actions=[actions[0]])
                 except Exception:
                     pass  # 中间状态也不可读时仍是未知，不补发任一阶段。
+    stats.pop("unknown", None)
     for key in ("renamed", "moved", "relocated", "copied", "trashed", "created", "failed"):
         stats[key] = 0
+    requires_manual = bool(stats.get("audit_failures"))
     for item, outcome in zip(operations, outcomes):
         if outcome["status"] == "completed":
             stats[_operation_stat_key(item["op"])] += 1
-        elif outcome["status"] != "not_started" and outcome["position"] not in resumable | waiting_copies:
+        elif outcome["position"] in resumable | waiting_copies:
+            continue
+        elif outcome["status"] == "unknown" or (
+            outcome["status"] == "partial"
+            and outcome.get("reason") not in {"write_rejected", "precondition_failed", "dependency_failed"}
+        ):
+            stats["unknown"] = stats.get("unknown", 0) + 1
+            requires_manual = True
+        elif outcome["status"] != "not_started":
             stats["failed"] += 1
-    uncertain = bool(stats.get("audit_failures") or any(
-        row["status"] in {"unknown", "partial"} and row["position"] not in resumable | waiting_copies for row in outcomes))
-    return uncertain, resumable, waiting_copies
+            # 恢复时半步无法接续，即使下一步已明确拒绝，也须先核对中间状态，不能追加写入。
+            if outcome["status"] == "partial":
+                requires_manual = True
+    return requires_manual, resumable, waiting_copies
 
 
 def _reset_fs_checkpoint_cursor(plan_id, execution):
@@ -2586,7 +2730,6 @@ def execute_fs_change_plan(
     plan, recovering, expected_generation = _load_fs_execution_plan(payload, lease_generation)
     plan_id, job_id = str(plan["plan_id"]), str(payload["job_id"])
     previous = plan.get("execution") or {}
-    client = client_factory()
     stats = {
         "total": len(plan.get("operations") or []),
         "renamed": 0,
@@ -2610,6 +2753,15 @@ def execute_fs_change_plan(
         outcomes = previous["operation_items"]
         stats.update(previous.get("stats") or {})
     result = {"partial": False, "requires_manual": False, "stats": stats, "operation_items": outcomes}
+    if recovering and plan["status"] in {"completed", "partial", "manual_review"}:
+        # 执行器终态已落盘，只补队列回执，不开云盘客户端或重放任何步骤。
+        update_fs_change_plan_execution(plan_id, status=plan["status"],
+            execution={**previous, "lease_generation": lease_generation},
+            expected_statuses={plan["status"]}, expected_job_id=job_id,
+            expected_lease_generation=int(previous["lease_generation"]))
+        return _terminal_fs_result(plan["status"], previous)
+
+    client = client_factory()
     started_at = str(previous.get("started_at") or _now_iso())
     created_targets = dict(previous.get("created_targets") or {}) if recovering else {}
     strm_scope = previous.get("strm_scope") if recovering else None
@@ -2629,14 +2781,6 @@ def execute_fs_change_plan(
             item=None if begin_finalization else item, outcome=None if begin_finalization else outcome,
             begin_finalization=begin_finalization)
     try:
-        if recovering and plan["status"] in {"completed", "partial"}:
-            # 执行器终态已可靠落盘，只补齐丢失的队列回执，不再写云盘。
-            update_fs_change_plan_execution(plan_id, status=plan["status"],
-                execution={**previous, "lease_generation": lease_generation},
-                expected_statuses={plan["status"]}, expected_job_id=job_id,
-                expected_lease_generation=int(previous["lease_generation"]))
-            result["partial"] = plan["status"] == "partial"
-            return result
         if (
             not client.logged_in
             or client.credential_generation != expected_generation
@@ -2778,12 +2922,14 @@ def execute_fs_change_plan(
                         stats["verification_failed"] += 1
                     outcome.update(status="unknown" if provider_write_started else "failed")
                     outcome.setdefault("reason", "write_outcome_unknown" if provider_write_started else "execution_error")
-                    stats["failed"] += 1
                     if provider_write_started:
                         # 任何写入都可能已被 Provider 接受；传输/回读失败不能
                         # 证明未执行，统一交人工核查，禁止按普通失败盲重试。
                         persistence_uncertain = True
-                    status = "failed"
+                        stats["unknown"] = stats.get("unknown", 0) + 1
+                    else:
+                        stats["failed"] += 1
+                    status = outcome["status"]
             try:
                 _append_journal(
                     plan_id,

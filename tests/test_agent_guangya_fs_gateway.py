@@ -503,7 +503,13 @@ class GuangYaFSGatewayTests(unittest.TestCase):
                     with mock.patch.object(client, 'move', wraps=client.move) as moved, mock.patch.object(client, 'rename', wraps=client.rename) as renamed:
                         result = guangya_fs_change.execute_fs_change_plan(payload, client_factory=lambda: cast(GuangYaClient, client), lease_generation=3)
                     self.assertTrue(result['requires_manual'])
-                    self.assertEqual(result['operation_items'][0]['status'], 'partial')
+                    first = result['operation_items'][0]
+                    self.assertEqual(first['status'], 'partial')
+                    self.assertEqual(first['completed_actions'], ['move' if move_first else 'rename'])
+                    self.assertEqual(result['stats']['failed'], int(changed != 'missing_snapshot'))
+                    self.assertEqual(result['stats'].get('unknown', 0), int(changed == 'missing_snapshot'))
+                    if changed != 'missing_snapshot':
+                        self.assertEqual(first['reason'], 'write_rejected' if changed == 'rejected' else 'precondition_failed')
                     self.assertEqual(result['operation_items'][1]['status'], 'not_started')
                     moved.assert_not_called()
                     renamed.assert_not_called()
@@ -1288,7 +1294,13 @@ class GuangYaFSGatewayTests(unittest.TestCase):
                     result = guangya_fs_change.execute_fs_change_plan(payload, client_factory=lambda: cast(GuangYaClient, client))
                     self.assertEqual(result['partial'], mode != 'timeout_after_apply')
                     self.assertEqual(result['requires_manual'], mode == 'timeout_before_apply')
+                    self.assertEqual(result['stats']['failed'], int(mode == 'rejected'))
+                    self.assertEqual(result['stats'].get('unknown', 0), int(mode == 'timeout_before_apply'))
                     item_result = result['operation_items'][0]
+                    self.assertEqual(item_result.get('reason'), {
+                        'rejected': 'write_rejected', 'timeout_before_apply': 'write_outcome_unknown',
+                        'timeout_after_apply': None,
+                    }[mode])
                     self.assertEqual(item_result['status'], {'rejected': 'partial', 'timeout_before_apply': 'unknown', 'timeout_after_apply': 'completed'}[mode])
                     self.assertEqual(item_result['completed_actions'], ['move', 'rename'] if mode == 'timeout_after_apply' else ['move'])
                     self.assertNotIn('file_id', item_result)
@@ -1853,8 +1865,22 @@ class GuangYaFSGatewayTests(unittest.TestCase):
                         if acknowledged:
                             result = guangya_fs_change.execute_fs_change_plan(payload, client_factory=lambda: cast(GuangYaClient, client), lease_generation=2)
                         else:
+                            assert result is not None
+                            self.assertTrue(result['partial'] and result['requires_manual'])
+                            self.assertEqual((result['stats']['unknown'], result['stats']['failed']), (1, 0))
+                            copy_item, parent = result['operation_items']
+                            self.assertEqual((copy_item['status'], copy_item['reason']), ('unknown', 'write_outcome_unknown'))
+                            self.assertEqual(copy_item['completed_actions'], [])
+                            self.assertEqual(parent['status'], 'not_started')
+                            # 旧租约不可重领。新租约只能从签名终态补回执，不能再访云端。
+                            factory = mock.Mock(side_effect=AssertionError('终态补回执不得创建云盘客户端'))
                             with self.assertRaises(guangya_fs_change.GuangYaFSChangeStale):
-                                guangya_fs_change.execute_fs_change_plan(payload, client_factory=lambda: cast(GuangYaClient, client), lease_generation=2)
+                                guangya_fs_change.execute_fs_change_plan(payload, client_factory=factory, lease_generation=1)
+                            replay = guangya_fs_change.execute_fs_change_plan(payload, client_factory=factory, lease_generation=2)
+                            self.assertEqual(replay, result)
+                            with self.assertRaises(guangya_fs_change.GuangYaFSChangeStale):
+                                guangya_fs_change.execute_fs_change_plan(payload, client_factory=factory, lease_generation=2)
+                            factory.assert_not_called()
                         repeated.assert_not_called()
                         task.assert_not_called()
                     assert result is not None

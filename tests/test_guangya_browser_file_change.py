@@ -44,7 +44,7 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
         self.provider.move.side_effect = self._move
         self.provider.copy.side_effect = self._copy
         self.provider.task_status.return_value = {"data": {"status": 2}}
-        self.enterContext(patch("app.routes.guangya_api.GuangYaClient", return_value=self.provider))
+        self.enterContext(patch("app.modules.organize_tasks.GuangYaClient", return_value=self.provider))
 
         self.manager = OrganizeTaskManager()
         self.finished = Event()
@@ -123,6 +123,26 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
         self.provider.move.assert_not_called()
         self.provider.create_dir.assert_not_called()
 
+    def test_original_confirmation_and_receipt_survive_cold_manager(self):
+        confirmation_id = "b" * 32
+        payload = self._payload("move", confirmation_id=confirmation_id)
+        task = self._run(payload)
+        self.assertEqual((task["id"], task["status"], task["result"]["name"]),
+                         (confirmation_id, "completed", " 影片.mkv "))
+        self.assertTrue(self.manager.shutdown(timeout=5))
+        cold = OrganizeTaskManager()
+        self.addCleanup(cold.shutdown, timeout=5)
+        with patch("app.modules.organize_tasks.get_organize_manager", return_value=cold):
+            self.assertEqual(self._receipt(confirmation_id), task)
+            replay = self._post(payload)
+            self.assertEqual(replay.status_code, 202)
+            self.assertTrue(replay.json()["replayed"])
+            self.assertEqual(replay.json()["task_id"], confirmation_id)
+            changed = self._post({**payload, "target_dir_id": "0"})
+            self.assertEqual(changed.status_code, 409)
+        self.provider.move.assert_called_once_with(["movie"], "target")
+        self.assertEqual(self.files["movie"].parent_id, "target")
+
     def test_validates_operation_fields_and_root_source_before_writer(self):
         for payload in (
             {"operation": ["copy"], "target_dir_id": "target"},
@@ -174,7 +194,7 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
         replacement.create_dir.side_effect = create_on_replacement
         current = self.provider
         entered, release = Event(), Event()
-        run_operation = self.manager._run_operation
+        run_operation = self.manager._run_durable_operation
 
         def wait_before_execution(*args):
             entered.set()
@@ -182,8 +202,8 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
                 run_operation(*args)
 
         with (
-            patch("app.routes.guangya_api.GuangYaClient", side_effect=lambda: current),
-            patch.object(self.manager, "_run_operation", side_effect=wait_before_execution),
+            patch("app.modules.organize_tasks.GuangYaClient", side_effect=lambda: current),
+            patch.object(self.manager, "_run_durable_operation", side_effect=wait_before_execution),
         ):
             try:
                 response = self._post(payload)
@@ -268,6 +288,8 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
                 for file_id in ("copy-folder", "copy-nested", "copy-episode", "unexpected"):
                     self.files.pop(file_id, None)
                 self.provider.copy.reset_mock()
+                target = f"target-{problem}"
+                self.files[target] = GuangYaFile(target, target, True)
 
                 def copy(file_ids, parent_id):
                     task_id = self._copy(file_ids, parent_id)
@@ -288,17 +310,20 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
                 self.provider.copy.side_effect = copy
                 self.provider.list_dir.side_effect = list_dir
                 with patch("app.modules.guangya_fs_change._MAX_COPY_ITEMS", 2):
-                    task = self._run(self._payload("copy", "folder"))
+                    payload = self._payload("copy", "folder", target)
+                    task = self._run(payload)
                 self.assertEqual(task["status"], "manual_review", task)
                 self.assertIn("provider-copy-task", task["error"])
                 self.assertNotIn("copied", (task["result"] or {}).get("stats", {}))
                 self.assertIn("episode", self.files)
                 self.assertIn("copy-folder", self.files)
                 if problem == "missing":
-                    refused = self._run(self._payload("copy", "folder"))
-                    self.assertEqual(refused["status"], "failed", refused)
-                    self.assertIn("同名", refused["error"])
-                self.provider.copy.assert_called_once_with(["folder"], "target")
+                    replay = self._post(payload)
+                    self.assertEqual(replay.status_code, 202)
+                    self.assertTrue(replay.json()["replayed"])
+                    self.assertEqual(replay.json()["task_id"], task["id"])
+                    self.assertEqual(self._receipt(task["id"]), task)
+                self.provider.copy.assert_called_once_with(["folder"], target)
 
     def test_directory_copy_refuses_to_write_when_source_exceeds_snapshot_budget(self):
         with patch("app.modules.guangya_fs_change._MAX_COPY_ITEMS", 1):
@@ -336,14 +361,29 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
         self.provider.copy.assert_called_once_with(["folder"], "target")
         self.provider.create_dir.assert_not_called()
 
-    def test_accepted_copy_still_running_gets_review_receipt(self):
+    def test_accepted_copy_resumes_original_provider_task_from_cold_manager(self):
         self.provider.task_status.return_value = {"data": {"status": 1}}
-        task = self._run(self._payload("copy", "folder"))
-        self.assertEqual(task["status"], "manual_review", task)
-        self.assertIn("已受理复制", task["error"])
-        self.assertIn("仍在处理中", task["error"])
-        self.assertIn("provider-copy-task", task["error"])
+        payload = self._payload("copy", "folder")
+        task = self._run(payload)
+        self.assertEqual(task["status"], "queued", task)
+        self.assertIn("仍在处理中", task["message"])
+        self.assertNotIn("provider-copy-task", str(task))
+        self.assertTrue(self.manager.shutdown(timeout=5))
+
+        cold = OrganizeTaskManager()
+        self.addCleanup(cold.shutdown, timeout=5)
+        self.finished.clear()
+        self.provider.task_status.return_value = {"data": {"status": 2}}
+        with (patch("app.modules.organize_tasks.get_organize_manager", return_value=cold),
+              patch("app.repositories.organize_operation_jobs.CLOUD_COPY_POLL_SECONDS", 0),
+              patch.object(cold, "_wake_download_tracker", self.finished.set)):
+            replay = self._post(payload)
+            self.assertEqual(replay.json()["task_id"], task["id"])
+            cold.resume()
+            self.assertTrue(self.finished.wait(5))
+            self.assertEqual(self._receipt(task["id"])["result"]["stats"], {"copied": 1})
         self.provider.copy.assert_called_once_with(["folder"], "target")
+        self.assertTrue(all(call_.args == ("provider-copy-task",) for call_ in self.provider.task_status.call_args_list))
 
     def test_copy_with_terminal_task_requires_matching_target_entry(self):
         self.provider.copy.side_effect = None
@@ -354,10 +394,10 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
         self.provider.copy.assert_called_once_with(["folder"], "target")
 
     def test_empty_file_copy_requires_a_zero_byte_target(self):
-        source = replace(self.files["movie"], size=0, etag="")
-        self.files["movie"] = source
         for size, expected in ((8192, "manual_review"), (0, "completed")):
             with self.subTest(size=size):
+                source = replace(self.files["movie"], file_id=f"empty-{size}", size=0, etag="")
+                self.files[source.file_id] = source
                 self.files.pop("new-copy", None)
                 self.provider.copy.reset_mock()
 
@@ -366,9 +406,9 @@ class GuangYaBrowserFileChangeTests(InitializedWebTestCase):
                     return ""  # 旧版接口没有任务 ID，只能从目标目录核验。
 
                 self.provider.copy.side_effect = copy
-                task = self._run(self._payload("copy"))
+                task = self._run(self._payload("copy", source.file_id))
                 self.assertEqual(task["status"], expected, task)
-                self.provider.copy.assert_called_once_with(["movie"], "target")
+                self.provider.copy.assert_called_once_with([source.file_id], "target")
 
     def test_directory_entry_alone_does_not_prove_copy_completed(self):
         self.provider.task_status.return_value = {"data": {"status": 3}}
