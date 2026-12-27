@@ -1,6 +1,6 @@
 # MediaFlux Jellyfin 插件
 
-版本 **0.1.8**（程序集 / manifest **0.1.8.0**）。已验证 **Jellyfin 12.2 / 12.3 / 12.4，.NET 10**。编译 API 基线为 `12.2.0`，manifest 最低 ABI 为 `12.2.0.0`。未来版本仍需独立验证。
+版本 **0.1.9**（程序集 / manifest **0.1.9.0**）。已验证 **Jellyfin 12.2 / 12.3 / 12.4，.NET 10**。编译 API 基线为 `12.2.0`，manifest 最低 ABI 为 `12.2.0.0`。未来版本仍需独立验证。
 
 插件默认关闭，仅拦截用户明确发起的 Jellyfin `DELETE /Items/{itemId}`、`DELETE /Items?ids=...`。扫描发现 STRM 消失、清库或定时任务不会触发 MF 云端删除；插件关闭或请求完全不涉及映射内 STRM 时，继续原生删除行为。
 
@@ -62,6 +62,7 @@ Jellyfin 在所选电影／单集中明确记录的 `AdditionalParts` 可一并�
 - 提交前（登录 / 能力握手之后）及 MF 成功后，使用同一套逻辑检查原生范围、目录快照、STRM 集合 / 原始字节哈希、可见性 / `CanDelete`、主版本与关联版本。
 - 重新加载原生子项缓存，拒绝新增 / 换路径 / 换类型的原生递归删除对象。任何新增文件（包括 `1.X`、封面）、目录或 STRM 都不能扩张最初授权。
 - MF 成功后允许原有文件或整个原有目录已被联动删除；不会把缺失文件当成新的删除触发器。剩余 STRM 必须仍与原 fingerprint 一致。
+- 最终复核通过后，传给 Jellyfin 的批量删除 ID 去重，并合并已由所选父目录原生递归覆盖的子项。其他选中条目继续交给原生批量删除。
 - MF 失败、partial、超时、失联、权限或内容变化均阻断本地删除；不会重新登录后重放云端 POST。已提交任务时先核对 MF 日志，勿盲目重试。
 
 单次最多 1000 个 STRM，单项原生文件范围 / 递归对象检查最多 10000 条。最后一次复核与 Jellyfin 原生操作并非跨进程文件系统事务；不要在明确删除期间并发向该目录写入媒体。MF 的已完成任务也无法因本地复核拒绝而回滚。
@@ -109,4 +110,4 @@ DOTNET_BIN=dotnet bash plugins/MediaFlux.Jellyfin/scripts/package.sh
 
 发版前在 `changelog.json` 写入新版本的真实更新说明（以上一插件标签到本次提交的变更为准）；缺少当前版本说明时打包直接失败，不再以简介代替。发布清单同时用该文件修正已发布版本的说明文字，资产地址与校验值不变。
 
-脚本校验版本、框架 / ABI、插件 ID、更新说明，生成 `artifacts/MediaFlux.Jellyfin-0.1.8.0.zip` 和 SHA256。包内 README 使用 `docs/jellyfin-plugin.md` 用户指南。
+脚本校验版本、框架 / ABI、插件 ID、更新说明，生成 `artifacts/MediaFlux.Jellyfin-0.1.9.0.zip` 和 SHA256。包内 README 使用 `docs/jellyfin-plugin.md` 用户指南。
