@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- 修复下载状态未变时，轮询仍会刷新旧请求更新时间的问题。重新下载相同的 qB 种子时，已完成的旧请求保留原时间，当前下载进度继续写入日志。[下载回执](https://github.com/li88iioo/MediaFlux/commit/2b4fb53c4c50e2e68c69e92d908e733edc3a013e)
 - 修复发行方分季编号与媒体库连续编号混用时可能替换错误集数的问题。刮削混合目录时逐部核对作品和季集，人工纠正或整理规则变化后阻止执行过期预览。[合并季编号](https://github.com/li88iioo/MediaFlux/commit/868f39ed9be187df42bace41f5682ee1bb604a93) · [混合目录](https://github.com/li88iioo/MediaFlux/commit/1cd359a6256f087c107297d8e1cd7b3f1d050608) · [整理预览](https://github.com/li88iioo/MediaFlux/commit/17880854d773e9f6d6858b78ec984b18c76620cb)
 - 改进推广附件识别，子目录清空后复查父目录。STRM 同步保护手动保存的字幕，合并媒体库刷新请求并更新原下载卡。保存配置前检查 STRM 输出目录。[残留清理](https://github.com/li88iioo/MediaFlux/commit/b5782bc598bc562f382375852ef65b50b39d887c) · [字幕与刷新](https://github.com/li88iioo/MediaFlux/commit/b22e918a2ddd365cdcedaa8811050b4a0b5a65a6) · [目录检查](https://github.com/li88iioo/MediaFlux/commit/5f57a184fccd49b261b405305ab9aebf6434f897)
 - 修复 Jellyfin 同时删除父目录和子项时的重复处理，联动删除前核对共享片源。光鸭回收文件后若父目录更新时间延迟变化，会复核目录，并区分尚未提交和已提交但结果未知的情况。[批量删除](https://github.com/li88iioo/MediaFlux/commit/51ff0168a8dc59ea9f2067a2269d836a19fca0b1) · [空目录复核](https://github.com/li88iioo/MediaFlux/commit/a76f55d3d94b41c942cb004ba4938cefd57a4383)
