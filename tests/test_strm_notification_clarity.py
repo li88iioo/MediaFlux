@@ -6,9 +6,9 @@ import pytest
 
 from app import config
 from app import database as db
-from app.clients.guangya import GuangYaFile
+from app.clients.guangya import GuangYaFile, directory_fingerprint
 from app.modules.scheduler import STRMScheduler
-from app.modules.strm import _directory_fingerprint, _source_snapshot_directories
+from app.modules.strm import _source_snapshot_directories
 from app.modules.strm_notifications import (
     ROUND_CLEANUP_BLOCKED_REASON,
     build_strm_detail_messages,
@@ -129,7 +129,7 @@ def test_snapshot_change_still_raises_with_clear_explanation():
     video = GuangYaFile('file', 'Movie.mkv', False, parent_id='root')
     with pytest.raises(RuntimeError, match='扫描期间目录状态发生变化'):
         _source_snapshot_directories(
-            {'root': source, 'file': video}, 'root', {'root': _directory_fingerprint([])},
+            {'root': source, 'file': video}, 'root', {'root': directory_fingerprint([])},
         )
 
 

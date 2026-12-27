@@ -7,14 +7,18 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 import unittest
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 import httpx
 
+from app import sdk as media_sdk
 from app.modules import guangya_recycle as recycle
 from app.clients.guangya import GuangYaShareError
 from app.clients.guangya import (
     DirectoryEntryLimitError,
+    DirectorySnapshotChangedError,
     DirectoryTotalChangedError,
     GuangYaClient,
     IncompleteOfflineTaskListError,
@@ -128,6 +132,113 @@ class GuangYaReadContractTests(unittest.TestCase):
         self.assertEqual(client.raw.fs_files.call_count, 2)
         self.assertEqual([c.kwargs["page"] for c in client.raw.fs_files.call_args_list], [0, 1])
 
+    def _directory_over_http(self, respond):
+        requests = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url.path, "/userres/v1/file/get_file_list")
+            body = json.loads(request.content)
+            self.assertEqual(body["parentId"], "")
+            page, size = body["page"], body["pageSize"]
+            requests.append((page, size))
+            return httpx.Response(200, json={"msg": "success", "data": respond(page, size)})
+
+        token = Path(self.enterContext(TemporaryDirectory())) / "token.json"
+        token.write_text(json.dumps({"access_token": "fixture", "device_id": "fixture"}), encoding="utf-8")
+        client = GuangYaClient(token_file=token)
+        self.addCleanup(client.close)
+        raw = client.raw
+        raw._client.close()
+        raw._client = httpx.Client(transport=httpx.MockTransport(handle), trust_env=False)
+        return client, requests
+
+    def test_sdk_directory_reads_capped_pages_without_skipping_or_repeating(self):
+        for cap, count, cap_before_offset, first_metadata, page_count in (
+            (100, 237, True, {}, 3),
+            (100, 237, False, {}, 3),
+            (100, 237, False, {"hasMore": True}, 3),
+            (100, 237, False, {"total": 237}, 3),
+            (100, 100, False, {}, 2),
+            (100, 200, True, {}, 3),
+            (200, 537, False, {}, 3),
+            (1000, 1201, True, {}, 2),
+            (100, 99, True, {}, 1),
+        ):
+            with self.subTest(cap=cap, count=count, metadata=first_metadata, cap_before_offset=cap_before_offset):
+                rows = [{"fileId": f"f{i}", "fileName": f"{i}.mkv"} for i in range(count)]
+
+                def respond(page, requested_size):
+                    size = min(requested_size, cap)
+                    offset = page * (size if cap_before_offset else requested_size)
+                    files = rows[offset:offset + size]
+                    if page == 0:
+                        return {"list": files, **first_metadata}
+                    return {"list": files} if files else {}
+
+                client, requests = self._directory_over_http(respond)
+                with mock.patch("app.clients.guangya.GuangYaClient", return_value=client):
+                    result = media_sdk.cloud.list()
+
+                self.assertEqual(result["total"], count)
+                self.assertEqual([item["file_id"] for item in result["items"]], [row["fileId"] for row in rows])
+                self.assertTrue(result["scan_complete"])
+                self.assertFalse(result["has_more"])
+                self.assertEqual([page for page, _ in requests], list(range(page_count)))
+
+    def test_sdk_directory_rejects_a_repeated_unmarked_page(self):
+        rows = [{"fileId": f"f{i}", "fileName": f"{i}.mkv"} for i in range(100)]
+
+        def repeat_page(page, size):
+            self.assertLess(page, 2)
+            return {"list": rows}
+
+        client, requests = self._directory_over_http(repeat_page)
+
+        with mock.patch("app.clients.guangya.GuangYaClient", return_value=client):
+            with self.assertRaisesRegex(DirectorySnapshotChangedError, "分页未推进"):
+                media_sdk.cloud.list()
+
+        self.assertEqual([page for page, _ in requests], [0, 1])
+
+    def test_sdk_directory_cancellation_stops_before_fetching_another_page(self):
+        stopped = threading.Event()
+        rows = [{"fileId": f"f{i}", "fileName": f"{i}.mkv"} for i in range(100)]
+
+        def respond(page, size):
+            stopped.set()
+            return {"list": rows}
+
+        client, requests = self._directory_over_http(respond)
+        with mock.patch("app.clients.guangya.GuangYaClient", return_value=client), media_sdk.call_owner(
+            "directory-reader", cancelled=stopped.is_set,
+        ):
+            with self.assertRaisesRegex(InterruptedError, "目录读取已停止"):
+                media_sdk.cloud.list()
+
+        self.assertEqual([page for page, _ in requests], [0])
+
+    def test_directory_explicit_end_skips_the_extra_request_on_a_full_page(self):
+        rows = [{"fileId": f"f{i}", "fileName": f"{i}.mkv"} for i in range(100)]
+        for end in ({"total": len(rows)}, {"hasMore": False}):
+            with self.subTest(end=end):
+                client, requests = self._directory_over_http(lambda page, size: {"list": rows, **end})
+                self.assertEqual([item.file_id for item in client.list_dir()], [row["fileId"] for row in rows])
+                self.assertEqual([page for page, _ in requests], [0])
+
+    def test_directory_item_budget_detects_overflow_on_the_unmarked_next_page(self):
+        rows = [{"fileId": f"f{i}", "fileName": f"{i}.mkv"} for i in range(101)]
+
+        def respond(page, size):
+            start = page * size
+            return {"list": rows[start:start + min(size, 100)]}
+
+        client, requests = self._directory_over_http(respond)
+        with self.assertRaisesRegex(DirectoryEntryLimitError, "安全上限 100"):
+            list(client.iter_dir(max_items=100))
+
+        self.assertEqual(requests, [(0, 101), (1, 100)])
+
     def test_small_budget_requests_only_one_extra_item_for_overflow_detection(self):
         rows = [{"fileId": str(i), "fileName": f"{i}.mkv"} for i in range(50)]
         client = ReadClient(None)
@@ -142,15 +253,18 @@ class GuangYaReadContractTests(unittest.TestCase):
         self.assertEqual(client.raw.fs_files.call_args.kwargs["page_size"], 3)
 
     def test_directory_pagination_accepts_stable_total_across_pages(self):
-        client = ReadClient(None)
-        assert client.raw is not None
-        client.raw.fs_files.side_effect = [
-            {"data": {"total": 2, "list": [{"fileId": "a", "fileName": "A"}]}},
-            {"data": {"total": 2, "list": [{"fileId": "b", "fileName": "B"}], "hasMore": False}},
-        ]
+        for first_count in (1, 99):
+            with self.subTest(first_count=first_count):
+                rows = [{"fileId": f"f{i}", "fileName": f"{i}.mkv"} for i in range(first_count + 1)]
+                client = ReadClient(None)
+                assert client.raw is not None
+                client.raw.fs_files.side_effect = [
+                    {"data": {"total": len(rows), "list": rows[:first_count]}},
+                    {"data": {"total": len(rows), "list": rows[first_count:], "hasMore": False}},
+                ]
 
-        self.assertEqual([item.file_id for item in client.list_dir()], ["a", "b"])
-        self.assertEqual(client.raw.fs_files.call_count, 2)
+                self.assertEqual([item.file_id for item in client.list_dir()], [row["fileId"] for row in rows])
+                self.assertEqual([call.kwargs["page_size"] for call in client.raw.fs_files.call_args_list], [1000, 1000])
 
     def test_directory_pagination_rejects_changed_total(self):
         cases = (

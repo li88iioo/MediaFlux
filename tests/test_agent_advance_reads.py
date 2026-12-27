@@ -122,7 +122,8 @@ def test_never_suppresses_a_question_or_confirmation(tmp_path, monkeypatch, pend
 
 
 @pytest.mark.parametrize("options", [{"recursive": True}, {"query": "Kiva"}, {"kinds": ["video"]},
-                                      {"offset": 1}, {"limit": 1}, {"max_items": True}, {"max_dirs": 0}])
+                                      {"offset": 1}, {"limit": 1}, {"max_items": True}, {"max_dirs": 0},
+                                      {"max_dirs": 10_001}, {"allow_account_snapshot": "false"}])
 def test_cloud_manifest_rejects_unbounded_or_filtered_selection(tmp_path, monkeypatch, options):
     async def run():
         turn, service, writes = await setup_turn()

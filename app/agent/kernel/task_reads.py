@@ -5,6 +5,7 @@ import time
 from typing import TYPE_CHECKING
 
 from app.agent.errors import ToolPipelineError
+from app.defaults import MAX_CLOUD_LIST_DIRECTORIES
 from app.modules.media_identity import normalize_tmdb_id
 from app.sdk import METHOD_EFFECTS
 
@@ -30,7 +31,8 @@ def _eligible(acceptance: dict) -> bool:
                 and args["recursive"] is False and type(args["offset"]) is int and args["offset"] == 0
                 and args["limit"] is None and args["query"] == "" and args["kinds"] in (None, [])
                 and type(args["max_items"]) is int and 1 <= args["max_items"] <= 100_000
-                and type(args["max_dirs"]) is int and 1 <= args["max_dirs"] <= 5_000
+                and type(args["max_dirs"]) is int and 1 <= args["max_dirs"] <= MAX_CLOUD_LIST_DIRECTORIES
+                and type(args.get("allow_account_snapshot", False)) is bool
                 and type(args["max_depth"]) is int and 0 <= args["max_depth"] <= 64)
     if acceptance["kind"] != "scoped_read" or not acceptance["expected"]:
         return False

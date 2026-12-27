@@ -29,7 +29,7 @@ from concurrent.futures import (
 )
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from itertools import chain
 from pathlib import Path
@@ -48,6 +48,9 @@ from app.clients.guangya import (
     GuangYaClient,
     GuangYaFile,
     close_guangya_client,
+    directory_fingerprint,
+    snapshot_directories,
+    SNAPSHOT_MIN_DIRECTORIES,
 )
 from app.config import get, get_bool, get_int
 from app.defaults import DEFAULT_STRM_METADATA_EXTS, DEFAULT_STRM_SKIP_THRESHOLD_MB, DEFAULT_STRM_VIDEO_EXTS
@@ -3046,42 +3049,13 @@ def sync_strm_incremental(
         )
 
 
-def _directory_fingerprint(files: list[GuangYaFile]) -> tuple[int, str]:
-    # 列表和快照可能分别带有或缺少秒传 MD5；按文件自身的比较字段判断目录变化。
-    keys = [field.name for field in fields(GuangYaFile) if field.compare]
-    payload = [
-        {key: getattr(file, key) for key in keys}
-        for file in sorted(files, key=lambda file: file.file_id)
-    ]
-    return len(files), hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-
-
 def _source_snapshot_directories(
     snapshot: dict[str, GuangYaFile],
     source_id: str,
     observed: dict[str, tuple[int, str]],
 ) -> dict[str, list[GuangYaFile]]:
-    """将同一账号快照投影到来源；不能把无法归属的历史对象当成已删除。"""
-    if source_id != "0" and (
-        source_id not in snapshot or not snapshot[source_id].is_dir
-    ):
-        raise RuntimeError("光鸭全量快照缺少来源目录")
-    children: dict[str, list[GuangYaFile]] = {}
-    for file in snapshot.values():
-        children.setdefault(file.parent_id, []).append(file)
-    directories: dict[str, list[GuangYaFile]] = {}
-    pending = [source_id]
-    while pending:
-        parent = pending.pop()
-        if parent in directories:
-            raise RuntimeError("光鸭来源目录存在循环或重复归属")
-        files = children.get(parent, [])
-        directories[parent] = files
-        pending.extend(file.file_id for file in files if file.is_dir)
-    for parent, fingerprint in observed.items():
-        if parent not in directories or fingerprint != _directory_fingerprint(directories[parent]):
-            raise RuntimeError("扫描期间目录状态发生变化：目录读取与全量快照不一致")
-
+    """在目录投影之外，另核实 STRM 历史对象是否确已移出来源。"""
+    directories = snapshot_directories(snapshot, source_id, observed)
     # 来源内历史项追溯到来源根即可；来源外对象须账号根可达才能退役。
     # 断链/非目录父节点/循环不能作为删除证据，无关孤儿不拖垮全部同步。
     resolved = {"0", source_id}
@@ -3271,7 +3245,7 @@ def _sync_strm_impl(
             current = client.recheck_directory(
                 parent, expected[0], should_stop=page_scan_stop_requested,
             )
-            if _directory_fingerprint(current) != expected:
+            if directory_fingerprint(current) != expected:
                 raise RuntimeError("光鸭已读取的来源目录在快照期间发生变化")
             return current
 
@@ -3398,7 +3372,7 @@ def _sync_strm_impl(
                 # 双轮快照时，改用同一张来源图供下方唯一的候选管道消费。
                 want_snapshot = (
                     any(parent is None for parent, _parts in inflight.values())
-                    or not snapshot_attempted and len(pending_dirs) >= 64
+                    or not snapshot_attempted and len(pending_dirs) >= SNAPSHOT_MIN_DIRECTORIES
                 )
                 if want_snapshot and not inflight:
                     snapshot_attempted = True
@@ -3493,7 +3467,7 @@ def _sync_strm_impl(
                             observed_dirs.clear()
                         continue
                     if not snapshot_attempted or recheck_required:
-                        observed_dirs[dir_id] = _directory_fingerprint(files)
+                        observed_dirs[dir_id] = directory_fingerprint(files)
                     stats["directories"] += 1
 
                     child_dirs: list[tuple[str, tuple[str, ...]]] = []

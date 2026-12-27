@@ -3,10 +3,16 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from itertools import islice
 from typing import Any
 
-from app.clients.guangya import GuangYaClient, GuangYaFile, file_extension
+from app.clients.guangya import (
+    SNAPSHOT_MIN_DIRECTORIES, DirectorySnapshotShortPage, GuangYaClient, GuangYaFile,
+    directory_fingerprint, file_extension, snapshot_directories,
+)
+from app.defaults import MAX_CLOUD_LIST_DIRECTORIES
 from app.modules.organize import (
     DEFAULT_ORGANIZE_METADATA_EXTS,
     DEFAULT_ORGANIZE_VIDEO_EXTS,
@@ -73,9 +79,49 @@ def file_location(client: GuangYaClient, file_id: str, *, check_cancelled: Calla
             "path": str(located["parent_path"]).rstrip("/") + "/" + item.name}
 
 
+def _inventory_snapshot(
+    client: GuangYaClient, root: dict, observed: dict[str, tuple[int, str]], *,
+    request_budget: int, max_items: int, should_stop: Callable[[], bool] | None,
+) -> dict[str, list[GuangYaFile]] | None:
+    """用待查目录数限制快照页数，切换前核对已读目录和起点路径。"""
+    source_id = root["file_id"]
+    separate_roots: dict[str, GuangYaFile] = {}
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="cloud-inventory") as pool:
+        snapshot = client.read_directory_snapshot(
+            source_id=source_id, request_budget=request_budget, max_items=max_items,
+            should_stop=should_stop, page_executor=pool, separate_roots=separate_roots,
+        )
+    if snapshot is None:
+        return None
+    if source_id == "0":
+        # 已经独立读取的特殊分支不在通配清单中。根本身仍须对齐所有成员，
+        # 未读分支沿用原 BFS 队列和同一预算，绝不能按空目录处理。
+        if separate_roots:
+            observed = {key: value for key, value in observed.items() if key == "0" or key in snapshot}
+            snapshot.update(separate_roots)
+        directories = snapshot_directories(snapshot, source_id, observed)
+        if sum(map(len, directories.values())) != len(snapshot):
+            raise GuangYaWorkspaceStale("全盘清单存在无法确认归属的文件，请重新读取")
+        for key in separate_roots:
+            del directories[key]
+        return directories
+    # 目录的内容没变也可能整体移走，不能把原路径拼到新位置上。
+    current = source_id
+    for name in reversed(root["path"].split("/")[1:]):
+        node = snapshot.get(current)
+        if (not node or not node.is_dir or node.name != name
+                or (current == source_id and node.parent_id != root["parent_id"])):
+            raise GuangYaWorkspaceStale("所选目录路径在读取期间变化，请重新读取")
+        current = node.parent_id
+    if current != "0":
+        raise GuangYaWorkspaceStale("所选目录路径在读取期间变化，请重新读取")
+    return snapshot_directories(snapshot, source_id, observed)
+
+
 def list_files(client: GuangYaClient, parent_id: str = "0", *, recursive: bool = False, query: str = "",
                kinds: list[str] | None = None, limit: int | None = None, offset: int = 0,
                max_items: int = 100_000, max_depth: int = 64, max_dirs: int = 5_000,
+               allow_account_snapshot: bool = False,
                should_stop: Callable[[], bool] | None = None) -> dict:
     """完整读取所选范围后过滤/分页；深度或数量预算不足时抛错，绝不伪装全量。"""
     if not isinstance(parent_id, str) or not parent_id or type(recursive) is not bool or not isinstance(query, str):
@@ -83,7 +129,8 @@ def list_files(client: GuangYaClient, parent_id: str = "0", *, recursive: bool =
     if (type(offset) is not int or offset < 0 or (limit is not None and (type(limit) is not int or not 1 <= limit <= 10_000))
             or type(max_items) is not int or not 1 <= max_items <= 100_000
             or type(max_depth) is not int or not 0 <= max_depth <= 64
-            or type(max_dirs) is not int or not 1 <= max_dirs <= 5_000):
+            or type(allow_account_snapshot) is not bool
+            or type(max_dirs) is not int or not 1 <= max_dirs <= MAX_CLOUD_LIST_DIRECTORIES):
         raise GuangYaWorkspaceError("分页或扫描预算无效")
     if kinds is not None and (not isinstance(kinds, list) or any(kind not in {"directory", "video", "subtitle", "image", "metadata", "other"} for kind in kinds)):
         raise GuangYaWorkspaceError("kinds包含未知媒体类型")
@@ -106,12 +153,41 @@ def list_files(client: GuangYaClient, parent_id: str = "0", *, recursive: bool =
     if not root["is_dir"]:
         raise GuangYaWorkspaceError("list只能读取目录；单个文件使用cloud.info")
     queue = deque([(parent_id, root["path"], "", 0)])
-    seen, rows, directories = {parent_id}, [], 0
+    seen, page, directories, total = {parent_id}, [], 0, 0
+    keyword = query.casefold()
+    bulk = recursive and allow_account_snapshot and max_dirs > SNAPSHOT_MIN_DIRECTORIES
+    observed: dict[str, tuple[int, str]] = {}
+    snapshot = None
+    threshold = SNAPSHOT_MIN_DIRECTORIES if bulk else None
     while queue:
         check_cancelled()
+        if threshold is not None and len(queue) >= threshold:
+            threshold = None
+            try:
+                snapshot = _inventory_snapshot(client, root, observed, request_budget=len(queue),
+                                               max_items=max_items, should_stop=should_stop)
+            except DirectorySnapshotShortPage as exc:
+                # 首页缩页后暂不合算，只有队列扩大到足以覆盖两轮读取时才重估。
+                if exc.required_requests is not None:
+                    threshold = exc.required_requests
+                elif exc.page or not exc.received or exc.total <= max_items:
+                    raise
+            if threshold is None:
+                observed.clear()
+            check_cancelled()
         identifier, path, relative, depth = queue.popleft()
         directories += 1
-        for item in client.iter_dir(identifier, should_stop=should_stop):
+        files = snapshot.get(identifier) if snapshot is not None else None
+        if files is None:
+            files = client.iter_dir(identifier, should_stop=should_stop)
+        if bulk:
+            # 通配清单与目录接口顺序可能不同。按真实 ID 稳定同级顺序，避免输出翻页重漏。
+            remaining = max_items - (len(seen) - 1)
+            files = sorted(islice(files, remaining + 1), key=lambda item: item.file_id)
+            check_cancelled()
+            if threshold is not None:
+                observed[identifier] = directory_fingerprint(files)
+        for item in files:
             check_cancelled()
             if item.file_id in seen or item.parent_id != identifier:
                 raise GuangYaWorkspaceStale("目录清单包含重复身份或父目录漂移，请重新读取")
@@ -119,9 +195,13 @@ def list_files(client: GuangYaClient, parent_id: str = "0", *, recursive: bool =
             if len(seen) - 1 > max_items:
                 raise GuangYaWorkspaceError("项目数量超过完整读取预算，请缩小范围，未返回截断快照")
             child_relative = relative + "/" + item.name if relative else item.name
-            row = {**asdict(item), "path": path.rstrip("/") + "/" + item.name,
-                   "relative_path": child_relative, "parent_path": path, "media_kind": _media_kind(item)}
-            rows.append(row)
+            child_path = path.rstrip("/") + "/" + item.name
+            kind = _media_kind(item)
+            if (not keyword or keyword in item.name.casefold()) and (not kinds or kind in kinds):
+                if total >= offset and (limit is None or len(page) < limit):
+                    page.append({**asdict(item), "path": child_path, "relative_path": child_relative,
+                                 "parent_path": path, "media_kind": kind})
+                total += 1
             if recursive and item.is_dir:
                 if depth >= max_depth:
                     raise GuangYaWorkspaceError("递归深度超过完整读取预算，请缩小范围")
@@ -130,15 +210,12 @@ def list_files(client: GuangYaClient, parent_id: str = "0", *, recursive: bool =
                         f"范围超过 {max_dirs} 个目录的读取预算，未返回不完整清单；"
                         "请用目录ID或绝对路径缩小parent_id范围。query只过滤结果，不减少目录扫描。"
                     )
-                queue.append((item.file_id, row["path"], child_relative, depth + 1))
+                queue.append((item.file_id, child_path, child_relative, depth + 1))
         check_cancelled()  # iter_dir取消时可提前结束，不能把半份目录当成完整快照。
-    matches = [row for row in rows if (not query or query.casefold() in row["name"].casefold())
-               and (not kinds or row["media_kind"] in kinds)]
-    page = matches[offset:offset + limit] if limit is not None else matches[offset:]
-    more = offset + len(page) < len(matches)
-    return {"parent_id": parent_id, "root": root, "recursive": recursive, "items": page, "total": len(matches),
+    more = offset + len(page) < total
+    return {"parent_id": parent_id, "root": root, "recursive": recursive, "items": page, "total": total,
             "returned": len(page), "offset": offset, "limit": limit, "has_more": more,
-            "next_offset": offset + len(page) if more else None, "scan_complete": True, "scanned_items": len(rows),
+            "next_offset": offset + len(page) if more else None, "scan_complete": True, "scanned_items": len(seen) - 1,
             "scanned_dirs": directories}
 
 

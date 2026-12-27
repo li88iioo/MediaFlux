@@ -1538,14 +1538,17 @@ class Cloud:
     @sdk_method('read')
     def list(parent_id: str = "0", *, recursive: bool = False, query: str = "",
              kinds: builtins.list[str] | None = None, limit: int | None = None, offset: int = 0,
-             max_items: int = 100_000, max_depth: int = 64, max_dirs: int = 64) -> dict:
-        """按目录ID或绝对路径读取，如cloud.list('/动漫/某剧', recursive=True)；0或/为根。找一部作品时按已知归档目录核实，递归清点根目录用于用户要求的全盘盘点。完整读取后按query名称过滤/分页，total为匹配总数。默认最多64个目录（含所选根），max_dirs上限5000；预算不足或翻页失败报错。"""
+             max_items: int = 100_000, max_depth: int = 64, max_dirs: int = 64,
+             allow_account_snapshot: bool | EllipsisType = ...) -> dict:
+        """按目录ID或绝对路径读取，如cloud.list('/动漫/某剧', recursive=True)，0或/为根。递归默认最多64个目录（含所选根），大库可显式设max_dirs=10000。全盘盘点可自动用账号清单加速，子目录仅在允许读取全账号元数据时传allow_account_snapshot=True，仍只返回所选范围。query及分页只过滤输出，total为匹配总数。超预算或清单不完整时报错。"""
         from app.modules.guangya_workspace import list_files
 
         with _cloud_client() as client:
             return list_files(client, parent_id, recursive=recursive, query=query, kinds=kinds,
                               limit=limit, offset=offset, max_items=max_items, max_depth=max_depth, max_dirs=max_dirs,
-                              should_stop=_CALL_CANCELLED.get())
+                              should_stop=_CALL_CANCELLED.get(),
+                              allow_account_snapshot=parent_id in ("0", "/") if allow_account_snapshot is ...
+                              else allow_account_snapshot)
 
     @staticmethod
     @sdk_method('read')

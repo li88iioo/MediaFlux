@@ -559,6 +559,7 @@ def test_cloud_path_listing_resolves_only_selected_tree_and_returns_real_names_a
 
 def test_cloud_recursive_listing_stops_before_reading_an_oversized_tree():
     client = Mock(logged_in=True)
+    client.read_directory_snapshot.return_value = None  # 账号清单超过本次待查目录数
     children = [GuangYaFile(f"dir-{i}", f"目录{i}", True, parent_id="0") for i in range(64)]
     client.iter_dir.side_effect = lambda identifier, **kwargs: iter(children if identifier == "0" else [])
     with patch("app.clients.guangya.GuangYaClient", return_value=client):
@@ -574,10 +575,139 @@ def test_cloud_recursive_listing_stops_before_reading_an_oversized_tree():
         client.iter_dir.reset_mock()
         shallow = sdk.cloud.list()
         assert shallow["total"] == 64 and shallow["scanned_dirs"] == 1
-        for invalid in (True, 0, 5001):
+        for invalid in (True, 0, 10_001):
             with pytest.raises(RuntimeError, match="预算无效"):
                 sdk.cloud.list(recursive=True, max_dirs=invalid)
         assert client.iter_dir.call_count == 1
+
+
+@pytest.fixture
+def inventory_cloud():
+    from tests.test_strm_scan_concurrency import _SnapshotTreeClient
+
+    client = _SnapshotTreeClient(130)
+    client.rows[0]["dirType"] = 1
+    client.rows.extend([
+        client.row("v2", "S01E02.mkv", "d0"),
+        client.row("other", "Other", "0", True),
+        client.row("outside", "S01E01.mkv", "other"),
+    ])
+    special = dict(client.row("safe", "保险箱", "0", True), dirType=20)
+
+    def fetch(*, parent_id, page, page_size):
+        data = client.files(parent_id=parent_id, page=page, page_size=min(100, page_size))["data"]
+        if parent_id is None:
+            data["list"].append(special.copy())
+            data["total"] += 1
+        return {"data": data}
+
+    assert client.raw is not None
+    client.raw.fs_files.side_effect = fetch
+    with patch("app.sdk._cloud_client", return_value=nullcontext(client)):
+        yield client
+
+
+def test_cloud_inventory_only_reads_account_when_allowed_and_keeps_scope(inventory_cloud):
+    args = dict(recursive=True, kinds=["video"], max_dirs=10_000)
+    expected = sdk.cloud.list("/Root", **args)
+    assert not any(parent == "*" for parent, _ in inventory_cloud.calls)
+    # 此样本所有视频都在同一层。批量账号清单没有标准顺序，同级用 ID 稳定分页。
+    expected["items"].sort(key=lambda item: (item["parent_id"], item["file_id"]))
+    inventory_cloud.calls.clear()
+    actual = sdk.cloud.list("/Root", allow_account_snapshot=True, **args)
+    assert actual == expected
+    assert actual["scan_complete"] and actual["total"] == 131
+    assert actual["scanned_items"] == 261 and actual["scanned_dirs"] == 131
+    assert all(row["path"].startswith("/Root/") for row in actual["items"])
+    assert {parent for parent, _ in inventory_cloud.calls} == {None, "root", "*"}
+    assert len(inventory_cloud.calls) < 15
+    first = sdk.cloud.list("/Root", limit=7, allow_account_snapshot=True, **args)
+    inventory_cloud.rows.reverse()  # 账号页顺序变化不应影响结果游标
+    second = sdk.cloud.list("/Root", offset=first["next_offset"], allow_account_snapshot=True, **args)
+    assert first["items"] + second["items"] == actual["items"]
+    assert not second["has_more"] and second["total"] == first["total"] == 131
+
+
+def test_cloud_inventory_reconsiders_cost_when_more_subdirectories_become_visible(inventory_cloud):
+    # 第一层 130 个目录不够覆盖两轮清单，子目录逐渐展开后有足够的请求预算。
+    client = inventory_cloud
+    for n in range(130):
+        for part in range(2):
+            client.rows.append(client.row(f"s{n}-{part}", f"S{part}", f"d{n}", True))
+    original = client.raw.fs_files.side_effect
+
+    def capped(**args):
+        if args["parent_id"] == "*":
+            args["page_size"] = min(args["page_size"], 7)
+        return original(**args)
+
+    client.raw.fs_files.side_effect = capped
+    result = sdk.cloud.list("/Root", recursive=True, allow_account_snapshot=True, max_dirs=500, limit=3)
+    assert result["scanned_dirs"] == 391 and result["total"] == 521
+    assert result["next_offset"] == 3 and result["scan_complete"]
+    assert len(client.calls) < 200
+
+
+def test_cloud_inventory_reads_separate_roots_directly_and_never_assumes_them_empty(inventory_cloud):
+    raw = inventory_cloud.raw
+    original = raw.fs_files.side_effect
+    def fetch(**args):
+        if args["parent_id"] == "safe":
+            item = inventory_cloud.row("separate", "独立目录", "safe", True)
+        elif args["parent_id"] == "separate":
+            item = inventory_cloud.row("inside", "inside.mkv", "separate")
+        else:
+            return original(**args)
+        return {"data": {"list": [item], "total": 1}}
+
+    raw.fs_files.side_effect = fetch
+    result = sdk.cloud.list("/", recursive=True, max_dirs=500)
+    assert result["scan_complete"] and result["scanned_dirs"] == 135
+    assert {r["path"] for r in result["items"] if r["file_id"] == "inside"} == {"/保险箱/独立目录/inside.mkv"}
+    assert ("*", 0) in inventory_cloud.calls
+
+    def fail(**args):
+        if args["parent_id"] == "separate":
+            raise RuntimeError("独立目录读取失败")
+        return fetch(**args)
+
+    raw.fs_files.side_effect = fail
+    with pytest.raises(RuntimeError, match="独立目录读取失败"):
+        sdk.cloud.list("/", recursive=True, max_dirs=500)
+
+
+@pytest.mark.parametrize("case", ["moved", "member", "cancel", "root", "depth", "items"])
+def test_cloud_inventory_rejects_incomplete_snapshots(inventory_cloud, case):
+    stopped = threading.Event()
+    raw = inventory_cloud.raw
+    original = raw.fs_files.side_effect
+
+    def fetch(**args):
+        if args["parent_id"] == "*":
+            if case == "moved":
+                inventory_cloud.rows[0]["fileName"] = "Renamed"
+            if case == "member":
+                inventory_cloud.rows[1]["fileName"] = "Changed"
+            if case == "cancel":
+                stopped.set()
+        response = original(**args)
+        if case == "root" and args["parent_id"] is None:
+            # 普通目录在通配清单中消失，不能套用保险箱的独立读取规则。
+            response["data"]["list"][-1]["dirType"] = 1
+        return response
+
+    raw.fs_files.side_effect = fetch
+    kwargs: dict[str, Any] = dict(recursive=True, max_dirs=5001, allow_account_snapshot=True, limit=1)
+    if case == "depth":
+        inventory_cloud.rows.append(inventory_cloud.row("s", "Season", "d0", True))
+        kwargs["max_depth"] = 1
+    if case == "items":
+        kwargs["max_items"] = 131
+    message = {"moved": "路径|来源", "member": "变化", "cancel": "停止|取消",
+               "root": "根目录", "depth": "深度", "items": "项目数量"}[case]
+    with sdk.call_owner("reader", cancelled=stopped.is_set), pytest.raises((RuntimeError, InterruptedError), match=message):
+        sdk.cloud.list("/" if case == "root" else "/Root", **kwargs)
+    assert any(parent == "*" for parent, _ in inventory_cloud.calls)
 
 
 def test_recycle_preserves_complete_pages_and_distinct_provider_ids(recycle_client):

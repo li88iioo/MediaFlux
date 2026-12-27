@@ -24,7 +24,7 @@ from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -49,6 +49,8 @@ class DirectoryEntryLimitError(RuntimeError):
 
 class DirectorySnapshotShortPage(RuntimeError):
     """全账号的速查页被截短，不得使用已读的快照片段。"""
+
+    required_requests: int | None = None
 
     def __init__(self, page: int, received: int, total: int):
         super().__init__("光鸭全账号目录分页缺失或服务端缩页，读取不完整")
@@ -1004,24 +1006,70 @@ class GuangYaFile:
     md5: str = field(default="", compare=False)
 
 
+SNAPSHOT_MIN_DIRECTORIES = 64
+
+
+def directory_fingerprint(files: list[GuangYaFile]) -> tuple[int, str]:
+    # 列表和快照可能分别带有或缺少秒传 MD5；按文件自身的比较字段判断目录变化。
+    keys = [field.name for field in fields(GuangYaFile) if field.compare]
+    payload = [
+        {key: getattr(file, key) for key in keys}
+        for file in sorted(files, key=lambda file: file.file_id)
+    ]
+    return len(files), hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def snapshot_directories(
+    snapshot: dict[str, GuangYaFile],
+    source_id: str,
+    observed: dict[str, tuple[int, str]],
+) -> dict[str, list[GuangYaFile]]:
+    """按真实父目录 ID 投影所选子树，已读目录须与快照逐一吻合。"""
+    if source_id != "0" and (
+        source_id not in snapshot or not snapshot[source_id].is_dir
+    ):
+        raise RuntimeError("光鸭全量快照缺少来源目录")
+    children: dict[str, list[GuangYaFile]] = {}
+    for file in snapshot.values():
+        children.setdefault(file.parent_id, []).append(file)
+    directories: dict[str, list[GuangYaFile]] = {}
+    pending = [source_id]
+    while pending:
+        parent = pending.pop()
+        if parent in directories:
+            raise RuntimeError("光鸭来源目录存在循环或重复归属")
+        files = children.get(parent, [])
+        directories[parent] = files
+        pending.extend(file.file_id for file in files if file.is_dir)
+    for parent, fingerprint in observed.items():
+        if parent not in directories or fingerprint != directory_fingerprint(directories[parent]):
+            raise RuntimeError("扫描期间目录状态发生变化：目录读取与全量快照不一致")
+
+    return directories
+
+
 def _verify_snapshot_roots(
     entries: dict[str, GuangYaFile], roots: dict[str, GuangYaFile],
     root_types: dict[str, int], source_id: str,
+    separate_roots: dict[str, GuangYaFile] | None,
 ) -> None:
     """独立根列表证明缺省父目录归属；普通根的比较规则与两轮快照一致。"""
     expected = {key: item for key, item in entries.items() if item.parent_id == "0"}
     if roots == expected:
         return
-    # 保险箱（实测 dirType=20）可只在独立根列表出现。须证明它与本次
-    # 来源无关，且所选目录沿父链可达两份清单共同确认的普通根目录。
+    # 保险箱（实测 dirType=20）可只在独立根列表出现。只读全盘盘点
+    # 必须单独遍历它。STRM 依赖快照做清理，仍须证明整个来源都在快照内。
     extra = roots.keys() - expected.keys()
     if (
-        extra and source_id != "0"
+        extra
         and all(roots.get(key) == item for key, item in expected.items())
         and all(roots[key].is_dir and root_types.get(key) == 20 and key not in entries for key in extra)
         and not any(item.parent_id in extra for item in entries.values())
     ):
-        current = entries.get(source_id)
+        if source_id == "0" and separate_roots is not None:
+            separate_roots.update((key, roots[key]) for key in extra)
+            return
+        current = entries.get(source_id) if source_id != "0" else None
         seen: set[str] = set()
         while current and current.is_dir and current.file_id not in seen:
             if current.parent_id == "0" and root_types.get(current.file_id) == 1:
@@ -2432,6 +2480,10 @@ class GuangYaClient:
             else:
                 yield files, directory_total
 
+            if not strict and page == 0 and 100 <= len(items) < page_size:
+                # 满百的首页可能已达到服务端页上限。首页起点固定为 0，
+                # 用实际返回的原始条数作为后续固定页宽，避免按请求大页跳过条目。
+                page_size = len(items)
             has_more = _read_page_has_more(
                 response, count=len(items), seen=yielded, page_size=page_size,
                 known_total=directory_total,
@@ -2509,8 +2561,9 @@ class GuangYaClient:
         should_stop: Callable[[], bool] | None = None,
         source_id: str = "0",
         page_executor: ThreadPoolExecutor | None = None,
+        separate_roots: dict[str, GuangYaFile] | None = None,
     ) -> dict[str, GuangYaFile] | None:
-        """预算内取得连续两轮一致快照；分页漂移最多重新采集两次，绝不合并残片。"""
+        """预算内取得连续两轮一致快照。传入 separate_roots 的只读方须另行遍历其中各根。"""
         account = _AccountPages(max(1, request_budget), page_executor)
         last_change: DirectorySnapshotChangedError | None = None
         minimum_budget = 3
@@ -2559,6 +2612,7 @@ class GuangYaClient:
                     raise
                 minimum_budget = 2 * math.ceil(exc.total / exc.received) + 1
                 if account.remaining < minimum_budget:
+                    exc.required_requests = minimum_budget + 1  # 重开时还要计入探测首页
                     raise
                 account_page_size = exc.received
             except DirectorySnapshotChangedError as exc:
@@ -2572,7 +2626,7 @@ class GuangYaClient:
         # 根目录是独立的归属证明。它与通配列表的范围冲突不能靠重读全账号解决。
         roots, _ = read_round(None)
         assert roots is not None
-        _verify_snapshot_roots(first, roots, account.root_types, source_id)
+        _verify_snapshot_roots(first, roots, account.root_types, source_id, separate_roots)
         return first
 
     def list_dir(self, parent_id: str = "0") -> list[GuangYaFile]:

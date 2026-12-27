@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from app import database as db
 from app.repositories import strm as strm_repo
-from app.clients.guangya import GuangYaFile
+from app.clients.guangya import GuangYaFile, directory_fingerprint
 from app.modules import strm as strm_module
 from tests.support import IsolatedDatabaseTestCase, isolated_test_database
 
@@ -2331,11 +2331,11 @@ class StrmSnapshotOwnershipTests(IsolatedDatabaseTestCase):
         )
 
         observed = {
-            "source": strm_module._directory_fingerprint(
+            "source": directory_fingerprint(
                 [snapshot["season-a"], snapshot["season-b"]],
             ),
-            "season-a": strm_module._directory_fingerprint([snapshot["episode-a"]]),
-            "season-b": strm_module._directory_fingerprint([snapshot["episode-b"]]),
+            "season-a": directory_fingerprint([snapshot["episode-a"]]),
+            "season-b": directory_fingerprint([snapshot["episode-b"]]),
         }
         source_dirs = strm_module._source_snapshot_directories(
             snapshot, "source", observed,
@@ -2386,12 +2386,12 @@ class StrmSnapshotOwnershipTests(IsolatedDatabaseTestCase):
             second_child.file_id: second_child,
         }
 
-        observed = strm_module._directory_fingerprint([child, second_child])
+        observed = directory_fingerprint([child, second_child])
         child.md5 = "a" * 32
-        self.assertEqual(observed, strm_module._directory_fingerprint([second_child, child]))
+        self.assertEqual(observed, directory_fingerprint([second_child, child]))
         with self.assertRaises(RuntimeError):
             strm_module._source_snapshot_directories(
-                snapshot, "source", {"source": strm_module._directory_fingerprint([])},
+                snapshot, "source", {"source": directory_fingerprint([])},
             )
 
     def test_metadata_namespace_historical_orphan_blocks_cleanup(self):

@@ -36,6 +36,8 @@ with open("/work/cloud-files.json", "w") as stream:
 print({"total": files["total"], "sample": [row["path"] for row in files["items"][:10]]})
 ```
 
+递归默认最多读 64 个目录，含起点。用户明确要求大范围盘点时，可把 `max_dirs` 提到 10000，长任务为 `agent.run_code` 留足超时。全盘盘点 `mf.cloud.list("/", recursive=True, max_dirs=10000)` 会按请求成本自动选择批量清单。子目录默认逐级读取，只有在允许读取全账号元数据时才传 `allow_account_snapshot=True`，返回范围仍是所选子树。若只许查指定目录，保持默认。清单不一致或读取失败时说明未完成。
+
 `limit=None` 默认返回完整范围；多次筛选复用本地 JSON。`query` 是名称字面包含，不能把简繁、别名未命中当作不存在。重名时保留路径；缩小任务范围优先于反复全盘扫描。要核实选中的 `file_id` 当前属性：
 
 ```python
