@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, urlencode
 
+import httpx
 import requests
 from requests.adapters import HTTPAdapter, Retry
 
@@ -336,8 +337,10 @@ _SUBTITLE_EXTENSIONS = frozenset({"srt", "ass", "ssa", "sub", "idx", "vtt", "sup
 DEFAULT_SCAN_WORKERS = 15
 MAX_SCAN_WORKERS = 32
 _SCAN_PROGRESS_INTERVAL = 2.5
-# 账号分页反复矛盾时，逐目录读取和复核每个目录至少需要两个请求。
+# 账号分页异常时，同时限制目录数量和真实请求数，防止少量大目录放大回退成本。
 _MAX_UNSTABLE_SOURCE_DIRECTORIES = 512
+_MAX_SOURCE_RECHECK_REQUESTS = 2 * _MAX_UNSTABLE_SOURCE_DIRECTORIES
+_MAX_MISSING_ID_CHECKS = 32
 DEFAULT_VERIFY_WORKERS = 8
 MAX_VERIFY_WORKERS = 32
 DEFAULT_SCAN_MAX_DIRECTORIES = 100_000
@@ -3172,7 +3175,7 @@ def _sync_strm_impl(
     progress = _BoundedProgress(on_progress)
     seen_ids: set[str] = set()
     metadata_seen_ids: set[str] = set()
-    verify_metadata_retirements = bool(metadata) and (clean_invalid or deferred_cleanup_actions is not None)
+    cleanup_requested = clean_invalid or deferred_cleanup_actions is not None
     scanned_file_ids: set[str] = set()
     pending_metadata_targets: set[str] = set()
     scan_errors = 0
@@ -3235,7 +3238,8 @@ def _sync_strm_impl(
         candidate_parents: dict[str, str] = {}
         observed_dirs: dict[str, tuple[int, str]] = {}
         snapshot_dirs: dict[str, list[GuangYaFile]] | None = None
-        snapshot_attempted = False
+        snapshot_threshold: int | None = SNAPSHOT_MIN_DIRECTORIES
+        fallback_reason = ""
         recheck_required = False
         verified_ids: set[str] | None = None
         next_progress = scan_started + _SCAN_PROGRESS_INTERVAL
@@ -3264,20 +3268,32 @@ def _sync_strm_impl(
                     raise
                 logger.info("光鸭全账号分页总数不一致，检查来源复核范围 source=%s reason=%s",
                             source_dir_id, exc)
-                return None, True
+                reason = "total_changed"
             except DirectorySnapshotShortPage as exc:
-                # 速查只用于减少请求；未消费的队列仍完整，走原逐目录扫描。
-                # 不接受以前后两种方式读到的矛盾结果，更不消费残缺页。
-                logger.info("光鸭全账号快照缺页，改用来源目录逐级核实 page=%s count=%s total=%s",
+                # 首页协商出真实页宽后，只有待扫目录足够多才重新估算快照成本。
+                if exc.required_requests is not None:
+                    return None, exc.required_requests, ""
+                if exc.page == 0 and exc.received and exc.total > max_entries:
+                    return None, None, ""
+                logger.info("光鸭全账号快照缺页，检查来源复核范围 page=%s count=%s total=%s",
                             exc.page, exc.received, exc.total)
+                reason = "short_page"
+            else:
+                directories = None if snapshot is None else _source_snapshot_directories(
+                    snapshot, initial_dir_id, observed_dirs,
+                )
+                return directories, None, ""
+
+            if read_metrics is not None:
+                read_metrics.limit_remaining_requests(_MAX_SOURCE_RECHECK_REQUESTS)
+            if reason == "short_page" and len(observed_dirs) + request_budget <= _MAX_UNSTABLE_SOURCE_DIRECTORIES:
+                # 缺页时先核实切换前的目录，再消费原始待扫队列。留在工作线程，
+                # 即使复核较慢，调度线程仍可报告进度并响应取消。
                 for parent in observed_dirs:
                     if page_scan_stop_requested():
                         break
                     recheck_directory(parent)
-                return None, False
-            if snapshot is None:
-                return None, False
-            return _source_snapshot_directories(snapshot, initial_dir_id, observed_dirs), False
+            return None, None, reason
 
         def list_directory(dir_id: str) -> list[GuangYaFile]:
             nonlocal active_scan_workers, scan_entry_budget_used
@@ -3350,12 +3366,13 @@ def _sync_strm_impl(
                 if time.monotonic() > scan_deadline:
                     abort_scan("deadline", "云端目录扫描超过总时限")
                     break
-                if recheck_required and (
-                    len(observed_dirs) + len(pending_dirs) + len(inflight) > _MAX_UNSTABLE_SOURCE_DIRECTORIES
+                if fallback_reason != "" and verified_ids is None and (
+                    len(visited_dir_ids) + len(pending_dirs) > _MAX_UNSTABLE_SOURCE_DIRECTORIES
                 ):
                     stats["failed"] += 1
-                    abort_scan("total_changed", (
-                        f"光鸭分页返回的总数不一致，来源超过 {_MAX_UNSTABLE_SOURCE_DIRECTORIES} 个目录，"
+                    problem = "分页返回的总数不一致" if fallback_reason == "total_changed" else "全账号清单缺页"
+                    abort_scan(fallback_reason, (
+                        f"光鸭{problem}，来源超过 {_MAX_UNSTABLE_SOURCE_DIRECTORIES} 个目录，"
                         "已停止逐目录复核并保留现有 STRM，请稍后完整校准"
                     ))
                     break
@@ -3372,10 +3389,9 @@ def _sync_strm_impl(
                 # 双轮快照时，改用同一张来源图供下方唯一的候选管道消费。
                 want_snapshot = (
                     any(parent is None for parent, _parts in inflight.values())
-                    or not snapshot_attempted and len(pending_dirs) >= SNAPSHOT_MIN_DIRECTORIES
+                    or snapshot_threshold is not None and len(pending_dirs) >= snapshot_threshold
                 )
                 if want_snapshot and not inflight:
-                    snapshot_attempted = True
                     inflight[executor.submit(read_snapshot, len(pending_dirs))] = (None, ())
                 while not want_snapshot and pending_dirs and len(inflight) < scan_worker_count:
                     dir_id, rel_parts = pending_dirs.popleft()
@@ -3461,12 +3477,13 @@ def _sync_strm_impl(
                         progress.emit("scan", total - len(pending_dirs) - len(inflight), total, "复核云端来源目录")
                         continue
                     if dir_id is None:
-                        snapshot_dirs, recheck_required = files
+                        snapshot_dirs, snapshot_threshold, fallback_reason = files
                         stats["scan_bulk_used"] = snapshot_dirs is not None
-                        if not recheck_required:
+                        recheck_required = fallback_reason == "total_changed"
+                        if snapshot_threshold is None and not recheck_required:
                             observed_dirs.clear()
                         continue
-                    if not snapshot_attempted or recheck_required:
+                    if snapshot_threshold is not None or recheck_required:
                         observed_dirs[dir_id] = directory_fingerprint(files)
                     stats["directories"] += 1
 
@@ -3490,7 +3507,7 @@ def _sync_strm_impl(
                             ))
                             continue
                         stats["scanned_files"] += 1
-                        if verify_metadata_retirements:
+                        if cleanup_requested:
                             scanned_file_ids.add(file.file_id)
                         rel_dir = str(Path(*rel_parts)) if rel_parts else ""
                         ext = file.name.rsplit(".", 1)[-1].lower() if "." in file.name else ""
@@ -3527,7 +3544,26 @@ def _sync_strm_impl(
             if scan_abort.is_set():
                 for future in inflight:
                     future.cancel()
-        if scan_deadline_hit.is_set() and not stats["stopped"]:
+        # 没有总数的单页和空响应都可能缺项。仅对未获双轮证明的来源核对
+        # 疑似失效的旧 ID，且在生成、接管及登记任何整轮清理动作之前完成。
+        if (
+            cleanup_requested and read_metrics is not None and read_metrics.end_without_total
+            and snapshot_dirs is None and verified_ids is None and not page_scan_stop_requested()
+        ):
+            try:
+                missing = strm_repo.missing_strm_cleanup_ids(
+                    source_dir_id, scanned_file_ids, metadata=bool(metadata), limit=_MAX_MISSING_ID_CHECKS,
+                )
+                if len(missing) > _MAX_MISSING_ID_CHECKS:
+                    raise RuntimeError(f"光鸭清单缺少总数，待核实的旧文件超过 {_MAX_MISSING_ID_CHECKS} 项")
+                if missing:
+                    read_metrics.limit_remaining_requests(_MAX_MISSING_ID_CHECKS)
+                    client.verify_files_departed(missing, visited_dir_ids, should_stop=page_scan_stop_requested)
+            except (RuntimeError, ValueError, OSError, sqlite3.Error, httpx.HTTPError) as exc:
+                if not page_scan_stop_requested():
+                    stats["failed"] += 1
+                    abort_scan("source_changed", f"核实疑似失效文件失败，保留现有 STRM。{exc}")
+        if (scan_deadline_hit.is_set() or time.monotonic() > scan_deadline) and not stats["stopped"]:
             mark_scan_incomplete("deadline", "云端目录扫描超过总时限")
         stats["scan_entries"] = max(
             int(stats["scan_entries"]), int(scan_entry_budget_used)
@@ -3914,7 +3950,7 @@ def _sync_strm_impl(
         return stats
 
     cleanup_started = time.monotonic()
-    if clean_invalid or deferred_cleanup_actions is not None:
+    if cleanup_requested:
         progress.emit(
             "cleanup", 0, 1,
             "等待整轮清理安全门" if deferred_cleanup_actions is not None else "清理失效索引",

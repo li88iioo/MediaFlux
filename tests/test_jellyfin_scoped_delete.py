@@ -310,6 +310,40 @@ class JellyfinScopedDeleteTests(IsolatedDatabaseTestCase):
         self.assert_success(result, {"movie-video", "second-part", "poster"})
         self.assertIn("movie", self.cloud.deleted_directories)
 
+    def test_short_page_cannot_hide_an_unselected_video_during_folder_delete(self):
+        selected, root = self.movie()
+        for index in range(198):
+            self.file(f"image-{index}", f"still-{index}.jpg", "movie")
+        self.file("unselected", "Other.mkv", "movie")
+        calls = []
+
+        def page_response(*, parent_id, page, page_size):
+            calls.append((page, page_size))
+            width = min(100, page_size)
+            items = self.cloud.listings[parent_id][page * width:(page + 1) * width]
+            if page == 1:
+                items = items[:-1]
+            return {"data": {**metadata, "list": [
+                {"fileId": item.file_id, "fileName": item.name, "parentId": parent_id,
+                 "fileSize": item.size, "etag": item.etag} for item in items
+            ]}}
+
+        raw = Mock(spec=("fs_files",))
+        raw.fs_files.side_effect = page_response
+        self.cloud.client._raw = raw
+        self.cloud.provider.list_dir.side_effect = lambda parent: (
+            GuangYaClient.list_dir(self.cloud.client, parent) if parent == "movie" else self.cloud.list_dir(parent)
+        )
+        for metadata in ({}, {"hasMore": True}):
+            with self.subTest(metadata=metadata):
+                calls.clear()
+                self.assert_rejected(self.payload("folder", root, selected))
+                expected = [(0, 1000), (1, 100)]
+                if not metadata:
+                    expected.append((199, 1))
+                self.assertEqual(calls, expected)
+                self.assertIn("unselected", self.cloud.nodes)
+
     def test_movie_multiple_paths_are_one_complete_directory_scope(self):
         first, root = self.movie()
         second = self.video("second-part", "Movie.CD2.mkv", "movie")

@@ -184,7 +184,42 @@ class GuangYaReadContractTests(unittest.TestCase):
                 self.assertEqual([item["file_id"] for item in result["items"]], [row["fileId"] for row in rows])
                 self.assertTrue(result["scan_complete"])
                 self.assertFalse(result["has_more"])
-                self.assertEqual([page for page, _ in requests], list(range(page_count)))
+                expected = [(0, 1000)] + [(page, cap) for page in range(1, page_count)]
+                if page_count > 1 and count % cap and "total" not in first_metadata:
+                    expected.append((count, 1))
+                self.assertEqual(requests, expected)
+
+    def test_sdk_directory_does_not_accept_a_truncated_page_without_total(self):
+        for count, last_flag in ((200, {}), (237, {}), (200, {"hasMore": False})):
+            with self.subTest(count=count, last_flag=last_flag):
+                rows = [{"fileId": f"f{i}", "fileName": f"{i}.mkv"} for i in range(count)]
+
+                def respond(page, requested_size, rows=rows, last_flag=last_flag):
+                    size = min(requested_size, 100)
+                    items = rows[page * size:(page + 1) * size]
+                    return {"list": items[:-1], **last_flag} if page == 1 else {"list": items}
+
+                client, requests = self._directory_over_http(respond)
+                with (
+                    mock.patch("app.clients.guangya.GuangYaClient", return_value=client),
+                    self.assertRaisesRegex(DirectorySnapshotChangedError, "短页"),
+                ):
+                    media_sdk.cloud.list()
+                self.assertEqual(requests, [(0, 1000), (1, 100), (199, 1)])
+
+    def test_directory_rejects_an_offset_gap_as_soon_as_more_entries_are_advertised(self):
+        for metadata in ({"total": 237}, {"hasMore": True}):
+            with self.subTest(metadata=metadata):
+                rows = [{"fileId": f"f{i}", "fileName": f"{i}.mkv"} for i in range(237)]
+
+                def respond(page, size, rows=rows, metadata=metadata):
+                    items = rows[page * size:page * size + 100]
+                    return {"list": items[:-1] if page == 1 else items, **(metadata if page < 2 else {})}
+
+                client, requests = self._directory_over_http(respond)
+                with self.assertRaisesRegex(DirectorySnapshotChangedError, "短页"):
+                    client.list_dir()
+                self.assertEqual(requests, [(0, 1000), (1, 100)])
 
     def test_sdk_directory_rejects_a_repeated_unmarked_page(self):
         rows = [{"fileId": f"f{i}", "fileName": f"{i}.mkv"} for i in range(100)]

@@ -449,6 +449,34 @@ def list_strm_index(
         ).fetchall()
 
 
+def missing_strm_cleanup_ids(
+    source_id: str, scanned_ids: set[str], *, metadata: bool, limit: int,
+) -> set[str]:
+    """仅提取此次清理会触及、但云端清单中未见的 ID，超限时多返回一项。"""
+    sources = [f"guangya:{source_id}"]
+    if metadata:
+        sources.append(f"guangya-meta:{source_id}")
+    missing: set[str] = set()
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "WITH sources AS (SELECT value FROM json_each(?)) "
+            "SELECT file_id FROM strm_index WHERE source IN sources "
+            "UNION ALL SELECT file_id FROM strm_path_cleanup WHERE source IN sources "
+            "UNION ALL SELECT file_id FROM strm_metadata_queue WHERE ? AND provider='guangya' "
+            "AND source_id=? AND status<>'cancelled' "
+            "UNION ALL SELECT file_id FROM strm_failures WHERE ? AND source_id=? "
+            "AND action='metadata' AND status='open'",
+            (json.dumps(sources), metadata, source_id, metadata, source_id),
+        )
+        for row in rows:
+            file_id = row["file_id"]
+            if file_id not in scanned_ids:
+                missing.add(file_id)
+                if len(missing) > limit:
+                    break
+    return missing
+
+
 def list_strm_installation_rows(
     source: str, file_id: str, strm_paths: tuple[str, str],
 ) -> list[sqlite3.Row]:

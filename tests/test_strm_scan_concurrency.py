@@ -993,6 +993,133 @@ class GuangYaSnapshotScanTests(unittest.TestCase):
     def run_sync(self, root, client, **kwargs):
         return sync_strm("root", "http://media.invalid", root, client=client, **kwargs)
 
+    def test_unmarked_short_page_preserves_all_indexed_files_until_recovery(self):
+        from app.repositories import strm as strm_repo
+
+        client = _SnapshotTreeClient(0)
+        rows = [client.row(f"v{i}", f"E{i}.mkv", "root") for i in range(237)]
+        tracked = {0, 99, 100, 198, 199, 200, 201, 236}
+        for index in tracked:
+            rows[index]["fileSize"] = 2 * 1024**2
+
+        def capped(*, parent_id, page, page_size):
+            self.assertEqual(parent_id, "root")
+            size = min(page_size, 100)
+            part = rows[page * size:(page + 1) * size]
+            if truncated and page == 1:
+                part = part[:-1]
+            return {"msg": "success", "data": {"list": part}}
+
+        assert client.raw is not None
+        client.raw.fs_files.side_effect = capped
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            truncated = False
+            self.assertEqual(self.run_sync(root, client, skip_threshold_mb=1)["generated"], 8)
+            before = strm_repo.list_strm_index("guangya:root")
+            self.assertEqual({row["file_id"] for row in before}, {f"v{i}" for i in tracked})
+            original = {p: p.read_bytes() for p in Path(root).rglob("*.strm")}
+            truncated = True
+            broken = self.run_sync(root, client, skip_threshold_mb=1)
+            self.assertTrue(broken["scan_incomplete"] and broken["clean_skipped"])
+            self.assertEqual((broken["failed"], broken["generated"], broken["cleaned"]), (1, 0, 0))
+            self.assertEqual(strm_repo.list_strm_index("guangya:root"), before)
+            self.assertEqual({p: p.read_bytes() for p in Path(root).rglob("*.strm")}, original)
+            truncated = False
+            self.assertEqual(self.run_sync(root, client, skip_threshold_mb=1)["skipped"], 8)
+            client.raw.fs_detail.assert_not_called()
+
+    def test_unmarked_listing_checks_only_missing_ids_before_deleting(self):
+        client = _SnapshotTreeClient(0)
+        video = client.row("missing", "Missing.mkv", "root")
+        client.rows.extend([video, client.row("kept", "Kept.mkv", "root")])
+        assert client.raw is not None
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            self.assertEqual(self.run_sync(root, client)["generated"], 2)
+            original = {p: p.read_bytes() for p in Path(root).rglob("*.strm")}
+            client.raw.fs_files.side_effect = None
+            client.raw.fs_files.return_value = {"data": {"list": [client.rows[-1]]}}
+            for reply in (
+                {"data": video}, {"data": {"unknown": True}},
+                {"data": {**video, "parentId": False}}, {"data": {**video, "parentId": 0, "parentID": "root"}},
+                {"msg": "success", "data": {}},
+            ):
+                with self.subTest(reply=reply):
+                    client.raw.fs_detail.reset_mock()
+                    client.raw.fs_detail.return_value = reply
+                    stats = self.run_sync(root, client)
+                    client.raw.fs_detail.assert_called_once_with("missing")
+                    if reply["data"]:
+                        self.assertTrue(stats["scan_incomplete"] and stats["clean_skipped"])
+                        self.assertEqual({p: p.read_bytes() for p in Path(root).rglob("*.strm")}, original)
+                    else:
+                        self.assertFalse(stats["scan_incomplete"])
+                        self.assertEqual(stats["cleaned"], 1)
+
+    def test_large_missing_set_on_an_unmarked_empty_directory_stops_without_fanout(self):
+        client = _SnapshotTreeClient(0)
+        client.rows.extend(client.row(f"v{i}", f"E{i}.mkv", "root") for i in range(33))
+        assert client.raw is not None
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            self.assertEqual(self.run_sync(root, client)["generated"], 33)
+            client.raw.fs_files.side_effect = None
+            client.raw.fs_files.return_value = {"msg": "success", "data": {}}
+            stats = self.run_sync(root, client)
+            self.assertTrue(stats["scan_incomplete"] and stats["clean_skipped"])
+            client.raw.fs_detail.assert_not_called()
+            self.assertEqual(len(list(Path(root).rglob("*.strm"))), 33)
+
+    def test_missing_old_ids_need_verified_ancestry_or_explicit_absence(self):
+        client = _SnapshotTreeClient(0)
+        assert client.raw is not None
+        client.rows.extend(client.row(fid, f"{fid}.mkv", "root") for fid in ("a", "b", "c"))
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            self.assertEqual(self.run_sync(root, client)["generated"], 3)
+            client.raw.fs_files.side_effect = None
+            client.raw.fs_files.return_value = {"msg": "success", "data": {}}
+            parents = {"a": "outside", "b": "outside", "outside": "root"}
+
+            def lookup(fid):
+                if fid not in parents:
+                    return {"code": 149}
+                if fid == "b" and location == "returned":
+                    parents["outside"] = "root"
+                return {"data": client.row(fid, fid, parents[fid], fid == "outside")}
+
+            client.raw.fs_detail.side_effect = lookup
+            for location in ("root", "outside", "unknown", "", "returned", "0"):
+                with self.subTest(location=location):
+                    parents["outside"] = "0" if location == "returned" else location
+                    client.raw.fs_detail.reset_mock()
+                    stats = self.run_sync(root, client)
+                    moved = location == "0"
+                    self.assertEqual(stats["scan_incomplete"], not moved)
+                    self.assertEqual(stats["cleaned"], 3 if moved else 0)
+                    self.assertEqual(len(list(Path(root).rglob("*.strm"))), 0 if moved else 3)
+                    if moved:
+                        self.assertCountEqual([c.args[0] for c in client.raw.fs_detail.call_args_list],
+                                              ["a", "outside", "b", "c", "a", "outside", "b"])
+
+    def test_missing_metadata_does_not_cancel_a_live_queued_job_or_defer_cleanup(self):
+        from app.repositories import strm as strm_repo
+
+        client = _SnapshotTreeClient(0)
+        assert client.raw is not None
+        meta = client.row("meta", "movie.nfo", "root")
+        client.rows.append(meta)
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            self.assertEqual(self.run_sync(root, client, metadata_exts={"nfo"})["metadata_queued"], 1)
+            before = strm_repo.list_strm_metadata_queue()
+            client.raw.fs_files.side_effect = None
+            client.raw.fs_files.return_value = {"msg": "success", "data": {}}
+            client.raw.fs_detail.return_value = {"data": meta}
+            actions = []
+            result = self.run_sync(root, client, metadata_exts={"nfo"}, clean_invalid=False,
+                                   deferred_cleanup_actions=actions)
+            self.assertTrue(result["scan_incomplete"] and result["clean_skipped"])
+            client.raw.fs_detail.assert_called_once_with("meta")
+            self.assertEqual(actions, [])
+            self.assertEqual(strm_repo.list_strm_metadata_queue(), before)
+
     def test_bulk_scan_repeat_and_verified_removal_use_the_same_index_pipeline(self):
         from app.repositories import strm as strm_repo
         client = _SnapshotTreeClient()
@@ -1212,6 +1339,102 @@ class GuangYaSnapshotScanTests(unittest.TestCase):
             self.assertEqual((stats["failed"], stats["generated"], stats["cleaned"]), (1, 0, 0))
             self.assertEqual(strm_repo.list_strm_index("guangya:root"), before)
             self.assertEqual(target.read_bytes(), original)
+
+    def test_negotiated_snapshot_waits_for_enough_directories_without_limiting_healthy_sources(self):
+        client = _SnapshotTreeClient(64)
+        assert client.raw is not None
+        # 首页缩至 100 后，双轮 33 页 + 1 次根核验 + 1 次探测超出首层 64 项。
+        # 下一层扩展到 600 个目录时应重估预算，不能把正常缩页当作缺页。
+        client.rows.extend(client.row(f"s{i}", str(i), "d0", True) for i in range(600))
+        client.rows.extend(client.row(f"v{i}", f"{i}.mkv", "other") for i in range(2500))
+
+        def capped(**kwargs):
+            kwargs["page_size"] = min(kwargs["page_size"], 100)
+            return client.files(**kwargs)
+
+        client.raw.fs_files.side_effect = capped
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            result = self.run_sync(root, client, scan_workers=1)
+            self.assertTrue(result["scan_bulk_used"])
+            self.assertEqual((result["directories"], result["generated"]), (665, 64))
+            # 根目录、首次协商、d0 的 601 项、重新协商后的双轮及根核验。
+            self.assertEqual(result["directory_requests"], 1 + 1 + 7 + 68)
+            self.assertFalse(result["scan_incomplete"] or result["failed"])
+
+    def test_transient_account_gap_retries_only_that_page_and_still_compares_both_rounds(self):
+        client = _SnapshotTreeClient(128)
+        assert client.raw is not None
+
+        def capped(**kwargs):
+            kwargs["page_size"] = min(kwargs["page_size"], 100)
+            response = client.files(**kwargs)
+            if kwargs["parent_id"] == "*" and kwargs["page"] == 1 and client.calls.count(("*", 1)) == 1:
+                response["data"]["list"].pop()
+                response["data"]["list"][1]["fileName"] = "discarded.mkv"
+            return response
+
+        client.raw.fs_files.side_effect = capped
+        with tempfile.TemporaryDirectory() as root, isolated_test_database():
+            result = self.run_sync(root, client)
+            self.assertTrue(result["scan_bulk_used"])
+            self.assertFalse(result["scan_incomplete"])
+            self.assertEqual((result["generated"], result["cleaned"]), (128, 0))
+            self.assertFalse(list(Path(root).rglob("discarded.strm")))
+            self.assertEqual((result["read_retries"], result["rate_limit_retries"]), (1, 0))
+            self.assertEqual([client.calls.count(("*", i)) for i in range(3)], [3, 3, 2])
+            self.assertEqual(client.calls[-1], (None, 0))
+
+    def test_account_short_page_bounds_fallback_even_when_source_grows_later(self):
+        for initial in (512, 64):
+            with self.subTest(initial=initial), tempfile.TemporaryDirectory() as root, isolated_test_database():
+                client = _SnapshotTreeClient(initial)
+                if initial == 64:
+                    client.rows.extend(client.row(f"c{i}", f"Sub-{i}", "d0", True) for i in range(551))
+                    client.rows.extend(client.row(f"v{i}", f"Other-{i}.mkv", "0") for i in range(400))
+
+                def incomplete(client=client, **kwargs):
+                    response = client.files(**kwargs)
+                    if kwargs["parent_id"] == "*" and kwargs["page"] == 1:
+                        entries = response["data"]["list"]
+                        assert isinstance(entries, list)
+                        entries.pop()
+                    return response
+
+                assert client.raw is not None
+                client.raw.fs_files.side_effect = incomplete
+                result = self.run_sync(root, client, scan_workers=1)
+                self.assertTrue(result["scan_incomplete"] and result["clean_skipped"])
+                self.assertEqual((result["failed"], result["generated"], result["cleaned"]), (1, 0, 0))
+                self.assertEqual(client.calls[:4], [("root", 0), ("*", 0), ("*", 1), ("*", 1)])
+                self.assertEqual(len(client.calls), 4 if initial == 512 else 6)
+                self.assertFalse(list(Path(root).rglob("*.strm")))
+
+    def test_scoped_fallback_budget_counts_inflight_requests_and_retries(self):
+        client = _SnapshotTreeClient()
+        assert client.raw is not None
+        client.rows.extend(client.row(f"other{i}", f"{i}.mkv", "0") for i in range(880))
+        requests = []
+
+        def incomplete(**kwargs):
+            requests.append(kwargs["parent_id"])
+            if len(requests) == 4:
+                raise TimeoutError("retry root")
+            response = client.files(**kwargs)
+            if kwargs["parent_id"] == "*" and kwargs["page"] == 1:
+                response["data"]["list"] = []
+            return response
+
+        client.raw.fs_files.side_effect = incomplete
+        with (
+            patch("app.modules.strm._MAX_SOURCE_RECHECK_REQUESTS", 7),
+            tempfile.TemporaryDirectory() as root, isolated_test_database(),
+        ):
+            stats = self.run_sync(root, client, scan_workers=8)
+            self.assertTrue(stats["scan_incomplete"] and stats["clean_skipped"])
+            self.assertEqual(requests[:5], ["root", "*", "*", "root", "root"])
+            self.assertLessEqual(len(requests), 3 + 7)
+            self.assertEqual((stats["directory_requests"], stats["read_retries"]), (len(requests), 1))
+            self.assertEqual((stats["generated"], stats["cleaned"]), (0, 0))
 
     def test_account_total_drift_after_page_cap_requires_a_stable_source_before_writing(self):
         from app import database as db

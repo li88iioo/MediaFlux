@@ -90,6 +90,7 @@ class _AccountPages:
     executor: ThreadPoolExecutor | None
     root_types: dict[str, int] = field(default_factory=dict)
     pending: deque[Future] = field(default_factory=deque)
+    retried_short_page: bool = False
 
     def read(self, fetch: Callable[[int], Any], page: int, count: int):
         if not self.pending and self.remaining <= 0:
@@ -108,6 +109,15 @@ class _AccountPages:
         self.pending.clear()
         if running:
             wait(running)
+
+    def reserve_short_retry(self, page: int, pages: int, *, first_round: bool) -> bool:
+        # 预取页已计费，余量须覆盖后续页、第二轮和根目录核验。
+        required = (pages - page - 1 - len(self.pending)) + (pages if first_round else 0) + 1
+        if self.retried_short_page or self.remaining <= required:
+            return False
+        self.retried_short_page = True
+        self.remaining -= 1
+        return True
 
 
 def _first(raw: dict[str, Any], *keys: str) -> object:
@@ -456,7 +466,7 @@ def _read_congestion(operation: str) -> _ReadCongestion:
 
 @dataclass
 class GuangYaReadMetrics:
-    """一次光鸭只读扫描的线程安全有界观测器。"""
+    """一次光鸭只读扫描共享的请求计数、预算与分页观测。"""
 
     requests: int = 0
     pages: int = 0
@@ -466,10 +476,26 @@ class GuangYaReadMetrics:
     read_wait_seconds: float = 0.0
     read_wait_max_seconds: float = 0.0
     read_wait_count: int = 0
+    end_without_total: bool = False
+    _remaining_requests: int | None = field(default=None, repr=False)
     _page_phase: str = field(default="", repr=False)
     _latencies_ms: list[float] = field(default_factory=list, repr=False)
     _latency_cursor: int = field(default=0, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def limit_remaining_requests(self, count: int) -> None:
+        with self._lock:
+            if self._remaining_requests is None or count < self._remaining_requests:
+                self._remaining_requests = count
+
+    def reserve_request(self) -> None:
+        # 在发出请求前占用，避免并发读和限流重试穿透复核上限。
+        with self._lock:
+            if self._remaining_requests is None:
+                return
+            if self._remaining_requests <= 0:
+                raise DirectorySnapshotChangedError("光鸭来源复核超过请求上限，读取不完整")
+            self._remaining_requests -= 1
 
     def record_request(self, elapsed_seconds: float, *, failed: bool = False) -> None:
         latency_ms = max(0.0, float(elapsed_seconds)) * 1000
@@ -1997,6 +2023,8 @@ class GuangYaClient:
         attempt = 0
         while True:
             metrics = self._active_read_metrics()
+            if metrics is not None:
+                metrics.reserve_request()
             generation = congestion.acquire(
                 background=self._background_reads,
                 deadline=deadline, should_stop=should_stop, metrics=metrics,
@@ -2391,14 +2419,15 @@ class GuangYaClient:
         yielded = 0
         directory_total = expected_total
         page = 0
+        retry_page = False
         phase = ""
         if account:
             phase = "root" if parent_id is None else "account" if expected_total is None else "verify"
 
-        def fetch(index: int):
+        def fetch(index: int, size: int | None = None):
             response = self._call_read(
                 "list_dir",
-                lambda: self.raw.fs_files(parent_id=parent_id, page=index, page_size=page_size),
+                lambda: self.raw.fs_files(parent_id=parent_id, page=index, page_size=size or page_size),
                 should_stop=should_stop,
             )
             metrics = self._active_read_metrics()
@@ -2437,10 +2466,11 @@ class GuangYaClient:
                     raise RuntimeError(f"光鸭{scope}目录快照已取消")
                 return
             try:
-                if account:
+                if account and not retry_page:
                     count = math.ceil((directory_total or 0) / page_size) if parent_id == "*" else 1
                     response = account.read(fetch, page, count)
                 else:
+                    retry_page = False
                     response = fetch(page)
             except _ReadCancelled as exc:
                 if strict:
@@ -2472,6 +2502,24 @@ class GuangYaClient:
                     )
 
             items = self._extract_list(response)
+            if account:
+                assert directory_total is not None
+                expected_pages = max(1, math.ceil(directory_total / page_size))
+                expected_count = max(0, min(page_size, directory_total - page * page_size))
+                if parent_id == "*" and len(items) < expected_count:
+                    # 首页用于协商页宽，整页消失直接丢弃清单。非空续页
+                    # 可在预算内原位补读一次，丢掉本页全部内容，不错用预取页。
+                    if not page or not items or not account.reserve_short_retry(
+                        page, expected_pages, first_round=expected_total is None,
+                    ):
+                        raise DirectorySnapshotShortPage(page, len(items), directory_total)
+                    retry_page = True
+                    metrics = self._active_read_metrics()
+                    if metrics is not None:
+                        metrics.record_retry(0)
+                    continue
+                if page >= expected_pages or len(items) != expected_count:
+                    raise RuntimeError("光鸭全账号目录分页条数与total不一致")
             before = yielded
             files = convert_page(items)
             if strict:
@@ -2490,13 +2538,7 @@ class GuangYaClient:
             )
             if account:
                 assert directory_total is not None
-                expected_pages = max(1, math.ceil(directory_total / page_size))
-                expected_count = max(0, min(page_size, directory_total - page * page_size))
-                if parent_id == "*" and len(items) < expected_count:
-                    raise DirectorySnapshotShortPage(page, len(items), directory_total)
-                if page >= expected_pages or len(items) != expected_count:
-                    raise RuntimeError("光鸭全账号目录分页条数与total不一致")
-                if has_more != (page + 1 < expected_pages):
+                if has_more != (yielded < directory_total):
                     raise RuntimeError("光鸭全账号目录分页标记与total不一致")
             else:
                 if recheck:
@@ -2508,8 +2550,28 @@ class GuangYaClient:
                         raise DirectorySnapshotChangedError("光鸭来源目录分页标记与总数不一致")
                 if yielded == before and (items or has_more):
                     raise DirectorySnapshotChangedError("光鸭目录分页未推进，已停止读取以避免返回不完整目录")
+                if page > 0 and before == page * page_size and len(items) < page_size and has_more:
+                    # 已按固定页宽连续读取，继续翻页必然跨过本页的缺口。
+                    raise DirectorySnapshotChangedError("光鸭目录出现非末尾短页，读取不完整")
                 if not has_more and directory_total is not None and yielded != directory_total:
                     raise DirectorySnapshotChangedError("光鸭目录分页条目数与总数不一致，读取不完整")
+                if not has_more and directory_total is None:
+                    metrics = self._active_read_metrics()
+                    if metrics is not None:
+                        metrics.end_without_total = True
+                    if page > 0 and 0 < len(items) < page_size:
+                        # 直接读首个未见位置。按原页宽请求下一页会跨过缺口，
+                        # 例如第二页缺一条时，偏移 200 为空也无法证明 199 为空。
+                        try:
+                            probe = fetch(yielded, 1)
+                        except _ReadCancelled:
+                            return
+                        tail = probe.get("data", probe) if isinstance(probe, dict) else {}
+                        if self._extract_list(probe) or isinstance(tail, dict) and (
+                            tail.get("hasMore", False) is not False
+                            or "total" in tail and (type(tail["total"]) is not int or tail["total"] != yielded)
+                        ):
+                            raise DirectorySnapshotChangedError("光鸭目录短页后仍有条目或分页信息矛盾，读取不完整")
 
             if strict:
                 yield iter(files), directory_total
@@ -2708,6 +2770,7 @@ class GuangYaClient:
 
     def _read_file_detail(
         self, file_id: str, *, deadline: float | None = None, refresh_unauthorized: bool | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> dict:
         def fetch():
             if deadline is None:
@@ -2717,7 +2780,8 @@ class GuangYaClient:
             )
 
         try:
-            res = self._call_read("file_info", fetch, deadline=deadline, refresh_unauthorized=refresh_unauthorized)
+            res = self._call_read("file_info", fetch, deadline=deadline, refresh_unauthorized=refresh_unauthorized,
+                                  should_stop=should_stop)
         except Exception as exc:
             if deadline is not None and self._is_timeout_error(exc):
                 raise TimeoutError("光鸭文件详情读取超时") from exc
@@ -2727,8 +2791,9 @@ class GuangYaClient:
 
     def _file_detail_entry(
         self, file_id: str, *, deadline: float | None = None, require_parent: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> GuangYaFile | None:
-        res = self._read_file_detail(file_id, deadline=deadline)
+        res = self._read_file_detail(file_id, deadline=deadline, should_stop=should_stop)
         payload = _detail_file_payload(res)
         if not payload:
             data = res.get("data") if isinstance(res, dict) else None
@@ -2739,10 +2804,51 @@ class GuangYaClient:
             ):
                 return None
             raise RuntimeError("光鸭文件详情响应不完整，无法确认对象不存在")
-        if require_parent and _first_value(payload, ("parentId", "parentID")) is None:
-            # 空目录回收的位置校验不能把未提供的父 ID 当作根目录。
-            raise EmptyDirectoryCheckFailed("目录位置无法核实，已保留")
+        if require_parent:
+            # 位置校验不能把缺省或冲突的父 ID 当作根目录，数字 0 仍有效。
+            parents = [payload.get(key) for key in ("parentId", "parentID") if payload.get(key) not in (None, "")]
+            if not parents or any(
+                type(parent) not in (str, int) or not str(parent).strip() or str(parent) != str(parents[0])
+                for parent in parents
+            ):
+                raise EmptyDirectoryCheckFailed("目录位置无法核实，已保留")
         return _to_file(payload)
+
+    def verify_files_departed(
+        self, file_ids: set[str], source_dirs: set[str], *, should_stop: Callable[[], bool],
+    ) -> None:
+        """核实缺失或移出来源。只有原对象允许明确不存在，父链断裂不能证明已移出。"""
+        def read(file_id: str) -> GuangYaFile | None:
+            return self._file_detail_entry(file_id, require_parent=True, should_stop=should_stop)
+
+        outside = {"0"} - source_dirs
+        locations: dict[str, tuple[bool, str]] = {}
+        for file_id in sorted(file_ids):
+            current = file_info_or_none(read, file_id)
+            if current is None:
+                continue
+            if current.file_id != file_id or current.is_dir:
+                raise DirectorySnapshotChangedError("光鸭旧文件身份不一致")
+            locations[file_id] = (False, current.parent_id)
+            parents: set[str] = set()
+            while current.parent_id not in outside:
+                parent_id = current.parent_id
+                if parent_id in source_dirs:
+                    raise DirectorySnapshotChangedError("光鸭清单遗漏仍在来源内的旧文件")
+                if not parent_id or parent_id in parents or len(parents) >= 64:
+                    raise DirectorySnapshotChangedError("光鸭旧文件父目录链异常")
+                parents.add(parent_id)
+                current = read(parent_id)
+                if current is None or current.file_id != parent_id or not current.is_dir:
+                    raise DirectorySnapshotChangedError("光鸭旧文件父目录无法核实")
+                locations[parent_id] = (True, current.parent_id)
+            outside.update(parents)
+        # 共享祖先可能在核对其它文件时移回来源。提交清单前再核对所有
+        # 在盘对象及父链，每个 ID 每轮只查一次，两轮共用同一请求上限。
+        for file_id, location in locations.items():
+            item = read(file_id)
+            if item is None or item.file_id != file_id or (item.is_dir, item.parent_id) != location:
+                raise DirectorySnapshotChangedError("光鸭旧文件或父目录在核实期间发生变化")
 
     def file_info(self, file_id: str) -> Optional[GuangYaFile]:
         return self._file_detail_entry(file_id)
