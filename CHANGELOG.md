@@ -4,6 +4,37 @@
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-12-27
+
+### Added
+
+- 完整校准 STRM 时，Web 和 Telegram 的 `/status` 可查看扫描阶段和已读页数。点击看板上的同步异常可直达当次运行详情，有文件可重试时则进入失败台账。[扫描进度](https://github.com/li88iioo/MediaFlux/commit/d484e14f0b918956da17332a654339cc370b63ad) · [看板入口](https://github.com/li88iioo/MediaFlux/commit/76462b3a6c444270043a1625aee8021a6041645c)
+- “光鸭 → STRM 同步 → 自动调度与运行”统一展示运行历史。可清除单条或全部已结束记录，保留进行中的任务、失败台账和实际文件。[运行历史](https://github.com/li88iioo/MediaFlux/commit/dee6abd4752bd8c4a431ccd1e172067cc7b9500e)
+
+### Changed
+
+- 修复光鸭将每页结果限制为 100 条时可能漏读文件的问题。完整校准会核对两轮清单和根目录，单独处理保险箱与空目录的返回差异。分页总数持续变化时，额外逐目录复核最多覆盖 512 个目录。超过这个范围会停止该来源本轮生成和清理，保留已有 STRM。[分页复核](https://github.com/li88iioo/MediaFlux/commit/75008592b8d3a26fc2ece059f85cad168838296f) · [大库扫描](https://github.com/li88iioo/MediaFlux/commit/055f9bceb72271c547c8ce49c095b27d07a7f43f)
+- Agent 递归盘点光鸭大库时可复用批量清单。默认仍限 64 个目录，可显式提高至 10,000 个。盘点子目录时须明确允许读取全账号元数据才会使用该加速方式，结果仅返回所选范围。[云盘盘点](https://github.com/li88iioo/MediaFlux/commit/d593a0572ffbf11e842740f673fec8c4e308d19d)
+- Web Agent 首屏可直接选择只读检查或先编辑草稿。Telegram 论坛话题分别保存对话和模型，资源选择、分享和批量下载恢复时保留原话题及选择。[快捷检查](https://github.com/li88iioo/MediaFlux/commit/d6ad3f92fd03728f8042bdba1fdc1aa33acac9bd) · [话题与下载](https://github.com/li88iioo/MediaFlux/commit/3cd5df9dc303f622fc54fb30360fd41d7ff64e11)
+- 光鸭文件操作会保存执行回执，重启后遇到结果不明的操作先核对，避免重复提交。GCID 秒传恢复时会重新核对账号、目录和文件。[操作回执](https://github.com/li88iioo/MediaFlux/commit/e3953639c842794bfd1273082653e25b891def73) · [秒传恢复](https://github.com/li88iioo/MediaFlux/commit/33678e9b9b925984c14ac69c61538ba14e567ad0)
+
+### Fixed
+
+- 修复发行方分季编号与媒体库连续编号混用时可能替换错误集数的问题。刮削混合目录时逐部核对作品和季集，人工纠正或整理规则变化后阻止执行过期预览。[合并季编号](https://github.com/li88iioo/MediaFlux/commit/868f39ed9be187df42bace41f5682ee1bb604a93) · [混合目录](https://github.com/li88iioo/MediaFlux/commit/1cd359a6256f087c107297d8e1cd7b3f1d050608) · [整理预览](https://github.com/li88iioo/MediaFlux/commit/17880854d773e9f6d6858b78ec984b18c76620cb)
+- 改进推广附件识别，子目录清空后复查父目录。STRM 同步保护手动保存的字幕，合并媒体库刷新请求并更新原下载卡。保存配置前检查 STRM 输出目录。[残留清理](https://github.com/li88iioo/MediaFlux/commit/b5782bc598bc562f382375852ef65b50b39d887c) · [字幕与刷新](https://github.com/li88iioo/MediaFlux/commit/b22e918a2ddd365cdcedaa8811050b4a0b5a65a6) · [目录检查](https://github.com/li88iioo/MediaFlux/commit/5f57a184fccd49b261b405305ab9aebf6434f897)
+- 修复 Jellyfin 同时删除父目录和子项时的重复处理，联动删除前核对共享片源。光鸭回收文件后若父目录更新时间延迟变化，会复核目录，并区分尚未提交和已提交但结果未知的情况。[批量删除](https://github.com/li88iioo/MediaFlux/commit/51ff0168a8dc59ea9f2067a2269d836a19fca0b1) · [空目录复核](https://github.com/li88iioo/MediaFlux/commit/a76f55d3d94b41c942cb004ba4938cefd57a4383)
+- 追更日历保留指定季和多个 RSS 来源的发布信息，跨日更新排期。RSS 刷新恢复时按来源及附件核对提交结果，订阅巡检在来源变化后重新检查下载条件。[日历](https://github.com/li88iioo/MediaFlux/commit/fb93c3355267905644c9b9bc6a1e871ac0c55bc1) · [RSS](https://github.com/li88iioo/MediaFlux/commit/2007a75cabd4f988ca16a7cd6e46a2720b39a54a) · [订阅巡检](https://github.com/li88iioo/MediaFlux/commit/c7bebb72ec588bb5da90479b2eb1d0f7c6e27861)
+- 资源搜索按技术规格继续检索别名，翻页保留已选版本。修复下载列表加载期间全选无效、qB 任务变更后重试关联错误的问题。本地整理按原媒体库绑定提交刷新，保护在用的来源与归档目录。[资源搜索](https://github.com/li88iioo/MediaFlux/commit/76fa6632a149905433b6eaac510f7e70729591b6) · [全选](https://github.com/li88iioo/MediaFlux/commit/11a20398b83328efd5ddf759e431e0fc80a4bd75) · [下载重试](https://github.com/li88iioo/MediaFlux/commit/9cd54185ba390959375ae47aca71e42a475d50d4) · [本地整理](https://github.com/li88iioo/MediaFlux/commit/9afcd9e9a19d8c6629ea4779d6bbf9019bd3e12a)
+- Agent 按媒体库跟踪缺集任务，确认下载前再次核对库存。分批审计恢复时沿用原来源，修复续行预算和确认状态不一致的问题。[缺集核对](https://github.com/li88iioo/MediaFlux/commit/3ad3b23f58f9d5fbe039ece412a85018c7155ce1) · [任务恢复](https://github.com/li88iioo/MediaFlux/commit/65f6644355bc35ebbe131d59440fac5a7a172662)
+- 修复切换反代上游后旧会话仍能回写、手动刷新最近入库仍显示旧数据的问题。返回光鸭登录页会重新检查扫码与短信授权状态。[媒体反代](https://github.com/li88iioo/MediaFlux/commit/580bc25f89e7b4d241e67b947698e0d9085a312a) · [最近入库](https://github.com/li88iioo/MediaFlux/commit/d1013b973bc559638a5f87aeb10a5cdc500c1f54) · [光鸭登录](https://github.com/li88iioo/MediaFlux/commit/9bb8cc7f1f3fdb570243a63df996435658354b3d)
+- 修复整理日志翻页时记录与总数不一致、旧识别候选干扰新选择的问题。诊断日志可跨日期和轮转文件读取。[整理记录](https://github.com/li88iioo/MediaFlux/commit/fb0abb4ac248ec97e481baf9860a7a651f937c80) · [诊断日志](https://github.com/li88iioo/MediaFlux/commit/798543789040dff352d07a88b063754dfd4feb1f)
+
+### 升级说明
+
+- 从 v0.1.22 升级时，数据库自动迁移 **schema 52 → 53**，为 Agent 缺集任务增加媒体库名称。历史任务缺少媒体库信息时，请在目标库重新检查缺集后再选择资源。升级前请备份并校验完整数据目录，另行保存 STRM 目录。请勿用 schema52 程序直接打开 schema53 数据库。回退时先停止服务，按[离线恢复步骤](https://github.com/li88iioo/MediaFlux/blob/v0.1.23/docs/部署指南.md#6-版本升级与数据备份)还原升级前的数据和配置，再启动旧版。[数据库迁移](https://github.com/li88iioo/MediaFlux/commit/3ad3b23f58f9d5fbe039ece412a85018c7155ce1)
+- **回退前请核对备份格式。** v0.1.22 手动创建的 v2 备份可用旧版恢复。v0.1.23 在迁移前自动生成的备份仍是 schema 52，但已使用 v3 格式并保存光鸭登录代次。请用 v0.1.23 的离线工具校验和恢复这份归档，确认数据库回到 schema 52 后再启动 v0.1.22。恢复旧备份后，结果未明的回收操作请先核对原文件与回收站。[备份与恢复](https://github.com/li88iioo/MediaFlux/commit/798543789040dff352d07a88b063754dfd4feb1f) · [恢复说明](https://github.com/li88iioo/MediaFlux/commit/65f89b8846dc46f4cbc292f20293a1e886fa8ad7)
+- Jellyfin 插件 **v0.1.9** 独立安装。使用批量联动删除时，请同步更新插件并重启 Jellyfin。更新主程序镜像不会替换插件。安装方法见[插件指南](https://github.com/li88iioo/MediaFlux/blob/v0.1.23/docs/jellyfin-plugin.md)。
+
 ## [0.1.22] - 2026-12-21
 
 ### Added
@@ -630,7 +661,8 @@ MediaFlux 首个正式开源版本发布！致力于为家庭媒体中心提供�
 - **本地运行与零遥测**：100% 独立运行在用户设备，无任何远程遥测或数据上报，所有凭据与数据库均保存在本地。
 - **严格安全防护**：全局 CSRF 防护、Session 防篡改、首启绑定本地回环与生产密钥强制校验。
 
-[Unreleased]: https://github.com/li88iioo/MediaFlux/compare/v0.1.22...HEAD
+[Unreleased]: https://github.com/li88iioo/MediaFlux/compare/v0.1.23...HEAD
+[0.1.23]: https://github.com/li88iioo/MediaFlux/compare/v0.1.22...v0.1.23
 [0.1.22]: https://github.com/li88iioo/MediaFlux/compare/v0.1.21...v0.1.22
 [0.1.21]: https://github.com/li88iioo/MediaFlux/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/li88iioo/MediaFlux/compare/v0.1.19...v0.1.20
