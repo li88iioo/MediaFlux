@@ -1,6 +1,7 @@
 """Keep archive and notification evidence while qB seed removal remains unresolved."""
 
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, call
 
@@ -91,12 +92,18 @@ def test_same_hash_redownload_keeps_original_receipt_and_cannot_retire_from_it(a
     new_seed = replace(seed, added_on=seed.added_on + 500)
     new_request_id = begin_download(new_seed)
     old_request = downloads.get_download_request(old_request_id)
+    assert old_request is not None
     reader.list_torrents.return_value = [new_seed]
-    assert tracker.run_once() >= 1
+    # 旧回执仍有待投递通知。同秒轮询会掩盖无变化的 UPDATE。
+    later = datetime.fromisoformat(old_request["updated_at"]) + timedelta(seconds=1)
+    with monkeypatch.context() as clock:
+        clock.setattr(db, "now", lambda: later.isoformat(sep=" "))
+        assert tracker.run_once() >= 1
+    assert downloads.get_download_request(old_request_id) == old_request
     db.init_db()
     old_after = media.get_local_media_task(old.id)
     request_after = downloads.get_download_request(new_request_id)
-    assert old_after is not None and old_request is not None and request_after is not None
+    assert old_after is not None and request_after is not None
     assert (old_after.status, old_after.operation_token, old_after.qb_hash, old_after.qb_identity, old_after.warning) == (
         old.status, old.operation_token, old.qb_hash, old.qb_identity, old.warning,
     )

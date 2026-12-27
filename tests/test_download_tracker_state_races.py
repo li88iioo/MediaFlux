@@ -647,6 +647,21 @@ class DownloadTrackerStateRaceTests(unittest.TestCase):
                     "done" if expected == "completed" else "failed" if expected == "failed" else "running",
                 )
 
+    def test_progress_only_poll_updates_log_without_touching_request(self) -> None:
+        request_id = self._request(targets="qb", gy_status="")
+        download_requests_repo.add_download_log(source="qb", request_id=request_id)
+        with patch.object(db, "now", return_value="2026-12-27 04:14:25"):
+            self.tracker._update_request(
+                download_requests_repo.get_download_request(request_id), [self._qb_task(0.25)], [],
+            )
+        snapshot = download_requests_repo.get_download_request(request_id)
+        assert snapshot is not None
+        self.assertEqual(snapshot["qb_status"], "downloading")
+        with patch.object(db, "now", return_value="2026-12-27 04:14:26"):
+            self.tracker._update_request(snapshot, [self._qb_task(0.75)], [])
+        self.assertEqual(download_requests_repo.list_download_logs()[0]["progress"], 0.75)
+        self.assertEqual(download_requests_repo.get_download_request(request_id), snapshot)
+
     def test_same_second_backend_identity_change_rejects_observation(self) -> None:
         request_id = self._request(targets="qb", gy_status="")
         snapshot = download_requests_repo.get_download_request(request_id)

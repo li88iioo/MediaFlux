@@ -2326,6 +2326,9 @@ def apply_download_tracker_update(
         if str(current["status"] or "") == "resubmitted":
             # 未被接管的后端仍可推进，但历史根状态不可复活。
             fields["status"] = "resubmitted"
+        if backend_logs is not None:
+            # 轮询只写变化的请求字段。即使仅有进度或待发通知，也要完成快照校验和日志交接。
+            fields = {key: value for key, value in fields.items() if db.row_value(current, key) != value}
         if _update_download_request_conn(conn, request_id, fields, timestamp):
             from app.repositories.media_subscriptions import (
                 _sync_media_download_admissions_conn,
